@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.123.1] - 2026-12-03
+
+### Security
+
+- Add resource limits for embedded JavaScript, recursive PDF objects, DEFLATE,
+  ZIP extraction and the OCR HTTP service.
+- Refresh the RSA/CMS RustCrypto stack and retain PAdES-B-T compatibility.
+
 ## [0.122.1] - 2026-10-29
 
 ### Changed

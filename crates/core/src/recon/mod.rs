@@ -306,7 +306,7 @@ fn is_duplicate_run(a: &ReconRun, b: &ReconRun) -> bool {
     if (a.size - b.size).abs() < 0.5 {
         return false;
     }
-    let overlap = rect_overlap_area(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h);
+    let overlap = rect_overlap_area([a.x, a.y, a.w, a.h], [b.x, b.y, b.w, b.h]);
     let smaller = (a.w * a.h).min(b.w * b.h);
     if smaller <= 0.0 {
         return false;
@@ -315,16 +315,9 @@ fn is_duplicate_run(a: &ReconRun, b: &ReconRun) -> bool {
 }
 
 /// Axis-aligned rectangle overlap area (PDF user space).
-fn rect_overlap_area(
-    ax: f64,
-    ay: f64,
-    aw: f64,
-    ah: f64,
-    bx: f64,
-    by: f64,
-    bw: f64,
-    bh: f64,
-) -> f64 {
+fn rect_overlap_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let [ax, ay, aw, ah] = a;
+    let [bx, by, bw, bh] = b;
     let x_overlap = (ax + aw).min(bx + bw) - ax.max(bx);
     let y_overlap = (ay + ah).min(by + bh) - ay.max(by);
     if x_overlap <= 0.0 || y_overlap <= 0.0 {

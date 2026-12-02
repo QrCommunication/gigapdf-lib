@@ -17,6 +17,12 @@ pub mod boa;
 
 pub use boa::run_inline_scripts;
 
+pub(crate) fn bounded_context() -> boa_engine::Context {
+    let mut ctx = boa_engine::Context::default();
+    ctx.runtime_limits_mut().set_loop_iteration_limit(100_000);
+    ctx
+}
+
 /// Evaluate a standalone JavaScript snippet with the embedded **Boa** engine,
 /// returning the result value as a string (`Uncaught …` / `SyntaxError: …` on
 /// failure). The renderer's inline-`<script>` path is [`run_inline_scripts`].
@@ -25,8 +31,8 @@ pub use boa::run_inline_scripts;
 /// inside a sandboxed Boa `Context` with no host, network or filesystem access
 /// (only the DOM bindings the renderer provides). It is not a host-code eval.
 pub fn eval(src: &str) -> String {
-    use boa_engine::{Context, Source};
-    let mut ctx = Context::default();
+    use boa_engine::Source;
+    let mut ctx = bounded_context();
     match ctx.eval(Source::from_bytes(src)) {
         Ok(v) => v
             .to_string(&mut ctx)
@@ -67,5 +73,11 @@ mod eval_tests {
         // Referencing an undefined symbol is also a runtime (not syntax) error.
         let ref_err = super::eval("nope.someMethod()");
         assert!(ref_err.starts_with("Uncaught"), "got: {ref_err}");
+    }
+
+    #[test]
+    fn boa_eval_enforces_the_loop_budget() {
+        let out = super::eval("for (let i = 0; i < 1000000; i++) {}");
+        assert!(out.starts_with("Uncaught"), "got: {out}");
     }
 }

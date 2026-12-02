@@ -217,19 +217,19 @@ pub fn build_ocsp_request(
     let cert = Certificate::from_der(cert_der).ok()?;
     let issuer = Certificate::from_der(issuer_der).ok()?;
 
-    let issuer_name_der = issuer.tbs_certificate.subject.to_der().ok()?;
+    let issuer_name_der = issuer.tbs_certificate().subject().to_der().ok()?;
     let issuer_name_hash = Sha1::digest(&issuer_name_der);
 
     // issuerKeyHash = SHA-1 of the issuer public key BIT STRING value (the raw
     // key bytes, excluding tag/length and the unused-bits octet).
     let key_bits = issuer
-        .tbs_certificate
-        .subject_public_key_info
+        .tbs_certificate()
+        .subject_public_key_info()
         .subject_public_key
         .raw_bytes();
     let issuer_key_hash = Sha1::digest(key_bits);
 
-    let serial_der = cert.tbs_certificate.serial_number.to_der().ok()?;
+    let serial_der = cert.tbs_certificate().serial_number().to_der().ok()?;
 
     let hash_algorithm = der::sequence(&[der::oid(OID_SHA1), der::null()]);
     let cert_id = der::sequence(&[

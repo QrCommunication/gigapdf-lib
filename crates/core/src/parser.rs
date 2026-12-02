@@ -24,13 +24,17 @@ pub(crate) fn find_subslice(hay: &[u8], needle: &[u8], from: usize) -> Option<us
 #[derive(Debug)]
 pub struct Parser<'a> {
     lexer: Lexer<'a>,
+    depth: usize,
 }
+
+const MAX_OBJECT_DEPTH: usize = 128;
 
 impl<'a> Parser<'a> {
     /// New parser at the start of `data`.
     pub fn new(data: &'a [u8]) -> Self {
         Self {
             lexer: Lexer::new(data),
+            depth: 0,
         }
     }
 
@@ -38,6 +42,7 @@ impl<'a> Parser<'a> {
     pub fn at(data: &'a [u8], pos: usize) -> Self {
         Self {
             lexer: Lexer::at(data, pos),
+            depth: 0,
         }
     }
 
@@ -53,7 +58,14 @@ impl<'a> Parser<'a> {
     }
 
     fn value_from(&mut self, token: Token) -> Result<Object> {
-        match token {
+        if self.depth >= MAX_OBJECT_DEPTH {
+            return Err(EngineError::parse(
+                self.lexer.position(),
+                "maximum object nesting depth exceeded",
+            ));
+        }
+        self.depth += 1;
+        let result = match token {
             Token::Integer(n) => self.integer_or_reference(n),
             Token::Real(r) => Ok(Object::Real(r)),
             Token::Name(n) => Ok(Object::Name(n)),
@@ -74,7 +86,9 @@ impl<'a> Parser<'a> {
                 self.lexer.position(),
                 format!("unexpected token {other:?}"),
             )),
-        }
+        };
+        self.depth -= 1;
+        result
     }
 
     /// After an integer, look ahead for `g R` (an indirect reference). If it's
@@ -235,5 +249,12 @@ mod tests {
         let data = b"<< /Length 999 >> stream\nABC\nendstream";
         let obj = parse(data);
         assert_eq!(obj.as_stream().unwrap().raw, b"ABC");
+    }
+
+    #[test]
+    fn excessive_nesting_is_rejected_without_overflowing_the_stack() {
+        let mut data = vec![b'['; 1024];
+        data.extend(vec![b']'; 1024]);
+        assert!(Parser::new(&data).parse_value().is_err());
     }
 }

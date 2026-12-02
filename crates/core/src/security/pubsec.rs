@@ -21,7 +21,7 @@ use der::{Any, Decode, Encode};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rsa::pkcs1::DecodeRsaPublicKey;
-use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+use rsa::{Pkcs1v15Encrypt, PublicKey};
 use x509_cert::Certificate;
 
 use super::{Method, Security};
@@ -39,17 +39,17 @@ fn derive_rng(seed: &[u8], counter: u8) -> StdRng {
 
 /// The recipient's RSA public key, read from a certificate's `SubjectPublicKeyInfo`
 /// (the PKCS#1 `RSAPublicKey` carried in the SPKI bit string).
-fn cert_rsa_public_key(cert: &Certificate) -> Option<RsaPublicKey> {
-    let spki = &cert.tbs_certificate.subject_public_key_info;
+fn cert_rsa_public_key(cert: &Certificate) -> Option<PublicKey> {
+    let spki = &cert.tbs_certificate().subject_public_key_info();
     let key_der = spki.subject_public_key.as_bytes()?;
-    RsaPublicKey::from_pkcs1_der(key_der).ok()
+    PublicKey::from_pkcs1_der(key_der).ok()
 }
 
 /// `IssuerAndSerialNumber` identifying a recipient by its certificate.
 fn issuer_and_serial(cert: &Certificate) -> IssuerAndSerialNumber {
     IssuerAndSerialNumber {
-        issuer: cert.tbs_certificate.issuer.clone(),
-        serial_number: cert.tbs_certificate.serial_number.clone(),
+        issuer: cert.tbs_certificate().issuer().clone(),
+        serial_number: cert.tbs_certificate().serial_number().clone(),
     }
 }
 
@@ -148,15 +148,10 @@ fn envelope_one(
     let pubkey = cert_rsa_public_key(cert)?;
     let rid = RecipientIdentifier::IssuerAndSerialNumber(issuer_and_serial(cert));
 
-    // Two independent RNGs: one held by the recipient builder (RSA key wrap), one
-    // consumed by `build_with_rng` (content key + IV). They must outlive the
-    // EnvelopedDataBuilder, hence separate `let` bindings.
-    let mut rng_recipient = derive_rng(rng_seed, (index * 2) as u8);
+    // Content key + IV use an independent deterministic stream per recipient.
     let mut rng_content = derive_rng(rng_seed, (index * 2 + 1) as u8);
 
-    let recipient =
-        KeyTransRecipientInfoBuilder::new(rid, KeyEncryptionInfo::Rsa(pubkey), &mut rng_recipient)
-            .ok()?;
+    let recipient = KeyTransRecipientInfoBuilder::new(rid, KeyEncryptionInfo::Rsa(pubkey)).ok()?;
     let mut builder = EnvelopedDataBuilder::new(None, content, alg, None).ok()?;
     builder.add_recipient_info(recipient).ok()?;
     let enveloped = builder.build_with_rng(&mut rng_content).ok()?;

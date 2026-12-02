@@ -9,6 +9,22 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.123.1] - 2026-12-03
+
+### Security
+
+- Bound Boa JavaScript loops, PDF parser recursion, DEFLATE expansion and ZIP
+  entry/archive sizes to prevent memory and CPU exhaustion on crafted inputs.
+- Bound OCR HTTP request lines and headers, and apply I/O timeouts.
+- Migrate RSA/CMS signing to current RustCrypto releases, removing the Marvin
+  attack advisory from the dependency tree.
+
+### Fixed
+
+- Preserve PAdES signing and timestamping after the RSA/CMS migration.
+- Group rectangle coordinates in the reconstruction overlap helper to keep the
+  workspace Clippy-clean under `-D warnings`.
+
 ## [0.123.0] - 2026-11-24
 
 ### Fixed — RTL parentheses mirroring in text extraction

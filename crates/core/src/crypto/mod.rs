@@ -49,6 +49,6 @@ mod foundation_smoke {
         assert_eq!(v.as_number(), Some(42.0));
 
         // Link-check the RSA types (no slow keygen in the spike).
-        let _ = core::mem::size_of::<rsa::RsaPrivateKey>();
+        let _ = core::mem::size_of::<rsa::PrivateKey>();
     }
 }

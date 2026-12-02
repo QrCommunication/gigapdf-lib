@@ -21,6 +21,7 @@
 //! own (`escape_text`/`escape_attr`/kebab-cased inline style, `<script>`
 //! stripped, void elements un-closed) so output is byte-compatible.
 
+use super::bounded_context;
 use crate::html::dom::Node;
 use boa_engine::{Context, Source};
 
@@ -63,7 +64,7 @@ pub fn run_inline_scripts(html: &str) -> String {
     prog.push_str(&json);
     prog.push_str(");\nglobalThis.window = globalThis;\n");
     {
-        let mut vctx = Context::default();
+        let mut vctx = bounded_context();
         for src in &scripts {
             if is_valid_js(&mut vctx, src) {
                 prog.push_str("try {\n");
@@ -74,7 +75,7 @@ pub fn run_inline_scripts(html: &str) -> String {
     }
     prog.push_str("__gpSerialize()\n");
 
-    let mut ctx = Context::default();
+    let mut ctx = bounded_context();
     match ctx.eval(Source::from_bytes(prog.as_str())) {
         Ok(v) => v
             .to_string(&mut ctx)
@@ -506,5 +507,11 @@ mod tests {
             out.contains(">hi<"),
             "second script ran with shared global: {out}"
         );
+    }
+
+    #[test]
+    fn excessive_looping_falls_back_to_the_original_document() {
+        let html = "<p>safe</p><script>for (let i = 0; i < 1000000; i++) {}</script>";
+        assert_eq!(run_inline_scripts(html), html);
     }
 }

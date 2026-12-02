@@ -12,7 +12,7 @@ use der::{Decode, Encode};
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use sha2::{Digest, Sha256};
 use x509_cert::Certificate;
 
@@ -110,11 +110,11 @@ pub fn verify_detached_cms(cms_der: &[u8], content: &[u8]) -> CmsVerification {
         },
         None => content.to_vec(),
     };
-    let spki_der = match cert.tbs_certificate.subject_public_key_info.to_der() {
+    let spki_der = match cert.tbs_certificate().subject_public_key_info().to_der() {
         Ok(d) => d,
         Err(_) => return out,
     };
-    let Ok(pubkey) = RsaPublicKey::from_public_key_der(&spki_der) else {
+    let Ok(pubkey) = PublicKey::from_public_key_der(&spki_der) else {
         return out;
     };
     let Ok(sig) = Signature::try_from(signer.signature.as_bytes()) else {
@@ -164,8 +164,8 @@ fn der_element(bytes: &[u8]) -> Option<&[u8]> {
 fn pick_signer_cert(certs: &[Certificate], sid: &SignerIdentifier) -> Option<Certificate> {
     if let SignerIdentifier::IssuerAndSerialNumber(ias) = sid {
         for c in certs {
-            if c.tbs_certificate.serial_number == ias.serial_number
-                && c.tbs_certificate.issuer == ias.issuer
+            if *c.tbs_certificate().serial_number() == ias.serial_number
+                && *c.tbs_certificate().issuer() == ias.issuer
             {
                 return Some(c.clone());
             }
@@ -178,15 +178,13 @@ fn pick_signer_cert(certs: &[Certificate], sid: &SignerIdentifier) -> Option<Cer
 fn common_name(cert: &Certificate) -> Option<String> {
     // OID 2.5.4.3 = id-at-commonName.
     let cn_oid = ObjectIdentifier::new_unwrap("2.5.4.3");
-    for rdn in cert.tbs_certificate.subject.0.iter() {
-        for atv in rdn.0.iter() {
-            if atv.oid == cn_oid {
-                if let Ok(s) = atv.value.decode_as::<der::asn1::Utf8StringRef>() {
-                    return Some(s.as_str().to_string());
-                }
-                if let Ok(s) = atv.value.decode_as::<der::asn1::PrintableStringRef>() {
-                    return Some(s.as_str().to_string());
-                }
+    for atv in cert.tbs_certificate().subject().iter() {
+        if atv.oid == cn_oid {
+            if let Ok(s) = atv.value.decode_as::<der::asn1::Utf8StringRef>() {
+                return Some(s.as_str().to_string());
+            }
+            if let Ok(s) = atv.value.decode_as::<der::asn1::PrintableStringRef>() {
+                return Some(s.as_str().to_string());
             }
         }
     }

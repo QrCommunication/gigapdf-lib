@@ -28700,7 +28700,7 @@ mod tests {
             "GigaPDF Tester",
             "260614000000Z",
             "360614000000Z",
-            512,
+            1024,
             &randomness,
         )
         .unwrap();
@@ -28881,7 +28881,7 @@ mod tests {
             "GigaPDF Tester",
             "260614000000Z",
             "360614000000Z",
-            512,
+            1024,
             &randomness,
         )
         .unwrap();
@@ -28917,7 +28917,7 @@ mod tests {
             "Mock TSA",
             "260101000000Z",
             "360101000000Z",
-            512,
+            1024,
             &(0..256).map(|i| (i * 7 + 3) as u8).collect::<Vec<u8>>(),
         )
         .unwrap();
@@ -29008,7 +29008,7 @@ mod tests {
             "Mock TSA",
             "260101000000Z",
             "360101000000Z",
-            512,
+            1024,
             &(0..256).map(|i| (i * 9 + 2) as u8).collect::<Vec<u8>>(),
         )
         .unwrap();

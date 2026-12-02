@@ -8,13 +8,13 @@
 //! blinding entropy from the platform RNG (the wasm host's
 //! `crypto.getRandomValues`, via getrandom).
 
-use rand::rngs::{OsRng, StdRng};
+use rand::rngs::StdRng;
 use rand::SeedableRng;
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rsa::traits::PublicKeyParts;
-use rsa::{BigUint, RsaPrivateKey as RustRsaPrivateKey};
+use rsa::{BoxedUint, PrivateKey as RustRsaPrivateKey};
 use sha2::Sha256;
 
 /// An RSA private key. The public modulus/exponent are exposed as big-endian
@@ -63,9 +63,9 @@ impl RsaPrivateKey {
     /// Rebuild from `(n, e, d)` big-endian magnitudes, recovering the CRT
     /// factors. `None` if the components are inconsistent.
     pub fn from_components(n_be: &[u8], e_be: &[u8], d_be: &[u8]) -> Option<RsaPrivateKey> {
-        let n = BigUint::from_bytes_be(n_be);
-        let e = BigUint::from_bytes_be(e_be);
-        let d = BigUint::from_bytes_be(d_be);
+        let n = BoxedUint::from_be_slice_vartime(n_be);
+        let e = BoxedUint::from_be_slice_vartime(e_be);
+        let d = BoxedUint::from_be_slice(d_be, (d_be.len() * 8) as u32).ok()?;
         let inner = RustRsaPrivateKey::from_components(n, e, d, Vec::new()).ok()?;
         let modulus_len = inner.size();
         Some(RsaPrivateKey { inner, modulus_len })
@@ -73,12 +73,12 @@ impl RsaPrivateKey {
 
     /// Public modulus `n` as big-endian bytes.
     pub fn n_bytes_be(&self) -> Vec<u8> {
-        self.inner.n().to_bytes_be()
+        self.inner.n().to_be_bytes_trimmed_vartime().into_vec()
     }
 
     /// Public exponent `e` as big-endian bytes.
     pub fn e_bytes_be(&self) -> Vec<u8> {
-        self.inner.e().to_bytes_be()
+        self.inner.e().to_be_bytes_trimmed_vartime().into_vec()
     }
 
     /// The underlying RustCrypto key (for the `x509-cert` / `cms` builders).
@@ -90,7 +90,9 @@ impl RsaPrivateKey {
     /// blinded against timing side-channels via the platform RNG.
     pub fn sign_sha256(&self, message: &[u8]) -> Vec<u8> {
         let signing_key = SigningKey::<Sha256>::new(self.inner.clone());
-        signing_key.sign_with_rng(&mut OsRng, message).to_vec()
+        signing_key
+            .sign_with_rng(&mut rand::rng(), message)
+            .to_vec()
     }
 }
 
@@ -105,7 +107,7 @@ mod tests {
     fn small_key_signs_and_verifies() {
         // 512-bit keeps the test fast while exercising keygen + blinded signing.
         let rand: Vec<u8> = (0..64).map(|i| (i * 37 + 11) as u8).collect();
-        let key = RsaPrivateKey::generate(512, &rand).expect("key");
+        let key = RsaPrivateKey::generate(1024, &rand).expect("key");
         let msg = b"GigaPDF self-signed";
         let sig = key.sign_sha256(msg);
         assert_eq!(sig.len(), key.modulus_len);
@@ -118,13 +120,13 @@ mod tests {
 
     #[test]
     fn rejects_short_randomness() {
-        assert!(RsaPrivateKey::generate(512, &[0u8; 8]).is_none());
+        assert!(RsaPrivateKey::generate(1024, &[0u8; 8]).is_none());
     }
 
     #[test]
     fn pkcs1_der_round_trips() {
         let rand: Vec<u8> = (0..64).map(|i| (i * 13 + 7) as u8).collect();
-        let key = RsaPrivateKey::generate(512, &rand).expect("key");
+        let key = RsaPrivateKey::generate(1024, &rand).expect("key");
         let der = key.to_pkcs1_der().expect("encode");
         let back = RsaPrivateKey::from_pkcs1_der(&der).expect("decode");
         // Same modulus length and same public components.
@@ -138,10 +140,10 @@ mod tests {
     #[test]
     fn from_components_rebuilds_a_working_key() {
         let rand: Vec<u8> = (0..64).map(|i| (i * 29 + 3) as u8).collect();
-        let key = RsaPrivateKey::generate(512, &rand).expect("key");
+        let key = RsaPrivateKey::generate(1024, &rand).expect("key");
         let n = key.n_bytes_be();
         let e = key.e_bytes_be();
-        let d = key.inner().d().to_bytes_be();
+        let d = key.inner().d().to_be_bytes_trimmed_vartime().into_vec();
         let rebuilt = RsaPrivateKey::from_components(&n, &e, &d).expect("rebuild");
         assert_eq!(rebuilt.n_bytes_be(), n);
         assert_eq!(rebuilt.e_bytes_be(), e);

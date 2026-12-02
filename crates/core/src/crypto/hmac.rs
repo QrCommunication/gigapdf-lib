@@ -2,7 +2,7 @@
 //! (PBES2) and the PKCS#12 integrity MAC for user-certificate (P12) digital-
 //! signature import.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
 

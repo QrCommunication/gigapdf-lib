@@ -239,12 +239,18 @@ fn inflate_block_codes(
     out: &mut Vec<u8>,
     lit: &Huffman,
     dist: &Huffman,
+    max_output: usize,
 ) -> Result<()> {
     loop {
         let symbol = lit.decode(reader)?;
         match symbol {
             256 => return Ok(()), // end of block
-            0..=255 => out.push(symbol as u8),
+            0..=255 => {
+                if out.len() >= max_output {
+                    return Err(filter_err("inflated output exceeds its size limit"));
+                }
+                out.push(symbol as u8);
+            }
             257..=285 => {
                 let s = (symbol - 257) as usize;
                 let length = LENGTH_BASE[s] as usize + reader.bits(LENGTH_EXTRA[s])? as usize;
@@ -255,6 +261,9 @@ fn inflate_block_codes(
                 let distance = DIST_BASE[dsym] as usize + reader.bits(DIST_EXTRA[dsym])? as usize;
                 if distance == 0 || distance > out.len() {
                     return Err(filter_err("distance points before output start"));
+                }
+                if length > max_output.saturating_sub(out.len()) {
+                    return Err(filter_err("inflated output exceeds its size limit"));
                 }
                 let start = out.len() - distance;
                 for i in 0..length {
@@ -269,6 +278,11 @@ fn inflate_block_codes(
 
 /// Raw DEFLATE (RFC 1951) → bytes.
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
+    inflate_with_limit(data, usize::MAX)
+}
+
+/// Inflate without ever exceeding `max_output` bytes.
+pub(crate) fn inflate_with_limit(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
     let mut reader = BitReader::new(data);
     let mut out = Vec::new();
     loop {
@@ -291,6 +305,9 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
                 reader.align_to_byte();
                 let len = reader.read_u16_le()? as usize;
                 let _nlen = reader.read_u16_le()?;
+                if len > max_output.saturating_sub(out.len()) {
+                    return Err(filter_err("inflated output exceeds its size limit"));
+                }
                 for _ in 0..len {
                     let byte = reader.read_byte()?;
                     out.push(byte);
@@ -298,11 +315,11 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
             }
             1 => {
                 let (lit, dist) = fixed_tables();
-                inflate_block_codes(&mut reader, &mut out, &lit, &dist)?;
+                inflate_block_codes(&mut reader, &mut out, &lit, &dist, max_output)?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut reader)?;
-                inflate_block_codes(&mut reader, &mut out, &lit, &dist)?;
+                inflate_block_codes(&mut reader, &mut out, &lit, &dist, max_output)?;
             }
             _ => return Err(filter_err("reserved deflate block type")),
         }
@@ -348,6 +365,16 @@ mod tests {
         // Truncated mid-stored-block (no output yet) must still error — the
         // leniency only applies at a clean block boundary after some output.
         assert!(inflate(&[0x00]).is_err());
+    }
+
+    #[test]
+    fn limited_inflate_rejects_output_over_the_budget() {
+        let compressed = crate::filters::deflate::deflate(&vec![b'A'; 100_000]);
+        assert!(inflate_with_limit(&compressed, 1024).is_err());
+        assert_eq!(
+            inflate_with_limit(&compressed, 100_000).unwrap(),
+            vec![b'A'; 100_000]
+        );
     }
 
     #[test]

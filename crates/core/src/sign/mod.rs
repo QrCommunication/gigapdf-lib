@@ -22,11 +22,11 @@ use cms::cert::x509::attr::Attribute;
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::signed_data::{EncapsulatedContentInfo, SignerIdentifier};
 use rsa::pkcs1v15::SigningKey;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use sha2::{Digest, Sha256};
 use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use std::str::FromStr;
-use x509_cert::builder::{Builder, CertificateBuilder, Profile};
+use x509_cert::builder::{profile::BuilderProfile, Builder, CertificateBuilder};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
 use x509_cert::time::{Time, Validity};
@@ -95,6 +95,29 @@ fn parse_utc_time(s: &str) -> Option<Time> {
     Some(Time::UtcTime(UtcTime::from_date_time(dt).ok()?))
 }
 
+struct SelfSignedProfile {
+    subject: Name,
+}
+
+impl BuilderProfile for SelfSignedProfile {
+    fn get_issuer(&self, subject: &Name) -> Name {
+        subject.clone()
+    }
+
+    fn get_subject(&self) -> Name {
+        self.subject.clone()
+    }
+
+    fn build_extensions(
+        &self,
+        _spk: spki::SubjectPublicKeyInfoRef<'_>,
+        _issuer_spk: spki::SubjectPublicKeyInfoRef<'_>,
+        _tbs: &x509_cert::certificate::TbsCertificate,
+    ) -> x509_cert::builder::Result<Vec<x509_cert::ext::Extension>> {
+        Ok(Vec::new())
+    }
+}
+
 /// An engine-managed signer: a freshly generated RSA key and its self-signed
 /// certificate (DER).
 #[derive(Debug, Clone)]
@@ -116,18 +139,16 @@ impl Signer {
         let key = RsaPrivateKey::generate(bits, randomness)?;
         let subject = Name::from_str(&format!("CN={common}")).ok()?;
         let serial = SerialNumber::from(1u32);
-        let validity = Validity {
-            not_before: parse_utc_time(not_before)?,
-            not_after: parse_utc_time(not_after)?,
-        };
-        let pub_key = RsaPublicKey::from(key.inner());
-        let spki = SubjectPublicKeyInfoOwned::from_key(pub_key).ok()?;
+        let validity = Validity::new(parse_utc_time(not_before)?, parse_utc_time(not_after)?);
+        let pub_key = PublicKey::from(key.inner());
+        let spki = SubjectPublicKeyInfoOwned::from_key(&pub_key).ok()?;
         let signing_key = SigningKey::<Sha256>::new(key.inner().clone());
 
-        let builder =
-            CertificateBuilder::new(Profile::Root, serial, validity, subject, spki, &signing_key)
-                .ok()?;
-        let cert: Certificate = builder.build().ok()?;
+        let profile = SelfSignedProfile { subject };
+        let builder = CertificateBuilder::new(profile, serial, validity, spki).ok()?;
+        let cert: Certificate = builder
+            .build::<_, rsa::pkcs1v15::Signature>(&signing_key)
+            .ok()?;
         let certificate = cert.to_der().ok()?;
 
         Some(Signer { key, certificate })
@@ -167,19 +188,18 @@ fn build_detached_cms(key: &RsaPrivateKey, cert: Certificate, content: &[u8]) ->
         econtent: None, // detached
     };
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
-        issuer: cert.tbs_certificate.issuer.clone(),
-        serial_number: cert.tbs_certificate.serial_number.clone(),
+        issuer: cert.tbs_certificate().issuer().clone(),
+        serial_number: cert.tbs_certificate().serial_number().clone(),
     });
 
-    let signer_info =
-        SignerInfoBuilder::new(&signing_key, sid, sha256_alg(), &econtent, Some(&digest)).ok()?;
+    let signer_info = SignerInfoBuilder::new(sid, sha256_alg(), &econtent, Some(&digest)).ok()?;
 
     let content_info = SignedDataBuilder::new(&econtent)
         .add_digest_algorithm(sha256_alg())
         .ok()?
         .add_certificate(CertificateChoices::Certificate(cert))
         .ok()?
-        .add_signer_info(signer_info)
+        .add_signer_info::<SigningKey<Sha256>, rsa::pkcs1v15::Signature>(signer_info, &signing_key)
         .ok()?
         .build()
         .ok()?;
@@ -212,19 +232,17 @@ pub fn detached_cms_external(
 /// both times — the foundation of the two-phase B-T flow. The builder borrows
 /// `signing_key`, `econtent` and `digest`, so callers own those for its lifetime.
 fn configure_pades_signer_info<'s>(
-    signing_key: &'s SigningKey<Sha256>,
     cert: &Certificate,
     econtent: &'s EncapsulatedContentInfo,
     digest: &'s [u8],
     tst_token: Option<&[u8]>,
-) -> Option<SignerInfoBuilder<'s, SigningKey<Sha256>>> {
+) -> Option<SignerInfoBuilder<'s>> {
     let sid = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
-        issuer: cert.tbs_certificate.issuer.clone(),
-        serial_number: cert.tbs_certificate.serial_number.clone(),
+        issuer: cert.tbs_certificate().issuer().clone(),
+        serial_number: cert.tbs_certificate().serial_number().clone(),
     });
 
-    let mut builder =
-        SignerInfoBuilder::new(signing_key, sid, sha256_alg(), econtent, Some(digest)).ok()?;
+    let mut builder = SignerInfoBuilder::new(sid, sha256_alg(), econtent, Some(digest)).ok()?;
 
     // PAdES-B mandatory signed attribute.
     let cert_der = cert.to_der().ok()?;
@@ -269,15 +287,14 @@ pub fn build_pades_cms(
         econtent: None,
     };
     let digest = Sha256::digest(content);
-    let signer_info =
-        configure_pades_signer_info(&signing_key, &cert, &econtent, &digest, tst_token)?;
+    let signer_info = configure_pades_signer_info(&cert, &econtent, &digest, tst_token)?;
 
     let content_info = SignedDataBuilder::new(&econtent)
         .add_digest_algorithm(sha256_alg())
         .ok()?
         .add_certificate(CertificateChoices::Certificate(cert))
         .ok()?
-        .add_signer_info(signer_info)
+        .add_signer_info::<SigningKey<Sha256>, rsa::pkcs1v15::Signature>(signer_info, &signing_key)
         .ok()?
         .build()
         .ok()?;
@@ -301,8 +318,10 @@ pub fn pades_signature_value(
         econtent: None,
     };
     let digest = Sha256::digest(content);
-    let builder = configure_pades_signer_info(&signing_key, &cert, &econtent, &digest, None)?;
-    let signer_info = builder.build::<rsa::pkcs1v15::Signature>().ok()?;
+    let builder = configure_pades_signer_info(&cert, &econtent, &digest, None)?;
+    let signer_info = builder
+        .build::<_, rsa::pkcs1v15::Signature>(&signing_key)
+        .ok()?;
     Some(signer_info.signature.as_bytes().to_vec())
 }
 
@@ -311,8 +330,8 @@ pub fn pades_signature_value(
 /// caller that needs the raw `issuerAndSerial` parts).
 pub fn issuer_and_serial(cert_der: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let cert = Certificate::from_der(cert_der).ok()?;
-    let issuer = cert.tbs_certificate.issuer.to_der().ok()?;
-    let serial = cert.tbs_certificate.serial_number.to_der().ok()?;
+    let issuer = cert.tbs_certificate().issuer().to_der().ok()?;
+    let serial = cert.tbs_certificate().serial_number().to_der().ok()?;
     Some((issuer, serial))
 }
 

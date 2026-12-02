@@ -162,6 +162,25 @@ pub fn read_zip(zip: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
     read_zip_central(zip).unwrap_or_else(|| read_zip_local(zip))
 }
 
+const MAX_ZIP_ENTRY_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ZIP_TOTAL_OUTPUT_BYTES: usize = 512 * 1024 * 1024;
+
+fn decode_zip_entry(
+    method: usize,
+    payload: &[u8],
+    declared_output: usize,
+    remaining_budget: usize,
+) -> Option<Vec<u8>> {
+    let limit = declared_output
+        .min(remaining_budget)
+        .min(MAX_ZIP_ENTRY_OUTPUT_BYTES);
+    match method {
+        0 if payload.len() <= limit => Some(payload.to_vec()),
+        8 => crate::filters::inflate::inflate_with_limit(payload, limit).ok(),
+        _ => None,
+    }
+}
+
 /// Little-endian field readers over the raw archive (bounds already validated
 /// by the callers before each access).
 fn le16(b: &[u8], off: usize) -> usize {
@@ -186,7 +205,8 @@ fn find_eocd(zip: &[u8]) -> Option<usize> {
     let lo = zip.len().saturating_sub(22 + 0xFFFF);
     let mut pos = zip.len() - 22;
     loop {
-        if zip[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] && pos + 22 + le16(zip, pos + 20) <= zip.len()
+        if zip[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06]
+            && pos + 22 + le16(zip, pos + 20) <= zip.len()
         {
             return Some(pos);
         }
@@ -201,7 +221,6 @@ fn find_eocd(zip: &[u8]) -> Option<usize> {
 /// when no EOCD is found or the directory it points at is unusable — the caller
 /// then falls back to the local-header walk.
 fn read_zip_central(zip: &[u8]) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
-    use crate::filters::inflate::inflate;
     let eocd = find_eocd(zip)?;
     let mut count = le16(zip, eocd + 10); // total entries (this disk)
     let mut cd_offset = le32(zip, eocd + 16);
@@ -226,6 +245,7 @@ fn read_zip_central(zip: &[u8]) -> Option<std::collections::BTreeMap<String, Vec
     }
 
     let mut out = std::collections::BTreeMap::new();
+    let mut total_output = 0usize;
     let mut pos = cd_offset;
     let mut seen = 0usize;
     while seen < count && pos + 46 <= zip.len() && zip[pos..pos + 4] == [0x50, 0x4b, 0x01, 0x02] {
@@ -259,7 +279,7 @@ fn read_zip_central(zip: &[u8]) -> Option<std::collections::BTreeMap<String, Vec
                     let mut fp = ep + 4;
                     let fe = ep + 4 + sz;
                     if uncomp == 0xFFFF_FFFF && fp + 8 <= fe {
-                        fp += 8; // uncompressed size — unused by decoding
+                        fp += 8; // uncompressed size is declared in the central header
                     }
                     if comp == 0xFFFF_FFFF && fp + 8 <= fe {
                         comp = le64(zip, fp);
@@ -282,12 +302,14 @@ fn read_zip_central(zip: &[u8]) -> Option<std::collections::BTreeMap<String, Vec
             let data = lho + 30 + le16(zip, lho + 26) + le16(zip, lho + 28);
             if data + comp <= zip.len() {
                 let payload = &zip[data..data + comp];
-                let bytes = match method {
-                    0 => Some(payload.to_vec()),
-                    8 => inflate(payload).ok(),
-                    _ => None,
-                };
+                let bytes = decode_zip_entry(
+                    method,
+                    payload,
+                    uncomp,
+                    MAX_ZIP_TOTAL_OUTPUT_BYTES.saturating_sub(total_output),
+                );
                 if let Some(bytes) = bytes {
+                    total_output += bytes.len();
                     out.insert(name, bytes);
                 }
             }
@@ -307,12 +329,13 @@ fn read_zip_central(zip: &[u8]) -> Option<std::collections::BTreeMap<String, Vec
 /// archives written without data descriptors (each local header then carries
 /// its real compressed size); kept for EOCD-less/truncated blobs.
 fn read_zip_local(zip: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
-    use crate::filters::inflate::inflate;
     let mut out = std::collections::BTreeMap::new();
+    let mut total_output = 0usize;
     let mut i = 0;
     while i + 30 <= zip.len() && zip[i..i + 4] == [0x50, 0x4b, 0x03, 0x04] {
         let method = u16::from_le_bytes([zip[i + 8], zip[i + 9]]);
         let comp = u32::from_le_bytes(zip[i + 18..i + 22].try_into().unwrap()) as usize;
+        let uncomp = le32(zip, i + 22);
         let nlen = u16::from_le_bytes([zip[i + 26], zip[i + 27]]) as usize;
         let elen = u16::from_le_bytes([zip[i + 28], zip[i + 29]]) as usize;
         let name_start = i + 30;
@@ -322,12 +345,14 @@ fn read_zip_local(zip: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
         }
         let name = String::from_utf8_lossy(&zip[name_start..name_start + nlen]).to_string();
         let payload = &zip[data_start..data_start + comp];
-        let bytes = match method {
-            0 => Some(payload.to_vec()),
-            8 => inflate(payload).ok(),
-            _ => None,
-        };
+        let bytes = decode_zip_entry(
+            method as usize,
+            payload,
+            uncomp,
+            MAX_ZIP_TOTAL_OUTPUT_BYTES.saturating_sub(total_output),
+        );
         if let Some(bytes) = bytes {
+            total_output += bytes.len();
             out.insert(name, bytes);
         }
         i = data_start + comp;

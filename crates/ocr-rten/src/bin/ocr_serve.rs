@@ -23,6 +23,31 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_until(b'\n', &mut bytes)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if bytes.len() > max || !bytes.ends_with(b"\n") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request line or header exceeds its size limit",
+        ));
+    }
+    Ok(Some(String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 HTTP input")
+    })?))
+}
 
 use gigapdf_ocr_rten::OcrEngine;
 
@@ -62,13 +87,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn handle(mut stream: TcpStream, engine: &OcrEngine) -> Result<(), Box<dyn std::error::Error>> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
 
     // ── Request line: "METHOD PATH HTTP/1.1"
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    let Some(request_line) = read_bounded_line(&mut reader, MAX_REQUEST_LINE_BYTES)? else {
         return Ok(()); // client closed
-    }
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
@@ -77,10 +103,9 @@ fn handle(mut stream: TcpStream, engine: &OcrEngine) -> Result<(), Box<dyn std::
     let mut content_length = 0usize;
     let mut model: Option<String> = None;
     for _ in 0..100 {
-        let mut header = String::new();
-        if reader.read_line(&mut header)? == 0 {
+        let Some(header) = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)? else {
             break;
-        }
+        };
         let trimmed = header.trim_end();
         if trimmed.is_empty() {
             break;
@@ -207,4 +232,26 @@ fn json_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::read_bounded_line;
+
+    #[test]
+    fn bounded_lines_accept_normal_input() {
+        let mut input = Cursor::new(b"GET /health HTTP/1.1\r\n".as_slice());
+        assert_eq!(
+            read_bounded_line(&mut input, 1024).unwrap().as_deref(),
+            Some("GET /health HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn bounded_lines_reject_unterminated_oversized_input() {
+        let mut input = Cursor::new(vec![b'A'; 2048]);
+        assert!(read_bounded_line(&mut input, 32).is_err());
+    }
 }

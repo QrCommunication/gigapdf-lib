@@ -21,6 +21,19 @@ jobs:
       - name: Test engine (core)
         run: cargo test -p gigapdf-core --release
 
+      - name: Fetch and verify SDK OCR models
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p sdk/models
+          gh release download ocr-models-v1 \
+            --repo QrCommunication/gigapdf-lib \
+            --pattern "*.gpocr" \
+            --pattern "gigapdf-ocr-models.sha256" \
+            --dir sdk/models
+          (cd sdk/models && sha256sum -c gigapdf-ocr-models.sha256)
+          rm sdk/models/gigapdf-ocr-models.sha256
+
       - name: Build WASM
         run: bash sdk/scripts/build-wasm.sh
 
@@ -70,6 +83,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+
+      - name: Fetch and verify SDK OCR models
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p sdk/models
+          gh release download ocr-models-v1 \
+            --repo QrCommunication/gigapdf-lib \
+            --pattern "*.gpocr" \
+            --pattern "gigapdf-ocr-models.sha256" \
+            --dir sdk/models
+          (cd sdk/models && sha256sum -c gigapdf-ocr-models.sha256)
+          rm sdk/models/gigapdf-ocr-models.sha256
 
       - name: Build WASM
         run: bash sdk/scripts/build-wasm.sh
