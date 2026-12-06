@@ -5754,7 +5754,7 @@ impl Document {
     fn page_gstate_alpha(&self, page_no: u32) -> BTreeMap<String, f64> {
         self.page_gstate_alpha_pair(page_no)
             .into_iter()
-            .filter_map(|(name, (ca, _, _))| ca.map(|v| (name, v)))
+            .filter_map(|(name, info)| info.fill_alpha.map(|v| (name, v)))
             .collect()
     }
 
@@ -5799,10 +5799,24 @@ impl Document {
                 }),
                 _ => None,
             });
-            if ca.is_some() || ca_stroke.is_some() || bm.is_some() {
+            // `/SMask`: a dictionary attaches a soft mask (the shape extractor
+            // cannot carry it — the path is flagged so the reconstruction can
+            // rasterise it instead of dropping the mask); an explicit `/None`
+            // clears a previously set mask.
+            let smask = match state.get(b"SMask").map(|o| self.resolve(o)) {
+                Some(Object::Dictionary(_)) => Some(true),
+                Some(Object::Name(n)) if n.as_slice() == b"None" => Some(false),
+                _ => None,
+            };
+            if ca.is_some() || ca_stroke.is_some() || bm.is_some() || smask.is_some() {
                 out.insert(
                     String::from_utf8_lossy(name).into_owned(),
-                    (ca, ca_stroke, bm),
+                    crate::content::vector::ExtGStateInfo {
+                        fill_alpha: ca,
+                        stroke_alpha: ca_stroke,
+                        blend_mode: bm,
+                        soft_mask: smask,
+                    },
                 );
             }
         }
@@ -8865,7 +8879,7 @@ impl Document {
         // is the tile's dominant ink.
         let paths = content::vector::vector_paths_from_ops(
             &ops,
-            &BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new(),
+            &crate::content::vector::ExtGStateParams::new(),
             &resolver,
         );
         paths.iter().find_map(|p| p.fill.or(p.stroke))
@@ -9951,6 +9965,137 @@ impl Document {
         )
     }
 
+    /// Rasterize a single **soft-masked** painted path (painted under an
+    /// ExtGState `/SMask` dictionary) into a cropped RGBA pixel buffer, for
+    /// [`reconstruct_page_blocks`](Self::reconstruct_page_blocks): the shape
+    /// model has no soft-mask concept, so the masked paint is baked to pixels
+    /// and placed as an image instead of being rebuilt as a raw (unmasked)
+    /// shape.
+    ///
+    /// The page content is re-rendered with every *other* top-level op's
+    /// painting suppressed (the `excluded` op mask — state bookkeeping still
+    /// runs, so the path paints with its exact graphics state, mask included).
+    /// Because the rasterizer's canvas is an opaque framebuffer, the masked
+    /// paint is rendered twice — over black and over white — and the per-pixel
+    /// alpha is recovered from the difference (`a = 1 − (white − black)/255`),
+    /// the colour de-premultiplied from the black render.
+    ///
+    /// Returns `(width, height, rgba, placed)` with the crop's exact user-space
+    /// rect in `placed` (so the image lands exactly where the render put it).
+    /// `None` when the path can't be isolated or paints nothing visible — the
+    /// caller then keeps the plain (unmasked) shape, the pre-existing
+    /// behaviour.
+    fn render_soft_masked_path(
+        &self,
+        page_no: u32,
+        vp: &content::vector::VectorPath,
+    ) -> Option<(u32, u32, Vec<u8>, content::Bounds)> {
+        let bounds = vp.bounds?;
+        // The path's op range in the page content stream, via the unified
+        // ContentElement index `page_vector_paths` assigned. `page_vector_paths`
+        // leaves the painted-path ordinal in place when no `Path` element
+        // correlates, so the match is double-checked by kind and bounds — a
+        // mismatch means the path can't be isolated (`None` → vector fallback).
+        let elements = self.page_elements(page_no).ok()?;
+        let element = elements
+            .iter()
+            .find(|e| e.kind == content::ElementKind::Path && e.index == vp.index)
+            .filter(|e| match (e.bounds, vp.bounds) {
+                (Some(a), Some(b)) => {
+                    (a.x - b.x).abs() < 0.5
+                        && (a.y - b.y).abs() < 0.5
+                        && (a.width - b.width).abs() < 0.5
+                        && (a.height - b.height).abs() < 0.5
+                }
+                _ => true,
+            })?;
+        let content = self.page_content(page_no).ok()?;
+        let op_count = content::parse_content(&content).ok()?.len();
+        let mut excluded = vec![true; op_count];
+        for slot in excluded
+            .iter_mut()
+            .take(element.op_end + 1)
+            .skip(element.op_start)
+        {
+            *slot = false;
+        }
+
+        // 2× device pixels per point, like a high-quality preview render.
+        const SCALE: f64 = 2.0;
+        let media_box = self.read_media_box(self.page_dict(page_no).ok()?);
+        let [x0, y0, x1, y1] = media_box;
+        let (w_pts, h_pts) = ((x1 - x0).abs(), (y1 - y0).abs());
+        let width = ((w_pts * SCALE).ceil() as u32).max(1);
+        let height = ((h_pts * SCALE).ceil() as u32).max(1);
+        let base =
+            content::PageMatrix::new(SCALE, 0.0, 0.0, -SCALE, -x0 * SCALE, (y0 + h_pts) * SCALE);
+        let resources = self.page_resources(page_no);
+        let fonts = self.page_render_fonts(page_no);
+        let images = self.page_images(page_no);
+        let ctx = PageResourceCtx::new(self, resources, width, height, base);
+
+        let mut black = crate::raster::Canvas {
+            width,
+            height,
+            pixels: vec![0x00; (width as usize) * (height as usize) * 4],
+        };
+        let mut white = crate::raster::Canvas {
+            width,
+            height,
+            pixels: vec![0xFF; (width as usize) * (height as usize) * 4],
+        };
+        for canvas in [&mut black, &mut white] {
+            crate::raster::render_content_into_ctx(
+                canvas, &content, base, &fonts, &images, 1.0, &ctx, 0, None, false, &excluded,
+            );
+        }
+
+        // Crop to the path bounds (plus a one-pixel margin), in device space;
+        // user space is y-up, the canvas y-down.
+        let dx0 = ((bounds.x - x0) * SCALE).floor() as i32 - 1;
+        let dx1 = ((bounds.x + bounds.width - x0) * SCALE).ceil() as i32 + 1;
+        let dy0 = ((y0 + h_pts - bounds.y - bounds.height) * SCALE).floor() as i32 - 1;
+        let dy1 = ((y0 + h_pts - bounds.y) * SCALE).ceil() as i32 + 1;
+        let cx0 = dx0.clamp(0, width as i32) as u32;
+        let cx1 = dx1.clamp(0, width as i32) as u32;
+        let cy0 = dy0.clamp(0, height as i32) as u32;
+        let cy1 = dy1.clamp(0, height as i32) as u32;
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return None;
+        }
+        let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+        let mut rgba = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        for row in 0..ch as usize {
+            for col in 0..cw as usize {
+                let si = (((cy0 as usize + row) * width as usize) + cx0 as usize + col) * 4;
+                let di = (row * cw as usize + col) * 4;
+                let b = &black.pixels[si..si + 3];
+                let w = &white.pixels[si..si + 3];
+                let a = (0..3)
+                    .map(|c| 1.0 - (w[c] as f64 - b[c] as f64) / 255.0)
+                    .sum::<f64>()
+                    / 3.0;
+                if a <= 1.0 / 255.0 {
+                    continue; // fully masked → transparent (already zeroed)
+                }
+                for c in 0..3 {
+                    rgba[di + c] = (b[c] as f64 / a).round().clamp(0.0, 255.0) as u8;
+                }
+                rgba[di + 3] = (a * 255.0).round() as u8;
+            }
+        }
+        if rgba.chunks_exact(4).all(|px| px[3] == 0) {
+            return None; // nothing visible — keep the vector shape fallback
+        }
+        let placed = content::Bounds {
+            x: x0 + cx0 as f64 / SCALE,
+            y: y0 + h_pts - cy1 as f64 / SCALE,
+            width: cw as f64 / SCALE,
+            height: ch as f64 / SCALE,
+        };
+        Some((cw, ch, rgba, placed))
+    }
+
     /// Per-page block-assembly worker shared by [`page_blocks`](Self::page_blocks)
     /// and [`reconstruct_model`](Self::reconstruct_model): extract the page's text
     /// runs, vector paths and placed images, then run the reconstruction pipeline
@@ -9985,6 +10130,53 @@ impl Document {
         // caller supplied a resource table to fill).
         let mut images = None;
         let mut image_refs: Vec<PlacedImageRef> = Vec::new();
+
+        // A path painted under an ExtGState soft mask (`/SMask`) loses that
+        // mask in the shape model (a `Shape` carries flat/gradient fills and a
+        // constant alpha, no mask). Bake just that paint to an RGBA raster
+        // (`render_soft_masked_path`) and place it as an image block instead —
+        // otherwise the rebuild paints the raw fill where the source dimmed or
+        // faded it. Skipped when there is no resource table to intern into
+        // (per-page callers that don't retain blobs) or when the tag tree
+        // supplies the blocks (it ignores `vpaths`/`image_refs` anyway). A path
+        // whose rasterization fails keeps the plain shape, the pre-existing
+        // behaviour.
+        let mut vpaths = vpaths;
+        if resources.is_some() && tag_blocks.is_none() {
+            let mut i = 0;
+            while i < vpaths.len() {
+                if !vpaths[i].soft_masked {
+                    i += 1;
+                    continue;
+                }
+                let vp = vpaths[i].clone();
+                match self.render_soft_masked_path(page_no, &vp) {
+                    Some((w, h, rgba, placed)) => {
+                        let png = crate::raster::png::encode_png(w, h, &rgba);
+                        let resource = Self::fnv1a(&png);
+                        if let Some(res) = resources.as_deref_mut() {
+                            res.images.entry(resource).or_insert_with(|| {
+                                crate::model::ImageResource {
+                                    bytes: png,
+                                    format: "png".to_string(),
+                                }
+                            });
+                        }
+                        image_refs.push(PlacedImageRef {
+                            resource,
+                            x: placed.x,
+                            y: placed.y,
+                            w: placed.width,
+                            h: placed.height,
+                            paint_index: Some(vp.index as u32),
+                            opaque: rgba.chunks_exact(4).all(|px| px[3] == 255),
+                        });
+                        vpaths.remove(i);
+                    }
+                    None => i += 1,
+                }
+            }
+        }
         for element in &elements {
             if element.kind != ElementKind::Image {
                 continue;
@@ -10008,6 +10200,8 @@ impl Document {
                         y: b.y,
                         w: b.width,
                         h: b.height,
+                        paint_index: Some(element.index as u32),
+                        opaque: element.fill_alpha.unwrap_or(1.0) >= 1.0,
                     });
                     continue;
                 }
@@ -10016,6 +10210,8 @@ impl Document {
             let Some(img) = images.get(&key) else {
                 continue;
             };
+            let opaque = element.fill_alpha.unwrap_or(1.0) >= 1.0
+                && img.rgba.chunks_exact(4).all(|px| px[3] == 255);
             let resource = match image_cache.get(img.rgba.as_slice()).and_then(|entries| {
                 entries
                     .iter()
@@ -10061,6 +10257,8 @@ impl Document {
                 y: b.y,
                 w: b.width,
                 h: b.height,
+                paint_index: Some(element.index as u32),
+                opaque,
             });
         }
 
@@ -27452,9 +27650,12 @@ mod tests {
         // (1) An /ExtGState named like `GpGs*` now carries /ca = 0.4.
         let pairs = doc.page_gstate_alpha_pair(1);
         assert_eq!(pairs.len(), 1, "exactly one ExtGState registered");
-        let (name, (ca, _ca_stroke, _bm)) = pairs.into_iter().next().unwrap();
+        let (name, info) = pairs.into_iter().next().unwrap();
         assert!(name.starts_with("GpGs"), "gstate name is GpGs*, got {name}");
-        assert!((ca.unwrap() - 0.4).abs() < 1e-9, "/ca recorded as 0.4");
+        assert!(
+            (info.fill_alpha.unwrap() - 0.4).abs() < 1e-9,
+            "/ca recorded as 0.4"
+        );
 
         // (2) The page content now references that gstate via `gs`.
         let content = doc.page_content(1).unwrap();
@@ -27496,9 +27697,9 @@ mod tests {
             !pairs.is_empty(),
             "ExtGState registered for the image opacity"
         );
-        let has_quarter = pairs.values().any(|(ca, ca_stroke, _bm)| {
-            ca.is_some_and(|v| (v - 0.25).abs() < 1e-9)
-                && ca_stroke.is_some_and(|v| (v - 0.25).abs() < 1e-9)
+        let has_quarter = pairs.values().any(|info| {
+            info.fill_alpha.is_some_and(|v| (v - 0.25).abs() < 1e-9)
+                && info.stroke_alpha.is_some_and(|v| (v - 0.25).abs() < 1e-9)
         });
         assert!(has_quarter, "an ExtGState carries /ca = /CA = 0.25");
 
@@ -28414,6 +28615,74 @@ mod tests {
             (samples[128] as i32 - 128).abs() <= 2,
             "mid stop alpha 0.5 → ~128, got {}",
             samples[128]
+        );
+    }
+
+    /// PDF → model → PDF: a path filled with a shading pattern under an
+    /// ExtGState `/SMask` (luminosity soft mask) must keep that masking through
+    /// the reconstruction. The model has no soft-mask concept, so the masked
+    /// paint is transported as a raster image; the rebuilt page must show the
+    /// *dimmed* panel, not the raw gradient.
+    #[test]
+    fn reconstruct_model_transports_extgstate_soft_mask() {
+        // Fill a 200×200 rect with the axial shading pattern /P0 (uniform red)
+        // under /M0 — an ExtGState whose luminosity soft mask is a uniform
+        // 50%-grey form: the painted panel is red at 50% over white → pink.
+        let content = "q /Pattern cs /P0 scn /M0 gs 100 100 200 200 re f Q";
+        let mask_content = "0.5 g 0 0 400 400 re f";
+        let pdf = raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] \
+                 /Resources << /Pattern << /P0 4 0 R >> /ExtGState << /M0 6 0 R >> >> \
+                 /Contents 9 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                "<< /Type /Pattern /PatternType 2 /Shading \
+                 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [100 100 300 100] \
+                 /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >> >>"
+                    .into(),
+            ),
+            (
+                5,
+                format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 400 400] \
+                     /Group << /S /Transparency /CS /DeviceRGB >> /Length {} >> stream\n{mask_content}\nendstream",
+                    mask_content.len()
+                ),
+            ),
+            (6, "<< /SMask << /S /Luminosity /G 5 0 R >> >>".into()),
+            (
+                9,
+                format!("<< /Length {} >> stream\n{content}\nendstream", content.len()),
+            ),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+
+        // The panel centre is user-space (200,200) → device pixel (200,200).
+        let centre = |doc: &Document| {
+            let png = doc.render_page(1, 1.0).expect("page renders");
+            let img = crate::raster::decode_png(&png).expect("png decodes");
+            let idx = (200 * img.width as usize + 200) * 4;
+            [img.rgba[idx], img.rgba[idx + 1], img.rgba[idx + 2]]
+        };
+        let src = centre(&doc);
+        assert!(
+            src[0] > 240 && (110..=150).contains(&src[1]) && (110..=150).contains(&src[2]),
+            "source page renders the soft-masked panel pink, got {src:?}"
+        );
+
+        let model = doc.reconstruct_model();
+        let rebuilt = crate::convert::project::pdf_from_model(&model);
+        let doc2 = Document::open(&rebuilt).expect("rebuilt PDF opens");
+        let out = centre(&doc2);
+        assert!(
+            out[0] > 240 && (110..=150).contains(&out[1]) && (110..=150).contains(&out[2]),
+            "rebuilt page keeps the 50% soft mask (pink panel), got {out:?}"
         );
     }
 

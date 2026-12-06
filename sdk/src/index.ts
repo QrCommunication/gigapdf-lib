@@ -1874,6 +1874,14 @@ export interface GigaBlock {
   id: number;
   frame: GigaRect | null;
   rotation: GigaRotation;
+  /**
+   * Paint-order key: the block's position in the source PDF page's content
+   * stream (its first painted element's unified text+image+path index).
+   * Present only on blocks produced by PDF reconstruction; `page.blocks` stays
+   * in reading order regardless — positioned HTML export uses this key to
+   * re-emit the page in true paint order. Omitted when unknown.
+   */
+  paint_order?: number;
   kind: GigaBlockKind;
 }
 

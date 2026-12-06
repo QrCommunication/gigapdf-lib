@@ -670,6 +670,7 @@ impl Walker<'_> {
             let resource = fnv1a(&png);
             let frame = self.element_bbox(elem);
             return Some(Block {
+                paint_order: None,
                 id: self.ids.mint(),
                 frame,
                 rotation: Rotation::D0,
@@ -716,6 +717,7 @@ impl Walker<'_> {
 
     fn paragraph_block(&mut self, para: Paragraph, frame: Option<Rect>) -> Block {
         Block {
+            paint_order: None,
             id: self.ids.mint(),
             frame,
             rotation: Rotation::D0,
@@ -725,6 +727,7 @@ impl Walker<'_> {
 
     fn heading_block(&mut self, level: u8, para: Paragraph, frame: Option<Rect>) -> Block {
         Block {
+            paint_order: None,
             id: self.ids.mint(),
             frame,
             rotation: Rotation::D0,
@@ -786,6 +789,7 @@ impl Walker<'_> {
                 let para = self.styled_paragraph(d, page, &text);
                 items.push(ListItem {
                     blocks: vec![Block {
+                        paint_order: None,
                         id: self.ids.mint(),
                         frame: None,
                         rotation: Rotation::D0,
@@ -819,6 +823,7 @@ impl Walker<'_> {
             };
         let frame = self.element_bbox(elem);
         Some(Block {
+            paint_order: None,
             id: self.ids.mint(),
             frame,
             rotation: Rotation::D0,
@@ -910,6 +915,7 @@ impl Walker<'_> {
         }
         let frame = self.element_bbox(elem);
         Some(Block {
+            paint_order: None,
             id: self.ids.mint(),
             frame,
             rotation: Rotation::D0,
@@ -961,6 +967,7 @@ impl Walker<'_> {
             let para = self.styled_paragraph(td_dict, page, &text);
             cells.push(Cell {
                 blocks: vec![Block {
+                    paint_order: None,
                     id: self.ids.mint(),
                     frame: cell_frame,
                     rotation: Rotation::D0,

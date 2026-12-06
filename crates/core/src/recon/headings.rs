@@ -462,6 +462,7 @@ mod tests {
             }));
         }
         Block {
+            paint_order: None,
             id: BlockId(0),
             frame: None,
             rotation: Rotation::D0,
@@ -641,6 +642,7 @@ mod tests {
         // the title is a candidate, so the hierarchy has a single level.
         let mk = |text: &str, size: f64, bold: bool| ReconLine {
             runs: vec![ReconRun {
+                paint_index: None,
                 text: text.into(),
                 x: 0.0,
                 y: 0.0,

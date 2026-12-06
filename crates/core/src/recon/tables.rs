@@ -1072,10 +1072,16 @@ pub fn build_table(
         table.rotation
     };
 
+    let paint_order = table_lines(table, lines)
+        .flat_map(|line| line.runs.iter())
+        .filter_map(|run| run.paint_index)
+        .min();
+
     Some(Block {
         id: ids.mint(),
         frame: Some(frame),
         rotation,
+        paint_order,
         kind: BlockKind::Table(Table {
             rows,
             col_widths,
@@ -1289,6 +1295,7 @@ fn cell_paragraph_block(lines: Vec<&CellLine>, align: Align, ids: &mut IdGen) ->
         }));
     }
     Block {
+        paint_order: None,
         id: ids.mint(),
         frame: None,
         rotation: Rotation::D0,
@@ -2851,6 +2858,7 @@ mod tests {
 
     fn run(text: &str, x: f64, y: f64, w: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,
@@ -2917,6 +2925,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -3353,6 +3362,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -4371,6 +4381,7 @@ mod tests {
     /// borderless detector reads (left/right edges + height).
     fn span(text: &str, x: f64, y: f64, x1: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,
@@ -4943,6 +4954,7 @@ mod tests {
     /// long axis along Y, so the caller sets `w`/`h` to match).
     fn run_rot(text: &str, x: f64, y: f64, w: f64, h: f64, deg: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,

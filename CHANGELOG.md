@@ -7,6 +7,26 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.3] - 2026-12-06
+
+### Added
+
+- Carry each reconstructed block's optional `paint_order` through model JSON and
+  the SDK. Positioned HTML/PDF export follows these source paint indices when
+  every frame is keyed, so a full-page image painted between text layers keeps
+  its real z-order; mixed-layer text lines are split before grouping, while
+  reading order for Office exports remains unchanged.
+
+### Fixed
+
+- Remove text runs completely covered by a later opaque image before grouping
+  text blocks. The final painted layer survives without stale duplicates in both
+  positioned PDF and reflowed Office exports.
+- Preserve ExtGState soft masks in PDF model round-trips by baking only the
+  masked vector paint into a cropped RGBA resource (two-pass alpha recovery).
+  The reconstructed PDF retains the masked appearance instead of the raw fill;
+  the rasterised region is no longer an editable vector shape.
+
 ## [0.125.2] - 2026-12-06
 
 ### Added

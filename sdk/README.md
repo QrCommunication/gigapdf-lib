@@ -111,7 +111,11 @@ example `≠`) instead of silently substituting a base-14 face. The direct
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
 them back as real gradients. Radial and mesh shadings currently retain a flat
-representative colour, and soft masks are not yet transported by the model.
+representative colour. Soft-masked vector paints are baked into cropped RGBA
+images so their appearance survives; those regions are no longer editable vector
+shapes. Reconstructed blocks also expose an optional `paint_order`; positioned
+exports use it to preserve text/image/vector z-order without changing the reading
+order consumed by Office exporters.
 
 ## Recipes
 

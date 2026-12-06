@@ -1365,6 +1365,7 @@ mod tests {
 
     fn block(kind: BlockKind, frame: Option<Rect>) -> Block {
         Block {
+            paint_order: None,
             id: BlockId(0),
             frame,
             rotation: crate::model::Rotation::D0,

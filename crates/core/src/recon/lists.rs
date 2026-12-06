@@ -724,6 +724,7 @@ pub fn build_list(
     }
 
     Some(Block {
+        paint_order: None,
         id: ids.mint(),
         frame: Some(to_frame(x0, y0, x1 - x0, y1 - y0)),
         // A rotated list (every item drawn on an angled baseline) lowers with
@@ -738,6 +739,7 @@ pub fn build_list(
 /// list item lowers rotated rather than flattened upright).
 fn paragraph_block(runs: Vec<Inline>, rotation: Rotation, ids: &mut IdGen) -> Block {
     Block {
+        paint_order: None,
         id: ids.mint(),
         frame: None,
         rotation,
@@ -1197,6 +1199,7 @@ mod tests {
 
     fn run(text: &str, x: f64, y: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,

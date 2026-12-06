@@ -174,6 +174,13 @@ pub struct Block {
     /// or for floated boxes). `None` ⇒ flow layout.
     pub frame: Option<Rect>,
     pub rotation: Rotation,
+    /// Paint-order key: the block's position in the source page's content
+    /// stream (its first painted element's unified index), when the block
+    /// comes from a PDF reconstruction. `None` for authored/imported content.
+    /// Purely additive metadata — it NEVER reorders [`Page::blocks`] (that
+    /// list stays in reading order for Office export); positioned exporters
+    /// (HTML) use it to re-emit the page in true paint order.
+    pub paint_order: Option<u32>,
     pub kind: BlockKind,
 }
 
@@ -183,6 +190,7 @@ impl Default for Block {
             id: BlockId::default(),
             frame: None,
             rotation: Rotation::default(),
+            paint_order: None,
             kind: BlockKind::Paragraph(Paragraph::default()),
         }
     }

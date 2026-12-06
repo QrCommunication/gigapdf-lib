@@ -4558,7 +4558,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         );
         let paths = vector::vector_paths_from_ops(
             &parse_content(&edited).unwrap(),
-            &std::collections::BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new(),
+            &crate::content::vector::ExtGStateParams::new(),
             &vector::NoNamedColors,
         );
         assert_eq!(paths.len(), 1);
@@ -4585,7 +4585,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         assert!(count(&edited, b" d") >= 1, "dash injected");
         let paths = vector::vector_paths_from_ops(
             &parse_content(&edited).unwrap(),
-            &std::collections::BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new(),
+            &crate::content::vector::ExtGStateParams::new(),
             &vector::NoNamedColors,
         );
         assert_eq!(paths.len(), 1);
@@ -4878,7 +4878,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // After bringing it to the front it must STILL report the red fill — the
         // captured `rg` is re-emitted inside the new `q … Q` wrap.
         let content = b"1 0 0 rg 10 10 20 20 re f 0 0 1 rg 50 50 20 20 re f";
-        let no_color = std::collections::BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new();
+        let no_color = crate::content::vector::ExtGStateParams::new();
         // Sanity: before the move the first path is red.
         let before = vector::vector_paths_from_ops(
             &parse_content(content).unwrap(),
@@ -4917,7 +4917,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // A stroked line whose stroke colour, width and dash are set by PRECEDING
         // ops. Send it to the back: it must keep blue / width 3 / dash [4,2].
         let content = b"0 0 1 RG 3 w [4 2] 0 d 10 10 m 110 10 l S 1 0 0 RG 0 80 m 100 80 l S";
-        let no_color = std::collections::BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new();
+        let no_color = crate::content::vector::ExtGStateParams::new();
 
         // Path index 1 is the dashed blue line (declared first → drawn first).
         let before = vector::vector_paths_from_ops(
@@ -4964,7 +4964,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // Two red shapes, each relying on a single leading `rg`. Reordering the
         // first must not alter the appearance of the second.
         let content = b"1 0 0 rg 10 10 20 20 re f 50 50 20 20 re f";
-        let no_color = std::collections::BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new();
+        let no_color = crate::content::vector::ExtGStateParams::new();
         let edited = reorder_element(content, 0, true).unwrap();
         let paths = vector::vector_paths_from_ops(
             &parse_content(&edited).unwrap(),
@@ -5016,7 +5016,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // captured (it is out of scope at the element's first op). The element
         // relies on no preceding colour → default black, no stray `rg` injected.
         let content = b"q 1 0 0 rg 0 0 5 5 re f Q 10 10 20 20 re f";
-        let no_color = std::collections::BTreeMap::<String, (Option<f64>, Option<f64>, Option<String>)>::new();
+        let no_color = crate::content::vector::ExtGStateParams::new();
         // Element index 1 is the second (black) rectangle.
         let edited = reorder_element(content, 1, true).unwrap();
         let s = String::from_utf8_lossy(&edited);

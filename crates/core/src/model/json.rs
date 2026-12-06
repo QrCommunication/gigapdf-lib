@@ -610,6 +610,11 @@ impl Writer {
         }
         self.key("rotation");
         self.rotation(b.rotation);
+        // Additive paint-order key: emitted only when present, so old payloads
+        // (no key) and old readers (strict member sets) are unaffected.
+        if let Some(paint_order) = b.paint_order {
+            self.k_u64("paint_order", u64::from(paint_order));
+        }
         self.key("kind");
         self.block_kind(&b.kind);
         self.obj_close();
@@ -2083,12 +2088,22 @@ impl<'a> Reader<'a> {
         let mut id = BlockId::default();
         let mut frame: Option<Rect> = None;
         let mut rotation = Rotation::default();
+        let mut paint_order: Option<u32> = None;
         let mut kind: Option<BlockKind> = None;
         self.object(|r, k| {
             match k {
                 "id" => id = BlockId(r.u64()?),
                 "frame" => frame = r.opt_rect()?,
                 "rotation" => rotation = r.rotation()?,
+                // Additive key: absent ⇒ None; an explicit `null` is tolerated.
+                "paint_order" => {
+                    paint_order = if r.peek()? == b'n' {
+                        r.null()?;
+                        None
+                    } else {
+                        Some(u32::try_from(r.u64()?).ok()?)
+                    };
+                }
                 "kind" => kind = Some(r.block_kind()?),
                 _ => return None,
             }
@@ -2098,6 +2113,7 @@ impl<'a> Reader<'a> {
             id,
             frame,
             rotation,
+            paint_order,
             kind: kind?,
         })
     }
@@ -3058,6 +3074,32 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// `Block::paint_order` is additive JSON: emitted only when present,
+    /// accepted when present, and an old payload without the key parses to
+    /// `None`.
+    #[test]
+    fn block_json_round_trips_paint_order_additively() {
+        let keyed = Block {
+            paint_order: Some(73),
+            ..Block::default()
+        };
+        let json = block_to_json(&keyed);
+        assert!(
+            json.contains("\"paint_order\":73"),
+            "key emitted when present: {json}"
+        );
+        let back = block_from_json(&json).expect("keyed block parses");
+        assert_eq!(back.paint_order, Some(73), "key survives the round trip");
+
+        let plain = block_to_json(&Block::default());
+        assert!(
+            !plain.contains("paint_order"),
+            "no key emitted when absent: {plain}"
+        );
+        let back = block_from_json(&plain).expect("plain block parses");
+        assert_eq!(back.paint_order, None, "absent key parses to None");
+    }
+
     /// Build a non-trivial document touching: a Section + Page with a Heading
     /// and a styled two-run Paragraph, a 2×2 Table, a Sheet with typed cells,
     /// and a Slide carrying a titled placeholder. Plus meta, named styles, a
@@ -3196,6 +3238,7 @@ mod tests {
         let mk_cell =
             |text: &str, shade: Option<[f64; 3]>, span: u16, va: Option<CellVAlign>| Cell {
                 blocks: vec![Block {
+                    paint_order: None,
                     id: BlockId(100),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3244,6 +3287,7 @@ mod tests {
             items: vec![
                 ListItem {
                     blocks: vec![Block {
+                        paint_order: None,
                         id: BlockId(200),
                         frame: Some(Rect::new(1.0, 2.0, 3.0, 4.0)),
                         rotation: Rotation::Deg(33.25),
@@ -3369,12 +3413,14 @@ mod tests {
                     ..Default::default()
                 },
                 shapes: vec![Block {
+                    paint_order: None,
                     id: BlockId(300),
                     frame: Some(Rect::new(50.0, 50.0, 400.0, 100.0)),
                     rotation: Rotation::D0,
                     kind: BlockKind::TextBox(TextBox {
                         paint: None,
                         blocks: vec![Block {
+                            paint_order: None,
                             id: BlockId(301),
                             frame: None,
                             rotation: Rotation::D0,
@@ -3392,6 +3438,7 @@ mod tests {
                 placeholders: vec![Placeholder {
                     role: PlaceholderRole::Title,
                     block: Block {
+                        paint_order: None,
                         id: BlockId(310),
                         frame: None,
                         rotation: Rotation::D0,
@@ -3409,6 +3456,7 @@ mod tests {
                     },
                 }],
                 notes: Some(vec![Block {
+                    paint_order: None,
                     id: BlockId(320),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3422,48 +3470,56 @@ mod tests {
         let page = Page {
             blocks: vec![
                 Block {
+                    paint_order: None,
                     id: BlockId(1),
                     frame: None,
                     rotation: Rotation::D90,
                     kind: BlockKind::Heading(heading),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(2),
                     frame: Some(Rect::new(40.0, 700.0, 515.0, 60.0)),
                     rotation: Rotation::D0,
                     kind: BlockKind::Paragraph(paragraph),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(3),
                     frame: None,
                     rotation: Rotation::D0,
                     kind: BlockKind::Table(table),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(4),
                     frame: None,
                     rotation: Rotation::D180,
                     kind: BlockKind::List(list),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(5),
                     frame: None,
                     rotation: Rotation::D0,
                     kind: BlockKind::Shape(shape),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(6),
                     frame: None,
                     rotation: Rotation::D0,
                     kind: BlockKind::Sheet(sheet),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(7),
                     frame: None,
                     rotation: Rotation::D0,
                     kind: BlockKind::Slide(slide),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(8),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3474,6 +3530,7 @@ mod tests {
                     }),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(9),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3483,12 +3540,14 @@ mod tests {
                     }),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(10),
                     frame: None,
                     rotation: Rotation::D0,
                     kind: BlockKind::Blockquote(crate::model::Blockquote {
                         blocks: vec![
                             Block {
+                                paint_order: None,
                                 id: BlockId(1001),
                                 frame: None,
                                 rotation: Rotation::D0,
@@ -3502,6 +3561,7 @@ mod tests {
                                 }),
                             },
                             Block {
+                                paint_order: None,
                                 id: BlockId(1002),
                                 frame: None,
                                 rotation: Rotation::D0,
@@ -3511,6 +3571,7 @@ mod tests {
                     }),
                 },
                 Block {
+                    paint_order: None,
                     id: BlockId(11),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3597,6 +3658,7 @@ mod tests {
                     ..Default::default()
                 },
                 header: Some(vec![Block {
+                    paint_order: None,
                     id: BlockId(900),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3652,6 +3714,7 @@ mod tests {
             footnotes: vec![Footnote {
                 id: "fn1".to_string(),
                 blocks: vec![Block {
+                    paint_order: None,
                     id: BlockId(950),
                     frame: None,
                     rotation: Rotation::D0,
@@ -3793,6 +3856,7 @@ mod tests {
         // the additive `source_indices` array, and the full list survives a
         // round trip. An unsourced run keeps the legacy `null` and no array.
         let block = Block {
+            paint_order: None,
             id: BlockId(0),
             frame: None,
             rotation: Default::default(),
@@ -4186,6 +4250,7 @@ mod tests {
         };
         let blocks = vec![
             Block {
+                paint_order: None,
                 id: BlockId(0),
                 frame: None,
                 rotation: crate::model::Rotation::D0,
@@ -4195,11 +4260,13 @@ mod tests {
                 }),
             },
             Block {
+                paint_order: None,
                 id: BlockId(1),
                 frame: None,
                 rotation: crate::model::Rotation::D0,
                 kind: BlockKind::Blockquote(crate::model::Blockquote {
                     blocks: vec![Block {
+                        paint_order: None,
                         id: BlockId(2),
                         frame: None,
                         rotation: crate::model::Rotation::D0,
@@ -4211,12 +4278,14 @@ mod tests {
                 }),
             },
             Block {
+                paint_order: None,
                 id: BlockId(3),
                 frame: None,
                 rotation: crate::model::Rotation::D0,
                 kind: BlockKind::HorizontalRule,
             },
             Block {
+                paint_order: None,
                 id: BlockId(4),
                 frame: None,
                 rotation: crate::model::Rotation::D0,
@@ -4251,6 +4320,7 @@ mod tests {
     #[test]
     fn block_json_round_trips_single_block() {
         let block = Block {
+            paint_order: None,
             id: BlockId(7),
             frame: Some(Rect::new(10.0, 20.0, 100.0, 40.0)),
             rotation: crate::model::Rotation::D90,

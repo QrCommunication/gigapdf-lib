@@ -858,6 +858,7 @@ fn set_block_text(block: &mut Block, text: &str) -> bool {
 fn paragraph_block(text: &str) -> Block {
     use crate::model::Paragraph;
     Block {
+        paint_order: None,
         id: BlockId::default(),
         frame: None,
         rotation: crate::model::geom::Rotation::default(),

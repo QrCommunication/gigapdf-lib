@@ -468,6 +468,7 @@ mod tests {
     /// A paragraph block at a top-down `frame`.
     fn para_block(id: u64, text: &str, x: f64, y: f64, w: f64, h: f64) -> Block {
         Block {
+            paint_order: None,
             id: BlockId(id),
             frame: Some(Rect::new(x, y, w, h)),
             rotation: Default::default(),
@@ -484,6 +485,7 @@ mod tests {
     /// A heading block at a top-down `frame`.
     fn heading_block(id: u64, text: &str, x: f64, y: f64, w: f64, h: f64) -> Block {
         Block {
+            paint_order: None,
             id: BlockId(id),
             frame: Some(Rect::new(x, y, w, h)),
             rotation: Default::default(),
@@ -582,6 +584,7 @@ mod tests {
     #[test]
     fn strips_repeated_footer_rule_shape() {
         let rule = |id: u64| Block {
+            paint_order: None,
             id: BlockId(id),
             frame: Some(Rect::new(60.0, 810.0, 470.0, 1.0)),
             rotation: Default::default(),
@@ -836,6 +839,7 @@ mod tests {
         // though it carries no text (gap #75 #10): it is lifted to the section
         // header and removed from every body.
         let logo = |id: u64| Block {
+            paint_order: None,
             id: BlockId(id),
             frame: Some(Rect::new(60.0, 20.0, 120.0, 40.0)),
             rotation: Default::default(),

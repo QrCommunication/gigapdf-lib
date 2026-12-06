@@ -4,6 +4,22 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.3] - 2026-12-06
+
+### Added
+
+- `GigaBlock.paint_order` preserves source paint indices without changing the
+  reading order used by Office exports. Keyed positioned pages paint text,
+  full-page images and vector fills in their original order, including distinct
+  text layers that would otherwise merge into one paragraph.
+
+### Fixed
+
+- Drop only text fully occluded by a later opaque image, preventing stale layers
+  from merging with and masking the final text or duplicating Office output.
+- Preserve ExtGState soft-masked vector paints through `toModel()`/`modelToPdf()`
+  as cropped RGBA resources instead of dropping the mask and painting raw fills.
+
 ## [0.125.2] - 2026-12-06
 
 ### Added

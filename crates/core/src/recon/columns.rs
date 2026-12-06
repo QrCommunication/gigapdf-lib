@@ -773,6 +773,7 @@ mod tests {
 
     fn run_w(text: &str, x: f64, y: f64, w: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,

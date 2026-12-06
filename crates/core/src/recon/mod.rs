@@ -69,6 +69,9 @@ pub struct ReconRun {
     pub rotation: f64,
     /// Originating page text-run index, for round-tripping to the exact operator.
     pub source_index: Option<usize>,
+    /// Originating position in the page's unified text/image/path element order.
+    /// Unlike `source_index`, this is paint metadata, never an editing key.
+    pub paint_index: Option<u32>,
     /// Whether a thin horizontal ruling line sits under the run's baseline — a
     /// drawn underline (PDF has no font underline flag). Set by
     /// [`mark_underlines`] before line grouping so it flows into every stage.
@@ -225,6 +228,7 @@ pub fn runs_from_elements(
             style,
             rotation: e.rotation_deg.unwrap_or(0.0),
             source_index,
+            paint_index: Some(e.index as u32),
             // Set later by `mark_underlines` / `mark_strikes` from the page's
             // ruling lines.
             underline: false,
@@ -274,7 +278,11 @@ pub(crate) fn deduplicate_runs(runs: Vec<ReconRun>) -> Vec<ReconRun> {
             // and then the top-level editable run (the one with a source_index).
             let di = (runs[i].size - body).abs();
             let dj = (runs[j].size - body).abs();
-            let keep_i = if (di - dj).abs() < f64::EPSILON {
+            let keep_i = if let (Some(a), Some(b)) = (runs[i].paint_index, runs[j].paint_index) {
+                // Distinct source paint positions identify successive content
+                // layers: the later version supersedes the one it covers.
+                a > b
+            } else if (di - dj).abs() < f64::EPSILON {
                 if (runs[i].size - runs[j].size).abs() < f64::EPSILON {
                     runs[i].source_index.is_some() && runs[j].source_index.is_none()
                 } else {
@@ -886,6 +894,25 @@ pub fn reconstruct_page(
         return blocks;
     }
 
+    // An opaque image painted later completely hides an earlier run it covers.
+    // Drop only that occluded text, before lines merge old and final layers;
+    // otherwise the merged block would inherit the older paint key and the
+    // image would also cover the final text during keyed HTML export.
+    text_runs.retain(|run| {
+        !image_refs.iter().any(|image| {
+            let painted_later = match (image.paint_index, run.paint_index) {
+                (Some(image_index), Some(run_index)) => image_index > run_index,
+                _ => false,
+            };
+            painted_later
+                && image.opaque
+                && image.x <= run.x + 0.05
+                && image.y <= run.y + 0.05
+                && image.x + image.w >= run.right() - 0.05
+                && image.y + image.h >= run.top() - 0.05
+        })
+    });
+
     // 0. Recover drawn text decorations: flag runs sitting above a thin horizontal
     //    rule (underline) or crossed by one at mid-glyph (strikethrough), and
     //    collect those rules' path indices. They must neither be re-emitted as
@@ -956,6 +983,13 @@ pub fn reconstruct_page(
         blocks.push(make_pending(reading_idx));
     }
 
+    let mut paint_breaks: Vec<u32> = image_refs
+        .iter()
+        .filter_map(|image| image.paint_index)
+        .collect();
+    paint_breaks.sort_unstable();
+    paint_breaks.dedup();
+
     // Resolve the pending text-line placeholders into paragraphs/headings/lists.
     // The page's MediaBox left (`x0`) anchors recovered left-indents; `links`
     // flow down so covered prose runs become `Inline::Link`.
@@ -968,6 +1002,7 @@ pub fn reconstruct_page(
         links,
         &decors,
         &mut claimed_decor,
+        &paint_breaks,
         ids,
         |x, y, w, h| frame_top_down(x, y, w, h, x0, y0, page_h),
     );
@@ -1026,6 +1061,7 @@ pub fn reconstruct_page(
             id: ids.mint(),
             frame: Some(frame_top_down(b.x, b.y, b.width, b.height, x0, y0, page_h)),
             rotation: Rotation::D0,
+            paint_order: Some(vp.index as u32),
             kind: BlockKind::Shape(Shape {
                 fill_gradient: vp
                     .fill_gradient
@@ -1056,6 +1092,7 @@ pub fn reconstruct_page(
             id: ids.mint(),
             frame: Some(frame),
             rotation: Rotation::D0,
+            paint_order: img.paint_index,
             kind: BlockKind::Image(ImageRef {
                 resource: img.resource,
                 alt,
@@ -1315,6 +1352,10 @@ pub struct PlacedImageRef {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    /// Unified content-stream element index of the image draw.
+    pub paint_index: Option<u32>,
+    /// Whether the image is fully opaque, including its constant graphics alpha.
+    pub opaque: bool,
 }
 
 /// A page hyperlink mapped into the editable model: the destination plus the
@@ -1352,6 +1393,39 @@ fn pending_line(block: &Block) -> Option<usize> {
     (raw & PENDING_TAG != 0).then_some((raw & !PENDING_TAG) as usize)
 }
 
+/// Split lines into successive paint layers delimited by image draw indices.
+/// A line can mix old and final text; each resulting line keeps only the runs
+/// from one layer and recomputes their union bounds.
+fn split_lines_by_paint_layer(
+    group: &[&lines::ReconLine],
+    paint_breaks: &[u32],
+) -> Vec<Vec<lines::ReconLine>> {
+    use std::collections::BTreeMap;
+    let mut layers: BTreeMap<usize, Vec<lines::ReconLine>> = BTreeMap::new();
+    for line in group {
+        let mut by_layer: BTreeMap<usize, Vec<ReconRun>> = BTreeMap::new();
+        for run in &line.runs {
+            let paint_index = run.paint_index.unwrap_or(0);
+            let layer = paint_breaks.partition_point(|&index| index < paint_index);
+            by_layer.entry(layer).or_default().push(run.clone());
+        }
+        for (layer, runs) in by_layer {
+            let x = runs.iter().map(|run| run.x).fold(f64::INFINITY, f64::min);
+            let y = runs.iter().map(|run| run.y).fold(f64::INFINITY, f64::min);
+            let right = runs.iter().map(ReconRun::right).fold(f64::NEG_INFINITY, f64::max);
+            let top = runs.iter().map(ReconRun::top).fold(f64::NEG_INFINITY, f64::max);
+            layers.entry(layer).or_default().push(lines::ReconLine {
+                runs,
+                x,
+                y,
+                w: right - x,
+                h: top - y,
+            });
+        }
+    }
+    layers.into_values().collect()
+}
+
 /// Replace runs of pending placeholders with real paragraph/heading/list blocks,
 /// preserving the interleaving with already-built (table/shape) blocks.
 /// `page_left` is the MediaBox left (PDF user space) and `links` the page's
@@ -1369,6 +1443,7 @@ fn resolve_text_blocks(
     links: &[ParaLink],
     decors: &[paragraphs::PageDecor],
     claimed_decor: &mut std::collections::BTreeSet<usize>,
+    paint_breaks: &[u32],
     ids: &mut IdGen,
     to_frame: impl Fn(f64, f64, f64, f64) -> Rect + Copy,
 ) -> Vec<Block> {
@@ -1401,20 +1476,23 @@ fn resolve_text_blocks(
             return;
         }
         let group: Vec<&lines::ReconLine> = pending.iter().map(|&i| &lines[i]).collect();
-        let text_blocks = lower_text_group(
-            &group,
-            body,
-            heading_levels,
-            page_left,
-            (content_left, content_right),
-            links,
-            decors,
-            claimed,
-            doc_leading,
-            ids,
-            to_frame,
-        );
-        out.extend(text_blocks);
+        for layered in split_lines_by_paint_layer(&group, paint_breaks) {
+            let layer_lines: Vec<&lines::ReconLine> = layered.iter().collect();
+            let text_blocks = lower_text_group(
+                &layer_lines,
+                body,
+                heading_levels,
+                page_left,
+                (content_left, content_right),
+                links,
+                decors,
+                claimed,
+                doc_leading,
+                ids,
+                to_frame,
+            );
+            out.extend(text_blocks);
+        }
         pending.clear();
     };
 
@@ -1428,6 +1506,15 @@ fn resolve_text_blocks(
     }
     flush(&mut pending, &mut out, claimed_decor, ids);
     out
+}
+
+/// A text block's paint key is the earliest paint index across its runs.
+fn lines_paint_order(lines: &[&lines::ReconLine]) -> Option<u32> {
+    lines
+        .iter()
+        .flat_map(|line| line.runs.iter())
+        .filter_map(|run| run.paint_index)
+        .min()
 }
 
 /// Lower a contiguous group of text lines (already in reading order) to blocks:
@@ -1456,7 +1543,8 @@ fn lower_text_group(
     for seg in segments {
         match seg {
             lists::Segment::List(lines) => {
-                if let Some(block) = lists::build_list(&lines, body, ids, to_frame) {
+                if let Some(mut block) = lists::build_list(&lines, body, ids, to_frame) {
+                    block.paint_order = lines_paint_order(&lines);
                     out.push(block);
                 }
             }
@@ -1507,7 +1595,9 @@ fn lower_text_group(
                     }
                     // Remember this paragraph's bottom for the next one's gap.
                     prev_bottom = Some(paragraphs::paragraph_bottom(para_lines));
-                    out.push(headings::promote(block, body, heading_levels));
+                    let mut block = headings::promote(block, body, heading_levels);
+                    block.paint_order = lines_paint_order(para_lines);
+                    out.push(block);
                 }
             }
         }
@@ -1521,6 +1611,7 @@ mod tests {
 
     fn run(text: &str, x: f64, y: f64, size: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,
@@ -2000,6 +2091,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2039,6 +2131,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2078,6 +2171,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2120,6 +2214,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2556,6 +2651,7 @@ mod tests {
     fn caption_para_block(text: &str, frame: Rect) -> Block {
         use crate::model::{Inline, InlineRun, Paragraph};
         Block {
+            paint_order: None,
             id: BlockId(0),
             frame: Some(frame),
             rotation: Rotation::D0,
@@ -2657,6 +2753,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2791,6 +2888,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2889,6 +2987,7 @@ mod tests {
             stroke_alpha: 1.0,
             dash: Vec::new(),
             blend_mode: None,
+            soft_masked: false,
             fill_rule: "nonzero".to_string(),
             line_cap: "butt".to_string(),
             line_join: "miter".to_string(),
@@ -2921,6 +3020,8 @@ mod tests {
         );
 
         let images = [PlacedImageRef {
+            paint_index: None,
+            opaque: true,
             resource: 1,
             x: 0.00004,
             y: 0.108,
@@ -2962,6 +3063,23 @@ mod tests {
         let out = deduplicate_runs(vec![body.clone(), shadow]);
         assert_eq!(out.len(), 1, "shadow copy is removed");
         assert_eq!(out[0].size, 12.0, "the body-sized run survives");
+    }
+
+    #[test]
+    fn deduplicate_runs_prefers_the_later_paint_layer_over_body_size() {
+        let mut old = run("THE SOLUTION", 72.0, 600.0, 12.0);
+        old.paint_index = Some(8);
+        let mut final_layer = run("THE SOLUTION", 72.0, 598.0, 11.0);
+        final_layer.paint_index = Some(78);
+        let context = run(
+            "ordinary body copy that establishes the body size",
+            72.0,
+            500.0,
+            12.0,
+        );
+        let out = deduplicate_runs(vec![old, final_layer, context]);
+        let kept = out.iter().find(|run| run.text == "THE SOLUTION").unwrap();
+        assert_eq!(kept.paint_index, Some(78));
     }
 
     /// Two runs with identical text and position but the SAME size are NOT

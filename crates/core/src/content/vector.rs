@@ -10,9 +10,25 @@ use super::interpret::{Bounds, BoundsBuilder, Matrix};
 use super::Operation;
 use crate::object::Object;
 
-/// A page's ExtGState resources by name: `(fill_alpha /ca, stroke_alpha /CA,
-/// blend_mode /BM)`, each `None` when the dictionary omits it.
-pub type ExtGStateParams = BTreeMap<String, (Option<f64>, Option<f64>, Option<String>)>;
+/// The ExtGState parameters that change how a path paints: the constant alphas
+/// (`/ca`, `/CA`), the blend mode (`/BM`), and the soft-mask state (`/SMask`).
+/// Each `Option` is `None` when the dictionary omits the key — the `gs`
+/// operator then leaves the current value unchanged (ISO 32000-1 §8.4.5).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ExtGStateInfo {
+    /// `/ca` — non-stroking constant alpha.
+    pub fill_alpha: Option<f64>,
+    /// `/CA` — stroking constant alpha.
+    pub stroke_alpha: Option<f64>,
+    /// `/BM` — blend mode name.
+    pub blend_mode: Option<String>,
+    /// `/SMask` — `Some(true)` for a soft-mask dictionary, `Some(false)` for
+    /// the explicit `/None` (which *clears* a previously set mask).
+    pub soft_mask: Option<bool>,
+}
+
+/// A page's ExtGState resources by name.
+pub type ExtGStateParams = BTreeMap<String, ExtGStateInfo>;
 
 /// A single path segment in page user space (origin bottom-left, Y up). PDF's
 /// path model has only cubic Béziers, so the `v`/`y` shorthands are expanded to
@@ -62,6 +78,11 @@ pub struct VectorPath {
     /// `"Multiply"`, `"Screen"`, …). `None` when the graphics state does not
     /// override the default. Lets the host match compositing behaviour.
     pub blend_mode: Option<String>,
+    /// Whether the ExtGState active at paint time attached a soft mask
+    /// (`/SMask` dictionary). The extracted fill/stroke carry no trace of the
+    /// mask — a consumer that cannot re-apply it should treat the path as
+    /// needing raster fallback rather than painting it raw.
+    pub soft_masked: bool,
     /// Fill rule selected by the painting operator: `"evenodd"` for `f*`/`B*`/
     /// `b*`, `"nonzero"` otherwise (ISO 32000-1 §8.5.3.3). Determines how
     /// self-intersecting paths are filled.
@@ -218,6 +239,8 @@ struct GfxState {
     stroke_alpha: f64,
     /// Blend mode (`/BM`) from the active `/ExtGState`. `None` when default.
     blend_mode: Option<String>,
+    /// Whether the active `/ExtGState` attaches a soft mask (`/SMask` dict).
+    soft_masked: bool,
     /// Line cap style (`J`): 0 = butt, 1 = round, 2 = square.
     line_cap: u8,
     /// Line join style (`j`): 0 = miter, 1 = round, 2 = bevel.
@@ -425,6 +448,7 @@ pub fn vector_paths_from_ops_with_pos(
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         blend_mode: None,
+        soft_masked: false,
         line_cap: 0,
         line_join: 0,
         miter_limit: 10.0,
@@ -452,18 +476,23 @@ pub fn vector_paths_from_ops_with_pos(
             b"gs" => {
                 if let Some(Object::Name(name)) = op.operands.first() {
                     let key = String::from_utf8_lossy(name);
-                    if let Some((ca, ca_stroke, bm)) = gstate.get(key.as_ref()) {
-                        if let Some(a) = ca {
-                            st.fill_alpha = *a;
+                    if let Some(info) = gstate.get(key.as_ref()) {
+                        if let Some(a) = info.fill_alpha {
+                            st.fill_alpha = a;
                         }
-                        if let Some(a) = ca_stroke {
-                            st.stroke_alpha = *a;
+                        if let Some(a) = info.stroke_alpha {
+                            st.stroke_alpha = a;
                         }
                         // `/BM` (blend mode) from ExtGState — propagated to the path
                         // so a host editor can render vector overlays with the same
                         // compositing as the rasterizer.
-                        if let Some(mode) = bm {
+                        if let Some(mode) = &info.blend_mode {
                             st.blend_mode = Some(mode.clone());
+                        }
+                        // `/SMask`: a mask dictionary sets the flag, an explicit
+                        // `/None` clears it; an absent key leaves it unchanged.
+                        if let Some(masked) = info.soft_mask {
+                            st.soft_masked = masked;
                         }
                     }
                 }
@@ -664,6 +693,7 @@ pub fn vector_paths_from_ops_with_pos(
                         stroke_alpha: st.stroke_alpha,
                         dash: st.dash.clone(),
                         blend_mode: st.blend_mode.clone(),
+                        soft_masked: st.soft_masked,
                         fill_rule: fill_rule_of(operator).to_string(),
                         line_cap,
                         line_join,

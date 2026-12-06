@@ -152,14 +152,41 @@ fn html_positioned_page(
                 _ => false,
             }
     };
-    for block in page
-        .blocks
-        .iter()
-        .filter(|block| is_backdrop(block))
-        .chain(page.blocks.iter().filter(|block| !is_backdrop(block)))
-    {
-        if block.frame.is_some() {
+    // When EVERY framed block carries a paint-order key (PDF reconstruction),
+    // the keys ARE the page's z-order: emit in a stable `paint_order` sort and
+    // skip the backdrop partition entirely. Forcing full-bleed images/fills to
+    // the back would resurrect text layers the source painted OVER (an old
+    // text layer re-appears as a visible duplicate of the final one). Without
+    // a complete key set the keys can't order the page — keep the legacy
+    // backdrop-first partition.
+    let framed_all_keyed = !page.blocks.is_empty()
+        && page
+            .blocks
+            .iter()
+            .filter(|block| block.frame.is_some())
+            .all(|block| block.paint_order.is_some());
+    if framed_all_keyed {
+        let mut keyed: Vec<&Block> = page
+            .blocks
+            .iter()
+            .filter(|block| block.frame.is_some())
+            .collect();
+        // Stable: equal keys (defensive — indices are unique in practice) keep
+        // the reading order.
+        keyed.sort_by_key(|block| block.paint_order.unwrap_or(u32::MAX));
+        for block in keyed {
             html_positioned_block(block, doc, out);
+        }
+    } else {
+        for block in page
+            .blocks
+            .iter()
+            .filter(|block| is_backdrop(block))
+            .chain(page.blocks.iter().filter(|block| !is_backdrop(block)))
+        {
+            if block.frame.is_some() {
+                html_positioned_block(block, doc, out);
+            }
         }
     }
     let margins = &geometry.margins;
@@ -2553,5 +2580,170 @@ mod tests {
         let mut out = String::new();
         esc("a&b<c>d\"e'f", &mut out);
         assert_eq!(out, "a&amp;b&lt;c&gt;d&quot;e&#39;f");
+    }
+
+    // ── paint-order keyed pages ──────────────────────────────────────────────
+
+    /// Page geometry + a one-image resource table shared by the paint-order
+    /// tests (mirrors `positioned_page_preserves_fill_before_full_bleed_image_order`).
+    fn paint_order_fixture() -> (crate::model::Section, Document) {
+        use crate::model::{ImageResource, PageGeometry, ResourceTable};
+        let section = Section {
+            geometry: PageGeometry {
+                width: 960.0,
+                height: 540.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut images = std::collections::BTreeMap::new();
+        images.insert(
+            42,
+            ImageResource {
+                bytes: vec![1, 2, 3],
+                format: "jpeg".into(),
+            },
+        );
+        let doc = Document {
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (section, doc)
+    }
+
+    /// A framed paragraph block carrying a paint-order key.
+    fn keyed_para(text: &str, y: f64, paint_order: u32) -> Block {
+        Block {
+            frame: Some(crate::model::Rect::new(30.0, y, 200.0, 30.0)),
+            paint_order: Some(paint_order),
+            ..para(text)
+        }
+    }
+
+    /// The pitch-deck regression: an early text layer (painted first), a
+    /// full-bleed image painted OVER it, then the final text layer. When every
+    /// framed block carries a [`Block::paint_order`] key, emission follows the
+    /// keys — NOT the backdrop partition — so the image lands between the two
+    /// text layers instead of being forced behind everything (which used to
+    /// resurrect the occluded "old" text as a visible duplicate).
+    #[test]
+    fn positioned_page_sorts_by_paint_order_when_all_framed_blocks_keyed() {
+        use crate::model::Rect;
+        let frame = Rect::new(0.0, 0.0, 960.0, 540.0);
+        let page = Page {
+            absolute: true,
+            // `page.blocks` stays in READING order; only the keys reorder paint.
+            blocks: vec![
+                keyed_para("Old text", 30.0, 8),
+                Block {
+                    frame: Some(frame),
+                    paint_order: Some(73),
+                    kind: BlockKind::Image(ImageRef {
+                        resource: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                keyed_para("Final text", 480.0, 78),
+            ],
+        };
+        let (section, doc) = paint_order_fixture();
+        let mut html = String::new();
+        html_positioned_page(&page, &section, &doc, &mut html);
+        let old = html.find("Old text").expect("old text");
+        let image = html.find("<img").expect("full-bleed image");
+        let fin = html.find("Final text").expect("final text");
+        assert!(
+            old < image && image < fin,
+            "keyed blocks paint in key order, image not forced to the back: {html}"
+        );
+    }
+
+    /// A keyed page-fill shape still paints first when its key says so, and a
+    /// full-bleed image keyed between two text layers stays between them — the
+    /// sort is the keys', not the geometry's.
+    #[test]
+    fn positioned_page_paint_order_sort_keeps_keyed_page_fill_first() {
+        use crate::model::{Rect, Shape};
+        let frame = Rect::new(0.0, 0.0, 960.0, 540.0);
+        let page = Page {
+            absolute: true,
+            blocks: vec![
+                keyed_para("Layer one", 30.0, 8),
+                Block {
+                    frame: Some(frame),
+                    paint_order: Some(1),
+                    kind: BlockKind::Shape(Shape {
+                        segments: vec![
+                            PathSeg::Move(0.0, 0.0),
+                            PathSeg::Line(960.0, 0.0),
+                            PathSeg::Line(960.0, 540.0),
+                            PathSeg::Close,
+                        ],
+                        fill: Some([0.102, 0.102, 0.18]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Block {
+                    frame: Some(frame),
+                    paint_order: Some(73),
+                    kind: BlockKind::Image(ImageRef {
+                        resource: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                keyed_para("Layer two", 480.0, 78),
+            ],
+        };
+        let (section, doc) = paint_order_fixture();
+        let mut html = String::new();
+        html_positioned_page(&page, &section, &doc, &mut html);
+        let fill = html.find("fill=\"#1A1A2E\"").expect("page fill");
+        let one = html.find("Layer one").expect("layer one");
+        let image = html.find("<img").expect("full-bleed image");
+        let two = html.find("Layer two").expect("layer two");
+        assert!(
+            fill < one && one < image && image < two,
+            "stable key sort: fill < text1 < image < text2: {html}"
+        );
+    }
+
+    /// Mixed pages (some framed blocks without a key) keep the legacy
+    /// backdrop-first partition — the additive contract: no keys, no reorder.
+    #[test]
+    fn positioned_page_falls_back_to_backdrop_partition_when_a_block_is_unkeyed() {
+        use crate::model::Rect;
+        let frame = Rect::new(0.0, 0.0, 960.0, 540.0);
+        let page = Page {
+            absolute: true,
+            blocks: vec![
+                keyed_para("Old text", 30.0, 8),
+                // The image carries NO paint_order key → legacy behaviour.
+                Block {
+                    frame: Some(frame),
+                    kind: BlockKind::Image(ImageRef {
+                        resource: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                keyed_para("Final text", 480.0, 78),
+            ],
+        };
+        let (section, doc) = paint_order_fixture();
+        let mut html = String::new();
+        html_positioned_page(&page, &section, &doc, &mut html);
+        let old = html.find("Old text").expect("old text");
+        let image = html.find("<img").expect("full-bleed image");
+        let fin = html.find("Final text").expect("final text");
+        assert!(
+            image < old && old < fin,
+            "unkeyed block → backdrop partition (image first): {html}"
+        );
     }
 }

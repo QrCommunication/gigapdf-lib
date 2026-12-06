@@ -373,6 +373,7 @@ pub(crate) fn build_paragraph_styled(
         runs,
     };
     Block {
+        paint_order: None,
         id: ids.mint(),
         frame: Some(to_frame(x, y, w, h)),
         // Honour a rotated/vertical baseline: an in-page rotated run (its
@@ -1282,6 +1283,7 @@ mod tests {
 
     fn run(text: &str, x: f64, y: f64, w: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,
@@ -1833,6 +1835,7 @@ mod tests {
     /// baseline). `sized(text, x, y, w, size)`.
     fn sized(text: &str, x: f64, y: f64, w: f64, size: f64) -> ReconRun {
         ReconRun {
+            paint_index: None,
             text: text.to_string(),
             x,
             y,
