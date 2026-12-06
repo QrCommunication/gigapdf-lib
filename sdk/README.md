@@ -130,6 +130,23 @@ const pdf = giga.imageToPdf(imageBytes); // PNG/JPEG/GIF/WebP/AVIF → one A4 pa
 // (image centred, shrink-to-fit, never upscaled; empty array if not an image)
 ```
 
+### Edit an image's alternative text
+
+```ts
+const doc = giga.open(pdfBytes);
+const image = doc.imageElements(1)[0];
+if (image) {
+  // Address the real image by page + unified element index (not a figure-local
+  // counter). The current structure alt is exposed as `image.alt`.
+  doc.setImageAlt(1, image.index, "Sales growth by region");
+}
+const accessible = doc.toTagged({ pdfUa: true }); // /Figure + /Alt + PDF/UA-1 XMP
+doc.close();
+```
+
+Use `setFigureAlt` only when you intentionally address the document-global figure
+index. `setImageAlt` resolves the editor's unified image index for you.
+
 ### Split — extract a page range into a new PDF
 
 ```ts

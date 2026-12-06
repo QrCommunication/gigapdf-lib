@@ -506,6 +506,30 @@ fn count_image_blocks(block: &crate::model::Block) -> usize {
     }
 }
 
+fn visit_image_blocks(block: &crate::model::Block, visit: &mut impl FnMut(&crate::model::Block)) {
+    use crate::model::BlockKind;
+    match &block.kind {
+        BlockKind::Image(_) => visit(block),
+        BlockKind::List(list) => {
+            for item in &list.items {
+                for block in &item.blocks {
+                    visit_image_blocks(block, visit);
+                }
+            }
+        }
+        BlockKind::Table(table) => {
+            for row in &table.rows {
+                for cell in &row.cells {
+                    for block in &cell.blocks {
+                        visit_image_blocks(block, visit);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn image_alts_from_blocks(blocks: &[crate::model::Block]) -> Vec<Option<String>> {
     fn visit(block: &crate::model::Block, out: &mut Vec<Option<String>>) {
         match &block.kind {
@@ -10664,6 +10688,62 @@ impl Document {
                     .sum::<usize>()
             })
             .sum()
+    }
+
+    /// Resolve a page's unified image index to the document-global figure index
+    /// used by [`set_figure_alt`](Self::set_figure_alt), with its current alt.
+    fn image_figure(&self, page_no: u32, index: usize) -> Option<(usize, Option<String>)> {
+        let target = self
+            .page_image_elements(page_no)
+            .into_iter()
+            .find(|image| image.index == index)?;
+        let (_, target_height, _) = self.page_info(page_no).ok()?;
+        let mut next_figure = 0usize;
+        let mut best: Option<(f64, usize, Option<String>)> = None;
+        for current_page in 1..=self.page_count() as u32 {
+            for block in self.page_blocks(current_page) {
+                visit_image_blocks(&block, &mut |image| {
+                    let figure = next_figure;
+                    next_figure += 1;
+                    if current_page != page_no {
+                        return;
+                    }
+                    let Some(frame) = image.frame else { return };
+                    let candidate_y = target_height - frame.y - frame.h;
+                    let score = (frame.x - target.x).abs()
+                        + (candidate_y - target.y).abs()
+                        + (frame.w - target.width).abs()
+                        + (frame.h - target.height).abs();
+                    let alt = match &image.kind {
+                        crate::model::BlockKind::Image(image) => image.alt.clone(),
+                        _ => None,
+                    };
+                    if best
+                        .as_ref()
+                        .is_none_or(|(best_score, _, _)| score < *best_score)
+                    {
+                        best = Some((score, figure, alt));
+                    }
+                });
+            }
+        }
+        let (score, figure, alt) = best?;
+        (score <= 1.0).then_some((figure, alt))
+    }
+
+    /// Set alternate text on the image identified by its page and unified
+    /// element index, rather than requiring hosts to compute a global figure id.
+    pub fn set_image_alt(&mut self, page_no: u32, index: usize, alt: &str) -> Result<()> {
+        let (figure, _) = self.image_figure(page_no, index).ok_or_else(|| {
+            EngineError::InvalidArgument("page/index does not resolve to an image".into())
+        })?;
+        self.set_figure_alt(figure, alt)
+    }
+
+    /// Current alternate text for an image selected by page and unified index.
+    pub fn image_alt(&self, page_no: u32, index: usize) -> Option<String> {
+        let (figure, existing) = self.image_figure(page_no, index)?;
+        self.figure_alt(figure).map(str::to_string).or(existing)
     }
 
     /// Author a **tagged (accessible) PDF** — a logical-structure tree the way

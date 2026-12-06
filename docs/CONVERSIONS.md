@@ -107,6 +107,16 @@ strings. A missing or empty metadata part yields a default (empty) `DocMeta` —
 never an error. All of this then flows through to any re-export and to the JSON
 model (`officeToModel` / `gp_model_from_office`).
 
+### Editing image alternative text
+
+`GigaPdfDoc.imageElements(page)` exposes the current `alt` alongside the image's
+unified element index. `setImageAlt(page, index, text)` resolves that exact image
+to its document-global figure and stores the author-supplied description. Call
+`toTagged({ pdfUa: true })` (or a level-A PDF/A export) to emit the corresponding
+`/Figure` `/Alt` and PDF/UA identifier. This avoids making hosts translate between
+content-element and figure index spaces. The application exposes the same flow in
+Editor → image properties → **Texte alternatif** / **Alternative text**.
+
 ### Charts & SmartArt (DrawingML)
 
 OOXML **charts** (`c:chartSpace`) and **SmartArt** diagrams (`dgm:dataModel`)

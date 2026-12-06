@@ -949,6 +949,19 @@ pub extern "C" fn gp_set_figure_alt(
     edit(handle, |doc| doc.set_figure_alt(index, alt))
 }
 
+/// Set alternate text on an image addressed by page and unified element index.
+#[no_mangle]
+pub extern "C" fn gp_set_image_alt(
+    handle: *mut Document,
+    page: u32,
+    index: usize,
+    alt_ptr: *const u8,
+    alt_len: usize,
+) -> i32 {
+    let alt = unsafe { str_arg(alt_ptr, alt_len) };
+    edit(handle, |doc| doc.set_image_alt(page, index, alt))
+}
+
 /// The number of taggable figures the engine reconstructs across the document
 /// (the valid range `0..N` for [`gp_set_figure_alt`]'s `index`). `-1` on a null
 /// handle.
@@ -1256,6 +1269,11 @@ pub extern "C" fn gp_image_elements_json(
                     fnum(e.skew_x),
                     fnum(e.skew_y)
                 ));
+                s.push_str(",\"alt\":");
+                match doc.image_alt(page, e.index) {
+                    Some(alt) => json_escape(&alt, &mut s),
+                    None => s.push_str("null"),
+                }
                 s.push_str(",\"clipBounds\":");
                 match e.clip_bounds {
                     Some([x0, y0, x1, y1]) => {

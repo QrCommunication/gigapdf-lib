@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.124.1] - 2026-12-06
+
+### Added
+
+- `ImageElementInfo.alt` exposes the current alternative text. `setImageAlt`
+  resolves page + unified image index to the correct global figure before
+  `toTagged({ pdfUa: true })` writes the accessible output.
+
 ## [0.124.0] - 2026-12-06
 
 ### Added

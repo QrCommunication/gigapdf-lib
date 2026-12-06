@@ -84,12 +84,12 @@ performs Google-Fonts downloads). Everything else is in the engine.
 | **Archival** | **PDF/A-2b** metadata (XMP + sRGB OutputIntent + ID) |
 | **Fonts** | Draw **and edit** real text in **every font source & any font file** — built-in **base-14 standard fonts** (no embedding), any family / **Google Font** (1951-family catalog + URL builder + **TrueType *and* OpenType-CFF embedding**: glyf→Type0/CIDFontType2+FontFile2, `.otf`/`OTTO`→Type0/CIDFontType0+FontFile3, Identity-H + full widths + ToUnicode), and the **document's own embedded faces** (`embeddedFonts` + `extractFont` → re-embed, or **`extractWebFont` → browser-loadable sfnt** for an editor's `@font-face` overlay: bare CFF wrapped to OpenType, `cmap`-less TrueType subset repaired, **original glyphs kept**). `addText` **and** font-aware `replaceText` resolve any face's char→glyph map (`FontFile2`/`FontFile3`); needed-font detection |
 
-All of it is exercised by `cargo test` (**1262 tests**, all green, `clippy`
-clean — image codecs validated bit-exact against reference decoders, e.g. AVIF
-vs `dav1d`), a Node WASM smoke test (end-to-end, all green), and **validated
-externally**: generated Office files (DOCX/PPTX/XLSX **and ODT/ODS/ODP**) open
-and round-trip in LibreOffice; embedded fonts verify as `emb=yes` under
-poppler's `pdffonts`.
+All of it is exercised by the Rust workspace tests (`cargo test --workspace`, all
+green) and `clippy --workspace --all-targets -- -D warnings`. Image codecs are
+validated bit-exact against reference decoders (for example AVIF versus `dav1d`),
+and the Node SDK suite runs the production WASM. Generated Office files
+(DOCX/PPTX/XLSX and ODT/ODS/ODP) are also opened and round-tripped in LibreOffice;
+embedded fonts verify as `emb=yes` under poppler's `pdffonts`.
 
 ## Honest scope
 

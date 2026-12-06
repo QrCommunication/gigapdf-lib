@@ -64,6 +64,18 @@ describe("image → PDF conversion (production WASM)", () => {
     expect(out.length).toBe(0);
   });
 
+  it("sets and reads image alt text by unified element index", () => {
+    const rgba = new Uint8Array([255, 0, 0, 255]);
+    const doc = giga.open(giga.txtToPdf("with image"));
+    expect(doc.addImage(1, giga.rgbaToPng(rgba, 1, 1), 40, 500, 60, 60, 1)).toBe(true);
+    const image = doc.imageElements(1).at(-1)!;
+    expect(doc.setImageAlt(1, image.index, "Un pixel rouge")).toBe(true);
+    expect(doc.imageElements(1).at(-1)?.alt).toBe("Un pixel rouge");
+    const tagged = new TextDecoder().decode(doc.toTagged({ pdfUa: true }));
+    expect(tagged).toContain("Un pixel rouge");
+    doc.close();
+  });
+
   it("addImage accepts a transcoded PNG (round-trips into a page image)", () => {
     const rgba = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
     const doc = giga.open(giga.txtToPdf("with image"));

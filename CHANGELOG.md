@@ -9,6 +9,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.124.1] - 2026-12-06
+
+### Added
+
+- `imageElements()` reports each figure's current alternative text, and
+  `setImageAlt(page, index, text)` addresses an image by the same unified element
+  index used by the editor's move/delete operations.
+- Document the accessible-PDF export flow in the SDK and application guides.
+
 ## [0.124.0] - 2026-12-06
 
 ### Added

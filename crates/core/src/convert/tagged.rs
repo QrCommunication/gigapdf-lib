@@ -486,7 +486,9 @@ fn paragraph_node(
     *leaf_seq += 1;
     let tag = role.tag();
     for src in sources {
-        plan.by_text_run.entry(src).or_insert((leaf_id, tag.clone()));
+        plan.by_text_run
+            .entry(src)
+            .or_insert((leaf_id, tag.clone()));
     }
     Some(StructNode::leaf(role, leaf_id))
 }
@@ -507,7 +509,9 @@ fn label_node(
     *leaf_seq += 1;
     let tag = Role::Lbl.tag();
     for &src in sources {
-        plan.by_text_run.entry(src).or_insert((leaf_id, tag.clone()));
+        plan.by_text_run
+            .entry(src)
+            .or_insert((leaf_id, tag.clone()));
     }
     Some(StructNode::leaf(Role::Lbl, leaf_id))
 }
@@ -1169,6 +1173,23 @@ mod tests {
         assert!(s.contains(alt1), "named figure carries its alt");
         assert!(s.contains("(Figure)"), "unnamed figure keeps placeholder");
         assert_eq!(s.matches("/Alt").count(), 2, "still one /Alt per figure");
+    }
+
+    #[test]
+    fn image_alt_by_unified_index_targets_the_selected_image() {
+        let mut doc = doc_with_images(2);
+        let target = doc.page_image_elements(1)[1].index;
+        doc.set_image_alt(1, target, "Second image").unwrap();
+        assert_eq!(doc.image_alt(1, target).as_deref(), Some("Second image"));
+        let out = String::from_utf8_lossy(&doc.to_tagged(false)).into_owned();
+        assert!(
+            out.contains("Second image"),
+            "selected image has its alt: {out}"
+        );
+        assert!(
+            out.contains("(Figure)"),
+            "the other image keeps its placeholder"
+        );
     }
 
     /// `figure_alt` round-trips through the registry, and an empty alt is rejected

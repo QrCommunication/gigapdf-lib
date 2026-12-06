@@ -2117,6 +2117,8 @@ export interface ImageElementInfo {
    * the placement box above is NOT intersected with it.
    */
   clipBounds: [number, number, number, number] | null;
+  /** Author-supplied alternative text from the figure structure, if present. */
+  alt: string | null;
 }
 /**
  * One path segment from {@link GigaPdfDoc.vectorPaths} (page user space, origin
@@ -4902,6 +4904,16 @@ export class GigaPdfDoc {
   setFigureAlt(index: number, alt: string): boolean {
     return (
       this.g._withStr(alt, (p, l) => this.ex().gp_set_figure_alt(this.h, index, p, l)) === 0
+    );
+  }
+
+  /** Set alternative text on an image by page and unified element index. */
+  setImageAlt(page: number, index: number, alt: string): boolean {
+    return (
+      this.g._withStr(
+        alt,
+        (p, l) => this.ex().gp_set_image_alt(this.h, page, index, p, l),
+      ) === 0
     );
   }
 
