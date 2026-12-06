@@ -275,14 +275,16 @@ bound raster lowered to an `Image`; custom `/S` resolved through `/RoleMap`; a r
 `/ActualText` used over its glyphs — see below) ·
 **optional-content (OCG/OCMD layer) visibility** (see below).
 
-**Shading fidelity:** axial (type 2) and supported radial (type 3) shadings stay
-vector gradients, including both radial radii and `/Extend`. Function-based 2-D
-(type 1) and Gouraud/Coons/tensor mesh (types 4–7) shadings exceed that vector
-model, so reconstruction rasterises the affected paint at 2× into a cropped RGBA
-resource placed at its original coordinates. These two fallbacks preserve the
-source appearance through model JSON and PDF/HTML export; they are not editable
-vector meshes or editable parametric colour functions. A failed rasterisation
-keeps the representative flat fill rather than dropping the paint.
+**Pattern and shading fidelity:** axial (type 2) and supported radial (type 3)
+shadings stay vector gradients, including both radial radii and `/Extend`.
+Function-based 2-D (type 1) and Gouraud/Coons/tensor mesh (types 4–7) shadings
+exceed that vector model, and coloured tiling patterns carry repeated paint that
+a single gradient cannot represent. Reconstruction rasterises these fills at 2×
+into a cropped RGBA resource placed at its original coordinates. These fallbacks
+preserve the source appearance through model JSON and PDF/HTML export; they are
+not editable vector meshes, parametric colour functions, or repeated vector
+tiles. A failed rasterisation keeps the representative flat fill rather than
+dropping the paint.
 
 **Optional content (layers, ISO 32000-1 §8.11):** when rendering an existing
 PDF, content on a layer that is **OFF in the default configuration**

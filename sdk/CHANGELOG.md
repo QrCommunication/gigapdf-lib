@@ -13,6 +13,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   previous flat representative colour. The 2-D colour field is a raster fidelity
   fallback, not editable vector geometry; axial and radial gradients are
   unchanged.
+- Preserve coloured tiling-pattern fills through `toModel()`/`modelToPdf()` as
+  cropped RGBA resources instead of one flat tile colour. Repeated tiles remain
+  a raster fidelity fallback rather than editable vector pattern geometry.
 
 ## [0.125.10] - 2026-12-06
 

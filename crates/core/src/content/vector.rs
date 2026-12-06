@@ -62,8 +62,8 @@ pub struct VectorPath {
     pub fill: Option<[f64; 3]>,
     /// The full gradient when the fill is an axial or supported radial shading
     /// pattern; `fill` then holds its flat representative stand-in. `None` for
-    /// flat fills. Function-based and mesh shadings carry a marker for faithful
-    /// rasterisation during model reconstruction.
+    /// flat fills. Function-based and mesh shadings and tiling patterns carry a
+    /// marker for faithful rasterisation during model reconstruction.
     pub fill_gradient: Option<PathGradient>,
     /// Stroke colour (RGB `0..=1`) when the paint op strokes; `None` for fill-only.
     pub stroke: Option<[f64; 3]>,
@@ -173,9 +173,9 @@ pub struct PathGradient {
     /// colours beyond `t<0` / `t>1`.
     pub extend: [bool; 2],
     pub radial: Option<PathRadialGradient>,
-    /// Historical field name: `true` for type-1 function shadings and type 4–7
-    /// mesh shadings, both rasterised during reconstruction because the unified
-    /// shape model cannot represent their colour fields.
+    /// Historical field name: `true` for type-1 function shadings, type 4–7
+    /// mesh shadings, and tiling patterns, all rasterised during reconstruction
+    /// because the unified shape model cannot represent their repeated colours.
     pub mesh: bool,
 }
 

@@ -8761,10 +8761,10 @@ impl Document {
     /// extractor's CTM at the `scn`, forwarded for resolvers whose pattern
     /// semantics do need it.
     ///
-    /// Function-based (type 1) and mesh (types 4–7) shadings return a marker
-    /// that triggers faithful rasterisation during reconstruction; tiling
-    /// patterns return `None`. Other consumers retain the representative flat
-    /// colour from [`resolve_pattern_color_f`](Self::resolve_pattern_color_f).
+    /// Function-based (type 1) and mesh (types 4–7) shadings and tiling
+    /// patterns return a marker that triggers faithful rasterisation during
+    /// reconstruction. Other consumers retain the representative flat colour
+    /// from [`resolve_pattern_color_f`](Self::resolve_pattern_color_f).
     /// The colour ramp is simplified to a handful of stops
     /// (piecewise-linear within ~1/128 per channel), so a simple two-colour
     /// exponential function round-trips as exactly two stops.
@@ -8775,8 +8775,27 @@ impl Document {
         _ctm: &content::PageMatrix,
     ) -> Option<content::vector::PathGradient> {
         let (_, obj) = self.resource_entry(resources, b"Pattern", name)?;
-        let dict = obj.as_dict()?;
-        if dict.get(b"PatternType").and_then(Object::as_i64) != Some(2) {
+        let dict = match obj {
+            Object::Stream(stream) => &stream.dict,
+            other => other.as_dict()?,
+        };
+        let pattern_type = dict.get(b"PatternType").and_then(Object::as_i64);
+        if pattern_type == Some(1) {
+            let color = self
+                .tiling_representative_color_f(obj, resources, 0)
+                .unwrap_or([0.0, 0.0, 0.0]);
+            return Some(content::vector::PathGradient {
+                stops: vec![(0.0, color), (1.0, color)],
+                x0: 0.0,
+                y0: 0.0,
+                x1: 0.0,
+                y1: 0.0,
+                extend: [false, false],
+                radial: None,
+                mesh: true,
+            });
+        }
+        if pattern_type != Some(2) {
             return None;
         }
         let shading = dict.get(b"Shading").map(|o| self.resolve(o))?;
@@ -10186,9 +10205,9 @@ impl Document {
 
         // A path painted under an ExtGState soft mask (`/SMask`) loses that
         // mask in the shape model (a `Shape` carries flat/gradient fills and a
-        // constant alpha, no mask). Function-based 2-D shadings and per-vertex
-        // mesh shadings likewise exceed the axial/radial gradient model. Bake
-        // these paints to an RGBA raster and place
+        // constant alpha, no mask). Function-based 2-D shadings, per-vertex
+        // mesh shadings, and repeated tiling patterns likewise exceed the
+        // axial/radial gradient model. Bake these paints to an RGBA raster and place
         // them as image blocks instead —
         // otherwise the rebuild paints the raw fill where the source dimmed or
         // faded it. Skipped when there is no resource table to intern into
@@ -42118,6 +42137,53 @@ mod tests {
                 assert!(
                     (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
                     "function pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tiling_pattern_round_trips_as_a_faithful_raster_resource() {
+        let content = "/Pattern cs /P0 scn 10 10 80 80 re f";
+        let tile = "1 0 0 rg 0 0 10 20 re f 0 0 1 rg 10 0 10 20 re f";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (
+                5,
+                stream_obj_body(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                     /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >>",
+                    tile.as_bytes(),
+                ),
+            ),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "a tiling pattern becomes an RGBA image instead of one flat tile colour"
+        );
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt tiling-pattern PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(12, 50), (22, 50), (32, 50), (42, 50), (72, 50)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
+                    "tile pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
                 );
             }
         }

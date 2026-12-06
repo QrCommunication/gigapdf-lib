@@ -16,6 +16,9 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   and placed at their original paint coordinates instead of collapsing to a flat
   colour. As with mesh shadings, this is a raster fidelity fallback rather than
   editable vector geometry; axial and radial gradients remain vector gradients.
+- Preserve coloured tiling-pattern fills with the same cropped 2× RGBA fallback
+  instead of reducing the whole path to the tile's first ink colour. Tiling
+  geometry remains raster rather than becoming an editable repeated vector tile.
 
 ## [0.125.10] - 2026-12-06
 
