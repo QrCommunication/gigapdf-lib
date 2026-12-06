@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.5] - 2026-12-06
+
+### Fixed
+
+- Remove phantom trailing spaces between adjacent inline spans and stop nowrap
+  lines wrapping because of them. Measure each inter-word space in the preceding
+  word's own font/style instead of a default face, including justification and
+  float layouts. Real boundary spaces remain in their measured token instead of
+  being trimmed away. `nowrap` no longer wraps even at sibling-span boundaries,
+  while explicit `<br>` line breaks still take effect.
+
 ## [0.125.4] - 2026-12-06
 
 ### Fixed

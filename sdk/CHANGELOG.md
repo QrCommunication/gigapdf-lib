@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.5] - 2026-12-06
+
+### Fixed
+
+- Eliminate phantom inter-span gaps and nowrap overflow; inter-word spaces now
+  use the preceding run's font metrics throughout line layout.
+
 ## [0.125.4] - 2026-12-06
 
 ### Fixed

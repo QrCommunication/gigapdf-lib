@@ -2241,6 +2241,12 @@ impl Flow<'_> {
             });
         };
         for it in items {
+            // `<br>` is an explicit line item, never collapsible whitespace —
+            // including inside a nowrap run.
+            if it.text == "\n" && it.media.is_none() {
+                push_newline(&mut words, &it.style);
+                continue;
+            }
             if let Some(m) = &it.media {
                 words.push(Word {
                     text: String::new(),
@@ -2289,35 +2295,39 @@ impl Flow<'_> {
                 continue;
             }
             if it.style.white_space == WhiteSpace::Nowrap {
-                // The whole (collapsed) run is ONE token: the line breaker can
-                // never split inside it. Breaks stay possible at boundaries
-                // between differently-styled sibling runs — a pragmatic
-                // subset of `nowrap`, and exactly what single-run labels and
-                // `text-overflow: ellipsis` cells need.
+                // The whole (collapsed) run is ONE token, and the flow below
+                // never wraps a nowrap line, including at sibling-span boundaries.
+                // Real boundary spaces stay in the measured token.
                 let collapsed = collapse_ws(&it.text);
-                let trimmed = collapsed.trim();
-                if !trimmed.is_empty() {
-                    push_text(&mut words, trimmed.to_string(), &it.style, true);
+                if !collapsed.trim().is_empty() {
+                    // Keep real leading/trailing spaces in the measured token;
+                    // they are not a synthetic `space_after` gap.
+                    push_text(&mut words, collapsed, &it.style, false);
                 }
-                continue;
-            }
-            // `collect_inline` represents `<br>` as its own newline item. Keep it
-            // out of whitespace collapsing, which would otherwise turn it into a
-            // space before the line breaker can see it.
-            if it.text == "\n" {
-                push_newline(&mut words, &it.style);
                 continue;
             }
             let normalized = collapse_ws(&it.text);
-            for token in normalized.split(' ') {
-                if token == "\n" {
+            let tokens: Vec<&str> = normalized
+                .split(' ')
+                .filter(|token| !token.is_empty())
+                .collect();
+            if normalized.starts_with(char::is_whitespace) && !words.is_empty() {
+                if let Some(previous) = words.last_mut() {
+                    previous.space_after = true;
+                }
+            }
+            let trailing_space = normalized.ends_with(char::is_whitespace);
+            for (index, token) in tokens.iter().enumerate() {
+                if *token == "\n" {
                     push_newline(&mut words, &it.style);
                     continue;
                 }
-                if token.is_empty() {
-                    continue;
-                }
-                push_text(&mut words, token.to_string(), &it.style, true);
+                push_text(
+                    &mut words,
+                    (*token).to_string(),
+                    &it.style,
+                    index + 1 < tokens.len() || trailing_space,
+                );
             }
         }
         words
@@ -2528,8 +2538,8 @@ impl Flow<'_> {
 
     /// Emit one line of words at vertical position `*y`, aligned within
     /// `[line_x, line_x + line_avail)`, then advance `*y` by the line height.
-    /// `space_w` is the inter-word space; `word_extra` is added at each space on
-    /// top of it (used by `word-spacing`). `last` suppresses justification.
+    /// Each inter-word space is measured in the preceding word's own style;
+    /// `word-spacing` is added on top of it. `last` suppresses justification.
     ///
     /// `dir` is the inline base direction. A left-to-right line whose
     /// characters are all bidi-inert takes the original verbatim placement
@@ -2552,7 +2562,6 @@ impl Flow<'_> {
         line_x: f64,
         line_avail: f64,
         align: Align,
-        space_w: f64,
         dir: Direction,
     ) {
         if line.is_empty() {
@@ -2598,7 +2607,7 @@ impl Flow<'_> {
         if dir == Direction::Rtl || line.iter().any(|w| w.text.chars().any(is_significant)) {
             let segments = self.bidi_visual_segments(line, base);
             let visual: Vec<&Word> = segments.iter().collect();
-            self.place_line_visual(&visual, y, last, line_x, align, space_w, extra);
+            self.place_line_visual(&visual, y, last, line_x, align, extra);
             *y += line_h;
             return;
         }
@@ -2609,13 +2618,20 @@ impl Flow<'_> {
             Align::Right => (line_x + extra, 0.0),
             Align::Center => (line_x + extra / 2.0, 0.0),
             Align::Justify => {
-                let gaps = line.iter().filter(|w| w.space_after).count().max(1);
+                let gaps = line
+                    .iter()
+                    .take(line.len().saturating_sub(1))
+                    .filter(|w| w.space_after)
+                    .count()
+                    .max(1);
                 (line_x, if last { 0.0 } else { extra / gaps as f64 })
             }
             // `Start`/`End` are resolved above; nothing reaches here.
             Align::Start | Align::End => (line_x, 0.0),
         };
-        for w in line.iter() {
+        let last_idx = line.len().saturating_sub(1);
+        for (index, w) in line.iter().enumerate() {
+            let spaced = index != last_idx && w.space_after;
             match &w.media {
                 Some(Media::Raster(iw, ih, src)) => {
                     self.out.push(Abs {
@@ -2630,7 +2646,8 @@ impl Flow<'_> {
                             fit: w.style.object_fit,
                         },
                     });
-                    cx += iw + space_w;
+                    cx += iw
+                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
                 }
                 Some(Media::Svg(iw, ih, image, par)) => {
                     self.out.push(Abs {
@@ -2638,7 +2655,8 @@ impl Flow<'_> {
                         zk: Vec::new(),
                         frag: svg_fragment(cx, *y, *iw, *ih, image, *par),
                     });
-                    cx += iw + space_w;
+                    cx += iw
+                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
                 }
                 None => {
                     // Inline highlight: a run carrying its own `background`
@@ -2664,8 +2682,8 @@ impl Flow<'_> {
                         },
                     });
                     cx += w.w
-                        + if w.space_after {
-                            space_w + gap_extra + w.style.word_spacing
+                        + if spaced {
+                            self.m.width(" ", &w.style) + gap_extra + w.style.word_spacing
                         } else {
                             0.0
                         };
@@ -2694,7 +2712,6 @@ impl Flow<'_> {
         last: bool,
         line_x: f64,
         align: Align,
-        space_w: f64,
         extra: f64,
     ) {
         // Start x of the first visual box, mirroring the LTR `cx` computation so
@@ -2751,7 +2768,8 @@ impl Flow<'_> {
                             fit: w.style.object_fit,
                         },
                     });
-                    cx += iw + if spaced { space_w } else { 0.0 };
+                    cx += iw
+                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
                 }
                 Some(Media::Svg(iw, ih, image, par)) => {
                     self.out.push(Abs {
@@ -2759,7 +2777,8 @@ impl Flow<'_> {
                         zk: Vec::new(),
                         frag: svg_fragment(cx, *y, *iw, *ih, image, *par),
                     });
-                    cx += iw + if spaced { space_w } else { 0.0 };
+                    cx += iw
+                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
                 }
                 None => {
                     // Inline highlight behind the glyphs (see the LTR path).
@@ -2777,7 +2796,7 @@ impl Flow<'_> {
                     });
                     cx += w.w
                         + if spaced {
-                            space_w + gap_extra + w.style.word_spacing
+                            self.m.width(" ", &w.style) + gap_extra + w.style.word_spacing
                         } else {
                             0.0
                         };
@@ -2806,7 +2825,6 @@ impl Flow<'_> {
         let words = self.fit_overlong_words(words, (avail_w - indent.max(0.0)).max(1.0));
         let mut line: Vec<&Word> = Vec::new();
         let mut line_w = 0.0;
-        let space_w = self.m.width(" ", &Style::default());
 
         // The first line uses a reduced budget `avail_w - indent` and starts at
         // `x + indent`; every subsequent line spans the full width at `x`.
@@ -2825,7 +2843,7 @@ impl Flow<'_> {
             let w = &words[i];
             if w.text == "\n" {
                 self.emit_line(
-                    &line, line_w, &mut y, true, line_x, line_avail, align, space_w, dir,
+                    &line, line_w, &mut y, true, line_x, line_avail, align, dir,
                 );
                 line.clear();
                 line_w = 0.0;
@@ -2833,10 +2851,20 @@ impl Flow<'_> {
                 i += 1;
                 continue;
             }
-            let add = w.w + if line.is_empty() { 0.0 } else { space_w };
-            if !line.is_empty() && line_w + add > line_avail {
+            let add = w.w
+                + line.last().map_or(0.0, |previous| {
+                    if previous.space_after {
+                        self.m.width(" ", &previous.style)
+                    } else {
+                        0.0
+                    }
+                });
+            if !line.is_empty()
+                && w.style.white_space != WhiteSpace::Nowrap
+                && line_w + add > line_avail
+            {
                 self.emit_line(
-                    &line, line_w, &mut y, false, line_x, line_avail, align, space_w, dir,
+                    &line, line_w, &mut y, false, line_x, line_avail, align, dir,
                 );
                 line.clear();
                 first_line = false;
@@ -2851,7 +2879,7 @@ impl Flow<'_> {
         }
         let (line_x, line_avail) = line_geom(first_line);
         self.emit_line(
-            &line, line_w, &mut y, true, line_x, line_avail, align, space_w, dir,
+            &line, line_w, &mut y, true, line_x, line_avail, align, dir,
         );
         y
     }
@@ -2876,7 +2904,6 @@ impl Flow<'_> {
         // per line band, so the full width is the budget — pieces re-fit at
         // the actual wrap points anyway.
         let words = self.fit_overlong_words(words, (avail_w - indent.max(0.0)).max(1.0));
-        let space_w = self.m.width(" ", &Style::default());
         let mut line: Vec<&Word> = Vec::new();
         let mut line_w = 0.0;
         let mut first_line = true;
@@ -2899,7 +2926,7 @@ impl Flow<'_> {
             let w = &words[i];
             if w.text == "\n" {
                 self.emit_line(
-                    &line, line_w, &mut y, true, line_x, line_avail, align, space_w, dir,
+                    &line, line_w, &mut y, true, line_x, line_avail, align, dir,
                 );
                 line.clear();
                 line_w = 0.0;
@@ -2907,10 +2934,20 @@ impl Flow<'_> {
                 i += 1;
                 continue;
             }
-            let add = w.w + if line.is_empty() { 0.0 } else { space_w };
-            if !line.is_empty() && line_w + add > line_avail {
+            let add = w.w
+                + line.last().map_or(0.0, |previous| {
+                    if previous.space_after {
+                        self.m.width(" ", &previous.style)
+                    } else {
+                        0.0
+                    }
+                });
+            if !line.is_empty()
+                && w.style.white_space != WhiteSpace::Nowrap
+                && line_w + add > line_avail
+            {
                 self.emit_line(
-                    &line, line_w, &mut y, false, line_x, line_avail, align, space_w, dir,
+                    &line, line_w, &mut y, false, line_x, line_avail, align, dir,
                 );
                 line.clear();
                 first_line = false;
@@ -2924,7 +2961,7 @@ impl Flow<'_> {
         }
         let (line_x, line_avail) = geom(self, y, first_line);
         self.emit_line(
-            &line, line_w, &mut y, true, line_x, line_avail, align, space_w, dir,
+            &line, line_w, &mut y, true, line_x, line_avail, align, dir,
         );
         y
     }
@@ -5969,6 +6006,108 @@ mod tests {
         let nodes = parse(html);
         let sheet = Stylesheet::new(&collect_style_css(&nodes));
         layout_document(&nodes, &sheet, &AverageMeasure, 612.0, 792.0, 36.0)
+    }
+
+    #[test]
+    fn nowrap_adjacent_spans_have_no_phantom_gap() {
+        let layout = run(
+            r#"<div style="white-space:nowrap"><span>A</span><span>B</span></div>"#,
+        );
+        let mut texts = layout.pages.iter().flatten().filter_map(|fragment| {
+            match fragment {
+                Fragment::Text { x, text, .. } => Some((*x, text.as_str())),
+                _ => None,
+            }
+        });
+        let (ax, _) = texts.next().expect("A");
+        let (bx, _) = texts.next().expect("B");
+        assert!((bx - ax - 8.0).abs() < 0.01, "A ends at 8pt: ax={ax} bx={bx}");
+    }
+
+    #[test]
+    fn nowrap_spans_that_fit_do_not_wrap() {
+        let layout = run(
+            r#"<div style="white-space:nowrap;width:100pt"><span>AAAA</span><span>AAAA</span><span>AAAA</span></div>"#,
+        );
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
+                Fragment::Text { y, .. } => Some(*y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys.len(), 3, "all three spans survive");
+        assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.01), "one line: {ys:?}");
+    }
+
+    #[test]
+    fn inter_word_space_uses_the_preceding_word_font_size() {
+        let layout = run(r#"<div style="font-size:24pt">A A</div>"#);
+        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| {
+            match fragment {
+                Fragment::Text { x, .. } => Some(*x),
+                _ => None,
+            }
+        });
+        let first = xs.next().expect("first A");
+        let second = xs.next().expect("second A");
+        assert!((second - first - 24.0).abs() < 0.01, "12pt glyph + 12pt space: {first} → {second}");
+    }
+
+    #[test]
+    fn normal_adjacent_spans_without_whitespace_have_no_gap() {
+        let layout = run(r#"<div><span>A</span><span>B</span></div>"#);
+        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
+            Fragment::Text { x, .. } => Some(*x),
+            _ => None,
+        });
+        let first = xs.next().unwrap();
+        let second = xs.next().unwrap();
+        assert!((second - first - 8.0).abs() < 0.01, "adjacent spans: {first} → {second}");
+    }
+
+    #[test]
+    fn nowrap_br_still_starts_a_new_line() {
+        let layout = run(r#"<div style="white-space:nowrap">A<br>B</div>"#);
+        let ys: Vec<f64> = layout.pages.iter().flatten().filter_map(|fragment| {
+            match fragment {
+                Fragment::Text { y, .. } => Some(*y),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(ys.len(), 2, "both runs survive the explicit break: {ys:?}");
+        assert!((ys[1] - ys[0]).abs() > 1.0, "br moves B to another line: {ys:?}");
+    }
+
+    #[test]
+    fn nowrap_never_wraps_between_spans_even_on_overflow() {
+        let layout = run(
+            r#"<div style="white-space:nowrap;width:50pt"><span>AAAA</span><span>BBBB</span><span>CCCC</span></div>"#,
+        );
+        let ys: Vec<f64> = layout.pages.iter().flatten().filter_map(|fragment| {
+            match fragment {
+                Fragment::Text { y, .. } => Some(*y),
+                _ => None,
+            }
+        }).collect();
+        assert_eq!(ys.len(), 3, "all spans survive: {ys:?}");
+        assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.01), "nowrap must not wrap: {ys:?}");
+    }
+
+    #[test]
+    fn nowrap_preserves_real_boundary_spaces() {
+        let layout = run(
+            r#"<div style="white-space:nowrap;font-size:24pt"><span>A </span><span>B</span></div>"#,
+        );
+        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
+            Fragment::Text { x, .. } => Some(*x),
+            _ => None,
+        });
+        let first = xs.next().unwrap();
+        let second = xs.next().unwrap();
+        assert!((second - first - 24.0).abs() < 0.01, "glyph + real space: {first} → {second}");
     }
 
     #[test]
