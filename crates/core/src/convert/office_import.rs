@@ -5092,6 +5092,7 @@ fn pptx_bg_color(
         stops: grad_stops,
         angle_deg: grad_angle,
         axis: None,
+        radial: None,
     });
     (color, gradient)
 }
@@ -5748,6 +5749,7 @@ fn pptx_parse_sp_pr(
             stops,
             angle_deg: grad_angle,
             axis: None,
+            radial: None,
         });
     }
     if let Some((dx, dy, blur, _)) = shdw {
@@ -17023,6 +17025,7 @@ fn odf_gradient_defs(xml: &str) -> BTreeMap<String, model::Gradient> {
                     ],
                     angle_deg,
                     axis: None,
+                    radial: None,
                 },
             );
         }

@@ -60,9 +60,10 @@ pub struct VectorPath {
     pub segments: Vec<PathSeg>,
     /// Fill colour (RGB `0..=1`) when the paint op fills; `None` for stroke-only.
     pub fill: Option<[f64; 3]>,
-    /// The full gradient when the fill is an axial shading pattern; `fill`
-    /// then holds its flat representative stand-in. `None` for flat fills and
-    /// for shading kinds the model can't carry (radial, mesh, function).
+    /// The full gradient when the fill is an axial or supported radial shading
+    /// pattern; `fill` then holds its flat representative stand-in. `None` for
+    /// flat fills and for shading kinds the model can't carry (nonzero-inner-
+    /// radius radial, mesh, function).
     pub fill_gradient: Option<PathGradient>,
     /// Stroke colour (RGB `0..=1`) when the paint op strokes; `None` for fill-only.
     pub stroke: Option<[f64; 3]>,
@@ -134,8 +135,8 @@ pub trait NamedColorResolver {
     /// at the `scn`, forwarded for implementors whose pattern semantics need
     /// it; the document-backed resolver maps shading coords by the pattern's
     /// own `/Matrix` alone, matching the engine's rasterizer. The default
-    /// returns `None` (shading kinds the model can't carry — radial, mesh,
-    /// function-based — and tiling patterns), and the caller falls back to the
+    /// returns `None` (nonzero-inner-radius radial, mesh, function-based and
+    /// tiling patterns), and the caller falls back to the
     /// [`resolve_pattern`](Self::resolve_pattern) flat stand-in.
     fn resolve_pattern_gradient(&self, _name: &[u8], _ctm: &Matrix) -> Option<PathGradient> {
         None
@@ -146,6 +147,14 @@ pub trait NamedColorResolver {
 /// wrapping a ShadingType-2 shading), transported alongside the flat
 /// representative `fill` so a consumer that *can* paint a gradient doesn't
 /// have to settle for the flat stand-in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathRadialGradient {
+    pub center: [f64; 2],
+    pub focus: [f64; 2],
+    pub radius: f64,
+    pub extend: [bool; 2],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PathGradient {
     /// Colour stops along the axis: `(t, rgb)` with `t` in `0..=1` ascending
@@ -162,6 +171,7 @@ pub struct PathGradient {
     /// `[extend_start, extend_end]` — the shading's `/Extend`: pad the end
     /// colours beyond `t<0` / `t>1`.
     pub extend: [bool; 2],
+    pub radial: Option<PathRadialGradient>,
 }
 
 impl PathGradient {
@@ -551,7 +561,7 @@ pub fn vector_paths_from_ops_with_pos(
                 } else if let Some(p) = pattern_operand(op) {
                     // A shading pattern carries its whole gradient; the flat
                     // fill becomes its mid-axis representative. Anything else
-                    // keeps the flat stand-in (tiling, radial, mesh…).
+                    // keeps the flat stand-in (tiling, mesh, unsupported radial…).
                     if let Some(g) = resolver.resolve_pattern_gradient(p, &st.ctm) {
                         st.fill = g.representative();
                         st.fill_gradient = Some(g);
@@ -942,6 +952,7 @@ mod tests {
                 x1,
                 y1,
                 extend: [true, true],
+                radial: None,
             })
         }
     }

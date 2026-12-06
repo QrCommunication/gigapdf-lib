@@ -1088,6 +1088,28 @@ impl Writer {
             }
             self.arr_close();
         }
+        if let Some(radial) = &g.radial {
+            self.key("radial");
+            self.obj_open();
+            for (key, point) in [("center", radial.center), ("focus", radial.focus)] {
+                self.key(key);
+                self.arr_open();
+                for v in point {
+                    self.elem();
+                    self.f64(v);
+                }
+                self.arr_close();
+            }
+            self.k_f64("radius", radial.radius);
+            self.key("extend");
+            self.arr_open();
+            for extend in radial.extend {
+                self.elem();
+                self.bool_val(extend);
+            }
+            self.arr_close();
+            self.obj_close();
+        }
         self.obj_close();
     }
 
@@ -2601,11 +2623,42 @@ impl<'a> Reader<'a> {
                     let v: Vec<f64> = r.array(Reader::number)?;
                     g.axis = <[f64; 4]>::try_from(v).ok();
                 }
+                "radial" => g.radial = Some(r.radial_gradient()?),
                 _ => return None,
             }
             Some(())
         })?;
         Some(g)
+    }
+
+    fn radial_gradient(&mut self) -> Option<crate::model::RadialGradient> {
+        let mut radial = crate::model::RadialGradient {
+            center: [0.5, 0.5],
+            focus: [0.5, 0.5],
+            radius: 0.5,
+            extend: [false, false],
+        };
+        self.object(|r, k| {
+            match k {
+                "center" | "focus" => {
+                    let values: Vec<f64> = r.array(Reader::number)?;
+                    let point = <[f64; 2]>::try_from(values).ok()?;
+                    if k == "center" {
+                        radial.center = point;
+                    } else {
+                        radial.focus = point;
+                    }
+                }
+                "radius" => radial.radius = r.number()?,
+                "extend" => {
+                    let values: Vec<bool> = r.array(Reader::bool)?;
+                    radial.extend = <[bool; 2]>::try_from(values).ok()?;
+                }
+                _ => return None,
+            }
+            Some(())
+        })?;
+        Some(radial)
     }
 
     fn gradient_stop(&mut self) -> Option<crate::model::GradientStop> {
@@ -4109,6 +4162,7 @@ mod tests {
                                     },
                                 ],
                                 angle_deg: 90.0,
+                                radial: None,
                             }),
                             shadow: Some(Shadow {
                                 dx_pt: 2.0,
@@ -4160,6 +4214,7 @@ mod tests {
                                         alpha: 1.0,
                                     }],
                                     angle_deg: 45.0,
+                                    radial: None,
                                 }),
                                 ..Default::default()
                             }],

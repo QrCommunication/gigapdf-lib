@@ -8750,9 +8750,10 @@ impl Document {
         }
     }
 
-    /// Resolve a `/Pattern` resource `name` to the **full axial gradient** it
-    /// paints (PatternType 2 wrapping a ShadingType-2 shading), with the axis
-    /// mapped into page user space **by the pattern's own `/Matrix` alone** —
+    /// Resolve a `/Pattern` resource `name` to the **full axial or supported
+    /// radial gradient** it paints (PatternType 2 wrapping a ShadingType-2/3
+    /// shading), with the geometry mapped into page user space **by the
+    /// pattern's own `/Matrix` alone** —
     /// the same mapping the rasterizer paints (`pattern_shading`'s `to_device`
     /// is the pattern matrix relative to the page base, *without* the CTM in
     /// effect at the `scn`, see `paint_pattern_fill`), so the extracted
@@ -8760,8 +8761,8 @@ impl Document {
     /// extractor's CTM at the `scn`, forwarded for resolvers whose pattern
     /// semantics do need it.
     ///
-    /// `None` for anything the model can't carry — radial (type 3), mesh
-    /// (types 4–7), function-based (type 1) shadings and tiling patterns — and
+    /// `None` for anything the model can't carry — nonzero-inner-radius radial,
+    /// mesh (types 4–7), function-based (type 1) shadings and tiling patterns — and
     /// the extractor falls back to [`resolve_pattern_color_f`](Self::resolve_pattern_color_f)'s
     /// flat stand-in. The colour ramp is simplified to a handful of stops
     /// (piecewise-linear within ~1/128 per channel), so a simple two-colour
@@ -8779,15 +8780,34 @@ impl Document {
         }
         let shading = dict.get(b"Shading").map(|o| self.resolve(o))?;
         let sh = self.read_shading(shading, None)?;
-        let crate::raster::render::ShadingKind::Axial { x0, y0, x1, y1 } = sh.kind else {
-            return None; // radial / mesh / function shadings stay flat stand-ins
-        };
         if sh.ramp.len() < 2 {
             return None;
         }
         let m = self.form_matrix(dict);
-        let (ax0, ay0) = m.apply(x0, y0);
-        let (ax1, ay1) = m.apply(x1, y1);
+        let (radial, (ax0, ay0, ax1, ay1)) = match sh.kind {
+            crate::raster::render::ShadingKind::Axial { x0, y0, x1, y1 } => {
+                (None, (m.apply(x0, y0).0, m.apply(x0, y0).1, m.apply(x1, y1).0, m.apply(x1, y1).1))
+            }
+            crate::raster::render::ShadingKind::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+            } if r0.abs() < 1e-9 && r1 > 0.0 => {
+                let center = m.apply(x1, y1);
+                let focus = m.apply(x0, y0);
+                let radial = content::vector::PathRadialGradient {
+                    center: [center.0, center.1],
+                    focus: [focus.0, focus.1],
+                    radius: r1 * (m.0[0] * m.0[3] - m.0[1] * m.0[2]).abs().sqrt(),
+                    extend: sh.extend,
+                };
+                (Some(radial), (0.0, 0.0, 0.0, 0.0))
+            }
+            _ => return None,
+        };
         Some(content::vector::PathGradient {
             stops: simplify_ramp(&sh.ramp),
             x0: ax0,
@@ -8795,6 +8815,7 @@ impl Document {
             x1: ax1,
             y1: ay1,
             extend: sh.extend,
+            radial,
         })
     }
 
@@ -41806,6 +41827,79 @@ mod tests {
         assert!(
             left != right,
             "a gradient varies across the shape; a flat fill would not ({left:?} vs {right:?})"
+        );
+    }
+
+    fn radial_gradient_pattern_fixture() -> Vec<u8> {
+        let content = "/Pattern cs /P0 scn 10 10 80 40 re f";
+        raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                   /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                ),
+            ),
+            (
+                5,
+                "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".into(),
+            ),
+            (
+                6,
+                "<< /ShadingType 3 /ColorSpace /DeviceRGB \
+                   /Coords [50 50 0 50 50 40] /Function 7 0 R /Extend [true true] >>"
+                    .into(),
+            ),
+            (
+                7,
+                "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1] \
+                   /C0 [1 0 0] /C1 [0 0 1] /N 1 >>"
+                    .into(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn radial_shading_pattern_round_trips_as_a_real_radial_gradient() {
+        let doc = Document::open(&radial_gradient_pattern_fixture()).unwrap();
+        let model = doc.reconstruct_model();
+        let shape = first_model_shape(&model);
+        let radial = shape
+            .fill_gradient
+            .as_ref()
+            .and_then(|gradient| gradient.radial.as_ref())
+            .expect("radial geometry in the model");
+        assert!((radial.center[0] - 0.5).abs() < 0.01);
+        assert!(radial.center[1].abs() < 0.01);
+        assert!((radial.radius - 40.0 / 8000.0_f64.sqrt()).abs() < 0.001);
+        assert_eq!(radial.extend, [true, true]);
+        let json = model.to_json();
+        assert!(json.contains("\"radial\""), "radial geometry reaches the model");
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        assert!(
+            String::from_utf8_lossy(&pdf).contains("/ShadingType 3"),
+            "the rebuild emits a real radial PDF shading"
+        );
+        let rebuilt = Document::open(&pdf).expect("rebuilt radial PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        let centre = px(&canvas, 50, 50);
+        let rim = px(&canvas, 15, 70);
+        assert!(
+            centre[0] > 150 && centre[2] < 110,
+            "radial centre ≈ red, got {centre:?}"
+        );
+        assert!(
+            rim[2] > 150 && rim[0] < 110,
+            "radial rim ≈ blue, got {rim:?}"
         );
     }
 }

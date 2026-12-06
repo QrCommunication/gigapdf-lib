@@ -18896,6 +18896,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
                         },
                     ],
                     angle_deg: 90.0,
+                    radial: None,
                 }),
                 shadow: Some(Shadow {
                     dx_pt: 3.0,
@@ -18927,6 +18928,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
                 },
             ],
             angle_deg: 45.0,
+            radial: None,
         });
         let doc = doc_with(Block {
             kind: BlockKind::Slide(SlideBlock {
@@ -19079,6 +19081,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
                     },
                 ],
                 angle_deg: 0.0, // left→right
+                radial: None,
             }),
             ..Default::default()
         };

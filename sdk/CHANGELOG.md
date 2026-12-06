@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.7] - 2026-12-06
+
+### Added
+
+- `GigaRadialGradient` and `GigaGradient.radial` expose supported PDF type-3
+  radial shadings additively. Centre/focus, outer radius and `/Extend` survive
+  model JSON; `modelToHtml()` and `modelToPdf()` paint a true radial gradient.
+  The supported geometry covers zero-radius inner circles; other radial and mesh
+  shadings keep the previous flat fallback.
+
 ## [0.125.6] - 2026-12-06
 
 ### Added

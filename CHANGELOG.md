@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.7] - 2026-12-06
+
+### Added
+
+- Carry PDF type-3 radial shading patterns with a zero-radius inner circle
+  through the unified model and `GigaRadialGradient`. Centre and focal point use
+  bounding-box fractions, radius uses the bbox diagonal, and `/Extend` survives
+  JSON round-trips. HTML and model-to-PDF rendering emit a real radial gradient
+  instead of the flat representative colour. Nonzero-inner-radius radial and
+  mesh shadings retain their existing flat fallback.
+
 ## [0.125.6] - 2026-12-06
 
 ### Added

@@ -42,8 +42,8 @@ use crate::content::vector::{PathGradient, PathSeg, VectorPath};
 use crate::content::{ContentElement, ElementKind};
 use crate::convert::style::TextStyle;
 use crate::model::{
-    geom::Rotation, Block, BlockId, BlockKind, CharStyle, Gradient, GradientStop, ImageRef, Rect,
-    Shape,
+    geom::Rotation, Block, BlockId, BlockKind, CharStyle, Gradient, GradientStop, ImageRef,
+    RadialGradient, Rect, Shape,
 };
 
 /// A single extracted text run in **PDF user space** (origin bottom-left). This
@@ -614,6 +614,28 @@ fn shape_gradient(
             PathSeg::Close => {}
         }
     }
+    if let Some(radial) = &pg.radial {
+        if let Some((min_x, min_y, max_x, max_y)) = bounds {
+            let (w, h) = (max_x - min_x, max_y - min_y);
+            if w > 0.0 && h > 0.0 {
+                let normalize = |x: f64, y: f64| {
+                    let (sx, sy) = to_seg(x, y);
+                    [(sx - min_x) / w, (sy - min_y) / h]
+                };
+                return Gradient {
+                    stops,
+                    angle_deg: 0.0,
+                    axis: None,
+                    radial: Some(RadialGradient {
+                        center: normalize(radial.center[0], radial.center[1]),
+                        focus: normalize(radial.focus[0], radial.focus[1]),
+                        radius: radial.radius / (w * w + h * h).sqrt(),
+                        extend: radial.extend,
+                    }),
+                };
+            }
+        }
+    }
     let (axis, angle_deg) = match bounds {
         Some((min_x, min_y, max_x, max_y)) if max_x > min_x && max_y > min_y => {
             let (w, h) = (max_x - min_x, max_y - min_y);
@@ -638,6 +660,7 @@ fn shape_gradient(
         stops,
         angle_deg,
         axis,
+        radial: None,
     }
 }
 

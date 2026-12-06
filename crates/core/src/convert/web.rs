@@ -1014,6 +1014,28 @@ fn css_linear_gradient(g: &crate::model::Gradient) -> String {
 /// `(cos θ, sin θ)` and the line is centred and spans the box. Each stop keeps
 /// its position (as a fraction) and colour, with `stop-opacity` for alpha < 1.
 fn svg_gradient_defs(g: &crate::model::Gradient) -> String {
+    if let Some(radial) = &g.radial {
+        let mut stops = String::new();
+        for s in &g.stops {
+            stops.push_str(&format!(
+                "<stop offset=\"{}\" stop-color=\"{}\"",
+                n(s.pos.clamp(0.0, 1.0)),
+                rgb_hex(s.color)
+            ));
+            if s.alpha < 1.0 {
+                stops.push_str(&format!(" stop-opacity=\"{}\"", n(s.alpha.clamp(0.0, 1.0))));
+            }
+            stops.push_str("/>");
+        }
+        return format!(
+            "<defs><radialGradient id=\"g\" cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\">{stops}</radialGradient></defs>",
+            n(radial.center[0]),
+            n(radial.center[1]),
+            n(radial.radius),
+            n(radial.focus[0]),
+            n(radial.focus[1]),
+        );
+    }
     // An exact captured axis (PDF shading `/Coords`) primes over the angle
     // approximation; both are bounding-box fractions, so out-of-`0..=1` values
     // are legal and land the axis exactly where the source shading had it.
@@ -2218,6 +2240,7 @@ mod tests {
                         alpha: 1.0,
                     },
                 ],
+                radial: None,
             }),
             ..Shape::default()
         };

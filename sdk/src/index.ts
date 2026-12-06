@@ -1546,11 +1546,23 @@ export interface GigaParaBorder {
 }
 
 /**
- * A linear gradient fill (mirror of `model::Gradient`): ordered colour stops
- * (position `0..=1`, RGB, opacity) plus the axis angle in degrees clockwise
- * from +X (`0` = left→right, `90` = top→bottom — the DrawingML convention).
+ * A gradient fill (mirror of `model::Gradient`): ordered colour stops
+ * (position `0..=1`, RGB, opacity) plus a linear axis angle or radial geometry.
+ * The linear angle is measured clockwise from +X (`0` = left→right,
+ * `90` = top→bottom — the DrawingML convention).
  * Carried alongside the flat RGB fill, which stays the first stop's colour.
  */
+export interface GigaRadialGradient {
+  /** Outer-circle centre as bbox fractions (top-left origin, Y down). */
+  center: [number, number];
+  /** Inner focal point as bbox fractions. */
+  focus: [number, number];
+  /** Outer radius as a fraction of the bbox diagonal. */
+  radius: number;
+  /** PDF `/Extend`: pad the first/last colours beyond the ramp. */
+  extend: [boolean, boolean];
+}
+
 export interface GigaGradient {
   stops: { pos: number; color: [number, number, number]; alpha: number }[];
   angle_deg: number;
@@ -1560,6 +1572,8 @@ export interface GigaGradient {
    * When present, this takes precedence over `angle_deg`.
    */
   axis?: [number, number, number, number];
+  /** PDF type-3 radial geometry with a zero-radius inner circle. Additive. */
+  radial?: GigaRadialGradient;
 }
 
 /**

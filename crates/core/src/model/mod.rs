@@ -511,12 +511,20 @@ pub struct GradientStop {
     pub alpha: f64,
 }
 
-/// A linear gradient fill: ordered colour stops plus the gradient axis angle in
+/// A gradient fill: ordered colour stops plus either a linear axis angle in
 /// **degrees clockwise from the positive X axis** (DrawingML `a:lin@ang`,
 /// 60000ths of a degree — `0` = left→right, `90` = top→bottom). Carried
 /// *alongside* the flat RGB fill (which stays the first stop's colour) so
 /// consumers unaware of gradients keep rendering the previous solid
 /// approximation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialGradient {
+    pub center: [f64; 2],
+    pub focus: [f64; 2],
+    pub radius: f64,
+    pub extend: [bool; 2],
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Gradient {
     pub stops: Vec<GradientStop>,
@@ -529,6 +537,10 @@ pub struct Gradient {
     /// DrawingML-style fallback for consumers that only understand an angle.
     /// Additive: never serialized when unset.
     pub axis: Option<[f64; 4]>,
+    /// Radial geometry with centre/focus as bbox fractions and radius as a
+    /// fraction of the bbox diagonal. Present only for PDF type-3 shadings
+    /// whose inner circle has radius zero. Additive: never serialized when unset.
+    pub radial: Option<RadialGradient>,
 }
 
 /// An outer drop shadow (DrawingML `a:effectLst/a:outerShdw`): offset
