@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.125.1] - 2026-12-06
+
+### Fixed
+
+- Avoid full-image decoding when a direct opaque JPEG can be interned during
+  `toModel()`, removing minutes of blocking work on image-only PDFs.
+- Keep full-bleed clipped images on their visible page during multipage rendering.
+
 ## [0.125.0] - 2026-12-06
 
 ### Added

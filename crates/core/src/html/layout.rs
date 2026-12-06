@@ -5867,11 +5867,17 @@ fn paginate(mut frags: Vec<Abs>, page_h: f64, top: f64, bottom: f64) -> Vec<Vec<
                 radius_v,
                 inner,
             } => {
-                // Like Text/Image: the clipped content keeps to one page band
-                // (assigned by its top); move the clip window and content into
-                // that page's local coordinates together.
+                // Like Text/Image: the clipped content keeps to one page band;
+                // move the clip window and content into that page's local
+                // coordinates together. The page is assigned by the VISIBLE
+                // top — the content top clamped to the clip window — not the
+                // hidden content top: a box poking above its `overflow: hidden`
+                // container (a full-bleed backdrop with a negative inset inside
+                // a page section) would otherwise land on the previous page
+                // with its clip window, painting nothing on either.
                 let (_, fy0, _, _) = fragment_bbox(&inner);
-                let p = page_of(fy0);
+                let visible_top = fy0.max(rect[1]);
+                let p = page_of(visible_top);
                 ensure(&mut pages, p);
                 let mut moved = Fragment::Clipped {
                     rect,
@@ -5986,6 +5992,59 @@ mod tests {
             layout.pages.len() > 1,
             "tall content spans pages ({})",
             layout.pages.len()
+        );
+    }
+
+    #[test]
+    fn clipped_backdrop_image_above_page_top_stays_on_its_page() {
+        // A reconstructed positioned page whose full-bleed backdrop image pokes
+        // a hair above its section's top edge (negative `top` inset). The
+        // section's `overflow: hidden` wraps the straddling image in a
+        // `Clipped` fragment; pagination must assign it by the VISIBLE top
+        // (the clip window), not the hidden content top — otherwise the whole
+        // backdrop lands on the previous page, clipped to nothing, and its
+        // own page is left blank.
+        let html = concat!(
+            "<section style=\"position:relative;overflow:hidden;width:960pt;height:540pt;page-break-after:always\">",
+            "<p>one</p></section>",
+            "<section style=\"position:relative;overflow:hidden;width:960pt;height:540pt\">",
+            "<div style=\"position:absolute;left:-3.75pt;top:-0.162pt;width:967.5pt;height:540.46pt\">",
+            "<img width=\"967\" height=\"540\" src=\"data:image/png;base64,",
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==\">",
+            "</div></section>",
+        );
+        let nodes = parse(html);
+        let sheet = Stylesheet::new(&collect_style_css(&nodes));
+        let layout = layout_document_framed(
+            &nodes,
+            &sheet,
+            &AverageMeasure,
+            &Frame {
+                page_w: 960.0,
+                page_h: 540.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+        );
+        fn contains_image(f: &Fragment) -> bool {
+            match f {
+                Fragment::Image { .. } => true,
+                Fragment::Clipped { inner, .. } | Fragment::Transformed { inner, .. } => {
+                    contains_image(inner)
+                }
+                _ => false,
+            }
+        }
+        let image_page = layout
+            .pages
+            .iter()
+            .position(|page| page.iter().any(contains_image));
+        assert_eq!(
+            image_page,
+            Some(1),
+            "the backdrop image belongs to the second page (got {image_page:?})"
         );
     }
 

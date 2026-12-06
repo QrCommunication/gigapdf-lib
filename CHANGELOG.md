@@ -9,6 +9,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.125.1] - 2026-12-06
+
+### Fixed
+
+- Skip pixel decoding for direct opaque JPEG images during model reconstruction;
+  the 13-page scanned DIETRICH fixture drops from 4m40s to 137ms in the native
+  diagnostic while retaining every image resource.
+- Assign clipped full-bleed images by their visible top during pagination, so a
+  backdrop extending slightly above its page no longer disappears or moves to
+  the previous page.
+
 ## [0.125.0] - 2026-12-06
 
 ### Added

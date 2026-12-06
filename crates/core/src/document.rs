@@ -72,6 +72,8 @@ pub struct Document {
     /// Prepared raster identity → shared image XObject, reused across pages.
     image_xobjects: BTreeMap<[u8; 32], ObjectId>,
     content_stream_sharing: BTreeMap<ObjectId, bool>,
+    #[cfg(test)]
+    image_decode_calls: std::cell::Cell<usize>,
 }
 
 /// The frozen state of a PAdES-B-LTA document timestamp between Phase 1 (append
@@ -3191,6 +3193,8 @@ impl Document {
             figure_alt: BTreeMap::new(),
             image_xobjects: BTreeMap::new(),
             content_stream_sharing: BTreeMap::new(),
+            #[cfg(test)]
+            image_decode_calls: std::cell::Cell::new(0),
         })
     }
 
@@ -3218,6 +3222,8 @@ impl Document {
             figure_alt: BTreeMap::new(),
             image_xobjects: BTreeMap::new(),
             content_stream_sharing: BTreeMap::new(),
+            #[cfg(test)]
+            image_decode_calls: std::cell::Cell::new(0),
         })
     }
 
@@ -6083,6 +6089,26 @@ impl Document {
                 None => Some(("unknown".to_string(), Vec::new(), pw, ph)),
             },
         }
+    }
+
+    fn image_xobject_has_mask(&self, page_no: u32, name: &[u8]) -> bool {
+        let stream = self
+            .page_dict(page_no)
+            .ok()
+            .and_then(|page| {
+                page.get(b"Resources")
+                    .map(|o| self.resolve(o))
+                    .and_then(Object::as_dict)
+                    .and_then(|res| res.get(b"XObject"))
+                    .map(|o| self.resolve(o))
+                    .and_then(Object::as_dict)
+                    .and_then(|xo| xo.get(name))
+                    .map(|o| self.resolve(o))
+                    .and_then(Object::as_stream)
+            });
+        stream.is_some_and(|stream| {
+            stream.dict.get(b"SMask").is_some() || stream.dict.get(b"Mask").is_some()
+        })
     }
 
     /// Decode a (Flate/raw, DeviceRGB|DeviceGray, 8-bit) image stream to RGBA —
@@ -9887,6 +9913,8 @@ impl Document {
     /// image's PNG blob keyed by content hash (the document-wide table built by
     /// `reconstruct_model`); when `None` the image blobs are still referenced by
     /// the same hash but not retained (the per-page caller doesn't need them).
+    /// Direct opaque JPEGs are interned without decoding their pixels; other
+    /// images use the decoded-RGBA cache and PNG fallback.
     /// `tag_blocks` short-circuits to an author-tagged block list when present.
     fn reconstruct_page_blocks(
         &self,
@@ -9907,7 +9935,7 @@ impl Document {
 
         // Placed images → content-addressed resources (retained only when the
         // caller supplied a resource table to fill).
-        let images = self.page_images(page_no);
+        let mut images = None;
         let mut image_refs: Vec<PlacedImageRef> = Vec::new();
         for element in &elements {
             if element.kind != ElementKind::Image {
@@ -9915,6 +9943,28 @@ impl Document {
             }
             let Some(b) = element.bounds else { continue };
             let key = element.label.clone().into_bytes();
+            if let Some((format, bytes, _, _)) = self.image_xobject_bytes(page_no, &key) {
+                if format == "jpeg" && !self.image_xobject_has_mask(page_no, &key) {
+                    let resource = Self::fnv1a(&bytes);
+                    if let Some(res) = resources.as_deref_mut() {
+                        res.images
+                            .entry(resource)
+                            .or_insert_with(|| crate::model::ImageResource {
+                                bytes,
+                                format: "jpeg".to_string(),
+                            });
+                    }
+                    image_refs.push(PlacedImageRef {
+                        resource,
+                        x: b.x,
+                        y: b.y,
+                        w: b.width,
+                        h: b.height,
+                    });
+                    continue;
+                }
+            }
+            let images = images.get_or_insert_with(|| self.page_images(page_no));
             let Some(img) = images.get(&key) else {
                 continue;
             };
@@ -10899,6 +10949,9 @@ impl Document {
     /// space/filter is one the engine does not decode (CCITT, progressive
     /// JPEG …), or the data is too short.
     fn decode_image_stream(&self, stream: &Stream) -> Option<crate::raster::render::RenderImage> {
+        #[cfg(test)]
+        self.image_decode_calls
+            .set(self.image_decode_calls.get().saturating_add(1));
         let dict = &stream.dict;
         let width = dict.get(b"Width").and_then(Object::as_i64).unwrap_or(0);
         let height = dict.get(b"Height").and_then(Object::as_i64).unwrap_or(0);
@@ -34099,6 +34152,25 @@ mod tests {
             .find(|resource| resource.format == "jpeg")
             .expect("the reconstructed image keeps its JPEG resource");
         assert_eq!(resource.bytes, jpeg, "no decode/re-encode round-trip");
+    }
+
+    #[test]
+    fn reconstructing_direct_opaque_jpeg_does_not_decode_pixels() {
+        let mut doc = blank_doc();
+        let rgba: Vec<u8> = (0..(8 * 8))
+            .flat_map(|i: u32| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255])
+            .collect();
+        let jpeg = crate::raster::jpeg::encode_jpeg(8, 8, &rgba, 90);
+        doc.add_image(1, &jpeg, 50.0, 600.0, 64.0, 64.0, 1.0)
+            .unwrap();
+
+        let model = doc.reconstruct_model();
+        assert!(!model.resources.images.is_empty());
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            0,
+            "a direct opaque JPEG must not be decoded just to rebuild the model"
+        );
     }
 
     #[test]
