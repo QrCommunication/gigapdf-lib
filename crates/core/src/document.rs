@@ -8210,6 +8210,9 @@ impl Document {
             content,
             matrix,
             bbox,
+            x_step: 0.0,
+            y_step: 0.0,
+            uncoloured: false,
             fonts,
             images,
             ctx: Box::new(ctx),
@@ -24015,6 +24018,20 @@ impl crate::raster::render::ResourceCtx for PageResourceCtx<'_> {
         if let Some(id) = id {
             child_seen.insert(id);
         }
+        let number = |key: &[u8]| {
+            stream
+                .dict
+                .get(key)
+                .map(|o| self.doc.resolve(o))
+                .and_then(Object::as_f64)
+        };
+        let x_step = number(b"XStep")
+            .unwrap_or_else(|| (bbox[2] - bbox[0]).abs())
+            .abs();
+        let y_step = number(b"YStep")
+            .unwrap_or_else(|| (bbox[3] - bbox[1]).abs())
+            .abs();
+        let uncoloured = stream.dict.get(b"PaintType").and_then(Object::as_i64) == Some(2);
         let ctx = PageResourceCtx {
             doc: self.doc,
             resources,
@@ -24027,6 +24044,9 @@ impl crate::raster::render::ResourceCtx for PageResourceCtx<'_> {
             content,
             matrix,
             bbox,
+            x_step,
+            y_step,
+            uncoloured,
             fonts,
             images,
             ctx: Box::new(ctx),
@@ -42184,6 +42204,59 @@ mod tests {
                 assert!(
                     (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
                     "tile pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uncoloured_tiling_pattern_keeps_its_base_colour() {
+        let content = "0 0 1 rg 10 10 80 80 re f \
+             /CS0 cs 0 1 0 /P0 scn 10 10 80 80 re f";
+        let tile = "0 0 10 20 re f";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Pattern << /P0 5 0 R >> \
+                 /ColorSpace << /CS0 [/Pattern /DeviceRGB] >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (
+                5,
+                stream_obj_body(
+                    "/Type /Pattern /PatternType 1 /PaintType 2 /TilingType 1 \
+                     /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >>",
+                    tile.as_bytes(),
+                ),
+            ),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert!(px(&original, 12, 50)[2] > 200, "source blue gap");
+        assert!(px(&original, 22, 50)[1] > 200, "source green tile");
+        assert!(px(&original, 32, 50)[2] > 200, "repeated blue gap");
+        assert!(px(&original, 42, 50)[1] > 200, "repeated green tile");
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "an uncoloured tiling pattern becomes an RGBA image with its base colour"
+        );
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt uncoloured-pattern PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(12, 50), (22, 50), (32, 50), (42, 50), (72, 50)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
+                    "uncoloured tile pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
                 );
             }
         }

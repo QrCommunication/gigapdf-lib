@@ -120,6 +120,12 @@ pub struct FormXObject<'a> {
     pub matrix: Matrix,
     /// The form's `/BBox` `[x0 y0 x1 y1]` (a clip on the form's own marks).
     pub bbox: [f64; 4],
+    /// Tiling-pattern `/XStep`; zero for an ordinary form XObject.
+    pub x_step: f64,
+    /// Tiling-pattern `/YStep`; zero for an ordinary form XObject.
+    pub y_step: f64,
+    /// Whether this is a `PaintType 2` pattern using the invoking base colour.
+    pub uncoloured: bool,
     /// Fonts of the form's own `/Resources`.
     pub fonts: RenderFonts,
     /// Images of the form's own `/Resources`.
@@ -169,8 +175,8 @@ pub trait ResourceCtx {
     /// shading already carrying its pattern matrix in `to_device` *relative to the
     /// page base* (the caller composes the base in). For `scn`/`SCN`.
     fn pattern_shading(&self, name: &[u8]) -> Option<Shading>;
-    /// Resolve a **tiling** pattern (PatternType 1) named `name` as a form to draw
-    /// once across the filled area (a single tile, not infinitely repeated).
+    /// Resolve a **tiling** pattern (PatternType 1) named `name` as a form to
+    /// repeat at `/XStep`/`/YStep` across the filled area.
     fn tiling_pattern(&self, name: &[u8]) -> Option<FormXObject<'_>>;
     /// Resolve an ExtGState named `name` (the `gs` operator).
     fn ext_gstate(&self, name: &[u8]) -> Option<ExtGStateParams>;
@@ -780,6 +786,10 @@ pub fn render_content_into_ctx(
             // is a `/Name` when the colour space is `/Pattern`).
             b"sc" | b"scn" => {
                 if let Some(Object::Name(name)) = op.operands.last() {
+                    // Uncoloured patterns use the numeric base components before
+                    // the pattern name; coloured patterns simply ignore them.
+                    state.fill =
+                        resolve_set_color(ctx, state.fill_cs.as_deref(), &n).unwrap_or(state.fill);
                     state.fill_pattern = Some(name.clone());
                 } else {
                     state.fill_pattern = None;
@@ -1885,23 +1895,99 @@ fn paint_pattern_fill(
     }
     if depth < crate::content::MAX_FORM_DEPTH {
         if let Some(form) = ctx.tiling_pattern(name) {
-            // Stamp the tile once: its /Matrix maps pattern space to the page base
-            // (not the current CTM). Clip it to the filled path.
+            const MAX_TILES: usize = 65_536;
+            let x_step = form.x_step.abs();
+            let y_step = form.y_step.abs();
+            if x_step < 1e-9 || y_step < 1e-9 {
+                return;
+            }
             let form_ctm = form.matrix;
             let form_base = form_ctm.then(base);
-            render_content_into_ctx(
-                canvas,
-                &form.content,
-                form_base,
-                &form.fonts,
-                &form.images,
-                global_alpha * state.fill_alpha,
-                form.ctx.as_ref(),
-                depth + 1,
-                Some(&clip),
-                skip_text,
-                &[],
-            );
+            let Some(inverse) = invert(&form_base) else {
+                return;
+            };
+            let corners = [
+                (0.0, 0.0),
+                (canvas.width as f64, 0.0),
+                (canvas.width as f64, canvas.height as f64),
+                (0.0, canvas.height as f64),
+            ]
+            .map(|(x, y)| inverse.apply(x, y));
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (x, y) in corners {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            let first_x = (min_x / x_step).floor() as i64 - 1;
+            let last_x = (max_x / x_step).ceil() as i64 + 1;
+            let first_y = (min_y / y_step).floor() as i64 - 1;
+            let last_y = (max_y / y_step).ceil() as i64 + 1;
+            let count_x = (last_x - first_x + 1).max(0) as usize;
+            let count_y = (last_y - first_y + 1).max(0) as usize;
+            if count_x == 0 || count_y == 0 || count_x > MAX_TILES / count_y {
+                return;
+            }
+
+            let mut content = form.content.clone();
+            if form.uncoloured {
+                let f = state.fill.map(|c| c as f64 / 255.0);
+                let s = state.stroke.map(|c| c as f64 / 255.0);
+                let mut based = format!(
+                    "{:.6} {:.6} {:.6} rg\n{:.6} {:.6} {:.6} RG\n",
+                    f[0], f[1], f[2], s[0], s[1], s[2]
+                )
+                .into_bytes();
+                based.extend_from_slice(&content);
+                content = based;
+            }
+            for iy in first_y..=last_y {
+                for ix in first_x..=last_x {
+                    let translation = Matrix::new(
+                        1.0,
+                        0.0,
+                        0.0,
+                        1.0,
+                        ix as f64 * x_step,
+                        iy as f64 * y_step,
+                    );
+                    let tile_ctm = translation.then(&form_ctm);
+                    let tile_base = tile_ctm.then(base);
+                    let [x0, y0, x1, y1] = form.bbox;
+                    let bbox_corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                        .map(|(x, y)| device(&tile_ctm, base, x, y));
+                    let bbox_edges: Vec<Edge> = (0..4)
+                        .map(|i| {
+                            let (ax, ay) = bbox_corners[i];
+                            let (bx, by) = bbox_corners[(i + 1) % 4];
+                            Edge {
+                                x0: ax,
+                                y0: ay,
+                                x1: bx,
+                                y1: by,
+                            }
+                        })
+                        .collect();
+                    let bbox_mask =
+                        ClipMask::from_edges(canvas.width, canvas.height, &bbox_edges, false);
+                    let tile_clip = clip.intersect(&bbox_mask);
+                    render_content_into_ctx(
+                        canvas,
+                        &content,
+                        tile_base,
+                        &form.fonts,
+                        &form.images,
+                        global_alpha * state.fill_alpha,
+                        form.ctx.as_ref(),
+                        depth + 1,
+                        Some(&tile_clip),
+                        skip_text,
+                        &[],
+                    );
+                }
+            }
         }
     }
 }

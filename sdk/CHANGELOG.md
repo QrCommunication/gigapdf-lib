@@ -13,9 +13,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
   previous flat representative colour. The 2-D colour field is a raster fidelity
   fallback, not editable vector geometry; axial and radial gradients are
   unchanged.
-- Preserve coloured tiling-pattern fills through `toModel()`/`modelToPdf()` as
-  cropped RGBA resources instead of one flat tile colour. Repeated tiles remain
-  a raster fidelity fallback rather than editable vector pattern geometry.
+- Preserve coloured and uncoloured tiling-pattern fills through
+  `toModel()`/`modelToPdf()` as cropped RGBA resources instead of one flat tile
+  colour. `renderPage()` now repeats tiles with `/XStep`/`/YStep`, honours each
+  `/BBox`, and paints `PaintType 2` tiles with their numeric base colour. Pattern
+  expansion is capped at 65,536 tiles per paint; reconstructed tiles remain a
+  raster fallback rather than editable vector pattern geometry.
 
 ## [0.125.10] - 2026-12-06
 

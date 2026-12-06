@@ -560,20 +560,21 @@ pub fn vector_paths_from_ops_with_pos(
             // resolver maps the pattern to a representative flat colour, so the
             // shape no longer keeps the *previous* path's colour.
             b"scn" | b"sc" => {
-                if let Some(rgb) = resolve_color(&st.fill_space, &n, resolver) {
-                    st.fill = rgb;
-                    st.fill_gradient = None;
-                } else if let Some(p) = pattern_operand(op) {
-                    // A shading pattern carries its whole gradient; the flat
-                    // fill becomes its mid-axis representative. Anything else
-                    // keeps the flat stand-in (tiling, mesh, unsupported radial…).
+                let base = resolve_color(&st.fill_space, &n, resolver);
+                if let Some(p) = pattern_operand(op) {
+                    // A pattern name takes precedence over its optional base
+                    // components. The base still supplies the representative
+                    // colour for an uncoloured tile if rasterisation fails.
                     if let Some(g) = resolver.resolve_pattern_gradient(p, &st.ctm) {
-                        st.fill = g.representative();
+                        st.fill = base.unwrap_or_else(|| g.representative());
                         st.fill_gradient = Some(g);
-                    } else if let Some(rgb) = resolver.resolve_pattern(p) {
+                    } else if let Some(rgb) = resolver.resolve_pattern(p).or(base) {
                         st.fill = rgb;
                         st.fill_gradient = None;
                     }
+                } else if let Some(rgb) = base {
+                    st.fill = rgb;
+                    st.fill_gradient = None;
                 }
             }
             b"SCN" | b"SC" => {
