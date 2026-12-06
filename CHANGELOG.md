@@ -7,6 +7,18 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.10] - 2026-12-06
+
+### Fixed
+
+- Preserve PDF type 4–7 mesh shadings during model reconstruction. Gouraud and
+  Coons/tensor paints are rasterised at 2× into cropped RGBA resources and placed
+  at their original paint coordinates instead of collapsing to a flat colour.
+  The affected region is not an editable vector shape; existing axial/radial
+  gradient output remains unchanged.
+- Restore every bundled OCR model in the published package. `0.125.9` was built
+  from an incomplete worktree and is deprecated; use `0.125.10` instead.
+
 ## [0.125.9] - 2026-12-06
 
 ### Fixed
