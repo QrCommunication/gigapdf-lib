@@ -20,7 +20,7 @@
 //! │                                           Image / Shape / TextBox / Sheet / Slide /
 //! │                                           CodeBlock / Blockquote / HorizontalRule)
 //! ├─ outline:   Vec<OutlineNode>        (bookmarks tree → page index)
-//! └─ resources: ResourceTable           (content-addressed image blobs)
+//! └─ resources: ResourceTable           (content-addressed images + embedded fonts)
 //! ```
 //!
 //! Measurements are **PDF points** (`f64`); colours are RGB `[f64; 3]` in
@@ -582,11 +582,35 @@ pub struct OutlineNode {
     pub children: Vec<OutlineNode>,
 }
 
-/// Content-addressed image store. The `u64` key is a content hash referenced by
-/// [`ImageRef::resource`]; identical bytes are stored once.
+/// Content-addressed resource store. Image `u64` keys are content hashes
+/// referenced by [`ImageRef::resource`]; font keys are stable physical font ids.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResourceTable {
     pub images: std::collections::BTreeMap<u64, ImageResource>,
+    /// Embedded font programs, keyed by their stable physical font id.
+    pub fonts: std::collections::BTreeMap<String, FontResource>,
+}
+
+/// An embedded font program and the names/variant metadata used to resolve it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontResource {
+    pub family: String,
+    pub aliases: Vec<String>,
+    pub weight: u16,
+    pub italic: bool,
+    pub bytes: Vec<u8>,
+}
+
+impl Default for FontResource {
+    fn default() -> Self {
+        Self {
+            family: String::new(),
+            aliases: Vec::new(),
+            weight: 400,
+            italic: false,
+            bytes: Vec::new(),
+        }
+    }
 }
 
 /// A stored image blob and its format tag (e.g. `"png"`, `"jpeg"`).

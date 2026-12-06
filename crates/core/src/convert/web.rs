@@ -491,7 +491,9 @@ fn char_style_css(style: &CharStyle) -> String {
     if style.size_pt > 0.0 {
         css.push_str(&format!(";font-size:{}pt", n(style.size_pt)));
     }
-    if style.bold {
+    if let Some(weight) = style.font_weight {
+        css.push_str(&format!(";font-weight:{}", weight.clamp(1, 1000)));
+    } else if style.bold {
         css.push_str(";font-weight:bold");
     }
     if style.italic {
@@ -1126,8 +1128,13 @@ fn html_slide(slide: &Slide, doc: &Document, out: &mut String) {
 fn html_positioned_block(block: &Block, doc: &Document, out: &mut String) {
     match block.frame {
         Some(f) => {
+            let nowrap = if matches!(&block.kind, BlockKind::Paragraph(_) | BlockKind::Heading(_)) {
+                ";white-space:nowrap"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt\">",
+                "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt{nowrap}\">",
                 n(f.x),
                 n(f.y),
                 n(f.w),
@@ -1255,6 +1262,32 @@ mod tests {
         assert!(!out.contains("<th>"), "no header → no <th>: {out}");
         assert!(out.contains("<tbody>"), "single <tbody>: {out}");
         assert!(out.contains("<td>"), "body cells are <td>: {out}");
+    }
+
+    #[test]
+    fn positioned_text_keeps_source_breaks_without_automatic_rewrapping() {
+        let block = Block {
+            frame: Some(crate::model::Rect::new(20.0, 30.0, 60.0, 40.0)),
+            kind: BlockKind::Paragraph(Paragraph {
+                runs: vec![
+                    Inline::Run(InlineRun {
+                        text: "first source line".into(),
+                        ..InlineRun::default()
+                    }),
+                    Inline::LineBreak,
+                    Inline::Run(InlineRun {
+                        text: "second source line".into(),
+                        ..InlineRun::default()
+                    }),
+                ],
+                ..Paragraph::default()
+            }),
+            ..Block::default()
+        };
+        let mut html = String::new();
+        html_positioned_block(&block, &Document::default(), &mut html);
+        assert!(html.contains("white-space:nowrap"), "{html}");
+        assert_eq!(html.matches("<br/>").count(), 1, "{html}");
     }
 
     #[test]
@@ -1909,7 +1942,10 @@ mod tests {
             },
         );
         let doc = Document {
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..doc_with_blocks(vec![Block {
                 kind: BlockKind::Image(ImageRef {
                     resource: 42,
@@ -1996,7 +2032,10 @@ mod tests {
             },
         );
         let doc = Document {
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..doc_with_blocks(vec![Block {
                 kind: BlockKind::Image(ImageRef {
                     resource: 7,
@@ -2386,6 +2425,16 @@ mod tests {
             "decorations: {css}"
         );
         assert!(css.contains("color:#"), "colour: {css}");
+    }
+
+    #[test]
+    fn char_style_css_preserves_exact_font_weight() {
+        let css = char_style_css(&CharStyle {
+            font_weight: Some(500),
+            ..CharStyle::default()
+        });
+        assert!(css.contains("font-weight:500"), "weight: {css}");
+        assert!(!css.contains("font-weight:bold"), "weight: {css}");
     }
 
     #[test]

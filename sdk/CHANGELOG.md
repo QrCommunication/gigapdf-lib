@@ -6,6 +6,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.125.0] - 2026-12-06
+
+### Added
+
+- `toModel()` carries embedded font programs and aliases in `resources.fonts`;
+  `modelToPdf()` reuses them with their exact weight and italic variant.
+- `GigaCharStyle` and `GigaStylePatch` expose optional `font_weight` (100–900).
+
+### Fixed
+
+- Positioned text no longer rewraps over neighbouring source lines. Identical
+  images share one XObject and opaque JPEG resources retain their original bytes.
+
 ## [0.124.1] - 2026-12-06
 
 ### Added

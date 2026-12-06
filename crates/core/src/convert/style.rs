@@ -41,6 +41,9 @@ pub struct TextStyle {
     /// Generic fallback class.
     pub generic: Generic,
     pub bold: bool,
+    /// Exact CSS font weight recovered from the face name or descriptor.
+    /// `None` keeps the legacy binary bold/regular behaviour.
+    pub font_weight: Option<u16>,
     pub italic: bool,
     /// RGB fill colour `0..=1`, `None` = default black.
     pub color: Option<[f64; 3]>,
@@ -94,6 +97,12 @@ impl TextStyle {
     ///   ForceBold flag and `/FontWeight` were all silent (a deliberately
     ///   conservative last resort).
     pub fn refine_with_descriptor(&mut self, desc: &FontDescriptorStyle) {
+        if self.font_weight.is_none() {
+            self.font_weight = desc
+                .font_weight
+                .filter(|w| w.is_finite() && (1.0..=1000.0).contains(w))
+                .map(|w| w.round() as u16);
+        }
         let flag_bold = desc.flags.is_some_and(|f| f & FLAG_FORCE_BOLD != 0);
         let flag_italic = desc.flags.is_some_and(|f| f & FLAG_ITALIC != 0);
         let weight_bold = desc.font_weight.is_some_and(|w| w >= BOLD_WEIGHT_MIN);
@@ -143,12 +152,50 @@ fn strip_subset(name: &str) -> &str {
     }
 }
 
+fn base_font_weight(lower: &str) -> Option<u16> {
+    if ["extrabold", "ultrabold", "extra-bold", "ultra-bold"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        Some(800)
+    } else if ["semibold", "demibold", "semi-bold", "demi-bold"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        Some(600)
+    } else if ["extralight", "ultralight", "extra-light", "ultra-light"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        Some(200)
+    } else if lower.contains("black") || lower.contains("heavy") {
+        Some(900)
+    } else if lower.contains("bold") {
+        Some(700)
+    } else if lower.contains("medium") {
+        Some(500)
+    } else if lower.contains("light") {
+        Some(300)
+    } else if lower.contains("thin") {
+        Some(100)
+    } else if ["regular", "normal", "book", "roman"]
+        .iter()
+        .any(|token| lower.contains(token))
+    {
+        Some(400)
+    } else {
+        None
+    }
+}
+
 /// Parse a PDF `/BaseFont` name into a [`TextStyle`] (colour left default).
 pub fn parse_base_font(base_font: &str) -> TextStyle {
     let name = strip_subset(base_font);
     let lower = name.to_lowercase();
 
-    let bold = lower.contains("bold")
+    let font_weight = base_font_weight(&lower);
+    let bold = font_weight.is_some_and(|weight| weight >= 600)
+        || lower.contains("bold")
         || lower.contains("black")
         || lower.contains("heavy")
         || lower.contains("semibold");
@@ -175,9 +222,19 @@ pub fn parse_base_font(base_font: &str) -> TextStyle {
     } else if lower.contains("verdana") {
         ("Verdana".to_string(), Generic::Sans)
     } else {
-        // Family = text up to the first '-' or ',', cleaned.
+        // Remove a style suffix, not an arbitrary hyphen inside the family.
         let cut = name.find(['-', ',']).unwrap_or(name.len());
-        let raw = name[..cut].trim();
+        let suffix_is_style = cut < name.len() && {
+            let suffix = &lower[cut + 1..];
+            base_font_weight(suffix).is_some()
+                || suffix.contains("italic")
+                || suffix.contains("oblique")
+        };
+        let raw = if suffix_is_style {
+            name[..cut].trim()
+        } else {
+            name.trim()
+        };
         let family = if raw.is_empty() {
             "Helvetica".to_string()
         } else {
@@ -195,6 +252,7 @@ pub fn parse_base_font(base_font: &str) -> TextStyle {
         family,
         generic,
         bold,
+        font_weight,
         italic,
         color: None,
         background: None,
@@ -222,6 +280,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_exact_font_weights_from_base_font_names() {
+        for (name, weight) in [
+            ("ABCDEF+Inter-Thin", 100),
+            ("ABCDEF+Inter-ExtraLight", 200),
+            ("ABCDEF+Inter-Light", 300),
+            ("ABCDEF+Inter-Regular", 400),
+            ("ABCDEF+Inter-Medium", 500),
+            ("ABCDEF+Inter-SemiBold", 600),
+            ("ABCDEF+Inter-Bold", 700),
+            ("ABCDEF+Inter-ExtraBold", 800),
+            ("ABCDEF+Inter-Black", 900),
+        ] {
+            assert_eq!(parse_base_font(name).font_weight, Some(weight), "{name}");
+        }
+    }
+
+    #[test]
+    fn descriptor_preserves_non_binary_font_weight() {
+        let mut style = parse_base_font("ABCDEF+Subset123");
+        style.refine_with_descriptor(&FontDescriptorStyle {
+            font_weight: Some(500.0),
+            ..Default::default()
+        });
+        assert_eq!(style.font_weight, Some(500));
+        assert!(!style.bold);
+    }
+
+    #[test]
     fn hex_color_quantizes() {
         let mut s = TextStyle::default();
         assert_eq!(s.hex_color(), "000000");
@@ -235,6 +321,10 @@ mod tests {
         let s = parse_base_font("FancyFont-Regular");
         assert_eq!(s.family, "FancyFont");
         assert!(!s.bold && !s.italic);
+
+        let hyphenated = parse_base_font("MUFUZY+MS-PGothic");
+        assert_eq!(hyphenated.family, "MS-PGothic");
+        assert_eq!(hyphenated.font_weight, None);
     }
 
     #[test]

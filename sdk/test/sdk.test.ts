@@ -1034,6 +1034,34 @@ describe("@qrcommunication/gigapdf-lib", () => {
     doc.close();
   });
 
+  it("round-trips embedded font programs through the model JSON", () => {
+    const source = giga.open(EMBEDDED_FONTS_PDF);
+    const model = source.toModel();
+    source.close();
+
+    const resources = model.resources as
+      | {
+          fonts?: Record<
+            string,
+            { family: string; aliases: string[]; weight: number; italic: boolean; bytes: string }
+          >;
+        }
+      | undefined;
+    const fonts = Object.values(resources?.fonts ?? {});
+    expect(fonts.length).toBeGreaterThan(0);
+    for (const font of fonts) {
+      expect(font.family.length).toBeGreaterThan(0);
+      expect(font.aliases).toContain(font.family);
+      expect(font.bytes.length).toBeGreaterThan(0);
+      expect(() => Buffer.from(font.bytes, "base64")).not.toThrow();
+    }
+
+    const rebuilt = giga.open(giga.modelToPdf(model));
+    expect(rebuilt.pageCount()).toBeGreaterThanOrEqual(1);
+    expect(rebuilt.embeddedFontsV2().length).toBeGreaterThan(0);
+    rebuilt.close();
+  });
+
   it("writes a host-built grid to xlsx/ods natively (with sheet names)", () => {
     const grids = [
       [

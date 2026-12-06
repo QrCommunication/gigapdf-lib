@@ -1406,6 +1406,8 @@ export interface GigaCharStyle {
   generic: GigaGeneric;
   size_pt: number;
   bold: boolean;
+  /** Exact CSS font weight (100–900) when the source carries more than regular/bold. */
+  font_weight?: number;
   italic: boolean;
   underline: boolean;
   strike: boolean;
@@ -1966,6 +1968,8 @@ export interface GigaStylePatch {
   generic?: GigaGeneric;
   size_pt?: number;
   bold?: boolean;
+  /** Exact CSS font weight; kept coherent with `bold` by the engine. */
+  font_weight?: number;
   italic?: boolean;
   underline?: boolean;
   strike?: boolean;

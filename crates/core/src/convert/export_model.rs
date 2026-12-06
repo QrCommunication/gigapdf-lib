@@ -19261,7 +19261,10 @@ draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""
                 }],
                 ..Section::default()
             }],
-            resources: crate::model::ResourceTable { images: resources },
+            resources: crate::model::ResourceTable {
+                images: resources,
+                ..Default::default()
+            },
             ..Document::default()
         };
         let odp = odp_from_model(&doc);

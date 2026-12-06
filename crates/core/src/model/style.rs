@@ -85,6 +85,9 @@ pub struct CharStyle {
     /// Font size in points.
     pub size_pt: f64,
     pub bold: bool,
+    /// Exact CSS font weight (100–900), when the source distinguishes more than
+    /// regular/bold. `None` preserves the legacy binary interpretation.
+    pub font_weight: Option<u16>,
     pub italic: bool,
     pub underline: bool,
     pub strike: bool,
@@ -138,6 +141,7 @@ impl CharStyle {
         let same_text_style = self.family == other.family
             && self.generic == other.generic
             && self.bold == other.bold
+            && self.font_weight == other.font_weight
             && self.italic == other.italic
             && self.underline == other.underline
             && self.strike == other.strike
@@ -308,5 +312,11 @@ mod tests {
             ..CharStyle::default()
         };
         assert!(!base.is_compatible_with(&colored));
+
+        let medium = CharStyle {
+            font_weight: Some(500),
+            ..base.clone()
+        };
+        assert!(!base.is_compatible_with(&medium));
     }
 }

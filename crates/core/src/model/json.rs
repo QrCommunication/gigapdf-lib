@@ -20,7 +20,10 @@
 //!                    "header": [<Block>…]|null, "footer": …,
 //!                    "pages": [ { "blocks": [<Block>…], "absolute": false } ] } ],
 //!   "outline":   [ { "title": "…", "page": 0, "children": [<OutlineNode>…] } ],
-//!   "resources": { "images": { "<u64>": { "bytes": "<base64>", "format": "png" } } }
+//!   "resources": { "images": { "<u64>": { "bytes": "<base64>", "format": "png" } },
+//!                  "fonts": { "<id>": { "family": "…", "aliases": ["…"],
+//!                           "weight": 400, "italic": false,
+//!                           "bytes": "<base64>" } } }   // "fonts" omitted when empty
 //! }
 //! ```
 //!
@@ -42,9 +45,9 @@ use crate::model::style::{
 };
 use crate::model::{
     Block, BlockId, BlockKind, Blockquote, BorderStyle, Cell, CodeBlock, Comment, DocMeta,
-    Document, Footnote, Heading, ImageRef, ImageResource, Inline, InlineRun, LinkTarget, List,
-    ListItem, ListLevelStyle, ListMarker, OutlineNode, Page, Paragraph, ResourceTable, Row,
-    Section, Shape, Table, TextBox,
+    Document, FontResource, Footnote, Heading, ImageRef, ImageResource, Inline, InlineRun,
+    LinkTarget, List, ListItem, ListLevelStyle, ListMarker, OutlineNode, Page, Paragraph,
+    ResourceTable, Row, Section, Shape, Table, TextBox,
 };
 
 /// Current envelope version. Bump on any incompatible layout change.
@@ -465,6 +468,9 @@ impl Writer {
         self.k_str("generic", generic_tag(c.generic));
         self.k_f64("size_pt", c.size_pt);
         self.k_bool("bold", c.bold);
+        if let Some(weight) = c.font_weight {
+            self.k_u64("font_weight", weight as u64);
+        }
         self.k_bool("italic", c.italic);
         self.k_bool("underline", c.underline);
         self.k_bool("strike", c.strike);
@@ -1359,6 +1365,17 @@ impl Writer {
             self.image_resource(img);
         }
         self.obj_close();
+        // Additive: only emitted when the document embeds fonts, so a document
+        // without any serializes exactly as before (retro-compatible).
+        if !r.fonts.is_empty() {
+            self.key("fonts");
+            self.obj_open();
+            for (id, f) in &r.fonts {
+                self.key(id);
+                self.font_resource(f);
+            }
+            self.obj_close();
+        }
         self.obj_close();
     }
 
@@ -1366,6 +1383,17 @@ impl Writer {
         self.obj_open();
         self.k_str("bytes", &base64(&img.bytes));
         self.k_str("format", &img.format);
+        self.obj_close();
+    }
+
+    fn font_resource(&mut self, f: &FontResource) {
+        self.obj_open();
+        self.k_str("family", &f.family);
+        self.key("aliases");
+        self.str_array(&f.aliases);
+        self.k_u64("weight", f.weight as u64);
+        self.k_bool("italic", f.italic);
+        self.k_str("bytes", &base64(&f.bytes));
         self.obj_close();
     }
 }
@@ -1946,6 +1974,7 @@ impl<'a> Reader<'a> {
                 "generic" => c.generic = parse_generic(&r.string()?)?,
                 "size_pt" => c.size_pt = r.number()?,
                 "bold" => c.bold = r.bool()?,
+                "font_weight" => c.font_weight = Some(r.u16()?),
                 "italic" => c.italic = r.bool()?,
                 "underline" => c.underline = r.bool()?,
                 "strike" => c.strike = r.bool()?,
@@ -2870,6 +2899,14 @@ impl<'a> Reader<'a> {
                         Some(())
                     })?;
                 }
+                // Optional (additive): absent ⇒ no embedded fonts.
+                "fonts" => {
+                    r.object(|r2, id| {
+                        let f = r2.font_resource()?;
+                        t.fonts.insert(id.to_string(), f);
+                        Some(())
+                    })?;
+                }
                 _ => return None,
             }
             Some(())
@@ -2888,6 +2925,23 @@ impl<'a> Reader<'a> {
             Some(())
         })?;
         Some(img)
+    }
+
+    /// Inverse of [`Writer::font_resource`].
+    fn font_resource(&mut self) -> Option<FontResource> {
+        let mut f = FontResource::default();
+        self.object(|r, k| {
+            match k {
+                "family" => f.family = r.string()?,
+                "aliases" => f.aliases = r.array(Reader::string)?,
+                "weight" => f.weight = r.u16()?,
+                "italic" => f.italic = r.bool()?,
+                "bytes" => f.bytes = base64_decode(&r.string()?)?,
+                _ => return None,
+            }
+            Some(())
+        })?;
+        Some(f)
     }
 }
 
@@ -3024,6 +3078,7 @@ mod tests {
                 generic: Generic::Serif,
                 size_pt: 12.5,
                 bold: false,
+                font_weight: Some(500),
                 italic: true,
                 underline: true,
                 strike: true,
@@ -3567,7 +3622,10 @@ mod tests {
                     },
                 ],
             }],
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             // A review comment matching the header's `Inline::CommentRef` anchor;
             // exercises the comments round trip alongside the structural fields.
             comments: vec![Comment {
@@ -3603,6 +3661,34 @@ mod tests {
         let json = doc.to_json();
         let back = Document::from_json(&json).expect("parse must succeed");
         assert_eq!(doc, back, "model must survive a JSON round trip unchanged");
+    }
+
+    #[test]
+    fn font_resources_survive_json_round_trip() {
+        let mut doc = Document::default();
+        doc.resources.fonts.insert(
+            "a1b2c3d4".into(),
+            FontResource {
+                family: "Inter".into(),
+                aliases: vec!["ABCDEF+Inter-SemiBoldItalic".into(), "Inter".into()],
+                weight: 600,
+                italic: true,
+                bytes: vec![0, 1, 2, 127, 128, 254, 255],
+            },
+        );
+
+        let json = doc.to_json();
+        let back = Document::from_json(&json).expect("font resources must parse");
+        assert_eq!(back, doc);
+        assert!(json.contains("\"fonts\""));
+    }
+
+    #[test]
+    fn resources_without_fonts_remain_compatible() {
+        let doc = Document::default();
+        let legacy = doc.to_json().replace(",\"fonts\":{}", "");
+        let back = Document::from_json(&legacy).expect("legacy resources must parse");
+        assert!(back.resources.fonts.is_empty());
     }
 
     #[test]
@@ -3646,7 +3732,10 @@ mod tests {
                 }],
                 ..Section::default()
             }],
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..Document::default()
         };
 

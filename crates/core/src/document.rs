@@ -69,6 +69,8 @@ pub struct Document {
     /// string as its `/Alt`; a figure without one keeps the generic placeholder so
     /// existing callers stay structurally PDF/UA-valid (ISO 32000-1 §14.9.3).
     figure_alt: BTreeMap<usize, String>,
+    /// Prepared raster identity → shared image XObject, reused across pages.
+    image_xobjects: BTreeMap<[u8; 32], ObjectId>,
     content_stream_sharing: BTreeMap<ObjectId, bool>,
 }
 
@@ -3187,6 +3189,7 @@ impl Document {
             pending_timestamp: None,
             pending_doc_timestamp: None,
             figure_alt: BTreeMap::new(),
+            image_xobjects: BTreeMap::new(),
             content_stream_sharing: BTreeMap::new(),
         })
     }
@@ -3213,6 +3216,7 @@ impl Document {
             pending_timestamp: None,
             pending_doc_timestamp: None,
             figure_alt: BTreeMap::new(),
+            image_xobjects: BTreeMap::new(),
             content_stream_sharing: BTreeMap::new(),
         })
     }
@@ -9552,6 +9556,8 @@ impl Document {
             recon::fold_outline(&flat)
         };
 
+        resources.fonts = self.font_resources();
+
         let mut model = crate::model::Document {
             meta,
             sections,
@@ -9920,15 +9926,29 @@ impl Document {
             }) {
                 Some(resource) => resource,
                 None => {
-                    let png = crate::raster::png::encode_png(img.width, img.height, &img.rgba);
-                    let resource = Self::fnv1a(&png);
+                    let opaque = img.rgba.chunks_exact(4).all(|px| px[3] == 255);
+                    let original = if opaque {
+                        self.image_xobject_bytes(page_no, &key).filter(
+                            |(format, _, width, height)| {
+                                format == "jpeg" && *width == img.width && *height == img.height
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    let (bytes, format) = original
+                        .map(|(_, bytes, _, _)| (bytes, "jpeg".to_string()))
+                        .unwrap_or_else(|| {
+                            (
+                                crate::raster::png::encode_png(img.width, img.height, &img.rgba),
+                                "png".to_string(),
+                            )
+                        });
+                    let resource = Self::fnv1a(&bytes);
                     if let Some(res) = resources.as_deref_mut() {
                         res.images
                             .entry(resource)
-                            .or_insert_with(|| crate::model::ImageResource {
-                                bytes: png,
-                                format: "png".to_string(),
-                            });
+                            .or_insert_with(|| crate::model::ImageResource { bytes, format });
                     }
                     image_cache
                         .entry(img.rgba.clone())
@@ -12485,6 +12505,36 @@ impl Document {
         out
     }
 
+    /// Export every embedded font program that can be consumed by the HTML/PDF
+    /// renderer, with aliases and variant metadata for model round-trips.
+    pub fn font_resources(&self) -> std::collections::BTreeMap<String, crate::model::FontResource> {
+        let mut out = std::collections::BTreeMap::new();
+        for font in self.embedded_fonts_v2() {
+            let Some((bytes, format)) = self.extract_web_font_by_id(&font.font_id, None) else {
+                continue;
+            };
+            if !matches!(format, "truetype" | "otf") || bytes.is_empty() {
+                continue;
+            }
+            let (family, weight, italic) = font_resource_variant(&font.base_fonts);
+            let mut aliases = font.base_fonts.clone();
+            if !family.is_empty() && !aliases.contains(&family) {
+                aliases.push(family.clone());
+            }
+            out.insert(
+                font.font_id,
+                crate::model::FontResource {
+                    family,
+                    aliases,
+                    weight,
+                    italic,
+                    bytes,
+                },
+            );
+        }
+        out
+    }
+
     /// Find an embedded font program by (fuzzy) `/BaseFont` name and return its
     /// raw **decoded** bytes plus a format tag (`"truetype"`, `"cff"`, `"type1"`).
     /// Mirrors a host editor's "re-embed the original font when re-baking edited
@@ -14704,6 +14754,7 @@ impl Document {
         // new raster carries alpha).
         let stream = self.build_image_xobject_stream(&prep);
         self.objects.insert(id, Object::Stream(stream));
+        self.image_xobjects.clear();
         Ok(())
     }
 
@@ -14717,9 +14768,26 @@ impl Document {
     /// caller can reference it from any number of pages (the watermark path embeds
     /// once and references it on every target page).
     fn embed_image_xobject(&mut self, prep: &content::image::PreparedImage) -> ObjectId {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(prep.width.to_be_bytes());
+        hash.update(prep.height.to_be_bytes());
+        hash.update([prep.color as u8, prep.filter as u8, prep.cmyk_invert as u8]);
+        hash.update((prep.data.len() as u64).to_be_bytes());
+        hash.update(&prep.data);
+        if let Some(alpha) = &prep.smask {
+            hash.update((alpha.len() as u64).to_be_bytes());
+            hash.update(alpha);
+        }
+        let key: [u8; 32] = hash.finalize().into();
+        if let Some(&id) = self.image_xobjects.get(&key) {
+            return id;
+        }
         let stream = self.build_image_xobject_stream(prep);
         let img_id = (self.next_object_number(), 0u16);
         self.objects.insert(img_id, Object::Stream(stream));
+        self.image_xobjects.insert(key, img_id);
         img_id
     }
 
@@ -25657,6 +25725,25 @@ fn json_write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// Recover a display `(family, weight, italic)` variant for an embedded font
+/// program from the `/BaseFont` names wrapped around it. The family comes from
+/// [`crate::convert::style::parse_base_font`] (which already strips a subset
+/// prefix like `ABCDEF+`); the numeric CSS weight and italic flag come from the
+/// shared base-font parser, defaulting to 400 when the name carries no weight.
+/// The first
+/// name yielding a family wins; an empty family means none of the aliases
+/// could be interpreted.
+fn font_resource_variant(base_fonts: &[String]) -> (String, u16, bool) {
+    for name in base_fonts {
+        let style = crate::convert::style::parse_base_font(name);
+        if style.family.is_empty() {
+            continue;
+        }
+        return (style.family, style.font_weight.unwrap_or(400), style.italic);
+    }
+    (String::new(), 400, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -25671,6 +25758,56 @@ mod tests {
 
     fn has_op(content: &[u8], op: &[u8]) -> bool {
         content.windows(op.len()).any(|w| w == op)
+    }
+
+    #[test]
+    fn font_resource_variant_recovers_family_weight_and_style() {
+        for (names, expected) in [
+            (
+                vec!["ABCDEF+Inter-SemiBoldItalic".to_string()],
+                ("Inter".to_string(), 600, true),
+            ),
+            (
+                vec!["AAAAAA+Roboto-BlackOblique".to_string()],
+                ("Roboto".to_string(), 900, true),
+            ),
+            (
+                vec!["FancyFont-Light".to_string()],
+                ("FancyFont".to_string(), 300, false),
+            ),
+            (
+                vec!["ABCDEF+Inter-Medium".to_string()],
+                ("Inter".to_string(), 500, false),
+            ),
+            (
+                vec!["ABCDEF+Inter-ExtraLight".to_string()],
+                ("Inter".to_string(), 200, false),
+            ),
+            (
+                vec!["FancyFont-Regular".to_string()],
+                ("FancyFont".to_string(), 400, false),
+            ),
+        ] {
+            assert_eq!(font_resource_variant(&names), expected, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn reconstructed_model_carries_embedded_font_programs() {
+        let doc = Document::open(&fixture("embedded-fonts.pdf")).unwrap();
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.fonts.is_empty(),
+            "the model must retain the PDF's embedded font programs"
+        );
+        for font in model.resources.fonts.values() {
+            assert!(!font.family.is_empty());
+            assert!(font.aliases.contains(&font.family));
+            assert!(
+                crate::font::truetype::TrueTypeFont::parse(&font.bytes).is_some(),
+                "the transported bytes must remain a parseable font"
+            );
+        }
     }
 
     #[test]
@@ -33942,6 +34079,51 @@ mod tests {
         // The JPEG one is a real JPEG (SOI marker) passed through untouched.
         let jpeg_el = imgs.iter().find(|i| i.format == "jpeg").unwrap();
         assert_eq!(&jpeg_el.data[0..2], &[0xFF, 0xD8], "JPEG SOI passthrough");
+    }
+
+    #[test]
+    fn reconstructed_model_preserves_opaque_jpeg_bytes() {
+        let mut doc = blank_doc();
+        let rgba: Vec<u8> = (0..(8 * 8))
+            .flat_map(|i: u32| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255])
+            .collect();
+        let jpeg = crate::raster::jpeg::encode_jpeg(8, 8, &rgba, 90);
+        doc.add_image(1, &jpeg, 50.0, 600.0, 64.0, 64.0, 1.0)
+            .unwrap();
+
+        let model = doc.reconstruct_model();
+        let resource = model
+            .resources
+            .images
+            .values()
+            .find(|resource| resource.format == "jpeg")
+            .expect("the reconstructed image keeps its JPEG resource");
+        assert_eq!(resource.bytes, jpeg, "no decode/re-encode round-trip");
+    }
+
+    #[test]
+    fn repeated_identical_images_share_one_xobject() {
+        let mut doc = blank_doc();
+        let rgba = [
+            255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let png = crate::raster::png::encode_png(2, 2, &rgba);
+        doc.add_image(1, &png, 50.0, 600.0, 64.0, 64.0, 1.0)
+            .unwrap();
+        doc.add_image(1, &png, 200.0, 400.0, 80.0, 80.0, 1.0)
+            .unwrap();
+
+        let image_objects = doc
+            .objects
+            .values()
+            .filter(|object| {
+                object.as_stream().is_some_and(|stream| {
+                    stream.dict.get(b"Subtype") == Some(&Object::Name(b"Image".to_vec()))
+                })
+            })
+            .count();
+        assert_eq!(image_objects, 1, "identical pixels must be embedded once");
+        assert_eq!(doc.page_image_elements(1).len(), 2);
     }
 
     #[test]

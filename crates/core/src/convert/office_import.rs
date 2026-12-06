@@ -562,6 +562,7 @@ fn run_char_style(run: &RunStyle) -> CharStyle {
         generic,
         size_pt: run.size_half_pt.map(|h| h / 2.0).unwrap_or(0.0),
         bold: run.bold,
+        font_weight: None,
         italic: run.italic,
         underline: run.underline,
         strike: run.strike,

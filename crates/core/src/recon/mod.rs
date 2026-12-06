@@ -440,6 +440,7 @@ pub(crate) fn char_style(style: &TextStyle, size_pt: f64) -> CharStyle {
         generic: style.generic,
         size_pt,
         bold: style.bold,
+        font_weight: style.font_weight,
         italic: style.italic,
         underline: false,
         strike: false,

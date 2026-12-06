@@ -117,6 +117,30 @@ to its document-global figure and stores the author-supplied description. Call
 content-element and figure index spaces. The application exposes the same flow in
 Editor → image properties → **Texte alternatif** / **Alternative text**.
 
+### Embedded fonts in PDF model round-trips
+
+`doc.toModel()` exports each reusable embedded TrueType/OpenType program into
+`model.resources.fonts`, keyed by its stable physical font id. Each entry carries
+base64 `bytes`, a canonical `family`, every raw `/BaseFont` alias, the numeric
+`weight` and the `italic` flag. Reconstructed runs carry `font_weight` when the
+font name or descriptor identifies a variant, so Regular/Medium/SemiBold and
+other non-binary weights are not collapsed into one boolean.
+
+`modelToPdf(model)` passes these resources to the HTML/PDF renderer under both
+the canonical family and aliases. The selected face is used for line measurement
+and glyph painting, then embedded in the new PDF. The JSON reader also accepts
+models produced before `resources.fonts` and `font_weight` existed.
+
+Positioned paragraphs and headings keep their reconstructed line breaks and do
+not automatically rewrap inside their source frames. Identical prepared rasters
+share one PDF image XObject across placements and pages. Opaque JPEG resources
+keep their original DCT bytes; images with transparency still use PNG so their
+alpha survives.
+
+This is font/resource fidelity, not a promise of pixel-identical re-typesetting:
+source subsets only contain their recovered glyphs, non-embedded faces still
+require a fallback, and reflow/pagination can still differ from the source.
+
 ### Charts & SmartArt (DrawingML)
 
 OOXML **charts** (`c:chartSpace`) and **SmartArt** diagrams (`dgm:dataModel`)

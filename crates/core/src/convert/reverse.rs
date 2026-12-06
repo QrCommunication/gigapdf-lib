@@ -1914,7 +1914,10 @@ mod tests {
                 }],
                 ..Section::default()
             }],
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..Document::default()
         };
         let rtf = String::from_utf8(rtf_from_model(&doc)).unwrap();
@@ -1985,7 +1988,10 @@ mod tests {
                 }],
                 ..Section::default()
             }],
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..Document::default()
         };
         let rtf = String::from_utf8(rtf_from_model(&doc)).unwrap();
@@ -2060,7 +2066,10 @@ mod tests {
                 }],
                 ..Section::default()
             }],
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..Document::default()
         };
         String::from_utf8(rtf_from_model(&doc)).unwrap()
@@ -2098,7 +2107,10 @@ mod tests {
                 }],
                 ..Section::default()
             }],
-            resources: ResourceTable { images },
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
             ..Document::default()
         };
         let rtf = String::from_utf8(rtf_from_model(&doc)).unwrap();

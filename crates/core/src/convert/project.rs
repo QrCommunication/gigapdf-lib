@@ -59,6 +59,7 @@ fn text_style(cs: &CharStyle) -> TextStyle {
         family,
         generic: cs.generic,
         bold: cs.bold,
+        font_weight: cs.font_weight,
         italic: cs.italic,
         color: cs.color,
         background: cs.background,
@@ -1165,8 +1166,9 @@ fn embed_page_images(pdf: Vec<u8>, pages: &[ConvPage]) -> Vec<u8> {
 /// semantic HTML ([`html_from_model`](crate::convert::web::html_from_model) —
 /// full Unicode, styles, images as `data:` URIs) laid out by the engine's
 /// HTML→PDF pipeline ([`render_with`](crate::html::render_with)), which shapes
-/// with real embedded faces (the bundled fallback families guarantee output
-/// even with no host-provided fonts). This is the same engine every Office→PDF
+/// with the model's own embedded faces and their aliases (the bundled fallback
+/// families guarantee output when no usable font resource exists). This is the
+/// same engine every Office→PDF
 /// path renders through, so `model → PDF` keeps images, non-Latin scripts and
 /// run styling instead of the std-14/WinAnsi `?` substitution of
 /// [`pdf_from_model`] (which remains the dependency-free compat fallback).
@@ -1201,7 +1203,8 @@ pub fn pdf_from_model_rich(doc: &Document) -> Vec<u8> {
     };
     let mut opts = crate::html::RenderOptions::new(geometry.width, geometry.height);
     opts.margins = margins;
-    let pdf = crate::html::render_with(&html, &[], &opts);
+    let fonts = model_provided_fonts(doc);
+    let pdf = crate::html::render_with(&html, &fonts, &opts);
     let alts = model_image_alts(doc);
     if !alts.iter().any(Option::is_some) {
         return pdf;
@@ -1215,6 +1218,36 @@ pub fn pdf_from_model_rich(doc: &Document) -> Vec<u8> {
         }
     }
     rendered.to_tagged(false)
+}
+
+fn model_provided_fonts(doc: &Document) -> Vec<crate::html::ProvidedFont> {
+    let mut fonts = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for resource in doc.resources.fonts.values() {
+        if resource.bytes.is_empty() {
+            continue;
+        }
+        for family in std::iter::once(&resource.family).chain(resource.aliases.iter()) {
+            let family = family.trim();
+            if family.is_empty() {
+                continue;
+            }
+            let key = (
+                family.to_ascii_lowercase(),
+                resource.weight.clamp(1, 1000),
+                resource.italic,
+            );
+            if seen.insert(key) {
+                fonts.push(crate::html::ProvidedFont {
+                    family: family.to_string(),
+                    weight: resource.weight.clamp(1, 1000),
+                    italic: resource.italic,
+                    ttf: resource.bytes.clone(),
+                });
+            }
+        }
+    }
+    fonts
 }
 
 fn model_image_alts(doc: &Document) -> Vec<Option<String>> {
@@ -1951,6 +1984,46 @@ mod tests {
             !reopened.page_image_elements(1).is_empty(),
             "the model image is drawn as a real XObject"
         );
+    }
+
+    #[test]
+    fn rich_pdf_embeds_font_resource_selected_by_model_style() {
+        let family = "Model Embedded Alias";
+        let mut para = paragraph("Embedded font round trip");
+        para.runs = vec![Inline::Run(InlineRun {
+            text: "Embedded font round trip".into(),
+            style: CharStyle {
+                family: family.into(),
+                size_pt: 14.0,
+                bold: true,
+                italic: true,
+                ..CharStyle::default()
+            },
+            source_index: None,
+        })];
+        let mut doc = doc_with(BlockKind::Paragraph(para), None);
+        doc.resources.fonts.insert(
+            "font-1".into(),
+            crate::model::FontResource {
+                family: family.into(),
+                aliases: vec!["ABCDEF+ModelEmbeddedAlias-SemiBoldItalic".into()],
+                weight: 600,
+                italic: true,
+                bytes: crate::font::bundled::FALLBACK_TTF.to_vec(),
+            },
+        );
+
+        let rendered = crate::Document::open(&pdf_from_model_rich(&doc)).expect("valid rich PDF");
+        let fonts = rendered.embedded_fonts_v2();
+        assert!(
+            fonts.iter().any(|font| {
+                font.base_fonts
+                    .iter()
+                    .any(|name| name.contains("ModelEmbeddedAlias"))
+            }),
+            "the run must use its model font instead of the generic fallback: {fonts:?}"
+        );
+        assert!(rendered.to_text().contains("Embedded font round trip"));
     }
 
     #[test]

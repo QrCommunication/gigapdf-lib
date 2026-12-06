@@ -1968,7 +1968,12 @@ const fromImage  = giga.imageToModel(pngBytes);      // null if not a recognised
 ```
 
 The model carries `meta` (title/author/…), `styles`, `outline` and `resources`
-opaquely, so a round-trip preserves what your ops don't touch.
+opaquely, so a round-trip preserves what your ops don't touch. For PDF sources,
+`resources.fonts` includes embedded TrueType/OpenType programs (base64), their
+raw aliases, exact CSS weight and italic flag. `modelToPdf()` reuses these faces
+for glyph shaping and metrics; runs expose the matching optional `font_weight`.
+Only glyphs/mappings recoverable from the source subsets are available — a font
+subset cannot supply characters absent from the original document.
 
 ---
 

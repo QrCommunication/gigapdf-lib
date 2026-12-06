@@ -458,9 +458,19 @@ op set:
 - **Spreadsheets:** `setSheetCell`, `insertSheetRow`, `deleteSheetRow`,
   `insertSheetColumn`, `deleteSheetColumn` (shift cells and re-map merge ranges).
 
-A run's character style (`GigaCharStyle`) carries `bold`, `italic`, `underline`,
-`strike`, `color`, `size_pt`, and `valign` (`"baseline" | "super" | "sub"` —
-sub/superscript), so decorations and offset baselines survive a round-trip.
+A run's character style (`GigaCharStyle`) carries `bold`, optional `font_weight`
+(100–900), `italic`, `underline`, `strike`, `color`, `size_pt`, and `valign`
+(`"baseline" | "super" | "sub"` — sub/superscript), so decorations, exact font
+variants and offset baselines survive a round-trip. `GigaStylePatch` accepts the
+same optional `font_weight`; patching `bold` alone selects 700/400, while an
+explicit weight keeps the legacy `bold` flag coherent.
+
+For PDF input, `resources.fonts` carries each reusable TrueType/OpenType program
+as base64 with its canonical `family`, raw `/BaseFont` `aliases`, `weight` and
+`italic` flag. The resource table remains a passthrough value for TypeScript
+hosts: `modelToPdf()` uses these faces for both text measurement and painting.
+Documents without reusable embedded programs keep the previous JSON shape and
+use the renderer's normal fallback faces.
 
 ### Render
 

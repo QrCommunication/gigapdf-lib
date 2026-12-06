@@ -99,6 +99,7 @@ pub struct StylePatch {
     pub generic: Option<Generic>,
     pub size_pt: Option<f64>,
     pub bold: Option<bool>,
+    pub font_weight: Option<u16>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
     pub strike: Option<bool>,
@@ -114,6 +115,7 @@ impl StylePatch {
             && self.generic.is_none()
             && self.size_pt.is_none()
             && self.bold.is_none()
+            && self.font_weight.is_none()
             && self.italic.is_none()
             && self.underline.is_none()
             && self.strike.is_none()
@@ -133,6 +135,14 @@ impl StylePatch {
         }
         if let Some(b) = self.bold {
             style.bold = b;
+            if self.font_weight.is_none() {
+                style.font_weight = Some(if b { 700 } else { 400 });
+            }
+        }
+        if let Some(weight) = self.font_weight {
+            let weight = weight.clamp(1, 1000);
+            style.font_weight = Some(weight);
+            style.bold = weight >= 600;
         }
         if let Some(i) = self.italic {
             style.italic = i;
@@ -1571,6 +1581,13 @@ impl<'a> OpReader<'a> {
                 "generic" => sp.generic = Some(parse_generic_tag(&r.string()?)?),
                 "size_pt" => sp.size_pt = Some(r.number()?),
                 "bold" => sp.bold = Some(r.bool()?),
+                "font_weight" => {
+                    let weight = r.number()?;
+                    if !weight.is_finite() || weight < 0.0 || weight > u16::MAX as f64 {
+                        return None;
+                    }
+                    sp.font_weight = Some(weight as u16);
+                }
                 "italic" => sp.italic = Some(r.bool()?),
                 "underline" => sp.underline = Some(r.bool()?),
                 "strike" => sp.strike = Some(r.bool()?),
@@ -2690,7 +2707,7 @@ mod tests {
             r#"[
                 { "op":"setRunText", "addr":[0,0,0], "run":0, "text":"A" },
                 { "op":"restyleRun", "addr":[0,0,0], "run":1,
-                  "style": { "bold": true, "size_pt": 20, "generic": "serif", "color": [0,0,1] } }
+                  "style": { "bold": true, "font_weight": 600, "size_pt": 20, "generic": "serif", "color": [0,0,1] } }
             ]"#,
         );
         assert_eq!(ops.len(), 2);
@@ -2701,9 +2718,42 @@ mod tests {
         };
         let Inline::Run(r) = &p.runs[1] else { panic!() };
         assert!(r.style.bold);
+        assert_eq!(r.style.font_weight, Some(600));
         assert_eq!(r.style.size_pt, 20.0);
         assert_eq!(r.style.generic, Generic::Serif);
         assert_eq!(r.style.color, Some([0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn weight_and_bold_patches_keep_both_representations_coherent() {
+        let mut doc = doc_with(vec![para_block(vec![run("x")])]);
+        let BlockKind::Paragraph(p) = &mut doc.sections[0].pages[0].blocks[0].kind else {
+            panic!()
+        };
+        let Inline::Run(r) = &mut p.runs[0] else {
+            panic!()
+        };
+        r.style.font_weight = Some(400);
+
+        let bold =
+            parse_ops(r#"[{"op":"restyleRun","addr":[0,0,0],"run":0,"style":{"bold":true}}]"#);
+        assert_eq!(apply_ops(&mut doc, &bold), 1);
+        let BlockKind::Paragraph(p) = &first_block(&doc).kind else {
+            panic!()
+        };
+        let Inline::Run(r) = &p.runs[0] else { panic!() };
+        assert_eq!(r.style.font_weight, Some(700));
+
+        let medium = parse_ops(
+            r#"[{"op":"restyleRun","addr":[0,0,0],"run":0,"style":{"font_weight":500}}]"#,
+        );
+        assert_eq!(apply_ops(&mut doc, &medium), 1);
+        let BlockKind::Paragraph(p) = &first_block(&doc).kind else {
+            panic!()
+        };
+        let Inline::Run(r) = &p.runs[0] else { panic!() };
+        assert!(!r.style.bold);
+        assert_eq!(r.style.font_weight, Some(500));
     }
 
     #[test]

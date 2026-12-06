@@ -9,6 +9,23 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.125.0] - 2026-12-06
+
+### Added
+
+- Preserve embedded TrueType/OpenType font programs, their `/BaseFont` aliases,
+  exact CSS weights and italic variants in the unified model JSON. `modelToPdf`
+  reuses those faces during measurement and painting instead of silently
+  substituting a generic family. `restyleRun` and `insertRun` accept
+  `font_weight` and keep it coherent with the legacy `bold` flag.
+
+### Fixed
+
+- Keep source line breaks in positioned PDF text without automatic rewrapping,
+  preserve hyphenated family names such as `MS-PGothic`, share identical image
+  XObjects across pages and retain opaque source JPEG bytes instead of inflating
+  them into Flate-encoded rasters.
+
 ## [0.124.1] - 2026-12-06
 
 ### Added

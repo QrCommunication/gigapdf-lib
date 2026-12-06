@@ -1484,7 +1484,10 @@ fn build_document(
             }],
             ..Default::default()
         }],
-        resources: crate::model::ResourceTable { images: resources },
+        resources: crate::model::ResourceTable {
+            images: resources,
+            ..Default::default()
+        },
         ..Document::default()
     }
 }
