@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.11] - 2026-12-07
+
+### Fixed
+
+- Preserve PDF type-1 function-based shadings during model reconstruction. Their
+  two-dimensional colour fields are rasterised at 2× into cropped RGBA resources
+  and placed at their original paint coordinates instead of collapsing to a flat
+  colour. As with mesh shadings, this is a raster fidelity fallback rather than
+  editable vector geometry; axial and radial gradients remain vector gradients.
+
 ## [0.125.10] - 2026-12-06
 
 ### Fixed

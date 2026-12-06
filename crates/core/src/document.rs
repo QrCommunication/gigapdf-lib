@@ -8715,8 +8715,8 @@ impl Document {
     ///
     /// - **Shading pattern** (PatternType 2): the gradient's *mid* colour — the
     ///   midpoint of the same 256-entry ramp the rasterizer samples (axial/radial),
-    ///   or, for a mesh shading (types 4–7, which the rasterizer doesn't paint),
-    ///   the shading `/Function` sampled at its domain midpoint.
+    ///   the centre of a type-1 shading's colour grid, or, for a mesh shading
+    ///   (types 4–7), the shading `/Function` sampled at its domain midpoint.
     /// - **Tiling pattern** (PatternType 1): the first concrete fill/stroke colour
     ///   painted by the tile's content stream (its dominant ink), best-effort.
     ///
@@ -8761,10 +8761,11 @@ impl Document {
     /// extractor's CTM at the `scn`, forwarded for resolvers whose pattern
     /// semantics do need it.
     ///
-    /// `None` for function-based (type 1) shadings and tiling patterns; mesh
-    /// shadings return a marker that triggers faithful rasterisation instead.
-    /// the extractor falls back to [`resolve_pattern_color_f`](Self::resolve_pattern_color_f)'s
-    /// flat stand-in. The colour ramp is simplified to a handful of stops
+    /// Function-based (type 1) and mesh (types 4–7) shadings return a marker
+    /// that triggers faithful rasterisation during reconstruction; tiling
+    /// patterns return `None`. Other consumers retain the representative flat
+    /// colour from [`resolve_pattern_color_f`](Self::resolve_pattern_color_f).
+    /// The colour ramp is simplified to a handful of stops
     /// (piecewise-linear within ~1/128 per channel), so a simple two-colour
     /// exponential function round-trips as exactly two stops.
     pub(crate) fn resolve_pattern_gradient_f(
@@ -8780,9 +8781,25 @@ impl Document {
         }
         let shading = dict.get(b"Shading").map(|o| self.resolve(o))?;
         let sh = self.read_shading(shading, None)?;
-        if matches!(sh.kind, crate::raster::render::ShadingKind::Mesh { .. }) {
+        if matches!(
+            sh.kind,
+            crate::raster::render::ShadingKind::Function { .. }
+                | crate::raster::render::ShadingKind::Mesh { .. }
+        ) {
+            let stops = sh
+                .func_grid
+                .get(sh.func_grid.len() / 2)
+                .map(|rgb| {
+                    let color = [
+                        rgb[0] as f64 / 255.0,
+                        rgb[1] as f64 / 255.0,
+                        rgb[2] as f64 / 255.0,
+                    ];
+                    vec![(0.0, color), (1.0, color)]
+                })
+                .unwrap_or_default();
             return Some(content::vector::PathGradient {
-                stops: Vec::new(),
+                stops,
                 x0: 0.0,
                 y0: 0.0,
                 x1: 0.0,
@@ -10169,8 +10186,9 @@ impl Document {
 
         // A path painted under an ExtGState soft mask (`/SMask`) loses that
         // mask in the shape model (a `Shape` carries flat/gradient fills and a
-        // constant alpha, no mask). Mesh shadings likewise have no per-vertex
-        // Gouraud representation. Bake these paints to an RGBA raster and place
+        // constant alpha, no mask). Function-based 2-D shadings and per-vertex
+        // mesh shadings likewise exceed the axial/radial gradient model. Bake
+        // these paints to an RGBA raster and place
         // them as image blocks instead —
         // otherwise the rebuild paints the raw fill where the source dimmed or
         // faded it. Skipped when there is no resource table to intern into
@@ -42047,6 +42065,59 @@ mod tests {
                 assert!(
                     (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
                     "mesh pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn function_shading_round_trips_as_a_faithful_raster_resource() {
+        let content = "/Pattern cs /P0 scn 10 10 80 80 re f";
+        let shading = b"<< /ShadingType 1 /ColorSpace /DeviceRGB \
+             /Domain [0 100 0 100] /Function 7 0 R >>"
+            .to_vec();
+        let function = ps_function_obj(
+            "0 100 0 100",
+            "0 1 0 1 0 1",
+            "{ 100 div exch 100 div exch 0 }",
+        )
+        .into_bytes();
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (
+                5,
+                b"<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".to_vec(),
+            ),
+            (6, shading),
+            (7, function),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "a 2-D function shading becomes an RGBA image instead of a flat shape"
+        );
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt function-shading PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(20, 80), (80, 80), (20, 20), (80, 20)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
+                    "function pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
                 );
             }
         }
