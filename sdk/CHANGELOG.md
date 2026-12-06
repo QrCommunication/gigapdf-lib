@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.9] - 2026-12-06
+
+### Fixed
+
+- Preserve mesh-shaded regions through `toModel()`/`modelToPdf()` as cropped RGBA
+  image resources at their source paint coordinates, replacing the previous flat
+  representative colour. This is a raster fidelity fallback, not editable mesh
+  geometry, and does not alter axial or radial gradients.
+
 ## [0.125.8] - 2026-12-06
 
 ### Added
