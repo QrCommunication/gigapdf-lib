@@ -545,6 +545,7 @@ fn push_text(out: &mut Vec<Inline>, text: &str, style: &Style) {
         text: normalized,
         style: cs,
         source_index: None,
+        width_pt: None,
     }));
 }
 

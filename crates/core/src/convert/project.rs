@@ -1353,6 +1353,7 @@ mod tests {
                 ..CharStyle::default()
             },
             source_index: None,
+            width_pt: None,
         })
     }
 
@@ -1547,6 +1548,7 @@ mod tests {
                     ..CharStyle::default()
                 },
                 source_index: None,
+                width_pt: None,
             })],
             ..Paragraph::default()
         }
@@ -2001,6 +2003,7 @@ mod tests {
                 ..CharStyle::default()
             },
             source_index: None,
+            width_pt: None,
         })];
         let mut doc = doc_with(BlockKind::Paragraph(para), None);
         doc.resources.fonts.insert(
@@ -2458,6 +2461,7 @@ mod tests {
                 text: text.to_string(),
                 style: cs,
                 source_index: None,
+                width_pt: None,
             })],
             style: ph,
             style_ref: None,

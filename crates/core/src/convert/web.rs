@@ -457,6 +457,19 @@ fn html_inlines(runs: &[Inline], doc: &Document, out: &mut String) {
                 if run.text.is_empty() {
                     continue;
                 }
+                // A whitespace-only run carrying its physical gap's width
+                // (the void between two chips of a tag row) renders as an
+                // empty inline-block span of exactly that width — never a
+                // textual space. Ordinary spaces fall through unchanged.
+                if let Some(w) = run.width_pt {
+                    if run.text.trim().is_empty() {
+                        out.push_str(&format!(
+                            r#"<span style="display:inline-block;width:{}pt"></span>"#,
+                            n(w)
+                        ));
+                        continue;
+                    }
+                }
                 let style = char_style_css(&run.style);
                 if style.is_empty() {
                     esc(&run.text, out);
@@ -1276,6 +1289,65 @@ mod tests {
         assert!(!out.contains("<th>D1"), "body cell is not <th>: {out}");
     }
 
+    #[test]
+    fn whitespace_run_with_width_pt_renders_an_inline_block_spacer() {
+        // The physical inter-chip gap (pitch-deck repro) renders as an empty
+        // inline-block span of the exact width — never a textual space.
+        let runs = vec![
+            Inline::Run(InlineRun {
+                text: "React Native".into(),
+                ..Default::default()
+            }),
+            Inline::Run(InlineRun {
+                text: " ".into(),
+                width_pt: Some(24.79),
+                ..Default::default()
+            }),
+            Inline::Run(InlineRun {
+                text: "Node.js".into(),
+                ..Default::default()
+            }),
+        ];
+        let mut out = String::new();
+        html_inlines(&runs, &Document::default(), &mut out);
+        assert!(
+            out.contains(r#"<span style="display:inline-block;width:24.79pt"></span>"#),
+            "inline-block spacer with the exact width: {out}"
+        );
+        assert!(
+            !out.contains("> </span>"),
+            "no textual space span leaks: {out}"
+        );
+    }
+
+    #[test]
+    fn ordinary_whitespace_run_renders_unchanged() {
+        // An ordinary inter-word space (no width_pt) keeps the current
+        // rendering: the space character inside its styled span.
+        let runs = vec![
+            Inline::Run(InlineRun {
+                text: "hello".into(),
+                ..Default::default()
+            }),
+            Inline::Run(InlineRun {
+                text: " ".into(),
+                ..Default::default()
+            }),
+            Inline::Run(InlineRun {
+                text: "world".into(),
+                ..Default::default()
+            }),
+        ];
+        let mut out = String::new();
+        html_inlines(&runs, &Document::default(), &mut out);
+        assert!(!out.contains("inline-block"), "no spacer span: {out}");
+        assert!(out.contains("hello") && out.contains("world"), "{out}");
+        assert!(
+            out.contains(" "),
+            "the ordinary space survives as text: {out}"
+        );
+    }
+
     /// A table with no header row emits a single `<tbody>` and `<td>` cells only.
     #[test]
     fn html_table_without_header_uses_tbody_td_only() {
@@ -1375,6 +1447,7 @@ mod tests {
                                     ..CharStyle::default()
                                 },
                                 source_index: None,
+                                width_pt: None,
                             })],
                             ..Paragraph::default()
                         }),
@@ -1662,6 +1735,7 @@ mod tests {
                                         text: "Caption text".to_string(),
                                         style: CharStyle::default(),
                                         source_index: None,
+                                        width_pt: None,
                                     })],
                                     ..Paragraph::default()
                                 }),

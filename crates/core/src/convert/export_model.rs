@@ -1382,6 +1382,7 @@ fn reflow_soft_breaks(para: &Paragraph) -> Option<Vec<Inline>> {
                                 text: " ".to_string(),
                                 style: CharStyle::default(),
                                 source_index: None,
+                                width_pt: None,
                             })),
                         }
                     } else {
@@ -11150,6 +11151,58 @@ mod tests {
         read_zip(zip).remove(name)
     }
 
+    /// `InlineRun::width_pt` is a display-only hint for the web export: the
+    /// DOCX (and ODT) exporters must ignore it — the physical gap stays a
+    /// plain space run, byte-identical to the same model without the field.
+    #[test]
+    fn docx_and_odt_exports_ignore_width_pt() {
+        let model = |width: Option<f64>| Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![Block {
+                        kind: BlockKind::Paragraph(Paragraph {
+                            runs: vec![
+                                run("React Native"),
+                                Inline::Run(InlineRun {
+                                    text: " ".to_string(),
+                                    width_pt: width,
+                                    ..Default::default()
+                                }),
+                                run("Node.js"),
+                            ],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    absolute: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let docx_with = docx_from_model(&model(Some(24.79)));
+        let docx_without = docx_from_model(&model(None));
+        let xml_with =
+            String::from_utf8(entry(&docx_with, "word/document.xml").unwrap()).unwrap();
+        let xml_without =
+            String::from_utf8(entry(&docx_without, "word/document.xml").unwrap()).unwrap();
+        assert_eq!(
+            xml_with, xml_without,
+            "width_pt never reaches the DOCX document.xml"
+        );
+        assert!(xml_with.contains("React Native"), "{xml_with}");
+        let odt_with = odt_from_model(&model(Some(24.79)));
+        let odt_without = odt_from_model(&model(None));
+        let content_with =
+            String::from_utf8(entry(&odt_with, "content.xml").unwrap()).unwrap();
+        let content_without =
+            String::from_utf8(entry(&odt_without, "content.xml").unwrap()).unwrap();
+        assert_eq!(
+            content_with, content_without,
+            "width_pt never reaches the ODT content.xml"
+        );
+    }
+
     #[test]
     fn docx_from_model_is_a_zip_with_flowing_structure() {
         let bytes = docx_from_model(&sample_doc());
@@ -13748,6 +13801,7 @@ style:family=\"paragraph\""
                     ..Default::default()
                 },
                 source_index: None,
+                width_pt: None,
             })];
         }
         let bytes = docx_from_model(&sup);
@@ -13773,6 +13827,7 @@ style:family=\"paragraph\""
                     ..Default::default()
                 },
                 source_index: None,
+                width_pt: None,
             })];
         }
         let bytes = docx_from_model(&explicit);
@@ -16066,6 +16121,7 @@ style:print-orientation=\"landscape\""
                     ..Default::default()
                 },
                 source_index: None,
+                width_pt: None,
             })
         };
         let para = Block {
@@ -18226,6 +18282,7 @@ resolved against the body's styles"
                         ..Default::default()
                     },
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Default::default()
             }),
@@ -18991,6 +19048,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
                         ..Default::default()
                     },
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Default::default()
             }),

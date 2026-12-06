@@ -320,10 +320,17 @@ pub(crate) fn build_paragraph_styled(
                     && !r.text.starts_with(char::is_whitespace)
                     && !super::runs_join(prev_right, r.x, r.h.max(prev_h))
                 {
+                    // A gap far wider than an ordinary word space (the void
+                    // between two chips of a tag row, spaced-out labels)
+                    // records its exact width so the HTML export can
+                    // reproduce the physical gap; an ordinary word gap stays
+                    // width-less (`None`).
+                    let gap = r.x - prev_right;
                     runs.push(Inline::Run(InlineRun {
                         text: " ".to_string(),
                         style: run_char_style(r),
                         source_index: None,
+                        width_pt: (gap > 0.5 * r.size).then_some(gap),
                     }));
                 }
             }
@@ -333,6 +340,7 @@ pub(crate) fn build_paragraph_styled(
                 text: r.text.clone(),
                 style,
                 source_index: r.source_index.map(|i| vec![i]),
+                width_pt: None,
             });
             // Wrap the run in a Link when its box overlaps a link rect.
             match link_for_run(r, ctx.links) {
@@ -546,7 +554,7 @@ fn paragraph_style(
     // PAGE's text zone. Centred within it ⇒ `Center`; hugging its right edge
     // with clear space on the left ⇒ `Right`. Word then re-lays it by intent
     // (`w:jc`) instead of a brittle absolute indent.
-    let align = if align == Align::Left && hang.is_none() {
+    let align = if align == Align::Left && hang.is_none() && para.len() == 1 {
         page_position_align(para, ctx, body).unwrap_or(align)
     } else {
         align
@@ -766,8 +774,13 @@ pub(crate) fn coalesce_runs(runs: Vec<Inline>) -> Vec<Inline> {
                             && prev.style.background == run.style.background
                             && prev.style.vertical_align == run.style.vertical_align
                             && (prev.style.size_pt - run.style.size_pt).abs() < 0.5;
-                        (same && prev.source_index.is_none() == run.source_index.is_none())
-                            .then_some(prev)
+                        // A spacer carrying a physical-gap width never merges
+                        // with its neighbours — the width would be lost.
+                        (same
+                            && prev.source_index.is_none() == run.source_index.is_none()
+                            && prev.width_pt.is_none()
+                            && run.width_pt.is_none())
+                        .then_some(prev)
                     } else {
                         None
                     }
@@ -1730,6 +1743,7 @@ mod tests {
                 ..Default::default()
             },
             source_index: Some(vec![idx]),
+            width_pt: None,
         })
     }
 
@@ -1760,6 +1774,7 @@ mod tests {
                     ..Default::default()
                 },
                 source_index: None,
+                width_pt: None,
             }),
             sourced_inline("b", 2),
         ]);
@@ -1767,6 +1782,107 @@ mod tests {
             kept.len(),
             3,
             "an unsourced spacer never merges with sourced neighbours"
+        );
+    }
+
+    // ── width_pt: a physical gap survives on the synthesized spacer ────────
+
+    #[test]
+    fn chip_row_gaps_synthesize_spacers_carrying_the_exact_width() {
+        // Pitch-deck repro (page 8): chips "React Native" x123.955 w48.114,
+        // "Node.js" x196.862 w28.501, "AWS Lambda" x249.653 w51.536, "AI/ML"
+        // x325.847 w21.942 — inter-chip gaps 24.793 / 24.29 / 24.658, far past
+        // an ordinary inter-word space at 12 pt (threshold: 0.5 × size).
+        let mut runs = vec![
+            run("React Native", 123.955, 700.0, 48.114),
+            run("Node.js", 196.862, 700.0, 28.501),
+            run("AWS Lambda", 249.653, 700.0, 51.536),
+            run("AI/ML", 325.847, 700.0, 21.942),
+        ];
+        for (i, r) in runs.iter_mut().enumerate() {
+            r.source_index = Some(i);
+        }
+        let block = paragraph_of(&runs);
+        let BlockKind::Paragraph(p) = block.kind else {
+            panic!("expected paragraph");
+        };
+        let spacers: Vec<&InlineRun> = p
+            .runs
+            .iter()
+            .filter_map(|i| match i {
+                Inline::Run(r) if r.text.trim().is_empty() => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spacers.len(), 3, "one spacer per chip gap: {:?}", p.runs);
+        for (spacer, expected) in spacers.iter().zip([24.793, 24.29, 24.658]) {
+            let w = spacer
+                .width_pt
+                .expect("a physical gap records its exact width");
+            assert!((w - expected).abs() < 0.01, "gap ≈ {expected}, got {w}");
+        }
+    }
+
+    #[test]
+    fn an_ordinary_word_gap_synthesizes_a_spacer_without_width_pt() {
+        // Gap 4 pt at 12 pt body: a real inter-word space (a spacer IS
+        // synthesized) but an ordinary one — it must NOT carry a width
+        // (0.5 × 12 = 6 > 4).
+        let mut runs = vec![
+            run("hello", 100.0, 700.0, 30.0),
+            run("world", 134.0, 700.0, 30.0),
+        ];
+        for (i, r) in runs.iter_mut().enumerate() {
+            r.source_index = Some(i);
+        }
+        let block = paragraph_of(&runs);
+        let BlockKind::Paragraph(p) = block.kind else {
+            panic!("expected paragraph");
+        };
+        let spacer = p
+            .runs
+            .iter()
+            .find_map(|i| match i {
+                Inline::Run(r) if r.text.trim().is_empty() => Some(r),
+                _ => None,
+            })
+            .expect("an ordinary word gap still synthesizes a space");
+        assert_eq!(spacer.width_pt, None, "an ordinary gap stays width-less");
+    }
+
+    #[test]
+    fn a_width_pt_spacer_never_coalesces_with_its_neighbours() {
+        // Same-style unsourced runs would normally merge through the spacer
+        // ("a" + " " + "b" → "a b"); a spacer carrying the physical gap must
+        // stay standalone, or the width would be lost.
+        let text_run = |t: &str| {
+            Inline::Run(InlineRun {
+                text: t.to_string(),
+                style: crate::model::CharStyle {
+                    size_pt: 12.0,
+                    ..Default::default()
+                },
+                source_index: None,
+                width_pt: None,
+            })
+        };
+        let merged = coalesce_runs(vec![
+            text_run("a"),
+            Inline::Run(InlineRun {
+                text: " ".to_string(),
+                style: crate::model::CharStyle {
+                    size_pt: 12.0,
+                    ..Default::default()
+                },
+                source_index: None,
+                width_pt: Some(24.79),
+            }),
+            text_run("b"),
+        ]);
+        assert_eq!(
+            merged.len(),
+            3,
+            "a width_pt spacer stays standalone: {merged:?}"
         );
     }
 
@@ -2331,6 +2447,38 @@ mod tests {
         let prose = vec![run("gauche ordinaire", 72.0, 520.0, 200.0)];
         let st = style_of(&prose, &zone(72.0));
         assert_eq!(st.align, Align::Left);
+    }
+
+    #[test]
+    fn multi_line_right_column_keeps_its_internal_left_alignment() {
+        let runs = vec![
+            run("a long left-aligned line in the right panel", 500.0, 700.0, 300.0),
+            run("a shorter continuation", 500.0, 686.0, 180.0),
+            run("another continuation", 500.0, 672.0, 160.0),
+        ];
+        let lines = lines_of(&runs);
+        let refs: Vec<&ReconLine> = lines.iter().collect();
+        let ctx = ParaContext {
+            body: 12.0,
+            leading: 14.0,
+            group_left: 500.0,
+            page_left: 0.0,
+            content_left: 72.0,
+            content_right: 800.0,
+            prev_bottom: None,
+            next_top: None,
+            links: &[],
+            ..Default::default()
+        };
+        let block = build_paragraph_styled(&refs, &ctx, &mut IdGen::default(), Rect::new);
+        let BlockKind::Paragraph(p) = block.kind else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(p.style.align, Align::Left);
+        assert!(
+            (p.style.indent_left_pt - 500.0).abs() < 1.0,
+            "the column position stays in its left indent"
+        );
     }
 
     /// A block simply POSITIONED right of the page's prose (a letterhead

@@ -7,6 +7,31 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.6] - 2026-12-06
+
+### Added
+
+- Preserve unusually wide physical gaps between distinct inline runs as optional
+  `InlineRun.width_pt` metadata in model JSON and `GigaInlineRun.width_pt` in the
+  SDK. HTML emits an empty inline-block of the exact width, and the native HTML
+  layout now reserves that width without adding another space. Ordinary spaces
+  and Office output are unchanged; the field is display-only and ignored by
+  Office exporters.
+
+### Fixed
+
+- Split reconstructed lines at baseline changes, moderate gaps between mixed-size
+  elements, and three-line-height column gutters. Avatars, names, roles,
+  counters, chips, and independent columns no longer fuse into one text block.
+- Reject borderless table candidates whose rows straddle the boundary of an
+  independent filled card, preventing decorative panels from becoming false
+  tables that displace headings and body text.
+- Keep the internal left alignment of multiline paragraphs in right-hand
+  columns. Page-position centre/right inference is now limited to isolated
+  one-line blocks as documented.
+- Honour empty `display:inline-block` elements with an explicit CSS width in the
+  native renderer, restoring exact chip and label spacing in model-to-PDF output.
+
 ## [0.125.5] - 2026-12-06
 
 ### Fixed

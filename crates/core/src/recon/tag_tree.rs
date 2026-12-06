@@ -1016,6 +1016,7 @@ fn paragraph_with_style(text: &str, style: &TextStyle, size: f64) -> Paragraph {
             text: text.trim().to_string(),
             style: char_style(style, size),
             source_index: None,
+            width_pt: None,
         })]
     };
     Paragraph {

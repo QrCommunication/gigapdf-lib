@@ -1484,6 +1484,15 @@ export interface GigaInlineRun {
    * Present since 0.114.0; older documents/readers may omit it.
    */
   source_indices?: number[];
+  /**
+   * Display-only: the exact physical gap (PDF points) a **synthesized
+   * whitespace** run stands for when that gap is far wider than an ordinary
+   * inter-word space (e.g. the void between two chips of a tag row). Absent
+   * for every sourced run and for ordinary spaces; the HTML export renders it
+   * as an empty `inline-block` span of this width. Additive — older documents
+   * never carry it.
+   */
+  width_pt?: number;
 }
 
 /** Paragraph-level formatting (mirror of `model::style::ParagraphStyle`). */

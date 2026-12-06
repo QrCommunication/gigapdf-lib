@@ -213,7 +213,12 @@ pub(crate) fn split_horizontal_segments(lines: &[ReconLine]) -> (Vec<ReconLine>,
         for run in &line.runs {
             let split = runs.last().is_some_and(|previous: &ReconRun| {
                 let gap = run.x - previous.right();
-                gap > (run.h.max(previous.h).max(1.0) * 4.0).max(36.0)
+                let column_gap = gap > (run.h.max(previous.h).max(1.0) * 3.0).max(36.0);
+                let mixed_size_gap = run.size.max(previous.size) > run.size.min(previous.size) * 1.5
+                    && gap > run.size.max(previous.size) * 0.5;
+                let baseline_break = (run.center_y() - previous.center_y()).abs()
+                    > run.h.max(previous.h).max(1.0) * 0.6;
+                column_gap || mixed_size_gap || baseline_break
             });
             if split && !runs.is_empty() {
                 segments.push(segment_from_runs(std::mem::take(&mut runs)));
@@ -674,5 +679,21 @@ mod tests {
             with_frag.runs.iter().any(|r| r.text == "lower"),
             "fragment must join the more-overlapping (lower) line"
         );
+    }
+
+    #[test]
+    fn mixed_size_avatar_and_label_split_at_a_moderate_physical_gap() {
+        let mut avatar = run("JB", 60.515, 387.455, 21.04);
+        avatar.w = 26.279;
+        avatar.h = 25.248;
+        let mut role = run("CEO & CTO", 115.705, 390.158, 11.22);
+        role.w = 61.441;
+        role.h = 13.464;
+
+        let lines = group_into_lines(&[avatar, role]);
+        assert_eq!(lines.len(), 1, "the source bands overlap vertically");
+        let (segments, _) = split_horizontal_segments(&lines);
+        let texts: Vec<String> = segments.iter().map(ReconLine::text).collect();
+        assert_eq!(texts, vec!["JB", "CEO & CTO"]);
     }
 }

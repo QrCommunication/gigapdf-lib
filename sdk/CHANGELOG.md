@@ -4,6 +4,25 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.6] - 2026-12-06
+
+### Added
+
+- `GigaInlineRun.width_pt` optionally carries the exact physical width of a
+  synthesized wide gap. It is additive and display-only; ordinary runs omit it,
+  and Office exporters ignore it. HTML and model-to-PDF rendering preserve the
+  gap through an empty inline-block with no extra trailing space.
+
+### Fixed
+
+- Keep avatars, labels, counters, chips, and independent columns in separate
+  reconstructed blocks by splitting at baseline and mixed-size geometry breaks.
+- Do not promote text crossing an independent card boundary into a false table.
+- Preserve left alignment for multiline right-column paragraphs; positional
+  centre/right inference applies only to isolated one-line blocks.
+- Reserve the exact CSS width of empty inline-block elements in the native HTML
+  layout, restoring chip and label spacing in `modelToPdf()`.
+
 ## [0.125.5] - 2026-12-06
 
 ### Fixed

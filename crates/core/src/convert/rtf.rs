@@ -2576,6 +2576,7 @@ fn run_to_model(p: &Parser, run: &Run) -> InlineRun {
         text: run.text.clone(),
         style: char_state_to_model(p, &run.style),
         source_index: None,
+        width_pt: None,
     }
 }
 

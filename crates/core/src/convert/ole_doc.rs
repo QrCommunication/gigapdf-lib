@@ -1211,6 +1211,7 @@ fn make_run(text: String, mut style: CharStyle) -> model::Inline {
         text,
         style,
         source_index: None,
+        width_pt: None,
     })
 }
 

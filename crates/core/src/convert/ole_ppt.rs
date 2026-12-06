@@ -1048,6 +1048,7 @@ fn build_paragraphs(text: &str, style: Option<&[u8]>) -> Vec<ModelPara> {
                 text: std::mem::take(buf),
                 style: st.clone(),
                 source_index: None,
+                width_pt: None,
             }));
         }
     };

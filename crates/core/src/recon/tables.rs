@@ -346,6 +346,22 @@ fn spans_independent_panels(
             })
         })
     };
+    for panel in &panels {
+        let straddles_a_text_line = table.covered_lines.iter().any(|&i| {
+            lines[i].runs.iter().fold((false, false), |(inside, outside), run| {
+                let x = run.x + run.w / 2.0;
+                let y = run.y + run.h / 2.0;
+                let contained = x >= panel.x
+                    && x <= panel.x + panel.width
+                    && y >= panel.y
+                    && y <= panel.y + panel.height;
+                (inside || contained, outside || !contained)
+            }) == (true, true)
+        });
+        if straddles_a_text_line {
+            return true;
+        }
+    }
     for (i, left) in panels.iter().enumerate() {
         for right in &panels[i + 1..] {
             let disjoint_x = left.x + left.width < right.x || right.x + right.width < left.x;
@@ -1292,6 +1308,7 @@ fn cell_paragraph_block(lines: Vec<&CellLine>, align: Align, ids: &mut IdGen) ->
             text: line.text.clone(),
             style: line.style.clone().unwrap_or_default(),
             source_index: (!line.src.is_empty()).then(|| line.src.clone()),
+            width_pt: None,
         }));
     }
     Block {
@@ -3159,6 +3176,37 @@ mod tests {
         assert_eq!(t.rows[0].cells.len(), 2);
         // Borderless ⇒ no widened border.
         assert_eq!(t.border.width, 0.0);
+    }
+
+    #[test]
+    fn borderless_grid_crossing_a_card_boundary_is_rejected() {
+        let runs = vec![
+            run("Stars", 93.75, 382.544, 56.86),
+            run("Measure emotional proximity", 99.75, 348.67, 177.554),
+            run("Revenue Streams", 513.75, 378.8, 295.32),
+            run("IAP Orb Packs", 513.75, 347.955, 82.92),
+        ];
+        let lines = group_into_lines(&runs);
+        let panel = fill_rect(30.0, 251.256, 438.756, 176.244, [0.1, 0.2, 0.3]);
+        let table = PlannedTable {
+            cols: vec![36.156, 364.082, 923.089],
+            rows: vec![421.119, 374.041, 326.962],
+            ruled: false,
+            covered_lines: (0..lines.len()).collect(),
+            used_paths: BTreeSet::new(),
+            start_line: 0,
+            h_segs: Vec::new(),
+            v_segs: Vec::new(),
+            col_align: vec![Align::Left, Align::Left],
+            rotation: Rotation::D0,
+            spans: Vec::new(),
+            own_lines: Vec::new(),
+            shadings: Vec::new(),
+        };
+        assert!(
+            spans_independent_panels(&table, &lines, &[panel]),
+            "text inside a card and unrelated text outside it must stay out of a table"
+        );
     }
 
     #[test]

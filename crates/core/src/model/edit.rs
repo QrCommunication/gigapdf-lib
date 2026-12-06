@@ -508,6 +508,7 @@ fn apply_one(doc: &mut Document, op: &ModelOp) -> bool {
                 text: text.clone(),
                 style: nearest_run_style(runs, *run),
                 source_index: None,
+                width_pt: None,
             };
             style.apply(&mut new_run.style);
             // Translate the run index (over `Inline::Run`s) to a position in the
@@ -850,6 +851,7 @@ fn set_block_text(block: &mut Block, text: &str) -> bool {
         text: text.to_string(),
         style,
         source_index: None,
+        width_pt: None,
     })];
     true
 }
@@ -2004,6 +2006,7 @@ mod tests {
                 ..CharStyle::default()
             },
             source_index: None,
+            width_pt: None,
         })])]);
         apply_ops(
             &mut doc,

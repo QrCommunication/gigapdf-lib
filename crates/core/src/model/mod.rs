@@ -288,6 +288,14 @@ pub struct InlineRun {
     pub text: String,
     pub style: CharStyle,
     pub source_index: Option<Vec<usize>>,
+    /// Display-only: the exact physical gap (PDF points) a **synthesized
+    /// whitespace** run stands for, when that gap is far wider than an
+    /// ordinary inter-word space (e.g. the void between two chips of a
+    /// tag row). `None` for every sourced run and for ordinary spaces. The
+    /// HTML export renders it as an empty `inline-block` span of this width;
+    /// every other exporter ignores it. Never set it by hand: reconstruction
+    /// computes it, and it plays no role in layout, editing or text content.
+    pub width_pt: Option<f64>,
 }
 
 impl InlineRun {

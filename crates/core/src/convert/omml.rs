@@ -111,6 +111,7 @@ pub fn lower_omml(node: &OmmlNode) -> Vec<Inline> {
         text: s,
         style: CharStyle::default(),
         source_index: None,
+        width_pt: None,
     })]
 }
 

@@ -145,6 +145,7 @@ fn paragraph_block(text: &str) -> Block {
             text: text.to_string(),
             style: CharStyle::default(),
             source_index: None,
+            width_pt: None,
         })]
     };
     Block {

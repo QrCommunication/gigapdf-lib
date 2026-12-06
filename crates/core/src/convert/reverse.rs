@@ -1619,6 +1619,7 @@ mod tests {
                                     ..CharStyle::default()
                                 },
                                 source_index: None,
+                                width_pt: None,
                             })],
                             ..Paragraph::default()
                         }),
@@ -2182,6 +2183,7 @@ mod tests {
                     ..CharStyle::default()
                 },
                 source_index: None,
+                width_pt: None,
             })
         };
         let doc = doc_with_block(BlockKind::Paragraph(Paragraph {
@@ -2275,6 +2277,7 @@ mod tests {
                         ..CharStyle::default()
                     },
                     source_index: None,
+                    width_pt: None,
                 })],
             }],
             ..Paragraph::default()

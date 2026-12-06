@@ -1074,6 +1074,7 @@ fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, align: Alig
                     ..CharStyle::default()
                 },
                 source_index: None,
+                width_pt: None,
             })],
             ..Paragraph::default()
         }),
@@ -2493,6 +2494,7 @@ fn cell_text(text: &str) -> crate::model::Cell {
                     text: text.to_string(),
                     style: CharStyle::default(),
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Paragraph::default()
             }),
@@ -2602,6 +2604,7 @@ fn list_item(text: &str, level: u8) -> ListItem {
                     text: text.to_string(),
                     style: CharStyle::default(),
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Paragraph::default()
             }),
@@ -2792,6 +2795,7 @@ fn smartart_drawing_shapes(xml: &str, out: &mut Vec<Block>) {
                         text: t.to_string(),
                         style: CharStyle::default(),
                         source_index: None,
+                        width_pt: None,
                     })],
                     ..Paragraph::default()
                 }),

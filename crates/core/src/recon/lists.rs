@@ -707,6 +707,7 @@ pub fn build_list(
                         text: stripped.clone(),
                         style,
                         source_index: None,
+                        width_pt: None,
                     }));
                 }
                 // Preserve the *literal* marker (`•`/`◦`/`a)`) plus its painted
@@ -785,6 +786,7 @@ fn line_runs(line: &ReconLine, text: &str) -> Vec<Inline> {
                     text: " ".to_string(),
                     style: run_char_style(r),
                     source_index: None,
+                    width_pt: None,
                 }));
             }
         }
@@ -792,6 +794,7 @@ fn line_runs(line: &ReconLine, text: &str) -> Vec<Inline> {
             text: take,
             style: run_char_style(r),
             source_index: r.source_index.map(|i| vec![i]),
+            width_pt: None,
         }));
         prev = Some((r.right(), r.h, r.text.ends_with(char::is_whitespace)));
     }
@@ -1158,6 +1161,7 @@ fn item_label(line: &ReconLine, body: &[Inline]) -> Option<InlineRun> {
         text: t[..len].to_string(),
         style: line.runs.first().map(run_char_style).unwrap_or_default(),
         source_index: (!marker_srcs.is_empty()).then_some(marker_srcs),
+        width_pt: None,
     })
 }
 

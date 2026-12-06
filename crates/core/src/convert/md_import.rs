@@ -531,6 +531,7 @@ fn list_item_runs(content: &str, defs: &Defs) -> Vec<Inline> {
             text: format!("{glyph} "),
             style: body_style(),
             source_index: None,
+            width_pt: None,
         })];
         inline_into(rest, body_style(), defs, &mut runs);
         return runs;
@@ -571,6 +572,7 @@ fn append_item_text(item: &mut ListItem, text: &str) {
             text: format!(" {text}"),
             style: body_style(),
             source_index: None,
+            width_pt: None,
         }));
     }
 }
@@ -723,6 +725,7 @@ fn parse_inlines(text: &str, defs: &Defs) -> Vec<Inline> {
             text: String::new(),
             style: body_style(),
             source_index: None,
+            width_pt: None,
         }));
     }
     runs
@@ -735,6 +738,7 @@ fn flush_run(buf: &mut String, out: &mut Vec<Inline>, style: &CharStyle) {
             text: std::mem::take(buf),
             style: style.clone(),
             source_index: None,
+            width_pt: None,
         }));
     }
 }
@@ -766,6 +770,7 @@ fn inline_into(text: &str, style: CharStyle, defs: &Defs, out: &mut Vec<Inline>)
                     text: code,
                     style: mono_style(),
                     source_index: None,
+                    width_pt: None,
                 }));
                 i = end + 1;
                 continue;
@@ -1052,6 +1057,7 @@ fn try_inline_html(
                 text: crate::html::dom::decode_entities(&inner),
                 style: mono_style(),
                 source_index: None,
+                width_pt: None,
             }));
         } else {
             inline_into(&inner, apply, defs, out);

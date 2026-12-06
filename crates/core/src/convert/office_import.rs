@@ -3006,6 +3006,7 @@ fn push_run(runs: &mut Vec<Inline>, run: &RunStyle, text: &str) {
         text: text.to_string(),
         style,
         source_index: None,
+        width_pt: None,
     }));
 }
 
@@ -3037,6 +3038,7 @@ fn push_run_maybe_linked(runs: &mut Vec<Inline>, run: &RunStyle, text: &str) {
             text: text.to_string(),
             style,
             source_index: None,
+            width_pt: None,
         })],
     });
 }
@@ -8078,6 +8080,7 @@ fn odf_push(runs: &mut Vec<Inline>, span_stack: &[CharStyle], text: &str) {
         text: text.to_string(),
         style,
         source_index: None,
+        width_pt: None,
     }));
 }
 
@@ -9198,6 +9201,7 @@ fn text_paragraph_block(text: String) -> Block {
                 text,
                 style: CharStyle::default(),
                 source_index: None,
+                width_pt: None,
             })],
             ..Paragraph::default()
         }),
@@ -30232,6 +30236,7 @@ mod tests {
                     text: t.to_string(),
                     style: CharStyle::default(),
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Paragraph::default()
             }),

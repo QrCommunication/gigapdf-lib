@@ -812,6 +812,11 @@ impl Writer {
             }
             self.arr_close();
         }
+        // Display-only width of a synthesized physical-gap spacer (chip rows):
+        // additive — omitted unless set, so existing documents are unchanged.
+        if let Some(w) = r.width_pt {
+            self.k_f64("width_pt", w);
+        }
         self.obj_close();
     }
 
@@ -2344,6 +2349,7 @@ impl<'a> Reader<'a> {
                     let v = rd.array(Reader::usize)?;
                     r.source_index = (!v.is_empty()).then_some(v);
                 }
+                "width_pt" => r.width_pt = Some(rd.number()?),
                 _ => return None,
             }
             Some(())
@@ -3125,6 +3131,7 @@ mod tests {
                 ..Default::default()
             },
             source_index: Some(vec![0]),
+            width_pt: None,
         });
         let run_b = Inline::Run(InlineRun {
             text: "café — 😀 \"quoted\"\n".to_string(),
@@ -3152,6 +3159,7 @@ mod tests {
                 ..Default::default()
             },
             source_index: None,
+            width_pt: None,
         });
         let link = Inline::Link {
             href: LinkTarget::Page(2),
@@ -3160,6 +3168,7 @@ mod tests {
                     text: "see page".to_string(),
                     style: CharStyle::default(),
                     source_index: None,
+                    width_pt: None,
                 }),
                 Inline::LineBreak,
             ],
@@ -3192,6 +3201,7 @@ mod tests {
                         text: "see §2".to_string(),
                         style: CharStyle::default(),
                         source_index: None,
+                        width_pt: None,
                     })],
                 },
                 Inline::Link {
@@ -3200,6 +3210,7 @@ mod tests {
                         text: "annexe".to_string(),
                         style: CharStyle::default(),
                         source_index: None,
+                        width_pt: None,
                     })],
                 },
                 Inline::FootnoteRef {
@@ -3230,6 +3241,7 @@ mod tests {
                         ..Default::default()
                     },
                     source_index: None,
+                    width_pt: None,
                 })],
             },
         };
@@ -3247,6 +3259,7 @@ mod tests {
                             text: text.to_string(),
                             style: CharStyle::default(),
                             source_index: None,
+                            width_pt: None,
                         })],
                         ..Default::default()
                     }),
@@ -3429,6 +3442,7 @@ mod tests {
                                     text: "Box".to_string(),
                                     style: CharStyle::default(),
                                     source_index: None,
+                                    width_pt: None,
                                 })],
                                 ..Default::default()
                             }),
@@ -3449,6 +3463,7 @@ mod tests {
                                     text: "Deck Title".to_string(),
                                     style: CharStyle::default(),
                                     source_index: None,
+                                    width_pt: None,
                                 })],
                                 ..Default::default()
                             },
@@ -3556,6 +3571,7 @@ mod tests {
                                         text: "quoted line".to_string(),
                                         style: CharStyle::default(),
                                         source_index: None,
+                                        width_pt: None,
                                     })],
                                     ..Default::default()
                                 }),
@@ -3668,6 +3684,7 @@ mod tests {
                                 text: "Header".to_string(),
                                 style: CharStyle::default(),
                                 source_index: None,
+                                width_pt: None,
                             }),
                             // A comment anchor must survive the JSON round trip.
                             Inline::CommentRef {
@@ -3723,6 +3740,7 @@ mod tests {
                             text: "The note body — café".to_string(),
                             style: CharStyle::default(),
                             source_index: None,
+                            width_pt: None,
                         })],
                         ..Default::default()
                     }),
@@ -3868,11 +3886,13 @@ mod tests {
                         text: "coalesced".to_string(),
                         style: CharStyle::default(),
                         source_index: Some(vec![7, 9, 42]),
+                        width_pt: None,
                     }),
                     Inline::Run(InlineRun {
                         text: "unsourced".to_string(),
                         style: CharStyle::default(),
                         source_index: None,
+                        width_pt: None,
                     }),
                 ],
             }),
@@ -3907,6 +3927,59 @@ mod tests {
             Some(vec![7]),
             "legacy scalar loads as its single ordinal"
         );
+    }
+
+    #[test]
+    fn inline_run_width_pt_round_trips_and_stays_additive() {
+        // A synthesized spacer carrying the physical gap's width: the key is
+        // emitted and survives a round trip; `None` is never written, so
+        // pre-existing documents keep byte-identical JSON.
+        let block = Block {
+            kind: BlockKind::Paragraph(Paragraph {
+                style: ParagraphStyle::default(),
+                style_ref: None,
+                runs: vec![Inline::Run(InlineRun {
+                    text: " ".to_string(),
+                    style: CharStyle::default(),
+                    source_index: None,
+                    width_pt: Some(24.79),
+                })],
+            }),
+            ..Default::default()
+        };
+        let json = block_to_json(&block);
+        assert!(
+            json.contains("\"width_pt\":24.79"),
+            "the width is serialized: {json}"
+        );
+        let back = block_from_json(&json).expect("parse");
+        assert_eq!(block, back, "width_pt survives a round trip");
+
+        // Retro-compat: legacy JSON without the key parses to `None`, and a
+        // `None` width is never serialized.
+        let legacy = json.replace(",\"width_pt\":24.79", "");
+        let back = block_from_json(&legacy).expect("parse legacy");
+        let BlockKind::Paragraph(p) = &back.kind else {
+            panic!("expected paragraph");
+        };
+        let Inline::Run(r) = &p.runs[0] else {
+            panic!("expected run");
+        };
+        assert_eq!(r.width_pt, None, "legacy JSON loads as no width");
+        let plain = block_to_json(&Block {
+            kind: BlockKind::Paragraph(Paragraph {
+                style: ParagraphStyle::default(),
+                style_ref: None,
+                runs: vec![Inline::Run(InlineRun {
+                    text: "x".to_string(),
+                    style: CharStyle::default(),
+                    source_index: None,
+                    width_pt: None,
+                })],
+            }),
+            ..Default::default()
+        });
+        assert!(!plain.contains("width_pt"), "None stays unwritten: {plain}");
     }
 
     #[test]
@@ -4246,6 +4319,7 @@ mod tests {
                     ..CharStyle::default()
                 },
                 source_index: None,
+                width_pt: None,
             })
         };
         let blocks = vec![
@@ -4329,6 +4403,7 @@ mod tests {
                     text: "solo".to_string(),
                     style: CharStyle::default(),
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Paragraph::default()
             }),

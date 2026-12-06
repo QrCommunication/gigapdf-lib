@@ -1766,6 +1766,95 @@ mod tests {
     }
 
     #[test]
+    fn card_counter_does_not_join_the_role_and_description() {
+        let mut avatar = run("JB", 60.515, 387.455, 21.04);
+        avatar.w = 26.279;
+        avatar.h = 25.248;
+        let mut role = run("CEO & CTO", 115.705, 390.158, 11.22);
+        role.w = 61.441;
+        role.h = 13.464;
+        let mut counter = run("years exp.", 406.018, 389.531, 9.82);
+        counter.w = 45.28;
+        counter.h = 11.784;
+        let mut description = run(
+            "Solo-built entire codebase - 5 projects, API endpoints, multi-cloud ",
+            115.705,
+            369.963,
+            9.82,
+        );
+        description.w = 286.351;
+        description.h = 11.784;
+        let mut right_heading = run("Why This Team", 508.707, 374.416, 14.02);
+        right_heading.w = 102.332;
+        right_heading.h = 16.824;
+
+        let blocks = reconstruct_page(
+            vec![avatar, role, counter, description, right_heading],
+            &[],
+            &[],
+            (0.0, 0.0, 960.0, 540.0),
+            &mut IdGen::default(),
+            &[],
+            None,
+        );
+        let texts: Vec<String> = blocks
+            .iter()
+            .map(|block| match &block.kind {
+                BlockKind::Paragraph(p) => paragraph_text(p),
+                BlockKind::Heading(h) => paragraph_text(&h.para),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .all(|text| !(text.contains("Solo-built") && text.contains("years exp."))),
+            "the separate right-hand counter must not join the description: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn right_column_body_does_not_merge_with_left_labels() {
+        let placed = |text: &str, x: f64, y: f64, w: f64| {
+            let mut run = run(text, x, y, 12.0);
+            run.w = w;
+            run.h = 14.4;
+            run
+        };
+        let runs = vec![
+            placed("Guidance Consumer social expertise as we optimize mechanics", 78.75, 114.18, 362.551),
+            placed("Built, live, and serving real users.", 506.25, 105.48, 186.948),
+            placed("Validation", 78.75, 92.28, 58.656),
+            placed(" Credibility signal for follow-on rounds and ", 137.479, 92.28, 244.128),
+            placed("partnerships", 381.803, 92.28, 71.376),
+            placed("We're asking you to fund proof, not construction.", 506.25, 86.58, 286.656),
+        ];
+        let blocks = reconstruct_page(
+            runs,
+            &[],
+            &[],
+            (0.0, 0.0, 960.0, 540.0),
+            &mut IdGen::default(),
+            &[],
+            None,
+        );
+        let texts: Vec<String> = blocks
+            .iter()
+            .map(|block| match &block.kind {
+                BlockKind::Paragraph(p) => paragraph_text(p),
+                BlockKind::Heading(h) => paragraph_text(&h.para),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .all(|text| !(text.contains("Built, live") && text.contains("Validation"))),
+            "left and right columns must remain distinct paragraphs: {texts:?}"
+        );
+    }
+
+    #[test]
     fn aligned_columns_do_not_merge_into_the_same_paragraph() {
         let mut runs = Vec::new();
         for i in 0..10 {
@@ -3174,4 +3263,5 @@ mod tests {
             "zero-alpha paths must stay invisible: {blocks:?}"
         );
     }
+
 }

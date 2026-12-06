@@ -793,19 +793,20 @@ enum Media {
     /// An inline vector image: placed size, the parsed SVG, and its
     /// `preserveAspectRatio` (drives the viewBox→box mapping at placement).
     Svg(f64, f64, SvgImage, crate::svg::PreserveAspectRatio),
+    Spacer(f64, f64),
 }
 
 impl Media {
     /// The reserved inline-box width in points.
     fn width(&self) -> f64 {
         match self {
-            Media::Raster(w, ..) | Media::Svg(w, ..) => *w,
+            Media::Raster(w, ..) | Media::Svg(w, ..) | Media::Spacer(w, ..) => *w,
         }
     }
 
     fn height(&self) -> f64 {
         match self {
-            Media::Raster(_, h, ..) | Media::Svg(_, h, ..) => *h,
+            Media::Raster(_, h, ..) | Media::Svg(_, h, ..) | Media::Spacer(_, h) => *h,
         }
     }
 }
@@ -2127,6 +2128,16 @@ impl Flow<'_> {
                     });
                     return;
                 }
+                if st.display == Display::InlineBlock && e.children.is_empty() {
+                    if let Some(w) = st.width.map(|w| w.resolve(avail_w).max(0.0)) {
+                        out.push(InlineItem {
+                            text: String::new(),
+                            style: st.clone(),
+                            media: Some(Media::Spacer(w, st.height.unwrap_or(0.0))),
+                        });
+                        return;
+                    }
+                }
                 // Inline <svg> → native vector box (sized by width/height or viewBox).
                 if e.tag == "svg" {
                     if let Some(img) = crate::svg::from_element(e) {
@@ -2253,7 +2264,7 @@ impl Flow<'_> {
                     style: it.style.clone(),
                     w: m.width(),
                     media: Some(m.clone()),
-                    space_after: true,
+                    space_after: !matches!(m, Media::Spacer(..)),
                 });
                 continue;
             }
@@ -2658,6 +2669,9 @@ impl Flow<'_> {
                     cx += iw
                         + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
                 }
+                Some(Media::Spacer(iw, _)) => {
+                    cx += iw;
+                }
                 None => {
                     // Inline highlight: a run carrying its own `background`
                     // (`<mark>`, or a span with `background-color`) paints a filled
@@ -2779,6 +2793,9 @@ impl Flow<'_> {
                     });
                     cx += iw
                         + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
+                }
+                Some(Media::Spacer(iw, _)) => {
+                    cx += iw;
                 }
                 None => {
                     // Inline highlight behind the glyphs (see the LTR path).
@@ -6066,6 +6083,23 @@ mod tests {
         let first = xs.next().unwrap();
         let second = xs.next().unwrap();
         assert!((second - first - 8.0).abs() < 0.01, "adjacent spans: {first} → {second}");
+    }
+
+    #[test]
+    fn empty_inline_block_reserves_its_exact_width_without_an_extra_space() {
+        let layout = run(
+            r#"<div style="white-space:nowrap"><span>A</span><span style="display:inline-block;width:24pt"></span><span>B</span></div>"#,
+        );
+        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
+            Fragment::Text { x, .. } => Some(*x),
+            _ => None,
+        });
+        let first = xs.next().expect("A");
+        let second = xs.next().expect("B");
+        assert!(
+            (second - first - 32.0).abs() < 0.01,
+            "8pt glyph + 24pt inline-block, no extra space: {first} → {second}"
+        );
     }
 
     #[test]

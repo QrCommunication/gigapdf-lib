@@ -40787,6 +40787,7 @@ mod tests {
                             ..CharStyle::default()
                         },
                         source_index: None,
+                        width_pt: None,
                     })],
                     ..Paragraph::default()
                 },
@@ -41125,6 +41126,7 @@ mod tests {
                         ..CharStyle::default()
                     },
                     source_index: None,
+                    width_pt: None,
                 })],
                 ..Paragraph::default()
             }),

@@ -448,6 +448,7 @@ mod tests {
                 ..CharStyle::default()
             },
             source_index: None,
+            width_pt: None,
         })];
         for _ in 0..breaks {
             runs.push(Inline::LineBreak);
@@ -459,6 +460,7 @@ mod tests {
                     ..CharStyle::default()
                 },
                 source_index: None,
+                width_pt: None,
             }));
         }
         Block {
