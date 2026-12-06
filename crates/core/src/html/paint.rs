@@ -2465,6 +2465,7 @@ fn radial_gradient_svg_image(
             kind: GradKind::Radial {
                 cx,
                 cy,
+                r0: 0.0,
                 r,
                 fx: cx,
                 fy: cy,

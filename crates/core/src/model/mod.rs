@@ -521,6 +521,7 @@ pub struct GradientStop {
 pub struct RadialGradient {
     pub center: [f64; 2],
     pub focus: [f64; 2],
+    pub inner_radius: f64,
     pub radius: f64,
     pub extend: [bool; 2],
 }
@@ -538,8 +539,8 @@ pub struct Gradient {
     /// Additive: never serialized when unset.
     pub axis: Option<[f64; 4]>,
     /// Radial geometry with centre/focus as bbox fractions and radius as a
-    /// fraction of the bbox diagonal. Present only for PDF type-3 shadings
-    /// whose inner circle has radius zero. Additive: never serialized when unset.
+    /// fraction of the bbox diagonal. Present for PDF type-3 shadings.
+    /// Additive: never serialized when unset.
     pub radial: Option<RadialGradient>,
 }
 

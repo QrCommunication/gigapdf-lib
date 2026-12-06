@@ -1557,6 +1557,8 @@ export interface GigaRadialGradient {
   center: [number, number];
   /** Inner focal point as bbox fractions. */
   focus: [number, number];
+  /** Inner-circle radius as a fraction of the bbox diagonal; `0` for a point. */
+  inner_radius?: number;
   /** Outer radius as a fraction of the bbox diagonal. */
   radius: number;
   /** PDF `/Extend`: pad the first/last colours beyond the ramp. */
@@ -1572,7 +1574,7 @@ export interface GigaGradient {
    * When present, this takes precedence over `angle_deg`.
    */
   axis?: [number, number, number, number];
-  /** PDF type-3 radial geometry with a zero-radius inner circle. Additive. */
+  /** PDF type-3 radial geometry, including a nonzero inner radius. Additive. */
   radial?: GigaRadialGradient;
 }
 

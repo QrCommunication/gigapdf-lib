@@ -8761,8 +8761,8 @@ impl Document {
     /// extractor's CTM at the `scn`, forwarded for resolvers whose pattern
     /// semantics do need it.
     ///
-    /// `None` for anything the model can't carry — nonzero-inner-radius radial,
-    /// mesh (types 4–7), function-based (type 1) shadings and tiling patterns — and
+    /// `None` for anything the model can't carry — mesh (types 4–7),
+    /// function-based (type 1) shadings and tiling patterns — and
     /// the extractor falls back to [`resolve_pattern_color_f`](Self::resolve_pattern_color_f)'s
     /// flat stand-in. The colour ramp is simplified to a handful of stops
     /// (piecewise-linear within ~1/128 per channel), so a simple two-colour
@@ -8795,13 +8795,15 @@ impl Document {
                 x1,
                 y1,
                 r1,
-            } if r0.abs() < 1e-9 && r1 > 0.0 => {
+            } if r0 >= 0.0 && r1 > 0.0 => {
                 let center = m.apply(x1, y1);
                 let focus = m.apply(x0, y0);
+                let scale = (m.0[0] * m.0[3] - m.0[1] * m.0[2]).abs().sqrt();
                 let radial = content::vector::PathRadialGradient {
                     center: [center.0, center.1],
                     focus: [focus.0, focus.1],
-                    radius: r1 * (m.0[0] * m.0[3] - m.0[1] * m.0[2]).abs().sqrt(),
+                    inner_radius: r0 * scale,
+                    radius: r1 * scale,
                     extend: sh.extend,
                 };
                 (Some(radial), (0.0, 0.0, 0.0, 0.0))
@@ -14491,7 +14493,7 @@ impl Document {
                     ],
                 )
             }
-            GradKind::Radial { cx, cy, r, fx, fy } => {
+            GradKind::Radial { cx, cy, r0, r, fx, fy } => {
                 let (pcx, pcy) = map(cx, cy);
                 let (pfx, pfy) = map(fx, fy);
                 (
@@ -14499,7 +14501,7 @@ impl Document {
                     vec![
                         Object::Real(pfx),
                         Object::Real(pfy),
-                        Object::Real(0.0),
+                        Object::Real((r0 * rscale).max(0.0)),
                         Object::Real(pcx),
                         Object::Real(pcy),
                         Object::Real((r * rscale).max(0.0)),
@@ -24810,6 +24812,7 @@ fn colrv1_to_svg_gradient(
             kind: GradKind::Radial {
                 cx: c1.0,
                 cy: c1.1,
+                r0: 0.0,
                 r: *r1,
                 fx: c0.0,
                 fy: c0.1,
@@ -28591,6 +28594,7 @@ mod tests {
             kind: GradKind::Radial {
                 cx: 40.0,
                 cy: 40.0,
+                r0: 0.0,
                 r: 40.0,
                 fx: 40.0,
                 fy: 40.0,
@@ -41879,7 +41883,7 @@ mod tests {
             .expect("radial geometry in the model");
         assert!((radial.center[0] - 0.5).abs() < 0.01);
         assert!(radial.center[1].abs() < 0.01);
-        assert!((radial.radius - 40.0 / 8000.0_f64.sqrt()).abs() < 0.001);
+        assert!((radial.radius - 40.0 / (8000.0_f64 / 2.0).sqrt()).abs() < 0.001);
         assert_eq!(radial.extend, [true, true]);
         let json = model.to_json();
         assert!(json.contains("\"radial\""), "radial geometry reaches the model");
@@ -41900,6 +41904,73 @@ mod tests {
         assert!(
             rim[2] > 150 && rim[0] < 110,
             "radial rim ≈ blue, got {rim:?}"
+        );
+    }
+
+    fn radial_shell_gradient_pattern_fixture() -> Vec<u8> {
+        let content = "/Pattern cs /P0 scn 10 10 80 40 re f";
+        raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                   /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                ),
+            ),
+            (
+                5,
+                "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".into(),
+            ),
+            (
+                6,
+                "<< /ShadingType 3 /ColorSpace /DeviceRGB \
+                   /Coords [45 50 15 50 50 40] /Function 7 0 R /Extend [true true] >>"
+                    .into(),
+            ),
+            (
+                7,
+                "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1] \
+                   /C0 [1 0 0] /C1 [0 0 1] /N 1 >>"
+                    .into(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn radial_shell_keeps_its_inner_radius_through_model_and_pdf() {
+        let doc = Document::open(&radial_shell_gradient_pattern_fixture()).unwrap();
+        let model = doc.reconstruct_model();
+        let json = model.to_json();
+        assert!(
+            json.contains("\"inner_radius\""),
+            "the nonzero inner radius reaches model JSON"
+        );
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        assert!(String::from_utf8_lossy(&pdf).contains("/ShadingType 3"));
+        let rebuilt = Document::open(&pdf).expect("rebuilt radial shell parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        let expected = px(&original, 45, 50);
+        let inner = px(&canvas, 45, 50);
+        let rim = px(&canvas, 15, 70);
+        for channel in 0..3 {
+            assert!(
+                (inner[channel] as i16 - expected[channel] as i16).abs() <= 2,
+                "inner colour matches the source: got {inner:?}, expected {expected:?}"
+            );
+        }
+        assert!(
+            rim[2] > 150 && rim[0] < 110,
+            "outer rim ≈ blue, got {rim:?}"
         );
     }
 }

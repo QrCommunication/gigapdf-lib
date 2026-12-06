@@ -1100,6 +1100,7 @@ impl Writer {
                 }
                 self.arr_close();
             }
+            self.k_f64("inner_radius", radial.inner_radius);
             self.k_f64("radius", radial.radius);
             self.key("extend");
             self.arr_open();
@@ -2635,6 +2636,7 @@ impl<'a> Reader<'a> {
         let mut radial = crate::model::RadialGradient {
             center: [0.5, 0.5],
             focus: [0.5, 0.5],
+            inner_radius: 0.0,
             radius: 0.5,
             extend: [false, false],
         };
@@ -2649,6 +2651,7 @@ impl<'a> Reader<'a> {
                         radial.focus = point;
                     }
                 }
+                "inner_radius" => radial.inner_radius = r.number()?,
                 "radius" => radial.radius = r.number()?,
                 "extend" => {
                     let values: Vec<bool> = r.array(Reader::bool)?;

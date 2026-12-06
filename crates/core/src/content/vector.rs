@@ -62,8 +62,7 @@ pub struct VectorPath {
     pub fill: Option<[f64; 3]>,
     /// The full gradient when the fill is an axial or supported radial shading
     /// pattern; `fill` then holds its flat representative stand-in. `None` for
-    /// flat fills and for shading kinds the model can't carry (nonzero-inner-
-    /// radius radial, mesh, function).
+    /// flat fills and for shading kinds the model can't carry (mesh, function).
     pub fill_gradient: Option<PathGradient>,
     /// Stroke colour (RGB `0..=1`) when the paint op strokes; `None` for fill-only.
     pub stroke: Option<[f64; 3]>,
@@ -135,8 +134,8 @@ pub trait NamedColorResolver {
     /// at the `scn`, forwarded for implementors whose pattern semantics need
     /// it; the document-backed resolver maps shading coords by the pattern's
     /// own `/Matrix` alone, matching the engine's rasterizer. The default
-    /// returns `None` (nonzero-inner-radius radial, mesh, function-based and
-    /// tiling patterns), and the caller falls back to the
+    /// returns `None` (mesh, function-based and tiling patterns), and the
+    /// caller falls back to the
     /// [`resolve_pattern`](Self::resolve_pattern) flat stand-in.
     fn resolve_pattern_gradient(&self, _name: &[u8], _ctm: &Matrix) -> Option<PathGradient> {
         None
@@ -151,6 +150,7 @@ pub trait NamedColorResolver {
 pub struct PathRadialGradient {
     pub center: [f64; 2],
     pub focus: [f64; 2],
+    pub inner_radius: f64,
     pub radius: f64,
     pub extend: [bool; 2],
 }

@@ -301,6 +301,7 @@ pub(crate) enum GradKind {
     Radial {
         cx: f64,
         cy: f64,
+        r0: f64,
         r: f64,
         fx: f64,
         fy: f64,
@@ -329,6 +330,7 @@ struct RawGrad {
     cx: Option<f64>,
     cy: Option<f64>,
     r: Option<f64>,
+    inner_radius: Option<f64>,
     fx: Option<f64>,
     fy: Option<f64>,
 }
@@ -1631,6 +1633,7 @@ fn parse_raw_grad(e: &Element) -> RawGrad {
         cx: coord("cx"),
         cy: coord("cy"),
         r: coord("r"),
+        inner_radius: coord("data-inner-radius"),
         fx: coord("fx"),
         fy: coord("fy"),
     }
@@ -1704,6 +1707,7 @@ fn resolve_gradient(id: &str, grads: &Grads, bbox: [f64; 4], ctm: &Mat) -> Optio
             raw.cx = raw.cx.or(parent.cx);
             raw.cy = raw.cy.or(parent.cy);
             raw.r = raw.r.or(parent.r);
+            raw.inner_radius = raw.inner_radius.or(parent.inner_radius);
             raw.fx = raw.fx.or(parent.fx);
             raw.fy = raw.fy.or(parent.fy);
         }
@@ -1735,7 +1739,12 @@ fn resolve_gradient(id: &str, grads: &Grads, bbox: [f64; 4], ctm: &Mat) -> Optio
         } else {
             rf * ((bw * bw + bh * bh) / 2.0).sqrt()
         };
-        GradKind::Radial { cx, cy, r, fx, fy }
+        let r0 = if raw.user_space {
+            raw.inner_radius.unwrap_or(0.0) * ctm.scale_hint()
+        } else {
+            raw.inner_radius.unwrap_or(0.0) * ((bw * bw + bh * bh) / 2.0).sqrt()
+        };
+        GradKind::Radial { cx, cy, r0, r, fx, fy }
     };
     let mut stops = raw.stops;
     stops.sort_by(|a, b| {

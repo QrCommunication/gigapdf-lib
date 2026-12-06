@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.8] - 2026-12-06
+
+### Added
+
+- `GigaRadialGradient.inner_radius` carries the inner circle of PDF type-3
+  radial shadings. Inner and outer radii survive model JSON and are emitted with
+  their exact `/Coords` in `modelToPdf()`, using SVG-compatible normalization.
+  Mesh shadings retain their previous fallback.
+
 ## [0.125.7] - 2026-12-06
 
 ### Added

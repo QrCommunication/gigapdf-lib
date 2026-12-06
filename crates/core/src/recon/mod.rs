@@ -629,7 +629,8 @@ fn shape_gradient(
                     radial: Some(RadialGradient {
                         center: normalize(radial.center[0], radial.center[1]),
                         focus: normalize(radial.focus[0], radial.focus[1]),
-                        radius: radial.radius / (w * w + h * h).sqrt(),
+                        inner_radius: radial.inner_radius / ((w * w + h * h) / 2.0).sqrt(),
+                        radius: radial.radius / ((w * w + h * h) / 2.0).sqrt(),
                         extend: radial.extend,
                     }),
                 };

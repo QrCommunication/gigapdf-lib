@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.8] - 2026-12-06
+
+### Added
+
+- Preserve nonzero inner radii in PDF type-3 radial shadings as
+  `RadialGradient.inner_radius` and `GigaRadialGradient.inner_radius`. Both radii
+  use the SVG objectBoundingBox normalization, so two-circle gradients round-trip
+  through model JSON, HTML and PDF without shrinking or becoming flat. Mesh
+  shadings retain their existing fallback.
+
 ## [0.125.7] - 2026-12-06
 
 ### Added

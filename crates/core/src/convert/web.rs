@@ -1028,12 +1028,13 @@ fn svg_gradient_defs(g: &crate::model::Gradient) -> String {
             stops.push_str("/>");
         }
         return format!(
-            "<defs><radialGradient id=\"g\" cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\">{stops}</radialGradient></defs>",
+            "<defs><radialGradient id=\"g\" cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\" data-inner-radius=\"{}\">{stops}</radialGradient></defs>",
             n(radial.center[0]),
             n(radial.center[1]),
             n(radial.radius),
             n(radial.focus[0]),
             n(radial.focus[1]),
+            n(radial.inner_radius),
         );
     }
     // An exact captured axis (PDF shading `/Coords`) primes over the angle
