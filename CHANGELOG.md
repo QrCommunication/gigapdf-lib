@@ -9,6 +9,27 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.124.0] - 2026-12-06
+
+### Added
+
+- Legacy DOC/XLS/PPT readers recover structured text, formatting, tables, images,
+  slide geometry and notes; BIFF column charts resolve their cell ranges into
+  native vectors plus accessible data tables, and PPT slides inherit non-
+  placeholder master content.
+- Image alternative text round-trips through Office, RTF and ordinary tagged PDF
+  exports. GigaPDF multi-sheet CSV markers reimport sheet names and typed values.
+
+### Fixed
+
+- Preserve embedded chart previews and render their WMF/EMF text with real
+  TrueType outlines instead of placeholder boxes.
+- Honour explicit line breaks and faux-bold during model→PDF rendering, keep
+  mixed-content pagination intact, and avoid quadratic PDF object growth when
+  replacing page content.
+- Recover ordinary Unicode mappings for private-use `/ToUnicode` entries when the
+  embedded font cmap provides an equivalent non-private mapping.
+
 ## [0.123.1] - 2026-12-03
 
 ### Security

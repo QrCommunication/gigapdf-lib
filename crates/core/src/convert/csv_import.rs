@@ -1,7 +1,7 @@
 //! CSV → unified editable [`Document`](crate::model::Document) importer.
 //!
 //! A correct, dependency-free CSV reader (RFC 4180) that lowers a delimited file
-//! into a single typed [`SheetBlock`] — the natural editable shape for tabular
+//! into typed sheets — the natural editable shape for tabular
 //! data, the same typed-cell model the XLSX/ODS reconstruction produces:
 //!
 //! - Quoted fields (`"…"`) may contain the delimiter, line breaks, and escaped
@@ -16,6 +16,8 @@
 //!   text for anything ambiguous (leading-zero codes, phone numbers, …) so a ZIP
 //!   like `01234` is never truncated to an integer. See `infer_cell`.
 //!
+//! GigaPDF's own multi-sheet exports carry explicit `#gigapdf:sheet=<name>`
+//! records, recognised only when at least two occur and the first record is one.
 //! A leading UTF-8 BOM is stripped. Empty input (no fields) yields `None`.
 
 use crate::convert::style::Generic;
@@ -39,10 +41,26 @@ const DATETIME_FORMAT: &str = "yyyy-mm-dd hh:mm:ss";
 /// Candidate field delimiters, tried in order for auto-detection.
 const DELIMITERS: [u8; 4] = [b',', b';', b'\t', b'|'];
 
-/// CSV bytes → [`Document`]: one section / one page holding a single typed
-/// [`SheetBlock`]. Returns `None` if the input has no parseable fields.
+/// GigaPDF's explicit sheet marker, used only by multi-sheet CSV exports.
+pub(crate) const CSV_SHEET_PREFIX: &str = "#gigapdf:sheet=";
+
+const TIME_FORMAT: &str = "hh:mm:ss";
+
+/// CSV bytes → [`Document`]: one section / one page holding typed sheets.
+/// Returns `None` if the input has no parseable fields.
 pub fn csv_to_model(bytes: &[u8]) -> Option<Document> {
     let text = decode(bytes);
+    let comma_records = parse_records(&text, b',');
+    let marker_count = comma_records
+        .iter()
+        .filter(|record| sheet_marker(record).is_some())
+        .count();
+    if marker_count >= 2 && sheet_marker(comma_records.first()?).is_some() {
+        return Some(document_from_sheets(sheets_from_marked_records(
+            &comma_records,
+        )));
+    }
+
     let delim = detect_delimiter(&text);
     let records = parse_records(&text, delim);
     // Reject input with no real content: no records, or every record is just
@@ -51,25 +69,62 @@ pub fn csv_to_model(bytes: &[u8]) -> Option<Document> {
     if !has_content {
         return None;
     }
+    Some(document_from_sheets(vec![make_sheet(
+        String::new(),
+        &records,
+    )]))
+}
 
-    let ncols = records.iter().map(Vec::len).max().unwrap_or(0).max(1);
-    let mut rows = Vec::with_capacity(records.len());
-    for (idx, rec) in records.iter().enumerate() {
-        rows.push(make_row(rec, ncols, idx == 0));
+fn sheet_marker(record: &[String]) -> Option<&str> {
+    let [field] = record else { return None };
+    field.strip_prefix(CSV_SHEET_PREFIX)
+}
+
+fn sheets_from_marked_records(records: &[Vec<String>]) -> Vec<Sheet> {
+    let mut sheets: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        if let Some(name) = sheet_marker(record) {
+            sheets.push((name.to_string(), Vec::new()));
+            continue;
+        }
+        let Some((_, rows)) = sheets.last_mut() else {
+            continue;
+        };
+        let separator = record.len() == 1
+            && record[0].is_empty()
+            && records
+                .get(index + 1)
+                .is_some_and(|next| sheet_marker(next).is_some());
+        if !separator {
+            rows.push(record.clone());
+        }
     }
+    sheets
+        .into_iter()
+        .map(|(name, records)| make_sheet(name, &records))
+        .collect()
+}
 
+fn make_sheet(name: String, records: &[Vec<String>]) -> Sheet {
+    let ncols = records.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let rows = records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| make_row(record, ncols, index == 0))
+        .collect();
+    Sheet {
+        name,
+        rows,
+        ..Default::default()
+    }
+}
+
+fn document_from_sheets(sheets: Vec<Sheet>) -> Document {
     let block = Block {
-        kind: BlockKind::Sheet(SheetBlock {
-            sheets: vec![Sheet {
-                name: String::new(),
-                rows,
-                ..Default::default()
-            }],
-        }),
+        kind: BlockKind::Sheet(SheetBlock { sheets }),
         ..Block::default()
     };
-
-    Some(Document {
+    Document {
         sections: vec![Section {
             geometry: crate::model::PageGeometry::default(),
             pages: vec![Page {
@@ -79,7 +134,7 @@ pub fn csv_to_model(bytes: &[u8]) -> Option<Document> {
             ..Default::default()
         }],
         ..Document::default()
-    })
+    }
 }
 
 /// Decode the byte buffer as UTF-8 (lossy), stripping a leading BOM.
@@ -293,6 +348,12 @@ pub(crate) fn infer_cell(text: &str) -> (CellValue, Option<String>) {
         };
         return (CellValue::Number(serial), Some(fmt.to_string()));
     }
+    if let Some((seconds, _)) = parse_iso_time(trimmed) {
+        return (
+            CellValue::Number(seconds / 86_400.0),
+            Some(TIME_FORMAT.to_string()),
+        );
+    }
     if let Some(n) = parse_number(trimmed) {
         return (CellValue::Number(n), None);
     }
@@ -430,8 +491,13 @@ fn parse_iso_date(s: &str) -> Option<(f64, bool)> {
         has_time = true;
     }
 
-    let serial = days_from_civil(year, month, day)? as f64 + frac_day;
-    Some((serial, has_time))
+    let mut serial = days_from_civil(year, month, day)? as f64 + frac_day;
+    // Before 1900-03-01, Excel has no phantom leap-day offset yet and starts at
+    // 1900-01-01 == 1 rather than 2.
+    if (year, month, day) < (1900, 3, 1) {
+        serial -= 1.0;
+    }
+    (serial >= 0.0).then_some((serial, has_time))
 }
 
 /// Parse `HH:MM[:SS]` (the only forms accepted) into `(seconds_of_day, true)`.
@@ -666,6 +732,19 @@ mod tests {
     // ── Type inference (the #4 "import" item) ──────────────────────────────
 
     #[test]
+    fn isolated_marker_like_text_remains_an_ordinary_csv_cell() {
+        let doc = csv_to_model(b"#gigapdf:sheet=NotMetadata\nvalue").expect("csv");
+        let sheet = sheet(&doc);
+        assert_eq!(sheet.name, "");
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(
+            cell_text(&sheet.rows[0].cells[0]),
+            "#gigapdf:sheet=NotMetadata"
+        );
+        assert_eq!(cell_text(&sheet.rows[1].cells[0]), "value");
+    }
+
+    #[test]
     fn integer_cell_is_number() {
         // `42` → integer-valued number cell.
         let doc = csv_to_model(b"n\n42").expect("csv");
@@ -708,9 +787,9 @@ mod tests {
         // Gregorian, i.e. without the legacy 1900 phantom-leap-day offset).
         assert_eq!(c.value, CellValue::Number(46_198.0));
         assert_eq!(c.number_format.as_deref(), Some("yyyy-mm-dd"));
-        // A well-known anchor: 1900-01-01 == serial 2 in this convention.
+        // The Excel 1900 date system starts at 1900-01-01 == serial 1.
         let anchor = csv_to_model(b"d\n1900-01-01").expect("csv");
-        assert_eq!(cell(&anchor, 1, 0).value, CellValue::Number(2.0));
+        assert_eq!(cell(&anchor, 1, 0).value, CellValue::Number(1.0));
     }
 
     #[test]

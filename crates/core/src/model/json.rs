@@ -1029,6 +1029,12 @@ impl Writer {
         self.k_f64("stroke_width", s.stroke_width);
         self.key("dash");
         self.f64_array(&s.dash);
+        if let Some(alpha) = s.fill_alpha {
+            self.k_f64("fill_alpha", alpha);
+        }
+        if let Some(alpha) = s.stroke_alpha {
+            self.k_f64("stroke_alpha", alpha);
+        }
         // Gradient fill + drop shadow: additive, emitted when set.
         if let Some(g) = &s.fill_gradient {
             self.key("fill_gradient");
@@ -1103,6 +1109,10 @@ impl Writer {
         self.obj_open();
         self.key("blocks");
         self.block_array(&tb.blocks);
+        if let Some(paint) = &tb.paint {
+            self.key("paint");
+            self.shape(paint);
+        }
         self.obj_close();
     }
 
@@ -1564,12 +1574,7 @@ impl<'a> Reader<'a> {
         }
         // No digits, or the number continues as a fraction/exponent ⇒ not a
         // plain integer: rewind for the caller's fallback path.
-        if self.i == start
-            || matches!(
-                self.b.get(self.i),
-                Some(b'.') | Some(b'e') | Some(b'E')
-            )
-        {
+        if self.i == start || matches!(self.b.get(self.i), Some(b'.') | Some(b'e') | Some(b'E')) {
             self.i = start;
             return None;
         }
@@ -2514,6 +2519,8 @@ impl<'a> Reader<'a> {
                 "stroke" => s.stroke = r.opt_rgb()?,
                 "stroke_width" => s.stroke_width = r.number()?,
                 "dash" => s.dash = r.array(Reader::number)?,
+                "fill_alpha" => s.fill_alpha = Some(r.number()?),
+                "stroke_alpha" => s.stroke_alpha = Some(r.number()?),
                 "fill_gradient" => s.fill_gradient = Some(r.gradient()?),
                 "shadow" => s.shadow = Some(r.shadow()?),
                 _ => return None,
@@ -2606,6 +2613,7 @@ impl<'a> Reader<'a> {
         self.object(|r, k| {
             match k {
                 "blocks" => tb.blocks = r.array(Reader::block)?,
+                "paint" => tb.paint = Some(r.shape()?),
                 _ => return None,
             }
             Some(())
@@ -3297,6 +3305,7 @@ mod tests {
                     frame: Some(Rect::new(50.0, 50.0, 400.0, 100.0)),
                     rotation: Rotation::D0,
                     kind: BlockKind::TextBox(TextBox {
+                        paint: None,
                         blocks: vec![Block {
                             id: BlockId(301),
                             frame: None,
@@ -3844,6 +3853,8 @@ mod tests {
                     Block {
                         kind: BlockKind::Shape(Shape {
                             fill: Some([0.2, 0.4, 0.6]),
+                            fill_alpha: Some(0.75),
+                            stroke_alpha: Some(0.5),
                             fill_gradient: Some(Gradient {
                                 stops: vec![
                                     GradientStop {
@@ -3944,6 +3955,8 @@ mod tests {
             "size_pt",
             "crop",
             "fill_gradient",
+            "fill_alpha",
+            "stroke_alpha",
             "\"shadow\"",
             "freeze",
             "rotation_deg",

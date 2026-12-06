@@ -1183,14 +1183,46 @@ pub fn docx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
     // with no distinct part lowers to `Some(vec![])` — a *blank* variant.
     let title_pg = docx_title_pg(&doc);
     let even_odd = docx_even_and_odd_headers(zip);
-    let header_first =
-        docx_hf_variant_model(zip, &doc, &rels, &ctx, "header", "first", title_pg, &mut resources);
-    let footer_first =
-        docx_hf_variant_model(zip, &doc, &rels, &ctx, "footer", "first", title_pg, &mut resources);
-    let header_even =
-        docx_hf_variant_model(zip, &doc, &rels, &ctx, "header", "even", even_odd, &mut resources);
-    let footer_even =
-        docx_hf_variant_model(zip, &doc, &rels, &ctx, "footer", "even", even_odd, &mut resources);
+    let header_first = docx_hf_variant_model(
+        zip,
+        &doc,
+        &rels,
+        &ctx,
+        "header",
+        "first",
+        title_pg,
+        &mut resources,
+    );
+    let footer_first = docx_hf_variant_model(
+        zip,
+        &doc,
+        &rels,
+        &ctx,
+        "footer",
+        "first",
+        title_pg,
+        &mut resources,
+    );
+    let header_even = docx_hf_variant_model(
+        zip,
+        &doc,
+        &rels,
+        &ctx,
+        "header",
+        "even",
+        even_odd,
+        &mut resources,
+    );
+    let footer_even = docx_hf_variant_model(
+        zip,
+        &doc,
+        &rels,
+        &ctx,
+        "footer",
+        "even",
+        even_odd,
+        &mut resources,
+    );
     let mut document = flow_document_pages(pages.finish(), page_geometry(geom));
     document.resources.images = resources;
     if let Some(section) = document.sections.first_mut() {
@@ -2137,7 +2169,10 @@ fn docx_paragraph_model(
                             };
                             floating.push(Block {
                                 frame,
-                                kind: BlockKind::TextBox(model::TextBox { blocks }),
+                                kind: BlockKind::TextBox(model::TextBox {
+                                    blocks,
+                                    paint: None,
+                                }),
                                 ..Block::default()
                             });
                         }
@@ -2662,8 +2697,15 @@ fn intern_media(
     resources: &mut BTreeMap<u64, model::ImageResource>,
 ) -> Option<u64> {
     let raw = zip.get(key)?;
-    let (bytes, format): (Vec<u8>, &'static str) = match classify_media(key, raw)? {
-        MediaIntern::Keep(fmt) => (raw.clone(), fmt),
+    intern_media_bytes(raw, resources)
+}
+
+pub(crate) fn intern_media_bytes(
+    raw: &[u8],
+    resources: &mut BTreeMap<u64, model::ImageResource>,
+) -> Option<u64> {
+    let (bytes, format): (Vec<u8>, &'static str) = match classify_media("image", raw)? {
+        MediaIntern::Keep(fmt) => (raw.to_vec(), fmt),
         MediaIntern::MetafileToPng => {
             let r = crate::convert::metafile::decode_metafile(raw)?;
             (
@@ -3520,6 +3562,8 @@ pub fn xlsx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
     sheet_parts.sort_by_key(|(n, _)| *n);
 
     let mut sheets = Vec::new();
+    let mut images = Vec::new();
+    let mut resources = BTreeMap::new();
     for (idx, (n, xml)) in sheet_parts.iter().enumerate() {
         let name = names
             .get(idx)
@@ -3537,16 +3581,266 @@ pub fn xlsx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
             &styles,
             &rels,
             print_areas.get(&idx),
+            true,
         ));
+        images.extend(
+            xlsx_drawing_images(zip, *n, xml, &mut resources)
+                .into_iter()
+                .map(|drawing| Block {
+                    frame: Some(model::Rect::new(
+                        drawing.x,
+                        drawing.y,
+                        drawing.image.size_pt.map(|s| s.0).unwrap_or(0.0),
+                        drawing.image.size_pt.map(|s| s.1).unwrap_or(0.0),
+                    )),
+                    kind: BlockKind::Image(drawing.image),
+                    ..Block::default()
+                }),
+        );
     }
 
     let block = Block {
         kind: BlockKind::Sheet(SheetBlock { sheets }),
         ..Block::default()
     };
-    let mut doc = flow_document(vec![block], page_geometry(PageGeom::tabular_default()));
+    let mut blocks = vec![block];
+    blocks.extend(images);
+    let mut doc = flow_document(blocks, page_geometry(PageGeom::tabular_default()));
+    doc.resources.images = resources;
     doc.meta = ooxml_doc_meta(zip);
     doc
+}
+
+#[derive(Debug, Clone)]
+struct XlsxDrawingImage {
+    row: usize,
+    col: usize,
+    x: f64,
+    y: f64,
+    image: model::ImageRef,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct XlsxAnchorMarker {
+    col: usize,
+    row: usize,
+    col_off: f64,
+    row_off: f64,
+}
+
+fn xlsx_drawing_images(
+    zip: &BTreeMap<String, Vec<u8>>,
+    sheet_n: usize,
+    sheet_xml: &str,
+    resources: &mut BTreeMap<u64, model::ImageResource>,
+) -> Vec<XlsxDrawingImage> {
+    let mut sheet = Xml::new(sheet_xml);
+    let mut drawing_rid = None;
+    while let Some(tok) = sheet.next() {
+        if let Tok::Open(name, attrs, _) = tok {
+            if local(&name) == "drawing" {
+                drawing_rid = attr(&attrs, "embed")
+                    .or_else(|| attr(&attrs, "id"))
+                    .map(str::to_string);
+                break;
+            }
+        }
+    }
+    let Some(drawing_rid) = drawing_rid else {
+        return Vec::new();
+    };
+    let sheet_rels = zip
+        .get(&format!("xl/worksheets/_rels/sheet{sheet_n}.xml.rels"))
+        .map(|b| parse_rels(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+    let Some(target) = sheet_rels.get(&drawing_rid) else {
+        return Vec::new();
+    };
+    let drawing_key = resolve_rel_part("xl/worksheets", target);
+    let Some(drawing_xml) = zip.get(&drawing_key) else {
+        return Vec::new();
+    };
+    let drawing_xml = String::from_utf8_lossy(drawing_xml);
+    let Some((drawing_dir, drawing_file)) = drawing_key.rsplit_once('/') else {
+        return Vec::new();
+    };
+    let drawing_rels = zip
+        .get(&format!("{drawing_dir}/_rels/{drawing_file}.rels"))
+        .map(|b| parse_rels(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    let mut xml = Xml::new(&drawing_xml);
+    while let Some(tok) = xml.next() {
+        let Tok::Open(name, _, false) = tok else {
+            continue;
+        };
+        let anchor = local(&name);
+        if !matches!(anchor, "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor") {
+            continue;
+        }
+        if let Some(image) = xlsx_drawing_anchor(
+            &mut xml,
+            anchor,
+            zip,
+            sheet_xml,
+            drawing_dir,
+            &drawing_rels,
+            resources,
+        ) {
+            out.push(image);
+        }
+    }
+    out
+}
+
+fn xlsx_drawing_anchor(
+    xml: &mut Xml,
+    anchor: &str,
+    zip: &BTreeMap<String, Vec<u8>>,
+    sheet_xml: &str,
+    drawing_dir: &str,
+    rels: &BTreeMap<String, String>,
+    resources: &mut BTreeMap<u64, model::ImageResource>,
+) -> Option<XlsxDrawingImage> {
+    let mut from = XlsxAnchorMarker::default();
+    let mut to = XlsxAnchorMarker::default();
+    let mut marker: Option<bool> = None;
+    let mut field: Option<String> = None;
+    let mut extent: Option<(f64, f64)> = None;
+    let mut absolute_pos: Option<(f64, f64)> = None;
+    let mut rid: Option<String> = None;
+    let mut alt: Option<String> = None;
+    let mut crop: Option<[f64; 4]> = None;
+
+    while let Some(tok) = xml.next() {
+        match tok {
+            Tok::Open(name, attrs, _) => match local(&name) {
+                "from" | "to" => marker = Some(local(&name) == "from"),
+                "col" | "row" | "colOff" | "rowOff" => field = Some(local(&name).to_string()),
+                "ext" => {
+                    let w = attr(&attrs, "cx").and_then(|v| v.trim().parse::<f64>().ok());
+                    let h = attr(&attrs, "cy").and_then(|v| v.trim().parse::<f64>().ok());
+                    extent = w.zip(h);
+                }
+                "pos" if anchor == "absoluteAnchor" => {
+                    let x = attr(&attrs, "x").and_then(|v| v.trim().parse::<f64>().ok());
+                    let y = attr(&attrs, "y").and_then(|v| v.trim().parse::<f64>().ok());
+                    absolute_pos = x.zip(y);
+                }
+                "blip" => {
+                    rid = attr(&attrs, "embed")
+                        .or_else(|| attr(&attrs, "link"))
+                        .map(str::to_string);
+                }
+                "cNvPr" => {
+                    alt = attr(&attrs, "descr")
+                        .or_else(|| attr(&attrs, "name"))
+                        .map(str::to_string);
+                }
+                "srcRect" => {
+                    let mut values = [0.0; 4];
+                    for (slot, key) in values.iter_mut().zip(["l", "t", "r", "b"]) {
+                        if let Some(value) =
+                            attr(&attrs, key).and_then(|v| v.trim().parse::<f64>().ok())
+                        {
+                            *slot = (value / 100_000.0).clamp(0.0, 1.0);
+                        }
+                    }
+                    crop = (values.iter().any(|v| *v > 0.0)).then_some(values);
+                }
+                _ => {}
+            },
+            Tok::Text(text) => {
+                let (Some(from_marker), Some(field_name)) = (marker, field.as_deref()) else {
+                    continue;
+                };
+                let Ok(value) = text.trim().parse::<f64>() else {
+                    continue;
+                };
+                let target = if from_marker { &mut from } else { &mut to };
+                match field_name {
+                    "col" => target.col = value.max(0.0) as usize,
+                    "row" => target.row = value.max(0.0) as usize,
+                    "colOff" => target.col_off = value,
+                    "rowOff" => target.row_off = value,
+                    _ => {}
+                }
+            }
+            Tok::Close(name) => match local(&name) {
+                "from" | "to" => marker = None,
+                "col" | "row" | "colOff" | "rowOff" => field = None,
+                name if name == anchor => break,
+                _ => {}
+            },
+        }
+    }
+
+    let (start_x, start_y) = absolute_pos
+        .map(|(x, y)| (x / EMU_PER_PT, y / EMU_PER_PT))
+        .unwrap_or_else(|| xlsx_anchor_point(sheet_xml, from));
+    let (width, height) = match extent {
+        Some((w, h)) => (w / EMU_PER_PT, h / EMU_PER_PT),
+        None => {
+            let (end_x, end_y) = xlsx_anchor_point(sheet_xml, to);
+            (end_x - start_x, end_y - start_y)
+        }
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let target = rels.get(&rid?)?;
+    let key = resolve_rel_part(drawing_dir, target);
+    Some(XlsxDrawingImage {
+        row: from.row,
+        col: from.col,
+        x: start_x,
+        y: start_y,
+        image: model::ImageRef {
+            resource: intern_media(zip, &key, resources)?,
+            alt,
+            size_pt: Some((width, height)),
+            crop,
+        },
+    })
+}
+
+fn xlsx_anchor_point(sheet_xml: &str, marker: XlsxAnchorMarker) -> (f64, f64) {
+    const DEFAULT_COL_WIDTH: f64 = 64.0;
+    const DEFAULT_ROW_HEIGHT: f64 = 15.0;
+    let mut x = marker.col as f64 * DEFAULT_COL_WIDTH + marker.col_off / EMU_PER_PT;
+    let mut y = marker.row as f64 * DEFAULT_ROW_HEIGHT + marker.row_off / EMU_PER_PT;
+    let mut xml = Xml::new(sheet_xml);
+    while let Some(tok) = xml.next() {
+        let Tok::Open(name, attrs, _) = tok else {
+            continue;
+        };
+        match local(&name) {
+            "col" => {
+                let min = attr(&attrs, "min").and_then(|v| v.trim().parse::<usize>().ok());
+                let max = attr(&attrs, "max").and_then(|v| v.trim().parse::<usize>().ok());
+                let width = attr(&attrs, "width").and_then(|v| v.trim().parse::<f64>().ok());
+                if let (Some(min), Some(max), Some(width)) = (min, max, width) {
+                    let first = min.saturating_sub(1);
+                    let last = max.saturating_sub(1).min(marker.col);
+                    if first <= last {
+                        x += (last - first + 1) as f64 * (width * 7.0 - DEFAULT_COL_WIDTH);
+                    }
+                }
+            }
+            "row" => {
+                let row = attr(&attrs, "r").and_then(|v| v.trim().parse::<usize>().ok());
+                let height = attr(&attrs, "ht").and_then(|v| v.trim().parse::<f64>().ok());
+                if let (Some(row), Some(height)) = (row, height) {
+                    if row.saturating_sub(1) <= marker.row {
+                        y += height - DEFAULT_ROW_HEIGHT;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (x, y)
 }
 
 /// An inclusive rectangle of sheet cells (0-based row/column corners), with
@@ -3904,6 +4198,7 @@ fn xlsx_sheet_model(
     styles: &XlsxStyles,
     rels: &BTreeMap<String, String>,
     print_area: Option<&Vec<SheetRange>>,
+    filter_display: bool,
 ) -> Sheet {
     // Reuse the worksheet merge parser; map the engine's tuple form to the
     // model's `MergeRange` struct (0-based inclusive corners).
@@ -4212,20 +4507,33 @@ fn xlsx_sheet_model(
         cells[c].hyperlink = Some(target);
     }
 
+    let mut calculated = Sheet {
+        name: String::new(),
+        rows,
+        merges,
+        col_widths: Vec::new(),
+        freeze: None,
+    };
+    model::sheet::evaluate_missing_formulas(&mut calculated);
+    rows = calculated.rows;
+    merges = calculated.merges;
+
     // Display-fidelity passes — the first two in the **authored** grid
     // coordinates (rule ranges and the print area reference them), then the
     // structural hidden-row/column removal that shifts the surviving grid.
-    xlsx_apply_conditional_fills(&mut rows, cf_rules, styles);
-    if let Some(ranges) = print_area.filter(|r| !r.is_empty()) {
-        xlsx_apply_print_area(&mut rows, &mut merges, ranges);
+    if filter_display {
+        xlsx_apply_conditional_fills(&mut rows, cf_rules, styles);
+        if let Some(ranges) = print_area.filter(|r| !r.is_empty()) {
+            xlsx_apply_print_area(&mut rows, &mut merges, ranges);
+        }
+        xlsx_remove_hidden(
+            &mut rows,
+            &mut merges,
+            &mut col_w,
+            &hidden_rows,
+            &hidden_cols,
+        );
     }
-    xlsx_remove_hidden(
-        &mut rows,
-        &mut merges,
-        &mut col_w,
-        &hidden_rows,
-        &hidden_cols,
-    );
 
     // Materialise per-column widths (points) from the `<cols>` ranges: dense
     // `0..=highest` with gaps left at the default `0.0`, then trailing defaults
@@ -5118,6 +5426,8 @@ struct PptxShapeStyle {
     /// Dash pattern in points (`a:ln/a:custDash` stops scaled by the line width);
     /// empty for a solid line or a `a:prstDash`.
     dash: Vec<f64>,
+    fill_alpha: Option<f64>,
+    stroke_alpha: Option<f64>,
     /// Full gradient fill (`a:gradFill`: every stop + `a:lin@ang`), when the
     /// shape declares one with ≥ 2 stops. [`fill`](Self::fill) stays the first
     /// stop's colour (the flat fallback). See [`model::Gradient`].
@@ -5154,6 +5464,8 @@ fn pptx_parse_sp_pr(
 
     // Fill accumulators (shape-level, i.e. NOT inside an `a:ln`).
     let mut fill = PptxFillColor::default();
+    let mut fill_alpha = 1.0_f64;
+    let mut line_alpha = 1.0_f64;
     let mut in_fill = false;
     let mut fill_grad_done = false;
     // Full-gradient capture (shape-level `a:gradFill` only): every `a:gs` stop
@@ -5303,6 +5615,10 @@ fn pptx_parse_sp_pr(
                             shdw_alpha = v;
                         } else if let Some((_, _, a)) = cur_stop.as_mut() {
                             *a = v;
+                        } else if ln_in_fill {
+                            line_alpha = v;
+                        } else if in_fill {
+                            fill_alpha = v;
                         }
                     }
                 }
@@ -5395,6 +5711,8 @@ fn pptx_parse_sp_pr(
     }
 
     style.fill = fill.finish_with(theme).as_deref().and_then(hex_to_rgb_f64);
+    style.fill_alpha = (fill_alpha < 1.0).then_some(fill_alpha);
+    style.stroke_alpha = (line_alpha < 1.0).then_some(line_alpha);
     // A line with an explicit `a:noFill` is stroke-less; otherwise resolve its
     // colour (a bare `a:ln` with a width but no fill leaves `stroke = None`).
     if !ln_no_fill {
@@ -5996,6 +6314,8 @@ fn pptx_shape_or_textbox(
                         stroke: style.stroke,
                         stroke_width: style.stroke_width,
                         dash: style.dash,
+                        fill_alpha: style.fill_alpha,
+                        stroke_alpha: style.stroke_alpha,
                         fill_gradient: style.fill_gradient,
                         shadow: style.shadow,
                     }),
@@ -6006,10 +6326,28 @@ fn pptx_shape_or_textbox(
         return;
     }
 
+    let paint = if pptx_shape_style_has_paint(&style) {
+        frame.map(|rect| model::Shape {
+            segments: pptx_geom_segments(&style.geom, rect.w, rect.h),
+            fill: style.fill,
+            stroke: style.stroke,
+            stroke_width: style.stroke_width,
+            dash: style.dash,
+            fill_alpha: style.fill_alpha,
+            stroke_alpha: style.stroke_alpha,
+            fill_gradient: style.fill_gradient,
+            shadow: style.shadow,
+        })
+    } else {
+        None
+    };
     let block = Block {
         frame,
         rotation,
-        kind: BlockKind::TextBox(model::TextBox { blocks: paras }),
+        kind: BlockKind::TextBox(model::TextBox {
+            blocks: paras,
+            paint,
+        }),
         ..Block::default()
     };
 
@@ -6038,6 +6376,7 @@ fn pptx_pic_model(
     let mut xfrm = XfrmBox::default();
     let mut have_xfrm = false;
     let mut img: Option<Block> = None;
+    let mut alt = None;
     // `p:blipFill/a:srcRect` — the picture crop, applied to the image ref.
     let mut crop: Option<[f64; 4]> = None;
 
@@ -6057,6 +6396,10 @@ fn pptx_pic_model(
                     }
                 }
                 "srcRect" if crop.is_none() => crop = parse_src_rect(&attrs),
+                "cNvPr" => {
+                    alt = pick_nonblank(attr(&attrs, "descr"))
+                        .or_else(|| pick_nonblank(attr(&attrs, "title")));
+                }
                 _ => {}
             },
             Tok::Close(name) if local(&name) == "pic" => break,
@@ -6070,6 +6413,7 @@ fn pptx_pic_model(
         block.rotation = rotation;
         if let BlockKind::Image(image) = &mut block.kind {
             image.crop = crop;
+            image.alt = alt;
         }
         acc.shapes.push(block);
     }
@@ -6162,6 +6506,7 @@ fn pptx_graphic_frame_model(
             rotation,
             kind: BlockKind::TextBox(model::TextBox {
                 blocks: vec![text_paragraph_block("[graphic]".to_string())],
+                paint: None,
             }),
             ..Block::default()
         });
@@ -7264,9 +7609,12 @@ fn odf_walk_model(
                     }
                     // A body-level `draw:frame` (sibling to paragraphs): a text
                     // box → a text-box block, a picture → an image block.
-                    "frame" if !sc => match odf_frame_content(x, ctx, resources) {
+                    "frame" if !sc => match odf_frame_content(x, ctx, resources, &attrs) {
                         OdfFrameContent::TextBox(blocks) => out.push(Block {
-                            kind: BlockKind::TextBox(model::TextBox { blocks }),
+                            kind: BlockKind::TextBox(model::TextBox {
+                                blocks,
+                                paint: None,
+                            }),
                             ..Block::default()
                         }),
                         OdfFrameContent::Image(img) => out.push(Block {
@@ -7388,6 +7736,7 @@ fn odf_frame_content(
     x: &mut Xml,
     ctx: &OdfModelCtx,
     resources: &mut BTreeMap<u64, model::ImageResource>,
+    frame_attrs: &[(String, String)],
 ) -> OdfFrameContent {
     let mut blocks: Vec<Block> = Vec::new();
     let mut found_box = false;
@@ -7423,7 +7772,12 @@ fn odf_frame_content(
     }
     if found_box && !blocks.is_empty() {
         OdfFrameContent::TextBox(blocks)
-    } else if let Some(img) = image {
+    } else if let Some(mut img) = image {
+        img.alt = odp_frame_alt(None, None, frame_attrs);
+        img.size_pt = attr(frame_attrs, "width")
+            .and_then(parse_odf_pt)
+            .zip(attr(frame_attrs, "height").and_then(parse_odf_pt))
+            .or(img.size_pt);
         OdfFrameContent::Image(img)
     } else {
         OdfFrameContent::Empty
@@ -7480,13 +7834,8 @@ fn odf_inline_model(
                     // model instead of flattening into the host paragraph.
                     "note" if !sc => {
                         let ordinal = outline.footnotes.len() + 1;
-                        let (id, blocks) = odf_note_structured(
-                            x,
-                            ctx,
-                            attr(&attrs, "id"),
-                            ordinal,
-                            resources,
-                        );
+                        let (id, blocks) =
+                            odf_note_structured(x, ctx, attr(&attrs, "id"), ordinal, resources);
                         if !outline.footnotes.iter().any(|f| f.id == id) {
                             outline.footnotes.push(model::Footnote {
                                 id: id.clone(),
@@ -7527,9 +7876,12 @@ fn odf_inline_model(
                     // A `draw:frame`: a paragraph-anchored text box flushes as a
                     // sibling block; a picture frame emits an inline image (so the
                     // image keeps its place in the run flow).
-                    "frame" if !sc => match odf_frame_content(x, ctx, resources) {
+                    "frame" if !sc => match odf_frame_content(x, ctx, resources, &attrs) {
                         OdfFrameContent::TextBox(blocks) => out_blocks.push(Block {
-                            kind: BlockKind::TextBox(model::TextBox { blocks }),
+                            kind: BlockKind::TextBox(model::TextBox {
+                                blocks,
+                                paint: None,
+                            }),
                             ..Block::default()
                         }),
                         OdfFrameContent::Image(img) => {
@@ -7915,12 +8267,21 @@ pub fn ods_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
     props.absorb(&content);
 
     let mut sheets: Vec<Sheet> = Vec::new();
+    let mut images = Vec::new();
+    let mut resources = BTreeMap::new();
     let mut x = Xml::new(&content);
     while let Some(tok) = x.next() {
         if let Tok::Open(name, attrs, sc) = &tok {
             if local(name) == "table" && !sc {
                 let sheet_name = attr(attrs, "name").unwrap_or("Sheet").to_string();
-                sheets.push(ods_sheet_model(&mut x, sheet_name, &props));
+                sheets.push(ods_sheet_model(
+                    &mut x,
+                    sheet_name,
+                    &props,
+                    zip,
+                    &mut resources,
+                    &mut images,
+                ));
             }
         }
     }
@@ -7939,7 +8300,10 @@ pub fn ods_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
         kind: BlockKind::Sheet(SheetBlock { sheets }),
         ..Block::default()
     };
-    let mut doc = flow_document(vec![block], page_geometry(geom));
+    let mut blocks = vec![block];
+    blocks.extend(images);
+    let mut doc = flow_document(blocks, page_geometry(geom));
+    doc.resources.images = resources;
     doc.meta = odf_doc_meta(zip);
     doc
 }
@@ -7950,7 +8314,14 @@ pub fn ods_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
 /// / alignment / wrap, collect per-column widths and per-row heights, and turn
 /// `table:number-columns/rows-spanned` into [`MergeRange`]s. Mirrors the spans /
 /// repeat / collapse rules of [`ods_table`]/[`ods_row`].
-fn ods_sheet_model(x: &mut Xml, name: String, props: &OdsStyleTables) -> Sheet {
+fn ods_sheet_model(
+    x: &mut Xml,
+    name: String,
+    props: &OdsStyleTables,
+    zip: &BTreeMap<String, Vec<u8>>,
+    resources: &mut BTreeMap<u64, model::ImageResource>,
+    images: &mut Vec<Block>,
+) -> Sheet {
     let mut rows: Vec<SheetRow> = Vec::new();
     let mut merges: Vec<model::MergeRange> = Vec::new();
     let mut col_widths: Vec<f64> = Vec::new();
@@ -7981,7 +8352,8 @@ fn ods_sheet_model(x: &mut Xml, name: String, props: &OdsStyleTables) -> Sheet {
                     let height = attr(&attrs, "style-name").and_then(|s| props.row_heights.get(s));
                     let row_default = attr(&attrs, "default-cell-style-name");
                     let base_row = rows.len();
-                    let (cells, spans) = ods_row_model(x, props, &col_defaults, row_default);
+                    let (cells, spans) =
+                        ods_row_model(x, props, &col_defaults, row_default, zip, resources, images);
                     // Collapse a run of fully-blank rows to one — but a row holding
                     // any formula carries content even with blank cached results.
                     let blank = cells
@@ -8027,13 +8399,15 @@ fn ods_sheet_model(x: &mut Xml, name: String, props: &OdsStyleTables) -> Sheet {
         col_widths.pop();
     }
 
-    Sheet {
+    let mut sheet = Sheet {
         name,
         rows,
         merges,
         col_widths,
         ..Default::default()
-    }
+    };
+    model::sheet::evaluate_missing_formulas(&mut sheet);
+    sheet
 }
 
 /// Collect one `table:table-row`'s typed cells (open already consumed) plus its
@@ -8049,6 +8423,9 @@ fn ods_row_model(
     props: &OdsStyleTables,
     col_defaults: &[Option<String>],
     row_default: Option<&str>,
+    zip: &BTreeMap<String, Vec<u8>>,
+    resources: &mut BTreeMap<u64, model::ImageResource>,
+    images: &mut Vec<Block>,
 ) -> (Vec<SheetCell>, Vec<(usize, usize, usize)>) {
     let mut cells: Vec<SheetCell> = Vec::new();
     let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -8103,7 +8480,18 @@ fn ods_row_model(
                     if cspan.is_some() || rspan.is_some() {
                         spans.push((cells.len(), cspan.unwrap_or(1), rspan.unwrap_or(1)));
                     }
-                    let (text, hyperlink) = ods_cell_text_link(x, ln);
+                    let (text, hyperlink, drawings) = ods_cell_content(x, ln);
+                    for drawing in drawings {
+                        let key = drawing.href.trim_start_matches('/').to_string();
+                        if let Some(mut image) = image_ref(zip, &key, resources) {
+                            image.alt = drawing.alt;
+                            image.size_pt = drawing.size;
+                            images.push(Block {
+                                kind: BlockKind::Image(image),
+                                ..Block::default()
+                            });
+                        }
+                    }
                     let trimmed = text.trim();
                     cell.value = if let Some(n) = typed_num {
                         model::CellValue::Number(n)
@@ -8192,9 +8580,8 @@ pub fn odp_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
     static EMPTY_BG: std::sync::OnceLock<BTreeMap<String, [f64; 3]>> = std::sync::OnceLock::new();
     static EMPTY_VA: std::sync::OnceLock<BTreeMap<String, model::CellVAlign>> =
         std::sync::OnceLock::new();
-    static EMPTY_BORDERS: std::sync::OnceLock<
-        BTreeMap<String, [Option<model::ParaBorder>; 4]>,
-    > = std::sync::OnceLock::new();
+    static EMPTY_BORDERS: std::sync::OnceLock<BTreeMap<String, [Option<model::ParaBorder>; 4]>> =
+        std::sync::OnceLock::new();
     let ctx = OdfModelCtx {
         zip,
         styles: &styles,
@@ -8216,8 +8603,8 @@ pub fn odp_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
                     odp_page_background_gradient(attrs, &page_grads, &master_styles);
                 // The gradient's first stop doubles as the flat background so
                 // gradient-unaware consumers keep a solid approximation.
-                let background = odp_page_background(attrs, &page_fills, &master_styles)
-                    .or_else(|| {
+                let background =
+                    odp_page_background(attrs, &page_fills, &master_styles).or_else(|| {
                         background_gradient
                             .as_ref()
                             .and_then(|g| g.stops.first())
@@ -8628,27 +9015,31 @@ fn odp_frame_model(
             Tok::Open(name, attrs, sc) => {
                 let ln = local(&name);
                 match ln {
-                    "p" if !sc => {
+                    "p" | "h" if !sc => {
                         // Lower the paragraph's `fo:*` formatting (align/indent/
                         // spacing) from its `text:style-name`, like the ODT body path.
                         let style = odf_paragraph_style(&attrs, ctx.para_styles, None);
                         let style_ref = odf_style_ref(&attrs);
                         let mut anchored: Vec<Block> = Vec::new();
-                        let runs = odf_inline_model(
-                            x,
-                            ctx,
-                            "p",
-                            resources,
-                            &mut anchored,
-                            &mut no_outline,
-                        );
+                        let runs =
+                            odf_inline_model(x, ctx, ln, resources, &mut anchored, &mut no_outline);
                         if !runs.is_empty() {
+                            let para = Paragraph {
+                                style,
+                                style_ref,
+                                runs,
+                            };
+                            let kind = if ln == "h" {
+                                let level = attr(&attrs, "outline-level")
+                                    .and_then(|value| value.trim().parse::<u8>().ok())
+                                    .unwrap_or(1)
+                                    .clamp(1, 6);
+                                BlockKind::Heading(Heading { level, para })
+                            } else {
+                                BlockKind::Paragraph(para)
+                            };
                             blocks.push(Block {
-                                kind: BlockKind::Paragraph(Paragraph {
-                                    style,
-                                    style_ref,
-                                    runs,
-                                }),
+                                kind,
                                 ..Block::default()
                             });
                         }
@@ -8705,7 +9096,10 @@ fn odp_frame_model(
         let block = Block {
             frame: Some(rect),
             rotation,
-            kind: BlockKind::TextBox(model::TextBox { blocks }),
+            kind: BlockKind::TextBox(model::TextBox {
+                blocks,
+                paint: None,
+            }),
             ..Block::default()
         };
         // A `presentation:class` makes this a semantic placeholder (title/body/…);
@@ -9646,8 +10040,8 @@ fn img_tag(zip: &BTreeMap<String, Vec<u8>>, key: &str) -> Option<String> {
 
 /// Like [`img_tag`] but stamps a `width`/`height` (points) on the `<img>` when a
 /// size is given. The HTML engine reads an inline image's box from these
-/// attributes (numeric = points), so without them an inline image falls back to
-/// a fixed default box instead of its real footprint. Used for DOCX drawings
+/// attributes (numeric = points), so they override the image's intrinsic size.
+/// Used for DOCX drawings
 /// whose `wp:extent` declares the on-page size.
 fn img_tag_sized(
     zip: &BTreeMap<String, Vec<u8>>,
@@ -13336,6 +13730,7 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
     sheets.sort_by_key(|(n, _)| *n);
 
     let mut body = String::new();
+    let mut resources = BTreeMap::new();
     for (idx, (n, xml)) in sheets.iter().enumerate() {
         if idx > 0 {
             body.push_str("<div style=\"page-break-before:always\"></div>");
@@ -13345,7 +13740,10 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
             .cloned()
             .unwrap_or_else(|| format!("Sheet {n}"));
         body.push_str(&format!("<h2>{}</h2>", escaped(&title)));
-        body.push_str(&xlsx_sheet_table(xml, &shared, &styles));
+        let images = xlsx_drawing_images(zip, *n, xml, &mut resources);
+        body.push_str(&xlsx_sheet_table_with_images(
+            xml, &shared, &styles, &images, &resources,
+        ));
     }
     if sheets.is_empty() {
         body.push_str("<p></p>");
@@ -13360,7 +13758,41 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
 /// ([`XlsxStyles::num_fmt`] → [`format_cell_number`]), and honouring
 /// `<mergeCells>` by emitting `colspan`/`rowspan` on anchor cells and skipping
 /// the covered ones.
+#[cfg(test)]
 fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String {
+    xlsx_sheet_table_with_images(xml, shared, styles, &[], &BTreeMap::new())
+}
+
+fn xlsx_sheet_table_with_images(
+    xml: &str,
+    shared: &[String],
+    styles: &XlsxStyles,
+    images: &[XlsxDrawingImage],
+    resources: &BTreeMap<u64, model::ImageResource>,
+) -> String {
+    use model::CellValue;
+
+    let calculated = xlsx_sheet_model(
+        String::new(),
+        xml,
+        shared,
+        styles,
+        &BTreeMap::new(),
+        None,
+        false,
+    );
+    let calculated: BTreeMap<(usize, usize), CellValue> = calculated
+        .rows
+        .into_iter()
+        .enumerate()
+        .flat_map(|(r, row)| {
+            row.cells
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(c, cell)| cell.formula.is_some().then_some(((r, c), cell.value)))
+        })
+        .collect();
+
     // Merge regions: anchors carry spans, covered cells are suppressed.
     let merges = MergeMap::build(&parse_merges(xml));
 
@@ -13370,6 +13802,7 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
     // (col_index, escaped html, optional `#RRGGBB` background, non-fill CSS).
     let mut row_cells: Vec<(usize, String, Option<String>, String)> = Vec::new();
     let mut row_open = false;
+    let mut rendered_rows = BTreeSet::new();
     // 0-based index of the current row: from the row's `r` attribute when
     // present, else a running counter incremented per `<row>`.
     let mut row_idx = 0usize;
@@ -13393,6 +13826,16 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
                      row_style: &str,
                      row_cells: &mut Vec<(usize, String, Option<String>, String)>,
                      out: &mut String| {
+        for drawing in images.iter().filter(|image| image.row == row) {
+            if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col) {
+                row_cells.push((
+                    drawing.col,
+                    xlsx_drawing_images_html(row, drawing.col, images, resources),
+                    None,
+                    String::new(),
+                ));
+            }
+        }
         if row_cells.is_empty() {
             out.push_str(&format!("<tr{}></tr>", style_attr(row_style)));
             return;
@@ -13476,6 +13919,7 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
                 "v" | "t" => in_value = false,
                 "c" => {
                     if in_cell {
+                        let computed = calculated.get(&(row_idx, cell_col));
                         let resolved = if cell_type == "s" {
                             cell_text
                                 .trim()
@@ -13484,6 +13928,16 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
                                 .and_then(|i| shared.get(i))
                                 .cloned()
                                 .unwrap_or_default()
+                        } else if cell_text.trim().is_empty() && computed.is_some() {
+                            match computed.unwrap() {
+                                CellValue::Empty => String::new(),
+                                CellValue::Text(s) => s.clone(),
+                                CellValue::Bool(v) => if *v { "TRUE" } else { "FALSE" }.to_string(),
+                                CellValue::Number(n) => cell_fmt
+                                    .as_deref()
+                                    .and_then(|code| format_cell_number(&n.to_string(), code))
+                                    .unwrap_or_else(|| n.to_string()),
+                            }
                         } else {
                             // Numeric/date cell: apply its number format when one
                             // is set and the value parses; else show as-is.
@@ -13495,9 +13949,13 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
                                 None => cell_text.clone(),
                             }
                         };
+                        let mut content = escaped(resolved.trim());
+                        content.push_str(&xlsx_drawing_images_html(
+                            row_idx, cell_col, images, resources,
+                        ));
                         row_cells.push((
                             cell_col,
-                            escaped(resolved.trim()),
+                            content,
                             cell_bg.take(),
                             std::mem::take(&mut cell_css),
                         ));
@@ -13508,6 +13966,7 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
                 "row" => {
                     if row_open {
                         flush_row(row_idx, &row_style, &mut row_cells, &mut out);
+                        rendered_rows.insert(row_idx);
                         row_open = false;
                     }
                 }
@@ -13516,7 +13975,49 @@ fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String
             },
         }
     }
+    let image_rows: BTreeSet<usize> = images
+        .iter()
+        .map(|image| image.row)
+        .filter(|row| !rendered_rows.contains(row))
+        .collect();
+    for row in image_rows {
+        flush_row(row, "", &mut row_cells, &mut out);
+    }
     out.push_str("</table>");
+    out
+}
+
+fn xlsx_drawing_images_html(
+    row: usize,
+    col: usize,
+    images: &[XlsxDrawingImage],
+    resources: &BTreeMap<u64, model::ImageResource>,
+) -> String {
+    let mut out = String::new();
+    for drawing in images
+        .iter()
+        .filter(|image| image.row == row && image.col == col)
+    {
+        let Some(resource) = resources.get(&drawing.image.resource) else {
+            continue;
+        };
+        let Some((width, height)) = drawing.image.size_pt else {
+            continue;
+        };
+        let mime = match resource.format.as_str() {
+            "jpeg" | "jpg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => "image/png",
+        };
+        let alt = escaped(drawing.image.alt.as_deref().unwrap_or(""));
+        out.push_str(&format!(
+            "<img alt=\"{alt}\" width=\"{}\" height=\"{}\" src=\"data:{mime};base64,{}\"/>",
+            fmt_pt(width),
+            fmt_pt(height),
+            super::base64(&resource.bytes),
+        ));
+    }
     out
 }
 
@@ -14100,10 +14601,7 @@ fn parse_xlsx_borders_struct(xml: &str, theme: &XlsxTheme) -> Vec<Option<model::
 /// `None` when the border declares no diagonal (or no direction flag — a
 /// styled `<diagonal>` without `diagonalUp`/`Down` draws nothing in Excel).
 /// Index-aligned with `borderId`.
-fn parse_xlsx_diagonals_struct(
-    xml: &str,
-    theme: &XlsxTheme,
-) -> Vec<Option<model::DiagonalBorder>> {
+fn parse_xlsx_diagonals_struct(xml: &str, theme: &XlsxTheme) -> Vec<Option<model::DiagonalBorder>> {
     let mut out: Vec<Option<model::DiagonalBorder>> = Vec::new();
     let mut x = Xml::new(xml);
     let mut in_borders = false;
@@ -14140,14 +14638,16 @@ fn parse_xlsx_diagonals_struct(
             Tok::Close(name) => match local(&name) {
                 "diagonal" if in_borders => in_diag = false,
                 "border" if in_borders => {
-                    out.push((width > 0.0 && (up || down)).then(|| model::DiagonalBorder {
-                        up,
-                        down,
-                        border: model::BorderStyle {
-                            width,
-                            color: color.unwrap_or([0.0, 0.0, 0.0]),
-                        },
-                    }));
+                    out.push(
+                        (width > 0.0 && (up || down)).then(|| model::DiagonalBorder {
+                            up,
+                            down,
+                            border: model::BorderStyle {
+                                width,
+                                color: color.unwrap_or([0.0, 0.0, 0.0]),
+                            },
+                        }),
+                    );
                     (up, down, width, color, in_diag) = (false, false, 0.0, None, false);
                 }
                 "borders" => in_borders = false,
@@ -14500,7 +15000,7 @@ fn num_fmt_code(id: u32, custom: &BTreeMap<u32, String>) -> Option<String> {
 /// code: a date/time code formats the Excel serial as a date; a `%` code scales
 /// and appends `%`; a `$`/currency code prefixes `$` with grouping; otherwise a
 /// plain grouped/decimal number.
-fn format_cell_number(raw: &str, code: &str) -> Option<String> {
+pub(crate) fn format_cell_number(raw: &str, code: &str) -> Option<String> {
     let v: f64 = raw.trim().parse().ok()?;
     // Strip format sections / colour & locale tokens for classification.
     let lower = code.to_ascii_lowercase();
@@ -15295,6 +15795,8 @@ fn pptx_shape(
     // `a:bodyPr/a:normAutofit@fontScale` — shrink-to-fit factor for the
     // shape's runs (the bodyPr precedes the paragraphs in a `p:txBody`).
     let mut font_scale: Option<f64> = None;
+    let mut shape_style = PptxShapeStyle::default();
+    let mut has_text = false;
     // A `p:graphicFrame` whose `a:graphicData` payload is a chart
     // (`<c:chart r:id="…"/>`): the relationship id of the chart part. Resolved
     // after the walk to the chart's own vector figure + labels (previously this
@@ -15311,6 +15813,15 @@ fn pptx_shape(
                     have_xfrm = true;
                 }
                 "normAutofit" => font_scale = pptx_font_scale(attrs),
+                "t" if !sc => has_text = true,
+                "spPr" if !sc => {
+                    let (box_xfrm, has_xfrm, parsed) = pptx_parse_sp_pr(x, "spPr", theme);
+                    if has_xfrm {
+                        xfrm = box_xfrm;
+                        have_xfrm = true;
+                    }
+                    shape_style = parsed;
+                }
                 // Body grammar — delegate each content subtree to pptx_content,
                 // which stops at the element's own close tag.
                 "p" if !sc => {
@@ -15363,17 +15874,47 @@ fn pptx_shape(
             imgs.push_str(&t);
         }
     }
-    let body = format!("{imgs}{body}");
+    let mut body = format!("{imgs}{body}");
+    if !has_text && have_xfrm && xfrm.is_placed() && pptx_shape_style_has_paint(&shape_style) {
+        let shape = model::Shape {
+            segments: pptx_geom_segments(&shape_style.geom, xfrm.w, xfrm.h),
+            fill: shape_style.fill,
+            stroke: shape_style.stroke,
+            stroke_width: shape_style.stroke_width,
+            dash: shape_style.dash.clone(),
+            fill_alpha: shape_style.fill_alpha,
+            stroke_alpha: shape_style.stroke_alpha,
+            fill_gradient: shape_style.fill_gradient.clone(),
+            shadow: shape_style.shadow,
+        };
+        let mut svg = String::new();
+        super::web::html_shape(&shape, &mut svg);
+        body = format!("{svg}{body}");
+    }
 
-    if body.trim().is_empty() {
+    if body.trim().is_empty() && !pptx_shape_style_has_paint(&shape_style) {
         return;
+    }
+    let mut paint = String::new();
+    if let Some(rgb) = shape_style.fill {
+        paint.push_str(&format!("background:#{};", rgb_to_hex6(rgb)));
+    }
+    if let Some(rgb) = shape_style.stroke {
+        paint.push_str(&format!(
+            "border:{}pt solid #{};",
+            fmt_pt(shape_style.stroke_width.max(0.25)),
+            rgb_to_hex6(rgb)
+        ));
     }
     if have_xfrm && xfrm.is_placed() {
         out.push_str(&format!(
-            "<div style=\"{}\">{}</div>",
+            "<div style=\"{}{}\">{}</div>",
             xfrm.abs_style(),
+            paint,
             body
         ));
+    } else if !paint.is_empty() {
+        out.push_str(&format!("<div style=\"{paint}\">{body}</div>"));
     } else {
         out.push_str(&body);
     }
@@ -16547,6 +17088,7 @@ fn odp_shape_model(
 ) {
     let close = ln.to_string();
     let mut blocks: Vec<Block> = Vec::new();
+    let mut enhanced_type: Option<String> = None;
     // A self-closing `<draw:rect/>` has no body to walk (and no close token to
     // consume); only a shape with children can carry text.
     if !self_closing {
@@ -16555,7 +17097,9 @@ fn odp_shape_model(
             match tok {
                 Tok::Open(name, p_attrs, sc) => {
                     let cln = local(&name);
-                    if cln == "p" && !sc {
+                    if cln == "enhanced-geometry" {
+                        enhanced_type = attr(&p_attrs, "type").map(str::to_string);
+                    } else if cln == "p" && !sc {
                         // Lower the paragraph's `fo:*` formatting from its style name.
                         let style = odf_paragraph_style(&p_attrs, ctx.para_styles, None);
                         let style_ref = odf_style_ref(&p_attrs);
@@ -16611,7 +17155,10 @@ fn odp_shape_model(
         let block = Block {
             frame: Some(rect),
             rotation,
-            kind: BlockKind::TextBox(model::TextBox { blocks }),
+            kind: BlockKind::TextBox(model::TextBox {
+                blocks,
+                paint: None,
+            }),
             ..Block::default()
         };
         match odp_placeholder_role(attrs) {
@@ -16626,7 +17173,7 @@ fn odp_shape_model(
         .and_then(|n| gstyles.get(n))
         .cloned()
         .unwrap_or_default();
-    let segments = odf_shape_segments(ln, attrs, fw, fh, endpoints);
+    let segments = odf_shape_segments(ln, attrs, fw, fh, endpoints, enhanced_type.as_deref());
     let has_paint = gs.fill.is_some() || gs.stroke.is_some();
     // Drop a shape that is neither filled, stroked, nor a real freeform outline.
     if !has_paint && matches!(ln, "rect" | "ellipse" | "circle" | "custom-shape") {
@@ -16676,7 +17223,11 @@ fn odf_shape_segments(
     w: f64,
     h: f64,
     endpoints: Option<(f64, f64, f64, f64)>,
+    enhanced_type: Option<&str>,
 ) -> Vec<PathSeg> {
+    if matches!(enhanced_type, Some("ellipse" | "ooxml-ellipse" | "circle")) {
+        return ellipse_segments(w, h);
+    }
     match ln {
         "ellipse" | "circle" => ellipse_segments(w, h),
         "line" | "connector" => {
@@ -17313,9 +17864,10 @@ fn odf_cell_borders_map(xml: &str) -> BTreeMap<String, [Option<model::ParaBorder
                     if let Some(nm) = &cur_name {
                         let all = attr(&attrs, "border").and_then(odf_border_side_spec);
                         let mut sides = [all.clone(), all.clone(), all.clone(), all];
-                        for (i, key) in ["border-top", "border-right", "border-bottom", "border-left"]
-                            .iter()
-                            .enumerate()
+                        for (i, key) in
+                            ["border-top", "border-right", "border-bottom", "border-left"]
+                                .iter()
+                                .enumerate()
                         {
                             if let Some(spec) = attr(&attrs, key) {
                                 // An explicit per-side value overrides the
@@ -17347,10 +17899,7 @@ fn odf_cell_borders_map(xml: &str) -> BTreeMap<String, [Option<model::ParaBorder
 /// the DOCX side parser's clamp).
 fn odf_border_side_spec(spec: &str) -> Option<model::ParaBorder> {
     let spec = spec.trim();
-    if spec.is_empty()
-        || spec.eq_ignore_ascii_case("none")
-        || spec.eq_ignore_ascii_case("hidden")
-    {
+    if spec.is_empty() || spec.eq_ignore_ascii_case("none") || spec.eq_ignore_ascii_case("hidden") {
         return None;
     }
     let mut width = 0.0_f64;
@@ -17994,9 +18543,7 @@ fn odf_cell_props(
                             props.valign = Some(v);
                             *any = true;
                         }
-                        if let Some(d) =
-                            attr(&attrs, "writing-mode").and_then(odf_writing_mode)
-                        {
+                        if let Some(d) = attr(&attrs, "writing-mode").and_then(odf_writing_mode) {
                             props.direction = Some(d);
                             *any = true;
                         }
@@ -18696,7 +19243,7 @@ fn ods_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
                 if let Some(nm) = attr(attrs, "name") {
                     body.push_str(&format!("<h2>{}</h2>", escaped(nm)));
                 }
-                ods_table(&mut x, &cols, &cell_styles, &row_heights, &mut body);
+                ods_table(&mut x, &cols, &cell_styles, &row_heights, zip, &mut body);
             }
         }
     }
@@ -18722,6 +19269,7 @@ fn ods_table(
     cols: &BTreeMap<String, f64>,
     cell_styles: &BTreeMap<String, String>,
     row_heights: &BTreeMap<String, f64>,
+    zip: &BTreeMap<String, Vec<u8>>,
     out: &mut String,
 ) {
     out.push_str("<table>");
@@ -18755,7 +19303,7 @@ fn ods_table(
                         .map(|h| format!("height:{}pt", fmt_pt(*h)))
                         .unwrap_or_default();
                     let row_default = attr(&attrs, "default-cell-style-name");
-                    let row = ods_row(x, cell_styles, &col_defaults, row_default);
+                    let row = ods_row(x, cell_styles, &col_defaults, row_default, zip);
                     // Skip emitting many identical *empty* trailing rows.
                     let emit = if row.trim().is_empty() {
                         rep.min(1)
@@ -18789,6 +19337,7 @@ fn ods_row(
     cell_styles: &BTreeMap<String, String>,
     col_defaults: &[Option<String>],
     row_default: Option<&str>,
+    zip: &BTreeMap<String, Vec<u8>>,
 ) -> String {
     let mut out = String::new();
     let mut col = 0usize;
@@ -18819,7 +19368,7 @@ fn ods_row(
                     let text = if sc {
                         String::new()
                     } else {
-                        ods_cell_text(x, ln)
+                        ods_cell_text(x, ln, zip)
                     };
                     let trimmed = text.trim();
                     // Many identical *empty* trailing cells collapse to one.
@@ -18841,25 +19390,53 @@ fn ods_row(
     out
 }
 
-/// Read the joined text of one ODS cell (open consumed) until `</…cell>`.
-fn ods_cell_text(x: &mut Xml, cell_tag: &str) -> String {
-    ods_cell_text_link(x, cell_tag).0
+/// Read the joined text and images of one ODS cell (open consumed).
+fn ods_cell_text(x: &mut Xml, cell_tag: &str, zip: &BTreeMap<String, Vec<u8>>) -> String {
+    let (mut out, _, images) = ods_cell_content(x, cell_tag);
+    for image in images {
+        let key = image.href.trim_start_matches('/').to_string();
+        if let Some(tag) = img_tag_sized(zip, &key, image.size) {
+            out.push_str(&tag);
+        }
+    }
+    out
 }
 
-/// [`ods_cell_text`] plus the cell's hyperlink: the first `text:a`'s
-/// `xlink:href` found inside the cell (→ [`SheetCell::hyperlink`]), `None` when
-/// the cell carries no link. The exporter writes the inverse shape
-/// (`<text:a xlink:href="…">` wrapping the display text).
-fn ods_cell_text_link(x: &mut Xml, cell_tag: &str) -> (String, Option<String>) {
+struct OdsCellImage {
+    href: String,
+    size: Option<(f64, f64)>,
+    alt: Option<String>,
+}
+
+type OdsCellFrame = (Option<(f64, f64)>, Option<String>);
+
+fn ods_cell_content(x: &mut Xml, cell_tag: &str) -> (String, Option<String>, Vec<OdsCellImage>) {
     let mut out = String::new();
     let mut link: Option<String> = None;
+    let mut images = Vec::new();
+    let mut frame: Option<OdsCellFrame> = None;
     let mut depth = 0i32; // <text:p> nesting
     let mut started = false;
     while let Some(tok) = x.next() {
         match tok {
             Tok::Open(name, attrs, sc) => {
                 let ln = local(&name);
-                if ln == "p" && !sc {
+                if ln == "frame" {
+                    let size = attr(&attrs, "width")
+                        .and_then(parse_odf_pt)
+                        .zip(attr(&attrs, "height").and_then(parse_odf_pt));
+                    let alt = attr(&attrs, "name").map(str::to_string);
+                    frame = Some((size, alt));
+                } else if ln == "image" {
+                    if let Some(href) = attr(&attrs, "href") {
+                        let (size, alt) = frame.clone().unwrap_or_default();
+                        images.push(OdsCellImage {
+                            href: href.to_string(),
+                            size,
+                            alt,
+                        });
+                    }
+                } else if ln == "p" && !sc {
                     if started {
                         out.push(' ');
                     }
@@ -18880,13 +19457,15 @@ fn ods_cell_text_link(x: &mut Xml, cell_tag: &str) -> (String, Option<String>) {
                 let ln = local(&name);
                 if ln == "p" {
                     depth = (depth - 1).max(0);
+                } else if ln == "frame" {
+                    frame = None;
                 } else if ln == cell_tag {
                     break;
                 }
             }
         }
     }
-    (out, link)
+    (out, link, images)
 }
 
 /// ODP → one page per `draw:page`; text from `text:p` (with `text:span`
@@ -18909,6 +19488,14 @@ fn odp_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
     let styles_xml = part(zip, "styles.xml");
     let mut styles = odf_text_styles(&styles_xml);
     styles.extend(odf_text_styles(&content));
+    let mut page_fills = odf_drawing_page_fills(&styles_xml);
+    page_fills.extend(odf_drawing_page_fills(&content));
+    let master_styles = odf_master_page_styles(&styles_xml);
+    let mut gstyles = odf_graphic_styles(&styles_xml);
+    gstyles.extend(odf_graphic_styles(&content));
+    let mut grad_defs = odf_gradient_defs(&styles_xml);
+    grad_defs.extend(odf_gradient_defs(&content));
+    odf_resolve_gradients(&mut gstyles, &grad_defs);
     let mut geom = odp_geom(&styles_xml, &content, PageGeom::slide_default());
     // Slides bleed to the edges: drop the prose content margins so absolutely
     // positioned `draw:frame`s (whose `svg:x/y` are page-relative) land at the
@@ -18922,11 +19509,18 @@ fn odp_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
     // it, so each slide's coordinates land on its own page.
     let content_h = (geom.h - geom.margins.top - geom.margins.bottom).max(1.0);
     while let Some(tok) = x.next() {
-        if let Tok::Open(name, _, sc) = &tok {
+        if let Tok::Open(name, attrs, sc) = &tok {
             if local(name) == "page" && !sc {
                 body.push_str(&slide_page_open(content_h, !first));
+                if let Some(rgb) = odp_page_background(attrs, &page_fills, &master_styles) {
+                    body.push_str(&format!(
+                        "<div style=\"position:absolute;left:0pt;top:0pt;width:100%;height:{}pt;background:#{}\"></div>",
+                        fmt_pt(content_h),
+                        rgb_to_hex6(rgb),
+                    ));
+                }
                 first = false;
-                odp_page(&mut x, zip, &styles, &mut body);
+                odp_page(&mut x, zip, &styles, &gstyles, &mut body);
                 body.push_str("</div>");
             }
         }
@@ -18954,6 +19548,7 @@ fn odp_page(
     x: &mut Xml,
     zip: &BTreeMap<String, Vec<u8>>,
     styles: &BTreeMap<String, String>,
+    gstyles: &BTreeMap<String, OdfGraphicStyle>,
     out: &mut String,
 ) {
     while let Some(tok) = x.next() {
@@ -18971,8 +19566,8 @@ fn odp_page(
                     // boxes as `draw:custom-shape`, NOT `draw:frame`): its
                     // `text:p` children carry the visible text — render it at
                     // the shape's page box like a frame.
-                    ln if !sc && odf_is_draw_shape(ln) => {
-                        odp_shape(x, zip, styles, &attrs, ln, out);
+                    ln if odf_is_draw_shape(ln) => {
+                        odp_shape(x, zip, styles, gstyles, &attrs, ln, sc, out);
                     }
                     "p" if !sc => {
                         let inner = odf_inline(x, zip, styles, "p");
@@ -19171,13 +19766,23 @@ fn odp_frame(
                             body.push_str(&format!("<p>{}</p>", inner.trim()));
                         }
                     }
-                    "image" if sc => {
+                    "image" => {
                         if let Some(href) = attr(&attrs, "href") {
                             let key = href.trim_start_matches('/').to_string();
-                            if let Some(tag) = img_tag(zip, &key) {
+                            if let Some(tag) = img_tag_sized(zip, &key, Some((bx.2, bx.3))) {
                                 body.push_str(&tag);
                             }
                         }
+                    }
+                    "table" if !sc => {
+                        odf_table(
+                            x,
+                            zip,
+                            styles,
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            &mut body,
+                        );
                     }
                     _ => {}
                 }
@@ -19206,31 +19811,73 @@ fn odp_frame(
 /// reaches `text:p` nested in `text:list` items); a shape positioned via
 /// `svg:x`/`svg:y` (or a `draw:transform` translate) becomes an
 /// absolutely-positioned `<div>` at its page box, an unpositioned one flows. A
-/// text-less shape emits nothing — its vector geometry is out of scope for this
-/// HTML path (the model path lowers it via [`odp_shape_model`]). Consumes the
-/// subtree up to the matching close tag.
+/// text-less shape uses the shared model geometry and is emitted as inline SVG
+/// with its resolved ODF graphic style. Consumes the subtree up to the matching
+/// close tag.
+#[allow(clippy::too_many_arguments)]
 fn odp_shape(
     x: &mut Xml,
     zip: &BTreeMap<String, Vec<u8>>,
     styles: &BTreeMap<String, String>,
+    gstyles: &BTreeMap<String, OdfGraphicStyle>,
     attrs: &[(String, String)],
     close: &str,
+    self_closing: bool,
     out: &mut String,
 ) {
     let mut body = String::new();
-    while let Some(tok) = x.next() {
-        match tok {
-            Tok::Open(name, _, sc) if local(&name) == "p" && !sc => {
-                let inner = odf_inline(x, zip, styles, "p");
-                if !inner.trim().is_empty() {
-                    body.push_str(&format!("<p>{}</p>", inner.trim()));
+    let mut enhanced_type: Option<String> = None;
+    if !self_closing {
+        while let Some(tok) = x.next() {
+            match tok {
+                Tok::Open(name, child_attrs, sc) => {
+                    if local(&name) == "enhanced-geometry" {
+                        enhanced_type = attr(&child_attrs, "type").map(str::to_string);
+                    } else if local(&name) == "p" && !sc {
+                        let inner = odf_inline(x, zip, styles, "p");
+                        if !inner.trim().is_empty() {
+                            body.push_str(&format!("<p>{}</p>", inner.trim()));
+                        }
+                    }
                 }
+                Tok::Close(name) if local(&name) == close => break,
+                _ => {}
             }
-            Tok::Close(name) if local(&name) == close => break,
-            _ => {}
         }
     }
     if body.is_empty() {
+        let Some((fx, fy, fw, fh)) = odp_frame_box_xf(attrs) else {
+            return;
+        };
+        let gs = attr(attrs, "style-name")
+            .and_then(|name| gstyles.get(name))
+            .cloned()
+            .unwrap_or_default();
+        let shape = model::Shape {
+            segments: odf_shape_segments(
+                close,
+                attrs,
+                fw,
+                fh,
+                odf_line_endpoints(close, attrs),
+                enhanced_type.as_deref(),
+            ),
+            fill: gs.fill,
+            stroke: gs.stroke,
+            stroke_width: gs.stroke_width,
+            fill_gradient: gs.fill_gradient,
+            ..Default::default()
+        };
+        let mut svg = String::new();
+        super::web::html_shape(&shape, &mut svg);
+        out.push_str(&format!(
+            "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt\">{}</div>",
+            fmt_pt(fx),
+            fmt_pt(fy),
+            fmt_pt(fw),
+            fmt_pt(fh),
+            svg,
+        ));
         return;
     }
     match odp_frame_box_xf(attrs) {
@@ -20601,7 +21248,14 @@ mod tests {
         while let Some(tok) = x.next() {
             if let Tok::Open(name, _, sc) = &tok {
                 if local(name) == "table" && !sc {
-                    ods_table(&mut x, &cols, &cell_styles, &row_heights, &mut out);
+                    ods_table(
+                        &mut x,
+                        &cols,
+                        &cell_styles,
+                        &row_heights,
+                        &BTreeMap::new(),
+                        &mut out,
+                    );
                     break;
                 }
             }
@@ -20813,6 +21467,38 @@ mod tests {
     }
 
     #[test]
+    fn pptx_textless_painted_shape_emits_vector_geometry() {
+        let xml = r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+          <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1828800" cy="1828800"/></a:xfrm>
+            <a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom>
+            <a:solidFill><a:srgbClr val="20C997"><a:alpha val="25000"/></a:srgbClr></a:solidFill></p:spPr>
+            <p:txBody><a:p><a:pPr algn="ctr"/></a:p></p:txBody></p:sp>
+        </p:spTree></p:cSld></p:sld>"#;
+        let html = slide_html(xml);
+        assert!(html.contains("<svg"), "vector shape: {html}");
+        assert!(
+            html.contains("viewBox=\"0 0 144 144\""),
+            "shape box: {html}"
+        );
+        assert!(html.contains("fill=\"#20C997\""), "shape fill: {html}");
+        assert!(
+            html.contains("fill-opacity=\"0.25\""),
+            "shape opacity: {html}"
+        );
+        assert!(html.contains('C'), "elliptical Bézier outline: {html}");
+
+        let pdf = crate::html::render(&html, &[], 960.0, 540.0, 0.0);
+        let rendered = opens(&pdf).render_page(1, 1.0).expect("raster page");
+        let image = crate::raster::png_decode::decode_png(&rendered).expect("decoded page");
+        let offset = ((72 * image.width as usize + 72) * 4) as usize;
+        assert_eq!(
+            &image.rgba[offset..offset + 3],
+            &[199, 242, 229],
+            "25%-opaque ellipse over white must be painted in the PDF"
+        );
+    }
+
+    #[test]
     fn pptx_scheme_colour_resolves_through_theme() {
         let theme_xml = r#"<a:theme xmlns:a="a"><a:themeElements><a:clrScheme name="Office">
             <a:dk1><a:srgbClr val="000000"/></a:dk1>
@@ -20921,7 +21607,7 @@ mod tests {
             }
         }
         let mut out = String::new();
-        odp_page(&mut x, &zip, &styles, &mut out);
+        odp_page(&mut x, &zip, &styles, &BTreeMap::new(), &mut out);
         out
     }
 
@@ -25204,8 +25890,7 @@ mod tests {
         let doc = r#"<w:document xmlns:w="x"><w:body>
           <w:p><w:pPr><w:pStyle w:val="Rtl"/></w:pPr><w:r><w:t>מוסתר</w:t></w:r></w:p>
         </w:body></w:document>"#;
-        let model =
-            office_to_model(&build_docx_with_styles(doc, styles)).expect("docx → model");
+        let model = office_to_model(&build_docx_with_styles(doc, styles)).expect("docx → model");
         assert_eq!(
             model_first_para_style(&model).direction,
             Some(model::Direction::Rtl),
@@ -25235,7 +25920,11 @@ mod tests {
         assert!(run.style.small_caps, "w:smallCaps");
         assert!(run.style.dstrike, "w:dstrike");
         assert!(run.style.strike, "dstrike keeps the single-strike fallback");
-        assert_eq!(run.style.baseline_shift_pt, Some(3.5), "w:position 7 half-pt");
+        assert_eq!(
+            run.style.baseline_shift_pt,
+            Some(3.5),
+            "w:position 7 half-pt"
+        );
         assert_eq!(run.style.char_scale_pct, Some(150.0), "w:w percent");
         assert_eq!(run.style.kern_min_pt, Some(8.0), "w:kern 16 half-pt");
     }
@@ -26939,13 +27628,15 @@ mod tests {
         };
         assert_eq!(shape.fill, Some([0.0, 0xAA as f64 / 255.0, 0.0]));
         assert!(shape.stroke.is_none(), "draw:stroke=none → no stroke");
-        // Bounding rectangle (5 segments) for the deferred enhanced path.
         assert_eq!(
             shape.segments.len(),
-            5,
-            "custom-shape lowers to the box rect"
+            6,
+            "enhanced ellipse lowers to four cubic arcs plus move/close"
         );
         assert!(matches!(shape.segments[0], PathSeg::Move(..)));
+        assert!(shape.segments[1..]
+            .iter()
+            .any(|seg| matches!(seg, PathSeg::Cubic(..))));
     }
 
     #[test]
@@ -27114,6 +27805,7 @@ mod tests {
                 block_text(&Block {
                     kind: BlockKind::TextBox(model::TextBox {
                         blocks: it.blocks.clone(),
+                        paint: None,
                     }),
                     ..Block::default()
                 })
@@ -27851,7 +28543,10 @@ mod tests {
           </office:spreadsheet></office:body>
         </office:document-content>"#;
         let mut z = ZipWriter::new();
-        z.add_stored("mimetype", b"application/vnd.oasis.opendocument.spreadsheet");
+        z.add_stored(
+            "mimetype",
+            b"application/vnd.oasis.opendocument.spreadsheet",
+        );
         z.add_stored("content.xml", content.as_bytes());
         let model = office_to_model(&z.finish()).expect("ods → model");
         let sheet = match &model.sections[0].pages[0].blocks[0].kind {
@@ -28478,6 +29173,7 @@ mod tests {
                 block_text(&Block {
                     kind: BlockKind::TextBox(model::TextBox {
                         blocks: c.blocks.clone(),
+                        paint: None,
                     }),
                     ..Block::default()
                 })
@@ -28602,6 +29298,7 @@ mod tests {
                 block_text(&Block {
                     kind: BlockKind::TextBox(model::TextBox {
                         blocks: it.blocks.clone(),
+                        paint: None,
                     }),
                     ..Block::default()
                 })
@@ -28988,6 +29685,7 @@ mod tests {
                 block_text(&Block {
                     kind: BlockKind::TextBox(model::TextBox {
                         blocks: it.blocks.clone(),
+                        paint: None,
                     }),
                     ..Block::default()
                 })
@@ -30014,13 +30712,20 @@ mod tests {
             <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Tagged Heading</w:t></w:r></w:p>
             <w:p><w:r><w:t>A tagged body paragraph with enough text to reconstruct.</w:t></w:r></w:p>
         </w:body></w:document>"#;
-        let pdf = office_to_pdf_opts(&build_docx(doc, None, &[]), &[], true).expect("docx converts");
+        let pdf =
+            office_to_pdf_opts(&build_docx(doc, None, &[]), &[], true).expect("docx converts");
 
         // Catalog flags of a Tagged PDF: /StructTreeRoot + /MarkInfo <</Marked true>>.
         let raw = String::from_utf8_lossy(&pdf);
-        assert!(raw.contains("StructTreeRoot"), "tagged o2p carries /StructTreeRoot");
+        assert!(
+            raw.contains("StructTreeRoot"),
+            "tagged o2p carries /StructTreeRoot"
+        );
         assert!(raw.contains("MarkInfo"), "tagged o2p carries /MarkInfo");
-        assert!(raw.contains("StructElem"), "tagged o2p carries /StructElem roles");
+        assert!(
+            raw.contains("StructElem"),
+            "tagged o2p carries /StructElem roles"
+        );
 
         // The gigapdf→gigapdf round-trip elects the FAITHFUL tagged path (a walkable
         // declared-role tree), not the geometric-recon fallback.
@@ -30078,8 +30783,18 @@ mod tests {
             .iter()
             .filter(|b| matches!(b.kind, crate::model::BlockKind::Paragraph(_)))
             .count();
-        assert_eq!(heads, 1, "exactly one heading block, got blocks: {}", blocks.len());
-        assert_eq!(paras, 1, "the body paragraph is its own block, got blocks: {}", blocks.len());
+        assert_eq!(
+            heads,
+            1,
+            "exactly one heading block, got blocks: {}",
+            blocks.len()
+        );
+        assert_eq!(
+            paras,
+            1,
+            "the body paragraph is its own block, got blocks: {}",
+            blocks.len()
+        );
     }
 
     /// A numbered DOCX list → tagged o2p PDF → tag-tree reconstruction must keep
@@ -30124,7 +30839,10 @@ mod tests {
                 _ => None,
             })
             .expect("a list block reconstructs");
-        assert!(list.ordered, "numbered list round-trips ordered (not bullets)");
+        assert!(
+            list.ordered,
+            "numbered list round-trips ordered (not bullets)"
+        );
         assert_eq!(list.marker, crate::model::ListMarker::Decimal);
     }
 
@@ -30180,7 +30898,11 @@ mod tests {
         assert!(mx < dx, "Droite ({dx}) is right of Milieu ({mx})");
         // A collapsed single space would leave the words ~one glyph-run apart; the
         // tab stop pushes them substantially further.
-        assert!(mx - gx > 40.0, "tab advance to stop 1 is substantial: {}", mx - gx);
+        assert!(
+            mx - gx > 40.0,
+            "tab advance to stop 1 is substantial: {}",
+            mx - gx
+        );
     }
 
     // ─── Fix 2: PPTX charts render (bars + labels) on the o2p display path ───
@@ -30262,7 +30984,10 @@ mod tests {
             ..Block::default()
         };
         let html = chart_blocks_to_html(&[series, table]);
-        assert!(html.contains("<svg"), "a drawn series shows the figure: {html}");
+        assert!(
+            html.contains("<svg"),
+            "a drawn series shows the figure: {html}"
+        );
         assert!(
             !html.contains("<table"),
             "figure-only: data table not drawn: {html}"
@@ -31112,5 +31837,348 @@ mod tests {
         assert_eq!(small.text, "Petites Caps", "cap=small never transforms");
         assert!(small.style.small_caps, "cap=small → CharStyle::small_caps");
         assert!(!small.style.caps);
+    }
+
+    #[test]
+    fn pptx_painted_textbox_keeps_its_background_in_direct_html() {
+        let html = slide_html(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>
+                <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+              </p:spPr><p:txBody><a:p><a:r><a:t>Labelled</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        assert!(html.contains("Labelled"), "text survives: {html}");
+        assert!(
+            html.contains("background:#FF0000"),
+            "shape paint survives: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_painted_textbox_round_trips_through_model_json_and_export() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="457200"/></a:xfrm>
+                <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+              </p:spPr><p:txBody><a:p><a:r><a:t>Labelled</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let mut doc = crate::model::Document::default();
+        doc.sections.push(crate::model::Section {
+            pages: vec![crate::model::Page {
+                blocks: vec![Block {
+                    kind: BlockKind::Slide(crate::model::SlideBlock {
+                        slides: vec![slide],
+                    }),
+                    ..Block::default()
+                }],
+                absolute: false,
+            }],
+            ..crate::model::Section::default()
+        });
+        let json = doc.to_json();
+        assert!(
+            json.contains("\"paint\""),
+            "text-box paint reaches the JSON model: {json}"
+        );
+        assert_eq!(crate::model::Document::from_json(&json), Some(doc.clone()));
+
+        let bytes = crate::convert::export_model::pptx_from_model(&doc);
+        let parts = crate::convert::zip::read_zip(&bytes);
+        let xml = String::from_utf8(parts["ppt/slides/slide1.xml"].clone()).unwrap();
+        assert!(xml.contains("Labelled"), "text survives export: {xml}");
+        assert!(
+            xml.contains("<a:solidFill><a:srgbClr val=\"FF0000\""),
+            "paint survives export: {xml}"
+        );
+    }
+
+    #[test]
+    fn xlsx_formula_without_cached_result_computes_basic_arithmetic() {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "xl/workbook.xml".to_string(),
+            br#"<workbook><sheets><sheet name="Sheet1"/></sheets></workbook>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/sheet1.xml".to_string(),
+            br#"<worksheet><sheetData><row r="1">
+              <c r="A1"><v>6</v></c><c r="B1"><v>7</v></c>
+              <c r="C1"><f>A1*B1</f></c>
+              <c r="D1"><f>C1*(1+0.2)</f></c>
+            </row></sheetData></worksheet>"#
+                .to_vec(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let Some(BlockKind::Sheet(block)) =
+            doc.sections[0].pages[0].blocks.first().map(|b| &b.kind)
+        else {
+            panic!("expected a sheet");
+        };
+        assert_eq!(
+            block.sheets[0].rows[0].cells[2].value,
+            model::CellValue::Number(42.0)
+        );
+        assert_eq!(
+            block.sheets[0].rows[0].cells[3].value,
+            model::CellValue::Number(50.4)
+        );
+    }
+
+    #[test]
+    fn xlsx_formula_functions_evaluate_ranges_and_percentages() {
+        let sheet = xlsx_sheet_model(
+            "Sheet1".into(),
+            r#"<worksheet><sheetData>
+              <row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>SUM(A1:A2)</f></c>
+                <c r="C1"><f>AVERAGE(A1:A2)</f></c><c r="D1"><f>MIN(A1:A2)</f></c>
+                <c r="E1"><f>MAX(A1:A2)</f></c><c r="F1"><f>B1*10%</f></c></row>
+              <row r="2"><c r="A2"><v>4</v></c></row>
+            </sheetData></worksheet>"#,
+            &[],
+            &XlsxStyles::default(),
+            &BTreeMap::new(),
+            None,
+            true,
+        );
+        let values: Vec<_> = sheet.rows[0]
+            .cells
+            .iter()
+            .map(|c| c.value.clone())
+            .collect();
+        assert_eq!(values[1], model::CellValue::Number(6.0));
+        assert_eq!(values[2], model::CellValue::Number(3.0));
+        assert_eq!(values[3], model::CellValue::Number(2.0));
+        assert_eq!(values[4], model::CellValue::Number(4.0));
+        let model::CellValue::Number(percent) = &values[5] else {
+            panic!("percentage must be numeric");
+        };
+        assert!((percent - 0.6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn xlsx_formula_ranges_evaluate_forward_dependencies() {
+        let sheet = xlsx_sheet_model(
+            "Sheet1".into(),
+            r#"<worksheet><sheetData><row r="1">
+              <c r="A1"><f>SUM(B1:B2)</f></c><c r="B1"><f>C1*2</f></c>
+              <c r="C1"><v>4</v></c>
+            </row><row r="2"><c r="B2"><v>3</v></c></row></sheetData></worksheet>"#,
+            &[],
+            &XlsxStyles::default(),
+            &BTreeMap::new(),
+            None,
+            true,
+        );
+        assert_eq!(sheet.rows[0].cells[0].value, model::CellValue::Number(11.0));
+    }
+
+    #[test]
+    fn xlsx_formula_blank_reference_is_zero() {
+        let sheet = xlsx_sheet_model(
+            "Sheet1".into(),
+            r#"<worksheet><sheetData><row r="1">
+              <c r="A1"><f>Z99+2</f></c>
+            </row></sheetData></worksheet>"#,
+            &[],
+            &XlsxStyles::default(),
+            &BTreeMap::new(),
+            None,
+            true,
+        );
+        assert_eq!(sheet.rows[0].cells[0].value, model::CellValue::Number(2.0));
+    }
+
+    #[test]
+    fn xlsx_formula_cycles_remain_visible() {
+        let sheet = xlsx_sheet_model(
+            "Sheet1".into(),
+            r#"<worksheet><sheetData><row r="1">
+              <c r="A1"><f>B1+1</f></c><c r="B1"><f>A1+1</f></c>
+              <c r="C1"><f>UNKNOWN(1)</f></c>
+            </row></sheetData></worksheet>"#,
+            &[],
+            &XlsxStyles::default(),
+            &BTreeMap::new(),
+            None,
+            true,
+        );
+        assert_eq!(
+            sheet.rows[0].cells[0].value,
+            model::CellValue::Text("=B1+1".into())
+        );
+        assert_eq!(
+            sheet.rows[0].cells[1].value,
+            model::CellValue::Text("=A1+1".into())
+        );
+        assert_eq!(
+            sheet.rows[0].cells[2].value,
+            model::CellValue::Text("=UNKNOWN(1)".into())
+        );
+    }
+
+    #[test]
+    fn xlsx_html_renders_formulas_without_cached_results() {
+        let html = xlsx_sheet_table(
+            r#"<worksheet><sheetData><row r="1">
+              <c r="A1"><v>6</v></c><c r="B1"><v>7</v></c>
+              <c r="C1"><f>A1*B1</f></c><c r="D1"><f>SUM(A1:C1)</f></c>
+            </row></sheetData></worksheet>"#,
+            &[],
+            &XlsxStyles::default(),
+        );
+        assert!(html.contains("<td>42</td>"), "arithmetic result: {html}");
+        assert!(html.contains("<td>55</td>"), "range result: {html}");
+    }
+
+    fn xlsx_drawing_fixture() -> BTreeMap<String, Vec<u8>> {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            br#"<workbook><sheets><sheet name="Sheet1"/></sheets></workbook>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            br#"<worksheet xmlns:r="r"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Data</t></is></c></row></sheetData><drawing r:id="rIdDrawing"/></worksheet>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/_rels/sheet1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdDrawing" Target="../drawings/drawing1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            r#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:r="r"><xdr:twoCellAnchor>
+              <xdr:from><xdr:col>1</xdr:col><xdr:colOff>12700</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>25400</xdr:rowOff></xdr:from>
+              <xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+              <xdr:pic><xdr:nvPicPr><xdr:cNvPr name="Picture" descr="Résumé"/></xdr:nvPicPr>
+                <xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic>
+            </xdr:twoCellAnchor></xdr:wsDr>"#.as_bytes().to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/_rels/drawing1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdImage" Target="../media/image1.png"/></Relationships>"#.to_vec(),
+        );
+        parts.insert("xl/media/image1.png".into(), red_png());
+        parts
+    }
+
+    #[test]
+    fn xlsx_model_imports_anchored_drawing_image() {
+        let doc = xlsx_to_model(&xlsx_drawing_fixture());
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let Some(image) = blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Image(image) => Some(image),
+            _ => None,
+        }) else {
+            panic!("drawing image missing from model: {:?}", blocks);
+        };
+        assert_eq!(image.alt.as_deref(), Some("Résumé"));
+        assert_eq!(image.size_pt, Some((127.0, 28.0)));
+        assert!(doc.resources.images.contains_key(&image.resource));
+    }
+
+    #[test]
+    fn xlsx_html_renders_anchored_drawing_image() {
+        let html = xlsx_body_html(&xlsx_drawing_fixture());
+        assert!(html.contains("alt=\"Résumé\""), "alternative text: {html}");
+        assert!(
+            html.contains("width=\"127\" height=\"28\""),
+            "anchor size: {html}"
+        );
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "embedded pixels: {html}"
+        );
+    }
+
+    fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "mimetype".into(),
+            b"application/vnd.oasis.opendocument.spreadsheet".to_vec(),
+        );
+        parts.insert(
+            "content.xml".into(),
+            br#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t" xmlns:draw="d" xmlns:svg="s" xmlns:xlink="x"><office:body><office:spreadsheet><table:table table:name="Sheet1"><table:table-row><table:table-cell><draw:frame draw:name="Illustration" svg:width="2cm" svg:height="1cm"><draw:image xlink:href="Pictures/image.png"/></draw:frame></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#.to_vec(),
+        );
+        parts.insert("Pictures/image.png".into(), red_png());
+        parts
+    }
+
+    #[test]
+    fn ods_model_imports_cell_drawing_image() {
+        let doc = ods_to_model(&ods_drawing_fixture());
+        let Some(image) =
+            doc.sections[0].pages[0]
+                .blocks
+                .iter()
+                .find_map(|block| match &block.kind {
+                    BlockKind::Image(image) => Some(image),
+                    _ => None,
+                })
+        else {
+            panic!("ODS drawing image missing from model");
+        };
+        assert_eq!(image.alt.as_deref(), Some("Illustration"));
+        let (width, height) = image.size_pt.expect("authored frame size");
+        assert!((width - 56.692913).abs() < 1e-4);
+        assert!((height - 28.3464567).abs() < 1e-4);
+        assert!(doc.resources.images.contains_key(&image.resource));
+    }
+
+    #[test]
+    fn ods_html_renders_cell_drawing_image() {
+        let html = ods_body_html(&ods_drawing_fixture());
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "embedded pixels: {html}"
+        );
+        assert!(
+            html.contains("width=\"56.69\" height=\"28.35\""),
+            "frame size: {html}"
+        );
+    }
+
+    #[test]
+    fn odp_frame_headings_survive_as_model_headings() {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "content.xml".into(),
+            br##"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="t" xmlns:svg="s"><office:body><office:presentation><draw:page><draw:frame svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"><draw:text-box><text:h text:outline-level="2">Titre de slide</text:h></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document-content>"##.to_vec(),
+        );
+        let json = odp_to_model(&parts).to_json();
+        assert!(json.contains("Titre de slide"), "heading text: {json}");
+        assert!(json.contains("\"t\":\"heading\""), "heading kind: {json}");
+        assert!(json.contains("\"level\":2"), "outline level: {json}");
+    }
+
+    #[test]
+    fn odp_html_preserves_page_paint_and_frame_content() {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "content.xml".into(),
+            br##"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="t" xmlns:table="tb" xmlns:svg="s" xmlns:xlink="x" xmlns:style="st" xmlns:fo="f">
+              <office:automatic-styles>
+                <style:style style:name="page" style:family="drawing-page"><style:drawing-page-properties draw:fill="solid" draw:fill-color="#EEF6F2"/></style:style>
+                <style:style style:name="shape" style:family="graphic"><style:graphic-properties draw:fill="solid" draw:fill-color="#20C997"/></style:style>
+              </office:automatic-styles>
+              <office:body><office:presentation><draw:page draw:style-name="page">
+                <draw:frame svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm"><draw:image xlink:href="Pictures/image.png"><text:p/></draw:image></draw:frame>
+                <draw:frame svg:x="1cm" svg:y="4cm" svg:width="4cm" svg:height="2cm"><table:table><table:table-row><table:table-cell><text:p>Cellule</text:p></table:table-cell></table:table-row></table:table></draw:frame>
+                <draw:ellipse draw:style-name="shape" svg:x="6cm" svg:y="1cm" svg:width="2cm" svg:height="2cm"/>
+              </draw:page></office:presentation></office:body></office:document-content>"##.to_vec(),
+        );
+        parts.insert("Pictures/image.png".into(), red_png());
+        let html = odp_body_html(&parts);
+        assert!(html.contains("background:#EEF6F2"), "page fill: {html}");
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "frame image: {html}"
+        );
+        assert!(html.contains("<table>"), "frame table: {html}");
+        assert!(html.contains("fill=\"#20C997\""), "shape fill: {html}");
     }
 }

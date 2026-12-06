@@ -273,7 +273,32 @@ impl Chart {
 /// [`Table`](crate::model::Table) of the underlying numbers. Returns `Vec::new()`
 /// when nothing parses (no series, malformed XML).
 pub fn parse_chart(chart_xml: &str) -> Vec<Block> {
-    let chart = parse_chart_xml(chart_xml);
+    chart_blocks(parse_chart_xml(chart_xml))
+}
+
+pub(crate) fn column_chart_from_cells(
+    title: String,
+    categories: Vec<String>,
+    series: Vec<(String, Vec<f64>)>,
+) -> Vec<Block> {
+    let chart = Chart {
+        kind: ChartKind::Column,
+        title,
+        series: series
+            .into_iter()
+            .map(|(name, values)| Series {
+                name,
+                categories: categories.clone(),
+                values,
+                ..Series::default()
+            })
+            .collect(),
+        ..Chart::default()
+    };
+    chart_blocks(chart)
+}
+
+fn chart_blocks(chart: Chart) -> Vec<Block> {
     if chart.series.is_empty() || chart.cat_count() == 0 {
         return Vec::new();
     }
@@ -3763,10 +3788,7 @@ mod tests {
     // label sits further right (clamped inside the canvas for the longest).
     #[test]
     fn horizontal_bar_labels_follow_the_bar_ends() {
-        let xml = BAR_CHART_SHOWVAL.replace(
-            r#"<c:barDir val="col"/>"#,
-            r#"<c:barDir val="bar"/>"#,
-        );
+        let xml = BAR_CHART_SHOWVAL.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
         let blocks = parse_chart(&xml);
         let f10 = data_label_frame(&blocks, "10");
         let f25 = data_label_frame(&blocks, "25");
@@ -3788,17 +3810,18 @@ mod tests {
     // LibreOffice writes it) applies to series without their own group.
     #[test]
     fn chart_group_dlbls_apply_to_series_without_their_own() {
-        let xml = BAR_CHART_SHOWVAL.replace(
-            "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>",
-            "",
-        );
+        let xml = BAR_CHART_SHOWVAL.replace("<c:dLbls><c:showVal val=\"1\"/></c:dLbls>", "");
         let xml = xml.replace(
             "</c:ser>",
             "</c:ser><c:dLbls><c:showVal val=\"1\"/></c:dLbls>",
         );
         let blocks = parse_chart(&xml);
         let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
-        assert_eq!(texts, vec!["10", "25", "17"], "group defaults reach the series");
+        assert_eq!(
+            texts,
+            vec!["10", "25", "17"],
+            "group defaults reach the series"
+        );
     }
 
     // C5 — two labels landing on the same spot nudge apart vertically (the

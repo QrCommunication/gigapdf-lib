@@ -916,22 +916,17 @@ fn ext_text_out(gdi: &mut Gdi, b: &[u8], wide: bool) {
     if nchars == 0 {
         return;
     }
-    // Per-cell visibility mask (skip NUL/space, preserve advance for the rest).
-    let runs: Vec<bool> = (0..nchars)
-        .map(|i| {
-            if wide {
-                let cu = rd_u16(b, str_off + i * 2).unwrap_or(0);
-                cu != 0 && cu != 0x20
-            } else {
-                let c = b.get(str_off + i).copied().unwrap_or(0);
-                c != 0 && c != b' '
-            }
-        })
-        .collect();
-    if runs.iter().all(|v| !*v) {
-        return;
-    }
-    gdi.draw_text(ref_x, ref_y, &runs);
+    let text = if wide {
+        let units: Vec<u16> = (0..nchars)
+            .map(|i| rd_u16(b, str_off + i * 2).unwrap_or(0))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        (0..nchars)
+            .map(|i| super::super::rtf::cp1252_byte(b.get(str_off + i).copied().unwrap_or(0)))
+            .collect()
+    };
+    gdi.draw_text(ref_x, ref_y, &text);
 }
 
 // ── DIB blits ───────────────────────────────────────────────────────────────

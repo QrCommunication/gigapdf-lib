@@ -719,7 +719,7 @@ fn text_out(gdi: &mut Gdi, p: &[u8]) {
     let str_words = count.div_ceil(2);
     let y = i16w(p, 1 + str_words);
     let x = i16w(p, 2 + str_words);
-    let bytes = byte_slice(p, 2, count);
+    let bytes = byte_slice(p, 1, count);
     draw_text_box(gdi, x, y, &bytes);
 }
 
@@ -740,16 +740,12 @@ fn ext_text_out(gdi: &mut Gdi, p: &[u8]) {
     draw_text_box(gdi, x, y, &bytes);
 }
 
-/// Render text as a reasonable placeholder strip at the logical origin — text is
-/// secondary; we draw a light glyph-box per visible char so positioned text
-/// reads as "ink here" (honouring font metrics/escapement/bold/italic) without a
-/// full font pipeline.
 fn draw_text_box(gdi: &mut Gdi, x: f64, y: f64, bytes: &[u8]) {
-    if bytes.iter().all(|b| *b == 0 || *b == b' ') {
-        return;
-    }
-    let runs: Vec<bool> = bytes.iter().map(|b| *b != 0 && *b != b' ').collect();
-    gdi.draw_text(x, y, &runs);
+    let text: String = bytes
+        .iter()
+        .map(|byte| super::super::rtf::cp1252_byte(*byte))
+        .collect();
+    gdi.draw_text(x, y, &text);
 }
 
 /// Slice `count` bytes of string payload starting at parameter word `word`.
@@ -1196,6 +1192,31 @@ mod tests {
         // META_EXTTEXTOUT: y, x, count, options=0, string.
         record(&mut recs, 0x0A32, &[40, 10, 2, 0, hi]);
         let _ = render(&recs);
+    }
+
+    #[test]
+    fn text_out_draws_glyph_outline_not_a_placeholder_box() {
+        let mut recs = Vec::new();
+        window_setup(&mut recs);
+        record(&mut recs, 0x0521, &[1, b'A' as u16, 30, 10]);
+        let font = crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
+            .expect("bundled font");
+        let gid = font.gid_for_unicode('A' as u32).expect("A glyph");
+        assert!(!font.glyph_polygons(gid).is_empty(), "A has outlines");
+        let image = render(&recs);
+        let mut row_counts = Vec::new();
+        for y in 0..image.height {
+            let count = (0..image.width).filter(|x| px(&image, *x, y).3 > 0).count();
+            if count > 0 {
+                row_counts.push(count);
+            }
+        }
+        let min = row_counts.iter().min().copied().unwrap_or(0);
+        let max = row_counts.iter().max().copied().unwrap_or(0);
+        assert!(
+            min > 0 && max > min * 2,
+            "glyph outline, not a constant-width box: {row_counts:?}"
+        );
     }
 
     #[test]

@@ -652,10 +652,26 @@ Target=\"word/document.xml\"/>{OOXML_DOCPROPS_RELS}</Relationships>"
         // Variant parts. A blank variant still writes a valid part with one
         // empty paragraph (a header/footer part must hold ≥ 1 block).
         let variants = [
-            (&hf.header_first, "hdr", format!("word/headerF{}.xml", hf.number)),
-            (&hf.footer_first, "ftr", format!("word/footerF{}.xml", hf.number)),
-            (&hf.header_even, "hdr", format!("word/headerE{}.xml", hf.number)),
-            (&hf.footer_even, "ftr", format!("word/footerE{}.xml", hf.number)),
+            (
+                &hf.header_first,
+                "hdr",
+                format!("word/headerF{}.xml", hf.number),
+            ),
+            (
+                &hf.footer_first,
+                "ftr",
+                format!("word/footerF{}.xml", hf.number),
+            ),
+            (
+                &hf.header_even,
+                "hdr",
+                format!("word/headerE{}.xml", hf.number),
+            ),
+            (
+                &hf.footer_even,
+                "ftr",
+                format!("word/footerE{}.xml", hf.number),
+            ),
         ];
         for (inner, tag, name) in variants {
             if let Some(inner) = inner {
@@ -2768,11 +2784,7 @@ fn docx_numbering_xml(markers: &[DocxNumDef]) -> String {
                     ls.suffix.unwrap_or('.'),
                     if ls.is_ordered() { ls.start.max(1) } else { 1 },
                 ),
-                None => (
-                    def.marker,
-                    def.suffix,
-                    if lvl == 0 { def.start } else { 1 },
-                ),
+                None => (def.marker, def.suffix, if lvl == 0 { def.start } else { 1 }),
             };
             let (num_fmt, lvl_text_tmpl, bullet_font) = docx_list_format(marker, suffix);
             let indent = twips(18.0 + 18.0 * lvl as f64);
@@ -2835,6 +2847,155 @@ fn docx_list_format(marker: ListMarker, suffix: char) -> (&'static str, String, 
 
 // ════════════════════════════════════ XLSX ════════════════════════════════════
 
+struct XlsxImage {
+    image: ImageRef,
+    frame: Option<crate::model::Rect>,
+    bytes: Vec<u8>,
+    ext: &'static str,
+}
+
+fn xlsx_images_by_sheet(doc: &Document, sheet_count: usize) -> Vec<Vec<XlsxImage>> {
+    let mut out: Vec<Vec<XlsxImage>> = (0..sheet_count.max(1)).map(|_| Vec::new()).collect();
+    for (page_index, page) in doc
+        .sections
+        .iter()
+        .flat_map(|section| &section.pages)
+        .enumerate()
+    {
+        let target = page_index.min(out.len() - 1);
+        let mut images = Vec::new();
+        for block in &page.blocks {
+            xlsx_collect_block_images(block, &mut images);
+        }
+        out[target].extend(images.into_iter().filter_map(|(image, frame)| {
+            let resource = doc.resources.images.get(&image.resource)?;
+            Some(XlsxImage {
+                image,
+                frame,
+                bytes: resource.bytes.clone(),
+                ext: office_image_format(&resource.format).1,
+            })
+        }));
+    }
+    out
+}
+
+fn xlsx_collect_block_images(block: &Block, out: &mut Vec<(ImageRef, Option<crate::model::Rect>)>) {
+    match &block.kind {
+        BlockKind::Image(image) => out.push((image.clone(), block.frame)),
+        BlockKind::Paragraph(p) => xlsx_collect_inline_images(&p.runs, out),
+        BlockKind::Heading(h) => xlsx_collect_inline_images(&h.para.runs, out),
+        BlockKind::TextBox(tb) => {
+            for child in &tb.blocks {
+                xlsx_collect_block_images(child, out);
+            }
+        }
+        BlockKind::List(list) => {
+            for item in &list.items {
+                for child in &item.blocks {
+                    xlsx_collect_block_images(child, out);
+                }
+            }
+        }
+        BlockKind::Table(table) => {
+            for row in &table.rows {
+                for cell in &row.cells {
+                    for child in &cell.blocks {
+                        xlsx_collect_block_images(child, out);
+                    }
+                }
+            }
+        }
+        BlockKind::Blockquote(quote) => {
+            for child in &quote.blocks {
+                xlsx_collect_block_images(child, out);
+            }
+        }
+        BlockKind::Slide(deck) => {
+            for slide in &deck.slides {
+                for child in &slide.shapes {
+                    xlsx_collect_block_images(child, out);
+                }
+                for placeholder in &slide.placeholders {
+                    xlsx_collect_block_images(&placeholder.block, out);
+                }
+            }
+        }
+        BlockKind::Sheet(_)
+        | BlockKind::Shape(_)
+        | BlockKind::CodeBlock(_)
+        | BlockKind::HorizontalRule => {}
+    }
+}
+
+fn xlsx_collect_inline_images(
+    runs: &[Inline],
+    out: &mut Vec<(ImageRef, Option<crate::model::Rect>)>,
+) {
+    for run in runs {
+        match run {
+            Inline::Image(image) => out.push((image.clone(), None)),
+            Inline::Link { children, .. } => xlsx_collect_inline_images(children, out),
+            _ => {}
+        }
+    }
+}
+
+fn xlsx_sheet_with_drawing(xml: &str) -> String {
+    let with_ns = if xml.contains("xmlns:r=") {
+        xml.to_string()
+    } else {
+        xml.replace(
+            "<worksheet ",
+            "<worksheet xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" ",
+        )
+    };
+    with_ns.replace("</worksheet>", "<drawing r:id=\"rIdDrawing\"/></worksheet>")
+}
+
+fn xlsx_drawing_anchor_xml(image: &XlsxImage, relationship: usize, id: usize) -> String {
+    let (x, y) = image.frame.map(|f| (f.x, f.y)).unwrap_or((0.0, 0.0));
+    let (width, height) = image
+        .frame
+        .map(|f| (f.w, f.h))
+        .or(image.image.size_pt)
+        .unwrap_or((64.0, 64.0));
+    let (width, height) = (width.max(1.0), height.max(1.0));
+    let alt = image.image.alt.as_deref().unwrap_or("");
+    let mut escaped = String::new();
+    esc(alt, &mut escaped);
+    let crop = image
+        .image
+        .crop
+        .map(|crop| {
+            format!(
+                "<a:srcRect l=\"{}\" t=\"{}\" r=\"{}\" b=\"{}\"/>",
+                (crop[0].clamp(0.0, 1.0) * 100_000.0).round() as i64,
+                (crop[1].clamp(0.0, 1.0) * 100_000.0).round() as i64,
+                (crop[2].clamp(0.0, 1.0) * 100_000.0).round() as i64,
+                (crop[3].clamp(0.0, 1.0) * 100_000.0).round() as i64
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<xdr:absoluteAnchor>\
+<xdr:pos x=\"{}\" y=\"{}\"/><xdr:ext cx=\"{}\" cy=\"{}\"/>\
+<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{id}\" name=\"Picture {id}\" descr=\"{escaped}\"/>\
+<xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill>\
+<a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"rId{relationship}\"/>\
+{crop}<a:stretch><a:fillRect/></a:stretch></xdr:blipFill>\
+<xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>\
+<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>\
+<xdr:clientData/></xdr:absoluteAnchor>",
+        emu(x),
+        emu(y),
+        emu(width),
+        emu(height),
+        emu(width),
+        emu(height),
+    )
+}
+
 /// Serialize a [`Document`]'s [`Sheet`]s (from every [`BlockKind::Sheet`]) to a
 /// **typed** workbook (`.xlsx`): numbers are stored as numeric cells, text as
 /// inline strings, booleans as `b`; number formats, solid fills, and merged
@@ -2863,10 +3024,16 @@ pub fn xlsx_from_model(doc: &Document) -> Vec<u8> {
 
     let names: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
     let count = sheet_xmls.len().max(1);
+    let images_by_sheet = xlsx_images_by_sheet(doc, count);
+    let image_exts: Vec<&str> = images_by_sheet
+        .iter()
+        .flatten()
+        .map(|image| image.ext)
+        .collect();
 
     zip.add_deflated(
         "[Content_Types].xml",
-        xlsx_model_content_types(count).as_bytes(),
+        xlsx_model_content_types(count, &images_by_sheet, &image_exts).as_bytes(),
     );
     zip.add_deflated(
         "_rels/.rels",
@@ -2892,15 +3059,56 @@ Target=\"xl/workbook.xml\"/>{OOXML_DOCPROPS_RELS}</Relationships>"
     if sheet_xmls.is_empty() {
         zip.add_deflated("xl/worksheets/sheet1.xml", xlsx_empty_sheet().as_bytes());
     } else {
+        let mut media_index = 0usize;
         for (i, (xml, ext_links)) in sheet_xmls.iter().enumerate() {
-            zip.add_deflated(&format!("xl/worksheets/sheet{}.xml", i + 1), xml.as_bytes());
-            // External hyperlink targets live in the worksheet's own rels part.
-            if !ext_links.is_empty() {
+            let images = &images_by_sheet[i];
+            let sheet_xml = if images.is_empty() {
+                xml.clone()
+            } else {
+                xlsx_sheet_with_drawing(xml)
+            };
+            zip.add_deflated(
+                &format!("xl/worksheets/sheet{}.xml", i + 1),
+                sheet_xml.as_bytes(),
+            );
+            if !ext_links.is_empty() || !images.is_empty() {
                 zip.add_deflated(
                     &format!("xl/worksheets/_rels/sheet{}.xml.rels", i + 1),
-                    xlsx_sheet_rels(ext_links).as_bytes(),
+                    xlsx_sheet_rels(ext_links, !images.is_empty(), i + 1).as_bytes(),
                 );
             }
+            if images.is_empty() {
+                continue;
+            }
+            let mut anchors = String::new();
+            let mut drawing_rels = String::from(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+            );
+            for image in images {
+                media_index += 1;
+                let relationship = media_index;
+                anchors.push_str(&xlsx_drawing_anchor_xml(image, relationship, media_index));
+                drawing_rels.push_str(&format!(
+                    "<Relationship Id=\"rId{relationship}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image{media_index}.{}\"/>",
+                    image.ext
+                ));
+                zip.add_deflated(
+                    &format!("xl/media/image{media_index}.{}", image.ext),
+                    &image.bytes,
+                );
+            }
+            drawing_rels.push_str("</Relationships>");
+            zip.add_deflated(
+                &format!("xl/drawings/drawing{}.xml", i + 1),
+                format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">{anchors}</xdr:wsDr>"
+                )
+                .as_bytes(),
+            );
+            zip.add_deflated(
+                &format!("xl/drawings/_rels/drawing{}.xml.rels", i + 1),
+                drawing_rels.as_bytes(),
+            );
         }
     }
     zip.finish()
@@ -3105,7 +3313,9 @@ impl XlsxStyler {
             horizontal: cell.align,
             vertical: cell.vertical_align,
             wrap: cell.wrap,
-            rotation_deg: cell.rotation_deg.filter(|d| (-90..=90).contains(d) && *d != 0),
+            rotation_deg: cell
+                .rotation_deg
+                .filter(|d| (-90..=90).contains(d) && *d != 0),
             direction: cell.direction,
         };
         if num_fmt_id == 0
@@ -3537,7 +3747,7 @@ fn xlsx_sheet_from_model(sheet: &Sheet, styler: &mut XlsxStyler) -> (String, Vec
 /// The worksheet-level `.rels` part declaring each external hyperlink target
 /// (`TargetMode="External"`), `rId1`… matching [`xlsx_sheet_from_model`]'s
 /// allocation order.
-fn xlsx_sheet_rels(ext_targets: &[String]) -> String {
+fn xlsx_sheet_rels(ext_targets: &[String], drawing: bool, sheet: usize) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
@@ -3550,6 +3760,11 @@ fn xlsx_sheet_rels(ext_targets: &[String]) -> String {
 Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" \
 Target=\"{t}\" TargetMode=\"External\"/>",
             i + 1
+        ));
+    }
+    if drawing {
+        s.push_str(&format!(
+            "<Relationship Id=\"rIdDrawing\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{sheet}.xml\"/>"
         ));
     }
     s.push_str("</Relationships>");
@@ -3584,7 +3799,11 @@ fn xlsx_empty_sheet() -> String {
     )
 }
 
-fn xlsx_model_content_types(sheet_count: usize) -> String {
+fn xlsx_model_content_types(
+    sheet_count: usize,
+    images_by_sheet: &[Vec<XlsxImage>],
+    image_exts: &[&str],
+) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
@@ -3602,6 +3821,15 @@ ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksh
             i + 1
         ));
     }
+    for (i, images) in images_by_sheet.iter().enumerate() {
+        if !images.is_empty() {
+            s.push_str(&format!(
+                "<Override PartName=\"/xl/drawings/drawing{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>",
+                i + 1
+            ));
+        }
+    }
+    s.push_str(&ooxml_image_defaults(image_exts));
     s.push_str(OOXML_DOCPROPS_OVERRIDES);
     s.push_str("</Types>");
     s
@@ -3967,6 +4195,23 @@ fn pptx_flush_hoisted(
     }
 }
 
+fn pptx_optional_shape_paint(shape: Option<&Shape>) -> String {
+    let Some(shape) = shape else {
+        return "<a:noFill/>".to_string();
+    };
+    let placed = shape_to_placed(shape);
+    let fill = match &shape.fill_gradient {
+        Some(g) if g.stops.len() >= 2 => pptx_grad_fill_xml(g),
+        _ => dml_fill(&placed),
+    };
+    let effects = shape
+        .shadow
+        .as_ref()
+        .map(pptx_effect_lst_xml)
+        .unwrap_or_default();
+    format!("{fill}{}{effects}", dml_line(&placed))
+}
+
 fn pptx_slide_from_model(
     slide: &Slide,
     doc: &Document,
@@ -3989,6 +4234,10 @@ fn pptx_slide_from_model(
     for ph in &slide.placeholders {
         let (ph_type, ph_idx) = pptx_ph_type(&ph.role);
         let frame = pptx_xfrm(ph.block.frame, ph.block.rotation);
+        let paint = match &ph.block.kind {
+            BlockKind::TextBox(tb) => pptx_optional_shape_paint(tb.paint.as_ref()),
+            _ => String::new(),
+        };
         // Preserve real list/heading structure (and hoist tables) instead of
         // flattening the body to plain paragraphs (#2). `pptx_collect_body`
         // unwraps a TextBox (the page-fallback body) into its child blocks.
@@ -4002,7 +4251,7 @@ fn pptx_slide_from_model(
         tree.push_str(&format!(
             "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"ph{id}\"/><p:cNvSpPr/>\
 <p:nvPr><p:ph type=\"{ph_type}\"{ph_idx}/></p:nvPr></p:nvSpPr>\
-<p:spPr>{frame}</p:spPr>{body}</p:sp>"
+<p:spPr>{frame}{paint}</p:spPr>{body}</p:sp>"
         ));
         id += 1;
         pptx_flush_hoisted(
@@ -4025,11 +4274,13 @@ fn pptx_slide_from_model(
         match &sh.kind {
             BlockKind::Image(img) => {
                 if let Some((bytes, ext)) = doc_image(doc, img.resource) {
-                    media.push((bytes, ext));
-                    let rid = rels.add_image(media.len() - 1);
+                    let media_index = pptx_media_index(media, bytes, ext);
+                    let rid = rels.add_image(media_index);
                     let frame = pptx_xfrm(sh.frame, sh.rotation);
+                    let mut alt = String::new();
+                    esc(img.alt.as_deref().unwrap_or(""), &mut alt);
                     tree.push_str(&format!(
-                        "<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"img{id}\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>\
+                        "<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"img{id}\" descr=\"{alt}\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>\
 <p:blipFill><a:blip r:embed=\"rId{rid}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>\
 <p:spPr>{frame}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
                     ));
@@ -4095,6 +4346,10 @@ fn pptx_slide_from_model(
             }
             _ => {
                 let frame = pptx_xfrm(sh.frame, sh.rotation);
+                let paint = match &sh.kind {
+                    BlockKind::TextBox(tb) => pptx_optional_shape_paint(tb.paint.as_ref()),
+                    _ => "<a:noFill/>".to_string(),
+                };
                 // Preserve list/heading structure (and hoist any nested table)
                 // for a free text box too (#2).
                 let (body, tables, pics) = {
@@ -4106,7 +4361,7 @@ fn pptx_slide_from_model(
                 };
                 tree.push_str(&format!(
                     "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"t{id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>\
-<p:spPr>{frame}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>{body}</p:sp>"
+<p:spPr>{frame}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>{paint}</p:spPr>{body}</p:sp>"
                 ));
                 id += 1;
                 pptx_flush_hoisted(
@@ -4178,7 +4433,9 @@ fn pptx_grad_fill_xml(g: &crate::model::Gradient) -> String {
         ));
     }
     let ang = (g.angle_deg.rem_euclid(360.0) * 60_000.0).round() as i64;
-    format!("<a:gradFill><a:gsLst>{stops}</a:gsLst><a:lin ang=\"{ang}\" scaled=\"1\"/></a:gradFill>")
+    format!(
+        "<a:gradFill><a:gsLst>{stops}</a:gsLst><a:lin ang=\"{ang}\" scaled=\"1\"/></a:gradFill>"
+    )
 }
 
 /// A model [`Shadow`](crate::model::Shadow) as a DrawingML
@@ -4365,6 +4622,20 @@ fn pptx_collect_body(block: &Block, body: &mut PptxBody, ctx: &mut PptxRunCtx) {
             }
         }
         BlockKind::Table(table) => body.tables.push(table.clone()),
+        BlockKind::Image(image) => {
+            if ctx.inline_links {
+                if let Some((bytes, ext)) = doc_image(ctx.doc, image.resource) {
+                    if !bytes.is_empty() {
+                        let media_index = pptx_media_index(ctx.media, bytes, ext);
+                        let rid = ctx.rels.add_image(media_index);
+                        ctx.pending_pics.push(RunPic {
+                            rid,
+                            alt: image.alt.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
         BlockKind::TextBox(tb) => {
             for ib in &tb.blocks {
                 pptx_collect_body(ib, body, ctx);
@@ -4778,8 +5049,8 @@ fn pptx_runs(runs: &[Inline], ctx: &mut PptxRunCtx, out: &mut String) {
                 if ctx.inline_links {
                     if let Some((bytes, ext)) = doc_image(ctx.doc, img.resource) {
                         if !bytes.is_empty() {
-                            ctx.media.push((bytes, ext));
-                            let rid = ctx.rels.add_image(ctx.media.len() - 1);
+                            let media_index = pptx_media_index(ctx.media, bytes, ext);
+                            let rid = ctx.rels.add_image(media_index);
                             ctx.pending_pics.push(RunPic {
                                 rid,
                                 alt: img.alt.clone().unwrap_or_default(),
@@ -5189,7 +5460,11 @@ fn odt_master_names(m: usize) -> (String, String) {
 fn odt_section_plan(doc: &Document) -> OdtSectionPlan {
     // De-duplicate masters by (geometry, header, footer). `Section` is `PartialEq`
     // so the triple comparison is exact; we keep one representative per unique key.
-    type MasterKey<'a> = (&'a PageGeometry, &'a Option<Vec<Block>>, &'a Option<Vec<Block>>);
+    type MasterKey<'a> = (
+        &'a PageGeometry,
+        &'a Option<Vec<Block>>,
+        &'a Option<Vec<Block>>,
+    );
     let mut keys: Vec<MasterKey> = Vec::new();
     let mut section_master = Vec::with_capacity(doc.sections.len());
     for s in &doc.sections {
@@ -5449,6 +5724,7 @@ pub fn ods_from_model(doc: &Document) -> Vec<u8> {
     if sheets.is_empty() {
         sheets = sheets_from_pages(doc);
     }
+    let images_by_sheet = xlsx_images_by_sheet(doc, sheets.len().max(1));
     let mut zip = ZipWriter::new();
     zip.add_stored(
         "mimetype",
@@ -5462,8 +5738,13 @@ pub fn ods_from_model(doc: &Document) -> Vec<u8> {
             "<table:table table:name=\"Sheet1\"><table:table-row><table:table-cell/></table:table-row></table:table>",
         );
     }
-    for sheet in &sheets {
-        body.push_str(&ods_sheet_from_model(sheet, &mut styler));
+    for (index, sheet) in sheets.iter().enumerate() {
+        body.push_str(&ods_sheet_from_model(
+            sheet,
+            &mut styler,
+            &images_by_sheet[index],
+            images_by_sheet[..index].iter().map(Vec::len).sum(),
+        ));
     }
 
     zip.add_deflated(
@@ -5482,10 +5763,21 @@ pub fn ods_from_model(doc: &Document) -> Vec<u8> {
     if let Some(xml) = &settings {
         zip.add_deflated("settings.xml", xml.as_bytes());
     }
+    let image_exts: Vec<&str> = images_by_sheet
+        .iter()
+        .flatten()
+        .map(|image| image.ext)
+        .collect();
     zip.add_deflated(
         "META-INF/manifest.xml",
-        odf_manifest("spreadsheet", &[], settings.is_some()).as_bytes(),
+        odf_manifest("spreadsheet", &image_exts, settings.is_some()).as_bytes(),
     );
+    for (index, image) in images_by_sheet.iter().flatten().enumerate() {
+        zip.add_deflated(
+            &format!("Pictures/img{}.{ext}", index + 1, ext = image.ext),
+            &image.bytes,
+        );
+    }
     zip.finish()
 }
 
@@ -5759,6 +6051,9 @@ fn odt_block(block: &Block, ctx: &mut OdfCtx, out: &mut String) {
             for slide in &slides.slides {
                 for ph in &slide.placeholders {
                     odt_block(&ph.block, ctx, out);
+                }
+                for shape in &slide.shapes {
+                    odt_block(shape, ctx, out);
                 }
             }
         }
@@ -6205,11 +6500,16 @@ fn odt_inline_image_frame(img: &ImageRef, ctx: &mut OdfCtx) -> Option<String> {
     };
     ctx.images.push((bytes, ext));
     let n = ctx.image_base + ctx.images.len();
+    let (width, height) = img.size_pt.unwrap_or((96.0, 96.0));
+    let mut alt = String::new();
+    esc(img.alt.as_deref().unwrap_or(""), &mut alt);
     Some(format!(
-        "<draw:frame draw:style-name=\"frInl\" text:anchor-type=\"as-char\" \
-svg:width=\"96pt\" svg:height=\"96pt\">\
+        "<draw:frame draw:style-name=\"frInl\" text:anchor-type=\"as-char\" draw:name=\"{alt}\" \
+svg:width=\"{}pt\" svg:height=\"{}pt\">\
 <draw:image xlink:href=\"Pictures/img{n}.{ext}\" xlink:type=\"simple\" xlink:show=\"embed\" \
-xlink:actuate=\"onLoad\"/></draw:frame>"
+xlink:actuate=\"onLoad\"/></draw:frame>",
+        num(width.max(1.0)),
+        num(height.max(1.0)),
     ))
 }
 
@@ -6753,7 +7053,9 @@ impl OdsStyler {
             valign: cell.vertical_align,
             wrap: cell.wrap,
             direction: cell.direction,
-            rotation_deg: cell.rotation_deg.filter(|d| (-90..=90).contains(d) && *d != 0),
+            rotation_deg: cell
+                .rotation_deg
+                .filter(|d| (-90..=90).contains(d) && *d != 0),
         };
         if key.fill.is_none()
             && key.data_style.is_none()
@@ -7016,7 +7318,12 @@ fn ods_merge_slots(sheet: &Sheet) -> std::collections::BTreeMap<(usize, usize), 
     slots
 }
 
-fn ods_sheet_from_model(sheet: &Sheet, styler: &mut OdsStyler) -> String {
+fn ods_sheet_from_model(
+    sheet: &Sheet,
+    styler: &mut OdsStyler,
+    images: &[XlsxImage],
+    image_base: usize,
+) -> String {
     let mut nm = String::new();
     esc(&sheet.name, &mut nm);
     let slots = ods_merge_slots(sheet);
@@ -7043,6 +7350,22 @@ fn ods_sheet_from_model(sheet: &Sheet, styler: &mut OdsStyler) -> String {
     }
     if sheet.rows.is_empty() {
         rows.push_str("<table:table-row><table:table-cell/></table:table-row>");
+    }
+    for (index, image) in images.iter().enumerate() {
+        let number = image_base + index + 1;
+        let (width, height) = image
+            .frame
+            .map(|frame| (frame.w, frame.h))
+            .or(image.image.size_pt)
+            .unwrap_or((64.0, 64.0));
+        let mut alt = String::new();
+        esc(image.image.alt.as_deref().unwrap_or(""), &mut alt);
+        rows.push_str(&format!(
+            "<table:table-row><table:table-cell><draw:frame draw:name=\"{alt}\" svg:width=\"{}pt\" svg:height=\"{}pt\"><draw:image xlink:href=\"Pictures/img{number}.{}\"/></draw:frame></table:table-cell></table:table-row>",
+            num(width.max(1.0)),
+            num(height.max(1.0)),
+            image.ext,
+        ));
     }
 
     // Column definitions for explicit widths.
@@ -7131,7 +7454,9 @@ xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" \
 xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" \
 xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" \
 xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" \
-xmlns:xlink=\"http://www.w3.org/1999/xlink\" office:version=\"1.3\">\
+xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
+xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" \
+xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" office:version=\"1.3\">\
 <office:automatic-styles>{data_styles}{auto}</office:automatic-styles>\
 <office:body><office:spreadsheet>{body}</office:spreadsheet></office:body></office:document-content>"
     )
@@ -7286,6 +7611,72 @@ svg:width=\"{w}pt\" svg:height=\"{h}pt\"",
     }
 }
 
+fn odp_inline_images_removed(inlines: &[Inline], images: &mut Vec<Block>) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for inline in inlines {
+        match inline {
+            Inline::Image(image) => images.push(Block {
+                kind: BlockKind::Image(image.clone()),
+                ..Block::default()
+            }),
+            Inline::Link { href, children } => out.push(Inline::Link {
+                href: href.clone(),
+                children: odp_inline_images_removed(children, images),
+            }),
+            _ => out.push(inline.clone()),
+        }
+    }
+    out
+}
+
+fn odp_block_images_hoisted(block: &Block, images: &mut Vec<Block>) -> Option<Block> {
+    if matches!(block.kind, BlockKind::Image(_)) {
+        images.push(block.clone());
+        return None;
+    }
+    let mut out = block.clone();
+    match &mut out.kind {
+        BlockKind::Paragraph(p) => p.runs = odp_inline_images_removed(&p.runs, images),
+        BlockKind::Heading(h) => h.para.runs = odp_inline_images_removed(&h.para.runs, images),
+        BlockKind::List(list) => {
+            for item in &mut list.items {
+                item.blocks = item
+                    .blocks
+                    .iter()
+                    .filter_map(|block| odp_block_images_hoisted(block, images))
+                    .collect();
+            }
+        }
+        BlockKind::Table(table) => {
+            for row in &mut table.rows {
+                for cell in &mut row.cells {
+                    cell.blocks = cell
+                        .blocks
+                        .iter()
+                        .filter_map(|block| odp_block_images_hoisted(block, images))
+                        .collect();
+                }
+            }
+        }
+        BlockKind::TextBox(tb) => {
+            tb.blocks = tb
+                .blocks
+                .iter()
+                .filter_map(|block| odp_block_images_hoisted(block, images))
+                .collect();
+        }
+        BlockKind::Blockquote(bq) => {
+            bq.blocks = bq
+                .blocks
+                .iter()
+                .filter_map(|block| odp_block_images_hoisted(block, images))
+                .collect();
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
 fn odp_frame(
     block: &Block,
     role: Option<&PlaceholderRole>,
@@ -7319,8 +7710,10 @@ fn odp_frame(
             };
             ctx.images.push((bytes, ext));
             let n = ctx.images.len();
+            let mut alt = String::new();
+            esc(img.alt.as_deref().unwrap_or(""), &mut alt);
             out.push_str(&format!(
-                "<draw:frame draw:style-name=\"frI\" draw:layer=\"layout\"{pres} {pos}>\
+                "<draw:frame draw:style-name=\"frI\" draw:layer=\"layout\" draw:name=\"{alt}\"{pres} {pos}>\
 <draw:image xlink:href=\"Pictures/img{n}.{ext}\" xlink:type=\"simple\" xlink:show=\"embed\" \
 xlink:actuate=\"onLoad\"/></draw:frame>",
                 pos = odp_pos_attrs(r, block.rotation),
@@ -7387,7 +7780,10 @@ svg:viewBox=\"0 0 {vw} {vh}\" svg:d=\"{d}\"/>",
             // (#2).
             let mut content = String::new();
             let mut tables: Vec<Table> = Vec::new();
-            odp_collect_frame(block, &mut content, &mut tables, ctx);
+            let mut images = Vec::new();
+            if let Some(block) = odp_block_images_hoisted(block, &mut images) {
+                odp_collect_frame(&block, &mut content, &mut tables, ctx);
+            }
 
             if !content.is_empty() {
                 let sid = ctx.next_style();
@@ -7417,6 +7813,20 @@ draw:textarea-vertical-align=\"top\"/></style:style>"
                         block.rotation
                     ),
                 ));
+            }
+            for (i, image) in images.into_iter().enumerate() {
+                let size = match &image.kind {
+                    BlockKind::Image(reference) => reference.size_pt.unwrap_or((96.0, 96.0)),
+                    _ => (96.0, 96.0),
+                };
+                let mut positioned = image;
+                positioned.frame.get_or_insert(crate::model::Rect::new(
+                    r.x + 8.0 * i as f64,
+                    r.y + 8.0 * i as f64,
+                    size.0.max(1.0),
+                    size.1.max(1.0),
+                ));
+                odp_frame(&positioned, None, slide, doc, ctx, out);
             }
         }
     }
@@ -7569,9 +7979,9 @@ fn collect_sheets_block(block: &Block, out: &mut Vec<Sheet>) {
 /// deliberately replaces the legacy text-grid reconstruction
 /// (`Document::convert_grids_and_shapes` → `office::to_xlsx_with_shapes`),
 /// which re-derived rows/columns from raw glyph positions and could drop runs
-/// the model keeps. Images and vector shapes have no cell representation and
-/// are skipped: a spreadsheet is a data target (the picture-bearing exports are
-/// DOCX/PPTX/ODT/ODP/HTML).
+/// the model keeps. Images are collected separately by page and emitted as
+/// drawings anchored to the corresponding worksheet; vector shapes have no cell
+/// representation and are skipped on the spreadsheet path.
 fn sheets_from_pages(doc: &Document) -> Vec<Sheet> {
     let mut out = Vec::new();
     let mut page_no = 0usize;
@@ -7582,8 +7992,18 @@ fn sheets_from_pages(doc: &Document) -> Vec<Sheet> {
                 name: format!("Page {page_no}"),
                 ..Sheet::default()
             };
+            if let Some(header) = &section.header {
+                for block in header {
+                    sheet_rows_from_block(block, &mut sheet);
+                }
+            }
             for block in &page.blocks {
                 sheet_rows_from_block(block, &mut sheet);
+            }
+            if let Some(footer) = &section.footer {
+                for block in footer {
+                    sheet_rows_from_block(block, &mut sheet);
+                }
             }
             out.push(sheet);
         }
@@ -7955,11 +8375,19 @@ fn collect_slides(doc: &Document) -> Vec<Slide> {
     // (flow imports without geometry) keep the Body-placeholder fallback.
     for section in &doc.sections {
         for page in &section.pages {
-            if page.blocks.is_empty() {
+            let mut content: Vec<&Block> = Vec::new();
+            if let Some(header) = &section.header {
+                content.extend(header);
+            }
+            content.extend(&page.blocks);
+            if let Some(footer) = &section.footer {
+                content.extend(footer);
+            }
+            if content.is_empty() {
                 continue;
             }
             let (framed, flow): (Vec<&Block>, Vec<&Block>) =
-                page.blocks.iter().partition(|b| b.frame.is_some());
+                content.into_iter().partition(|b| b.frame.is_some());
             let shapes: Vec<Block> = framed.into_iter().map(slide_shape_block).collect();
             let placeholders = if flow.is_empty() {
                 Vec::new()
@@ -7967,6 +8395,7 @@ fn collect_slides(doc: &Document) -> Vec<Slide> {
                 let body_block = Block {
                     kind: BlockKind::TextBox(TextBox {
                         blocks: flow.into_iter().cloned().collect(),
+                        paint: None,
                     }),
                     ..Block::default()
                 };
@@ -8084,10 +8513,98 @@ fn scale_slide_block(block: &mut Block, rx: f64, ry: f64) {
 /// zero, so deeper genuine indents keep their *relative* depth).
 fn slide_shape_block(block: &Block) -> Block {
     let dx = block.frame.map(|f| f.x).unwrap_or(0.0);
-    if dx <= 0.0 {
-        return block.clone();
+    let mut out = if dx > 0.0 {
+        strip_left_indent(block, dx)
+    } else {
+        block.clone()
+    };
+    if let Some(mut frame) = out.frame {
+        let content_h = positioned_text_height(&out, frame.w);
+        if content_h > 0.0 {
+            // PowerPoint's default text-body insets are 7.2pt on each side and
+            // 3.6pt above and below. Grow only synthesized PDF text boxes;
+            // authored slides never enter this fallback.
+            frame.x = (frame.x - 7.2).max(0.0);
+            frame.w += 14.4;
+            frame.h = frame.h.max(content_h + 7.2);
+            let before = positioned_first_space_before(&out).unwrap_or(0.0);
+            frame.y = (frame.y - before - 3.6).max(0.0);
+        }
+        out.frame = Some(frame);
     }
-    strip_left_indent(block, dx)
+    out
+}
+
+fn positioned_text_height(block: &Block, width: f64) -> f64 {
+    match &block.kind {
+        BlockKind::Paragraph(p) => positioned_paragraph_height(p, width),
+        BlockKind::Heading(h) => positioned_paragraph_height(&h.para, width),
+        BlockKind::List(list) => list
+            .items
+            .iter()
+            .flat_map(|item| &item.blocks)
+            .map(|b| positioned_text_height(b, width))
+            .sum(),
+        BlockKind::TextBox(tb) => tb
+            .blocks
+            .iter()
+            .map(|b| positioned_text_height(b, width))
+            .sum(),
+        BlockKind::Blockquote(bq) => bq
+            .blocks
+            .iter()
+            .map(|b| positioned_text_height(b, width))
+            .sum(),
+        _ => 0.0,
+    }
+}
+
+fn positioned_paragraph_height(para: &Paragraph, width: f64) -> f64 {
+    if para.runs.is_empty() {
+        return 0.0;
+    }
+    let font_size = para
+        .runs
+        .iter()
+        .filter_map(|inline| match inline {
+            Inline::Run(run) if run.style.size_pt > 0.0 => Some(run.style.size_pt),
+            _ => None,
+        })
+        .fold(11.0_f64, f64::max);
+    let line_height = match para.style.line_height {
+        LineHeight::Normal => font_size * 1.2,
+        LineHeight::Multiple(m) => font_size * m.max(0.5),
+        LineHeight::Points(p) => p.max(font_size * 0.5),
+    };
+    let mut text = String::new();
+    inlines_plain_text(&para.runs, &mut text);
+    let usable_width = width.max(1.0);
+    let line_count = text
+        .split('\n')
+        .map(|line| {
+            let estimated_width = line.chars().count() as f64 * font_size * 0.52;
+            (estimated_width / usable_width).ceil().max(1.0) as usize
+        })
+        .sum::<usize>()
+        .max(1);
+    line_count as f64 * line_height
+        + para.style.space_before_pt.max(0.0)
+        + para.style.space_after_pt.max(0.0)
+}
+
+fn positioned_first_space_before(block: &Block) -> Option<f64> {
+    match &block.kind {
+        BlockKind::Paragraph(p) => Some(p.style.space_before_pt.max(0.0)),
+        BlockKind::Heading(h) => Some(h.para.style.space_before_pt.max(0.0)),
+        BlockKind::List(list) => list
+            .items
+            .iter()
+            .flat_map(|item| &item.blocks)
+            .find_map(positioned_first_space_before),
+        BlockKind::TextBox(tb) => tb.blocks.iter().find_map(positioned_first_space_before),
+        BlockKind::Blockquote(bq) => bq.blocks.iter().find_map(positioned_first_space_before),
+        _ => None,
+    }
 }
 
 /// Clone `block` with every nested paragraph-like left indent reduced by `dx`
@@ -8166,10 +8683,7 @@ trait TableCols {
 }
 impl TableCols for Table {
     fn with_cols(mut self, cols: usize) -> Self {
-        if self.col_widths.len() < cols {
-            // leave widths defaulting (docx_col_widths fills the gap)
-            self.col_widths.resize(cols, 0.0);
-        }
+        self.col_widths.resize(cols, 0.0);
         self
     }
 }
@@ -8181,6 +8695,24 @@ fn cell_display(v: &CellValue) -> String {
         CellValue::Number(n) => num(*n),
         CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
     }
+}
+
+fn csv_cell_display(cell: &SheetCell) -> String {
+    if let (CellValue::Number(number), Some(format)) = (&cell.value, &cell.number_format) {
+        let format_lower = format.to_ascii_lowercase();
+        let has_date = format_lower.contains('y')
+            || format_lower.contains('d')
+            || format_lower.contains("mmm");
+        let has_time = format_lower.contains('h')
+            || format_lower.contains("ss")
+            || format_lower.contains("am/pm");
+        if has_date || has_time {
+            if let Some(text) = super::office_import::format_cell_number(&num(*number), format) {
+                return text;
+            }
+        }
+    }
+    cell_display(&cell.value)
 }
 
 /// Clone `block`, shifting the left indent of its paragraph-like content by `pt`
@@ -8361,19 +8893,39 @@ fn shape_to_placed(shape: &Shape) -> PlacedShape {
     } else {
         (1.0, 1.0)
     };
+    let (x, y) = if minx <= maxx {
+        (minx, miny)
+    } else {
+        (0.0, 0.0)
+    };
     PlacedShape {
-        x: 0.0,
-        y: 0.0,
+        x,
+        y,
         width: w,
         height: h,
         segments: shape.segments.clone(),
         fill: shape.fill,
         stroke: shape.stroke,
         stroke_width: shape.stroke_width,
-        fill_alpha: 1.0,
-        stroke_alpha: 1.0,
+        fill_alpha: shape.fill_alpha.unwrap_or(1.0),
+        stroke_alpha: shape.stroke_alpha.unwrap_or(1.0),
         dash: shape.dash.clone(),
     }
+}
+
+fn pptx_media_index(
+    media: &mut Vec<(Vec<u8>, &'static str)>,
+    bytes: Vec<u8>,
+    ext: &'static str,
+) -> usize {
+    if let Some(index) = media
+        .iter()
+        .position(|(existing, format)| existing == &bytes && *format == ext)
+    {
+        return index;
+    }
+    media.push((bytes, ext));
+    media.len() - 1
 }
 
 /// Resolve an image blob by resource key from the document's resource table,
@@ -9152,18 +9704,67 @@ fn md_tidy(s: String) -> String {
 /// sheet/table name — or `Sheet N` / `Table N` when unnamed — rather than a `#`
 /// comment row (which a strict parser would mis-read as data), and consecutive
 /// blocks are separated by a single blank line. A strict split on the blank line
-/// thus yields one well-formed RFC-4180 block per sheet/table. A document with
-/// neither sheets nor tables yields an empty string.
+/// thus yields one well-formed RFC-4180 block per sheet/table. Documents without
+/// native tabular blocks use the same prose-preserving page fallback as XLSX.
+fn has_prose_outside_tables(doc: &Document) -> bool {
+    doc.sections.iter().any(|section| {
+        section.pages.iter().any(|page| {
+            page.blocks.iter().any(|block| match &block.kind {
+                BlockKind::Table(_) | BlockKind::Sheet(_) => false,
+                BlockKind::TextBox(tb) => tb.blocks.iter().any(block_has_prose),
+                BlockKind::Blockquote(bq) => bq.blocks.iter().any(block_has_prose),
+                BlockKind::Slide(sb) => sb.slides.iter().any(|slide| {
+                    slide
+                        .placeholders
+                        .iter()
+                        .any(|ph| block_has_prose(&ph.block))
+                        || slide.shapes.iter().any(block_has_prose)
+                        || slide
+                            .notes
+                            .as_ref()
+                            .is_some_and(|notes| notes.iter().any(block_has_prose))
+                }),
+                _ => {
+                    let mut sheet = Sheet::default();
+                    sheet_rows_from_block(block, &mut sheet);
+                    sheet.rows.iter().any(|row| {
+                        row.cells
+                            .iter()
+                            .any(|cell| !cell_display(&cell.value).is_empty())
+                    })
+                }
+            })
+        })
+    })
+}
+
+fn block_has_prose(block: &Block) -> bool {
+    match &block.kind {
+        BlockKind::Table(_) | BlockKind::Sheet(_) => false,
+        BlockKind::TextBox(tb) => tb.blocks.iter().any(block_has_prose),
+        BlockKind::Blockquote(bq) => bq.blocks.iter().any(block_has_prose),
+        _ => {
+            let mut sheet = Sheet::default();
+            sheet_rows_from_block(block, &mut sheet);
+            sheet.rows.iter().any(|row| {
+                row.cells
+                    .iter()
+                    .any(|cell| !cell_display(&cell.value).is_empty())
+            })
+        }
+    }
+}
+
 pub fn csv_from_model(doc: &Document) -> String {
     let sheets = collect_sheets(doc);
     if !sheets.is_empty() {
         return csv_from_sheets(&sheets);
     }
     let tables = collect_tables(doc);
-    if !tables.is_empty() {
+    if !tables.is_empty() && !has_prose_outside_tables(doc) {
         return csv_from_tables(&tables);
     }
-    String::new()
+    csv_from_sheets(&sheets_from_pages(doc))
 }
 
 /// Quote a single field per RFC 4180: wrap in `"…"` (doubling any embedded `"`)
@@ -9200,8 +9801,8 @@ fn csv_record(fields: &[String]) -> String {
 }
 
 fn csv_from_sheets(sheets: &[Sheet]) -> String {
-    // A single sheet is emitted as pure RFC 4180 (no name row, no separator);
-    // only with several sheets is a name row needed to tell them apart.
+    // A single sheet is emitted as pure RFC 4180 (no marker or separator);
+    // several sheets use explicit markers that the importer can reassemble.
     let labelled = sheets.len() > 1;
     let mut out = String::new();
     for (i, sheet) in sheets.iter().enumerate() {
@@ -9210,17 +9811,19 @@ fn csv_from_sheets(sheets: &[Sheet]) -> String {
             out.push_str("\r\n");
         }
         if labelled {
-            // A plain name row (RFC 4180), quoted by `csv_record` if it contains
-            // a comma/quote/newline. Unnamed sheets fall back to `Sheet N`.
             let name = if sheet.name.is_empty() {
                 format!("Sheet {}", i + 1)
             } else {
                 sheet.name.clone()
             };
-            out.push_str(&csv_record(&[name]));
+            out.push_str(&csv_record(&[format!(
+                "{}{}",
+                super::csv_import::CSV_SHEET_PREFIX,
+                name
+            )]));
         }
         for row in &sheet.rows {
-            let fields: Vec<String> = row.cells.iter().map(|c| cell_display(&c.value)).collect();
+            let fields: Vec<String> = row.cells.iter().map(csv_cell_display).collect();
             out.push_str(&csv_record(&fields));
         }
     }
@@ -9235,8 +9838,11 @@ fn csv_from_tables(tables: &[Table]) -> String {
             out.push_str("\r\n");
         }
         if labelled {
-            // A plain name row (RFC 4180); flowing tables are unnamed, so `Table N`.
-            out.push_str(&csv_record(&[format!("Table {}", i + 1)]));
+            out.push_str(&csv_record(&[format!(
+                "{}Table {}",
+                super::csv_import::CSV_SHEET_PREFIX,
+                i + 1
+            )]));
         }
         for row in &table.rows {
             let fields: Vec<String> = row.cells.iter().map(cell_plain_text).collect();
@@ -9835,12 +10441,7 @@ fn xhtml_inlines(runs: &[Inline], doc: &Document, out: &mut String) {
 /// ordinal, body blocks and a back-link to the in-flow call marker),
 /// mirroring `convert::web::html_from_model`'s notes section. Emits nothing
 /// when the chapter references no note.
-fn xhtml_footnotes(
-    referenced: &[String],
-    doc: &Document,
-    out: &mut String,
-    toc: &mut EpubToc,
-) {
+fn xhtml_footnotes(referenced: &[String], doc: &Document, out: &mut String, toc: &mut EpubToc) {
     if referenced.is_empty() {
         return;
     }
@@ -9906,7 +10507,10 @@ fn xhtml_char_css(style: &CharStyle) -> String {
         css.push_str(&format!(";vertical-align:{}pt", num(v)));
     }
     if style.letter_spacing_pt != 0.0 {
-        css.push_str(&format!(";letter-spacing:{}pt", num(style.letter_spacing_pt)));
+        css.push_str(&format!(
+            ";letter-spacing:{}pt",
+            num(style.letter_spacing_pt)
+        ));
     }
     css.trim_start_matches(';').to_string()
 }
@@ -11266,6 +11870,215 @@ mod tests {
         assert!(styles.contains("patternType=\"solid\""), "fill defined");
     }
 
+    #[test]
+    fn xlsx_from_model_preserves_positioned_image_and_alt() {
+        let png = crate::raster::png::encode_png(1, 1, &[255, 0, 0, 255]);
+        let mut doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![
+                        Block {
+                            kind: BlockKind::Sheet(SheetBlock {
+                                sheets: vec![Sheet {
+                                    name: "Data".into(),
+                                    ..Sheet::default()
+                                }],
+                            }),
+                            ..Block::default()
+                        },
+                        Block {
+                            frame: Some(crate::model::Rect::new(62.0, 471.0, 337.5, 135.0)),
+                            kind: BlockKind::Image(ImageRef {
+                                resource: 7,
+                                alt: Some("Picture".into()),
+                                size_pt: Some((337.5, 135.0)),
+                                crop: None,
+                            }),
+                            ..Block::default()
+                        },
+                    ],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        doc.resources.images.insert(
+            7,
+            crate::model::ImageResource {
+                bytes: png.clone(),
+                format: "png".into(),
+            },
+        );
+        let bytes = xlsx_from_model(&doc);
+        let back = crate::convert::office_to_model(&bytes).expect("reopen XLSX");
+        let image = back
+            .sections
+            .iter()
+            .flat_map(|section| &section.pages)
+            .flat_map(|page| &page.blocks)
+            .find_map(|block| match &block.kind {
+                BlockKind::Image(image) => Some((image, block.frame)),
+                _ => None,
+            })
+            .expect("positioned image survives");
+        assert_eq!(image.0.alt.as_deref(), Some("Picture"));
+        assert_eq!(image.0.size_pt, Some((337.5, 135.0)));
+        assert_eq!(
+            back.resources
+                .images
+                .get(&image.0.resource)
+                .map(|r| &r.bytes),
+            Some(&png)
+        );
+        let frame = image.1.expect("absolute frame");
+        assert!((frame.x - 62.0).abs() < 0.01 && (frame.y - 471.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ods_from_model_preserves_image_and_alt() {
+        let png = crate::raster::png::encode_png(1, 1, &[255, 0, 0, 255]);
+        let mut doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![
+                        Block {
+                            kind: BlockKind::Sheet(SheetBlock {
+                                sheets: vec![Sheet {
+                                    name: "Data".into(),
+                                    ..Sheet::default()
+                                }],
+                            }),
+                            ..Block::default()
+                        },
+                        Block {
+                            kind: BlockKind::Image(ImageRef {
+                                resource: 7,
+                                alt: Some("Image 1".into()),
+                                size_pt: Some((337.5, 135.0)),
+                                crop: None,
+                            }),
+                            ..Block::default()
+                        },
+                    ],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        doc.resources.images.insert(
+            7,
+            crate::model::ImageResource {
+                bytes: png.clone(),
+                format: "png".into(),
+            },
+        );
+        let bytes = ods_from_model(&doc);
+        let back = crate::convert::office_to_model(&bytes).expect("reopen ODS");
+        assert_eq!(back.resources.images.len(), 1);
+        assert!(back.to_json().contains("\"alt\":\"Image 1\""));
+        assert!(back.to_json().contains("337.5"));
+        assert!(back
+            .resources
+            .images
+            .values()
+            .any(|resource| resource.bytes == png));
+    }
+
+    fn image_only_doc(alt: &str, frame: Option<crate::model::Rect>) -> Document {
+        let mut doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![Block {
+                        frame,
+                        kind: BlockKind::Image(ImageRef {
+                            resource: 7,
+                            alt: Some(alt.into()),
+                            size_pt: Some((96.0, 96.0)),
+                            crop: None,
+                        }),
+                        ..Block::default()
+                    }],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        doc.resources.images.insert(
+            7,
+            crate::model::ImageResource {
+                bytes: crate::raster::png::encode_png(1, 1, &[255, 0, 0, 255]),
+                format: "png".into(),
+            },
+        );
+        doc
+    }
+
+    #[test]
+    fn rtf_from_model_preserves_image_alt() {
+        let alt = "Café {A} \\ 😀";
+        let bytes = crate::convert::reverse::rtf_from_model(&image_only_doc(alt, None));
+        let rtf = std::str::from_utf8(&bytes).expect("UTF-8 RTF");
+        assert!(
+            rtf.contains("{\\sp{\\sn Description}{\\sv "),
+            "RTF description: {rtf}"
+        );
+        let back = crate::convert::rtf::rtf_to_model(rtf);
+        let image = back.sections[0].pages[0]
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Image(image) => Some(image),
+                _ => None,
+            })
+            .expect("reimported image");
+        assert_eq!(image.alt.as_deref(), Some(alt), "round-trip RTF: {rtf}");
+    }
+
+    #[test]
+    fn pptx_from_model_preserves_flow_and_positioned_image_alt() {
+        let mut doc = image_only_doc("Flow alt", None);
+        doc.sections[0].pages.push(Page {
+            blocks: vec![Block {
+                frame: Some(crate::model::Rect::new(20.0, 30.0, 96.0, 96.0)),
+                kind: BlockKind::Image(ImageRef {
+                    resource: 7,
+                    alt: Some("Positioned alt".into()),
+                    size_pt: Some((96.0, 96.0)),
+                    crop: None,
+                }),
+                ..Block::default()
+            }],
+            absolute: true,
+        });
+        let back = crate::convert::office_to_model(&pptx_from_model(&doc)).expect("reopen PPTX");
+        let json = back.to_json();
+        assert!(
+            json.contains("\"alt\":\"Flow alt\""),
+            "flow image survives: {json}"
+        );
+        assert!(
+            json.contains("\"alt\":\"Positioned alt\""),
+            "positioned alt survives"
+        );
+    }
+
+    #[test]
+    fn odt_and_odp_from_model_preserve_image_alt() {
+        let odt =
+            crate::convert::office_to_model(&odt_from_model(&image_only_doc("Writer alt", None)))
+                .expect("reopen ODT");
+        assert!(odt.to_json().contains("\"alt\":\"Writer alt\""));
+        let odp = crate::convert::office_to_model(&odp_from_model(&image_only_doc(
+            "Impress alt",
+            Some(crate::model::Rect::new(20.0, 30.0, 96.0, 96.0)),
+        )))
+        .expect("reopen ODP");
+        assert!(odp.to_json().contains("\"alt\":\"Impress alt\""));
+    }
+
     /// A document with NO native `Block::Sheet` content (a reconstructed PDF, a
     /// Word/HTML import…) synthesizes one worksheet per page from its flowing
     /// blocks: typed tables become real rows/cells (spans merged), and every
@@ -11435,8 +12248,8 @@ mod tests {
     fn xlsx_from_model_emits_rtl_reading_order() {
         // `SheetCell.direction = Rtl` → `<alignment readingOrder="2">` (item f).
         let doc = sheet_doc_with_direction(crate::model::Direction::Rtl);
-        let styles = String::from_utf8(entry(&xlsx_from_model(&doc), "xl/styles.xml").unwrap())
-            .unwrap();
+        let styles =
+            String::from_utf8(entry(&xlsx_from_model(&doc), "xl/styles.xml").unwrap()).unwrap();
         assert!(
             styles.contains("readingOrder=\"2\""),
             "Rtl → readingOrder=2: {styles}"
@@ -13440,35 +14253,93 @@ style:print-orientation=\"landscape\""
             ..Default::default()
         });
         let csv = csv_from_model(&doc);
-        // Two sheets: each introduced by a *plain* (non-`#`) name row, separated
-        // by one blank line. No comment rows anywhere.
         assert_eq!(
-            csv, "First\r\na,b\r\n\r\nSecond\r\nc\r\n",
-            "plain name rows, blank record between sheets, no `#` comments"
+            csv, "#gigapdf:sheet=First\r\na,b\r\n\r\n#gigapdf:sheet=Second\r\nc\r\n",
+            "explicit sheet markers and a blank record between sheets"
         );
-        assert!(!csv.contains('#'), "no comment row: {csv:?}");
-        // A strict split on the blank line yields two well-formed RFC-4180 blocks
-        // (a name row + its data records each).
-        let blocks: Vec<&str> = csv.split("\r\n\r\n").collect();
-        assert_eq!(blocks.len(), 2, "two blank-line-separated blocks: {csv:?}");
-        assert_eq!(blocks[0], "First\r\na,b");
-        assert_eq!(blocks[1], "Second\r\nc\r\n");
+        let back = crate::convert::csv_to_model(csv.as_bytes()).expect("reimport multi-sheet CSV");
+        let BlockKind::Sheet(block) = &back.sections[0].pages[0].blocks[0].kind else {
+            panic!("expected sheets");
+        };
+        assert_eq!(block.sheets.len(), 2);
+        assert_eq!(block.sheets[0].name, "First");
+        assert_eq!(block.sheets[1].name, "Second");
+        assert_eq!(
+            block.sheets[0].rows[0].cells[1].value,
+            CellValue::Text("b".into())
+        );
+        assert_eq!(
+            block.sheets[1].rows[0].cells[0].value,
+            CellValue::Text("c".into())
+        );
+    }
+
+    #[test]
+    fn csv_date_time_cells_round_trip_as_iso_text() {
+        let mut doc = csv_sheet_doc(
+            "Dates",
+            &[
+                &["Kind", "Value"],
+                &["Date", ""],
+                &["DateTime", ""],
+                &["Time", ""],
+            ],
+        );
+        let BlockKind::Sheet(block) = &mut doc.sections[0].pages[0].blocks[0].kind else {
+            panic!("expected sheet");
+        };
+        let cases = [
+            (1, 46_198.0, "yyyy-mm-dd"),
+            (2, 46_198.5, "yyyy-mm-dd hh:mm:ss"),
+            (3, 0.5, "hh:mm:ss"),
+        ];
+        for (row, value, format) in cases {
+            let cell = &mut block.sheets[0].rows[row].cells[1];
+            cell.value = CellValue::Number(value);
+            cell.number_format = Some(format.into());
+        }
+        let csv = csv_from_model(&doc);
+        assert_eq!(
+            csv,
+            "Kind,Value\r\nDate,2026-06-25\r\nDateTime,2026-06-25 12:00:00\r\nTime,12:00:00\r\n"
+        );
+        let back = crate::convert::csv_to_model(csv.as_bytes()).expect("reimport dates");
+        let BlockKind::Sheet(block) = &back.sections[0].pages[0].blocks[0].kind else {
+            panic!("expected sheet");
+        };
+        for (row, value, format) in cases {
+            let cell = &block.sheets[0].rows[row].cells[1];
+            assert_eq!(cell.value, CellValue::Number(value));
+            assert_eq!(cell.number_format.as_deref(), Some(format));
+        }
     }
 
     #[test]
     fn csv_falls_back_to_tables_when_no_sheets() {
         // sample_doc() has no Sheet but a single 2×2 table (with a spanning cell).
         // A single table → pure RFC 4180, no name row / preamble.
-        let csv = csv_from_model(&sample_doc());
+        let mut doc = sample_doc();
+        doc.sections[0].pages[0]
+            .blocks
+            .retain(|block| matches!(block.kind, BlockKind::Table(_)));
+        let csv = csv_from_model(&doc);
         assert_eq!(csv, "spanning\r\na,b\r\n", "single table, no preamble");
         // No `#` comment row of any kind leaked in.
         assert!(!csv.contains('#'), "no comment row: {csv:?}");
     }
 
     #[test]
-    fn csv_labels_multiple_tables_with_plain_name_rows() {
-        // Two flowing tables in the fallback path → each introduced by a plain
-        // `Table N` name row (no `#`), separated by a blank line.
+    fn csv_mixed_content_keeps_prose_and_table_cells() {
+        let csv = csv_from_model(&sample_doc());
+        assert!(csv.contains("Title"), "heading survives: {csv}");
+        assert!(csv.contains("first"), "list text survives: {csv}");
+        assert!(csv.contains("spanning"), "table text survives: {csv}");
+    }
+
+    #[test]
+    fn csv_labels_multiple_tables_with_explicit_sheet_markers() {
+        // Two flowing tables in the fallback path use the same reimportable
+        // markers as native sheets, separated by a blank line.
         let mk_table = |text: &str| Block {
             kind: BlockKind::Table(Table {
                 rows: vec![Row {
@@ -13494,15 +14365,16 @@ style:print-orientation=\"landscape\""
             ..Default::default()
         };
         let csv = csv_from_model(&doc);
-        assert_eq!(csv, "Table 1\r\nx\r\n\r\nTable 2\r\ny\r\n");
-        assert!(!csv.contains('#'), "no comment row: {csv:?}");
+        assert_eq!(
+            csv,
+            "#gigapdf:sheet=Table 1\r\nx\r\n\r\n#gigapdf:sheet=Table 2\r\ny\r\n"
+        );
     }
 
     #[test]
     fn csv_quotes_sheet_name_row_with_comma() {
-        // With several sheets the name row is emitted, and a name containing a
-        // comma is RFC-4180-quoted (still parser-safe, never a `#` comment).
-        let mut doc = csv_sheet_doc("a,b", &[&["1"]]);
+        // Commas and quotes in a sheet name use ordinary RFC-4180 quoting.
+        let mut doc = csv_sheet_doc("a,\"b\"", &[&["1"]]);
         let second = Sheet {
             name: "plain".to_string(),
             rows: vec![SheetRow {
@@ -13521,11 +14393,20 @@ style:print-orientation=\"landscape\""
             ..Default::default()
         });
         let csv = csv_from_model(&doc);
-        assert_eq!(csv, "\"a,b\"\r\n1\r\n\r\nplain\r\n2\r\n");
+        assert_eq!(
+            csv,
+            "\"#gigapdf:sheet=a,\"\"b\"\"\"\r\n1\r\n\r\n#gigapdf:sheet=plain\r\n2\r\n"
+        );
+        let back = crate::convert::csv_to_model(csv.as_bytes()).expect("reimport quoted names");
+        let BlockKind::Sheet(block) = &back.sections[0].pages[0].blocks[0].kind else {
+            panic!("expected sheets");
+        };
+        assert_eq!(block.sheets[0].name, "a,\"b\"");
+        assert_eq!(block.sheets[1].name, "plain");
     }
 
     #[test]
-    fn csv_is_empty_without_sheets_or_tables() {
+    fn csv_preserves_prose_without_sheets_or_tables() {
         let doc = Document {
             sections: vec![Section {
                 pages: vec![Page {
@@ -13536,7 +14417,8 @@ style:print-orientation=\"landscape\""
             }],
             ..Default::default()
         };
-        assert_eq!(csv_from_model(&doc), "");
+        assert_eq!(csv_from_model(&doc), "just prose\r\n");
+        assert_eq!(csv_from_model(&Document::default()), "");
     }
 
     // ────────────────────────────── EPUB ───────────────────────────────
@@ -15647,10 +16529,10 @@ style:print-orientation=\"landscape\""
         assert!(
             slide.contains(&format!(
                 "<a:off x=\"{}\" y=\"{}\"/>",
-                emu(72.0),
-                emu(300.0)
+                emu(64.8),
+                emu(296.4)
             )),
-            "text box offset from its frame: {slide}"
+            "text box compensates PowerPoint's default insets: {slide}"
         );
         assert!(slide.contains("hello slide"), "the prose survives: {slide}");
         assert!(
@@ -16853,6 +17735,7 @@ style:type=\"char\" style:char=\".\"/></style:tab-stops>"
         let boxed_table = Block {
             frame: Some(crate::model::Rect::new(10.0, 10.0, 400.0, 200.0)),
             kind: BlockKind::TextBox(TextBox {
+                paint: None,
                 blocks: vec![
                     para("intro"),
                     Block {
@@ -17304,7 +18187,11 @@ resolved against the body's styles"
             .flat_map(|s| &s.pages)
             .flat_map(|p| &p.blocks)
             .find_map(|b| match &b.kind {
-                BlockKind::Paragraph(p) if p.runs.iter().any(|r| matches!(r, Inline::Run(ir) if ir.text.contains("שלום"))) => {
+                BlockKind::Paragraph(p)
+                    if p.runs
+                        .iter()
+                        .any(|r| matches!(r, Inline::Run(ir) if ir.text.contains("שלום"))) =>
+                {
                     Some(p)
                 }
                 _ => None,
@@ -17315,7 +18202,10 @@ resolved against the body's styles"
             Some(crate::model::Direction::Rtl),
             "direction round-trips"
         );
-        assert!(para.style.page_break_before, "page break intent round-trips");
+        assert!(
+            para.style.page_break_before,
+            "page break intent round-trips"
+        );
     }
 
     #[test]
@@ -17400,11 +18290,13 @@ resolved against the body's styles"
             .iter()
             .flat_map(|s| &s.pages)
             .flat_map(|p| &p.blocks)
-            .any(|b| match &b.kind {
+            .any(|b| {
+                match &b.kind {
                 BlockKind::Paragraph(p) => p.runs.iter().any(|r| {
                     matches!(r, Inline::Link { href: LinkTarget::Anchor(a), .. } if a == "target1")
                 }),
                 _ => None::<()>.is_some(),
+            }
             });
         assert!(survives, "anchor target survives the round trip");
     }
@@ -17744,7 +18636,11 @@ resolved against the body's styles"
         let bytes = docx_from_model(&doc);
         let xml = String::from_utf8(entry(&bytes, "word/document.xml").unwrap()).unwrap();
         assert!(
-            xml.contains(&format!("<wp:extent cx=\"{}\" cy=\"{}\"/>", emu(144.0), emu(72.0))),
+            xml.contains(&format!(
+                "<wp:extent cx=\"{}\" cy=\"{}\"/>",
+                emu(144.0),
+                emu(72.0)
+            )),
             "authored size drives wp:extent: {xml}"
         );
         assert!(
@@ -17807,8 +18703,10 @@ resolved against the body's styles"
         let bytes = xlsx_from_model(&doc);
         let ws = String::from_utf8(entry(&bytes, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
         assert!(
-            ws.contains("<pane xSplit=\"1\" ySplit=\"2\" topLeftCell=\"B3\" \
-activePane=\"bottomRight\" state=\"frozen\"/>"),
+            ws.contains(
+                "<pane xSplit=\"1\" ySplit=\"2\" topLeftCell=\"B3\" \
+activePane=\"bottomRight\" state=\"frozen\"/>"
+            ),
             "frozen pane emitted: {ws}"
         );
         let styles = String::from_utf8(entry(&bytes, "xl/styles.xml").unwrap()).unwrap();
@@ -17886,8 +18784,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"),
             "-45° → 315: {content}"
         );
         // The manifest registers the new settings part.
-        let manifest =
-            String::from_utf8(entry(&bytes, "META-INF/manifest.xml").unwrap()).unwrap();
+        let manifest = String::from_utf8(entry(&bytes, "META-INF/manifest.xml").unwrap()).unwrap();
         assert!(
             manifest.contains("full-path=\"settings.xml\""),
             "manifest lists settings.xml: {manifest}"
@@ -18030,7 +18927,10 @@ activePane=\"bottomRight\" state=\"frozen\"/>"),
                 _ => None,
             })
             .expect("shadow survives");
-        assert!((shape_shadow.dx_pt - 3.0).abs() < 0.05, "dx: {shape_shadow:?}");
+        assert!(
+            (shape_shadow.dx_pt - 3.0).abs() < 0.05,
+            "dx: {shape_shadow:?}"
+        );
         assert!((shape_shadow.dy_pt - 4.0).abs() < 0.05, "dy");
         assert!((shape_shadow.alpha - 0.4).abs() < 0.01, "alpha");
     }
@@ -18130,8 +19030,10 @@ activePane=\"bottomRight\" state=\"frozen\"/>"),
         let bytes = odp_from_model(&doc);
         let styles = String::from_utf8(entry(&bytes, "styles.xml").unwrap()).unwrap();
         assert!(
-            styles.contains("<draw:gradient draw:name=\"Gradient1\" draw:style=\"linear\" \
-draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""),
+            styles.contains(
+                "<draw:gradient draw:name=\"Gradient1\" draw:style=\"linear\" \
+draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""
+            ),
             "gradient definition in office:styles: {styles}"
         );
         assert!(
@@ -18228,6 +19130,271 @@ draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""),
             geom.column_widths_pt,
             Some(vec![200.0, 100.0]),
             "widths round-trip"
+        );
+    }
+
+    #[test]
+    fn pptx_pdf_text_frames_grow_for_multiline_content_and_keep_text_top() {
+        let mut first = crate::model::InlineRun {
+            text: "First line".to_string(),
+            ..Default::default()
+        };
+        first.style.size_pt = 12.0;
+        let mut second = crate::model::InlineRun {
+            text: "Second line".to_string(),
+            ..Default::default()
+        };
+        second.style.size_pt = 12.0;
+        let mut doc = doc_with(Block {
+            frame: Some(crate::model::Rect::new(20.0, 100.0, 80.0, 12.0)),
+            kind: BlockKind::Paragraph(Paragraph {
+                style: ParagraphStyle {
+                    space_before_pt: 6.0,
+                    line_height: LineHeight::Points(15.0),
+                    ..Default::default()
+                },
+                runs: vec![Inline::Run(first), Inline::LineBreak, Inline::Run(second)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        doc.sections[0].geometry.width = 200.0;
+        doc.sections[0].geometry.height = 200.0;
+        let bytes = pptx_from_model(&doc);
+        let slide = String::from_utf8(entry(&bytes, "ppt/slides/slide1.xml").unwrap()).unwrap();
+        assert!(
+            slide.contains(&format!("<a:off x=\"{}\" y=\"{}\"/>", emu(12.8), emu(90.4))),
+            "space-before and default insets keep the visible text origin: {slide}"
+        );
+        assert!(
+            slide.contains(&format!("cx=\"{}\"", emu(94.4))),
+            "horizontal insets must not reduce the reconstructed text width: {slide}"
+        );
+        assert!(
+            slide.contains(&format!("cy=\"{}\"", emu(43.2))),
+            "two 15pt lines + default vertical insets need 43.2pt: {slide}"
+        );
+    }
+
+    #[test]
+    fn pptx_media_parts_are_deduplicated_by_content() {
+        let mut doc = doc_with(Block {
+            frame: Some(crate::model::Rect::new(0.0, 0.0, 20.0, 20.0)),
+            kind: BlockKind::Image(ImageRef {
+                resource: 9,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        doc.sections[0].pages[0].blocks.push(Block {
+            frame: Some(crate::model::Rect::new(30.0, 0.0, 20.0, 20.0)),
+            kind: BlockKind::Image(ImageRef {
+                resource: 9,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        doc.resources.images.insert(
+            9,
+            crate::model::ImageResource {
+                bytes: vec![1, 2, 3],
+                format: "png".into(),
+            },
+        );
+        let bytes = pptx_from_model(&doc);
+        let files = read_zip(&bytes);
+        assert_eq!(
+            files
+                .keys()
+                .filter(|key| key.starts_with("ppt/media/"))
+                .count(),
+            1,
+            "one resource must produce one media part: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn shape_export_preserves_non_opaque_fill_and_stroke() {
+        let shape = Shape {
+            fill: Some([1.0, 1.0, 1.0]),
+            stroke: Some([0.0, 0.0, 0.0]),
+            fill_alpha: Some(0.12),
+            stroke_alpha: Some(0.25),
+            ..Default::default()
+        };
+        let placed = shape_to_placed(&shape);
+        assert_eq!(placed.fill_alpha, 0.12);
+        assert_eq!(placed.stroke_alpha, 0.25);
+    }
+
+    #[test]
+    fn odp_hoists_inline_images_out_of_text_paragraphs() {
+        let mut resources = std::collections::BTreeMap::new();
+        resources.insert(
+            7,
+            crate::model::ImageResource {
+                bytes: vec![1, 2, 3],
+                format: "png".into(),
+            },
+        );
+        let doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![Block {
+                        kind: BlockKind::Paragraph(Paragraph {
+                            runs: vec![
+                                Inline::Run(crate::model::InlineRun {
+                                    text: "Before".into(),
+                                    ..Default::default()
+                                }),
+                                Inline::Image(ImageRef {
+                                    resource: 7,
+                                    ..ImageRef::default()
+                                }),
+                            ],
+                            ..Paragraph::default()
+                        }),
+                        ..Block::default()
+                    }],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            resources: crate::model::ResourceTable { images: resources },
+            ..Document::default()
+        };
+        let odp = odp_from_model(&doc);
+        let content = String::from_utf8(entry(&odp, "content.xml").unwrap()).unwrap();
+        assert!(
+            !content.contains("text:anchor-type=\"as-char\""),
+            "inline frame: {content}"
+        );
+        assert!(
+            content.contains("Pictures/img1.png"),
+            "hoisted image: {content}"
+        );
+        assert!(content.contains("Before"), "text survives: {content}");
+    }
+
+    #[test]
+    fn page_fallbacks_include_running_headers_and_footers() {
+        let doc = Document {
+            sections: vec![Section {
+                header: Some(vec![text_block("Running header")]),
+                footer: Some(vec![text_block("Running footer")]),
+                pages: vec![Page {
+                    blocks: vec![text_block("Body")],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        let sheets = sheets_from_pages(&doc);
+        assert_eq!(
+            sheets[0].rows[0].cells[0].value,
+            CellValue::Text("Running header".into())
+        );
+        assert!(sheets[0]
+            .rows
+            .iter()
+            .any(|row| row.cells[0].value == CellValue::Text("Running footer".into())));
+        let slides = collect_slides(&doc);
+        let rendered = format!("{slides:?}");
+        assert!(rendered.contains("Running header") && rendered.contains("Running footer"));
+    }
+
+    #[test]
+    fn odt_and_csv_exports_keep_text_outside_native_tables() {
+        let textbox = Block {
+            kind: BlockKind::TextBox(TextBox {
+                blocks: vec![text_block("Slide shape text")],
+                paint: None,
+            }),
+            ..Block::default()
+        };
+        let slide_doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![Block {
+                        kind: BlockKind::Slide(SlideBlock {
+                            slides: vec![Slide {
+                                shapes: vec![textbox],
+                                ..Slide::default()
+                            }],
+                        }),
+                        ..Block::default()
+                    }],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        let odt = odt_from_model(&slide_doc);
+        let content = String::from_utf8(entry(&odt, "content.xml").unwrap()).unwrap();
+        assert!(
+            content.contains("Slide shape text"),
+            "shape text in ODT: {content}"
+        );
+        assert!(csv_from_model(&slide_doc).contains("Slide shape text"));
+        let prose = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![text_block("Prose only")],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        assert!(csv_from_model(&prose).contains("Prose only"));
+    }
+
+    #[test]
+    fn sheet_flattening_truncates_width_metadata_to_the_data_extent() {
+        let sheet = Sheet {
+            rows: vec![SheetRow {
+                cells: vec![
+                    SheetCell {
+                        value: CellValue::Text("A".into()),
+                        ..SheetCell::default()
+                    },
+                    SheetCell {
+                        value: CellValue::Text("B".into()),
+                        ..SheetCell::default()
+                    },
+                ],
+                ..SheetRow::default()
+            }],
+            col_widths: vec![64.0; 1024],
+            ..Sheet::default()
+        };
+        assert_eq!(sheet_to_table(&sheet).col_widths.len(), 2);
+    }
+
+    #[test]
+    fn shape_export_normalizes_absolute_path_coordinates_to_the_frame() {
+        let shape = Shape {
+            segments: vec![
+                PathSeg::Move(112.0, 210.0),
+                PathSeg::Line(212.0, 210.0),
+                PathSeg::Line(212.0, 290.0),
+                PathSeg::Close,
+            ],
+            ..Default::default()
+        };
+        let placed = shape_to_placed(&shape);
+        assert_eq!((placed.x, placed.y), (112.0, 210.0));
+        let xml = crate::convert::office::dml_cust_geom(&placed, 100.0, 80.0);
+        assert!(
+            xml.contains("<a:pt x=\"0\" y=\"0\"/>"),
+            "relative origin: {xml}"
+        );
+        assert!(
+            xml.contains("<a:pt x=\"1270000\" y=\"0\"/>"),
+            "relative width: {xml}"
         );
     }
 }

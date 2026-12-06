@@ -27,8 +27,9 @@
 //!    owning slide's [`Slide::notes`].
 //!
 //! Optional run/paragraph formatting (`StyleTextPropAtom`) is lowered onto the
-//! resulting [`CharStyle`]/[`Align`] as far as the structure allows. Tables,
-//! charts and animations are out of scope.
+//! resulting [`CharStyle`]/[`Align`] as far as the structure allows. Non-
+//! placeholder master content is inherited by each slide, and OLE chart previews
+//! survive as rasterised metafile images. Tables and animations are out of scope.
 //!
 //! **Robustness.** The bytes are untrusted. Every record walk is bounded (capped
 //! by the stream length and an explicit iteration limit), the `UserEditAtom`
@@ -38,10 +39,13 @@
 //!
 //! [MS-PPT]: https://learn.microsoft.com/openspecs/office_file_formats/ms-ppt/
 
+use crate::content::vector::PathSeg;
 use crate::convert::cfb::Cfb;
+use crate::convert::escher;
 use crate::model::{
-    Align, Block, BlockKind, CharStyle, Document, Inline, InlineRun, Page, PageGeometry, Paragraph,
-    ParagraphStyle, Placeholder, PlaceholderRole, Section, Slide, SlideBlock, TextBox,
+    Align, Block, BlockKind, CharStyle, Document, ImageRef, Inline, InlineRun, Page, PageGeometry,
+    Paragraph, ParagraphStyle, Placeholder, PlaceholderRole, Rect, Section, Shape, Slide,
+    SlideBlock, TextBox,
 };
 use std::collections::BTreeMap;
 
@@ -53,11 +57,14 @@ use std::collections::BTreeMap;
 
 const RT_DOCUMENT: u16 = 0x03E8; // DocumentContainer
 const RT_SLIDE: u16 = 0x03EE; // SlideContainer
+const RT_SLIDE_ATOM: u16 = 0x03EF; // SlideAtom (masterIdRef)
 const RT_NOTES: u16 = 0x03F0; // NotesContainer
+const RT_MAIN_MASTER: u16 = 0x03F8; // MainMasterContainer
 
 const RT_SLIDE_LIST_WITH_TEXT: u16 = 0x0FF0; // SlideListWithTextContainer
 const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3; // SlidePersistAtom
 const RT_NOTES_ATOM: u16 = 0x03F1; // NotesAtom (notes → owning slide id)
+const RT_DOCUMENT_ATOM: u16 = 0x0401; // DocumentAtom (slideSize)
 
 const RT_PPDRAWING: u16 = 0x040C; // PPDrawingContainer
 const RT_TEXT_HEADER_ATOM: u16 = 0x0F9F; // TextHeaderAtom (placeholder kind)
@@ -72,6 +79,7 @@ const RT_USER_EDIT_ATOM: u16 = 0x0FF5; // UserEditAtom
 const RT_DG_CONTAINER: u16 = 0xF002; // OfficeArtDgContainer
 const RT_SPGR_CONTAINER: u16 = 0xF003; // OfficeArtSpgrContainer (group)
 const RT_SP_CONTAINER: u16 = 0xF004; // OfficeArtSpContainer (one shape)
+const RT_FOPT: u16 = 0xF00B; // OfficeArtFOPT (shape properties)
 const RT_CLIENT_TEXTBOX: u16 = 0xF00D; // OfficeArtClientTextbox (holds text records)
 
 /// Container records have `recVer == 0xF` (MS-PPT §2.3.1 record header).
@@ -101,12 +109,19 @@ pub fn ppt_to_model(bytes: &[u8]) -> Option<Document> {
     let entry = current_edit_offset(&current_user).unwrap_or(0);
 
     let persist = PersistDirectory::resolve(&doc_stream, entry);
-    let slides = build_slides(&doc_stream, &persist);
+    let pictures = cfb
+        .read_stream("Pictures")
+        .map(|data| escher::collect_blips(&data))
+        .unwrap_or_default();
+    let mut images = BTreeMap::new();
+    let slides = build_slides(&doc_stream, &persist, &pictures, &mut images);
     if slides.is_empty() {
         return None;
     }
 
-    Some(slide_document(slides))
+    let mut document = slide_document(slides);
+    document.resources.images = images;
+    Some(document)
 }
 
 // ───────────────────────────── record primitives ─────────────────────────────
@@ -385,13 +400,16 @@ fn current_edit_offset(current_user: &[u8]) -> Option<usize> {
     if current_user.len() < 12 {
         return None;
     }
-    // headerToken: 0xE391C05F (not encrypted) or 0xF3D1C4DF (encrypted). We only
-    // read the offset; either token is acceptable as a sanity check.
-    let token = u32_at(current_user, 4)?;
+    // Real files wrap CurrentUserAtom in a record header; older fixtures and a
+    // few producers expose the bare atom body.
+    let record_wrapped = read_u16(current_user, 2) == Some(0x0FF6);
+    let (token_offset, edit_offset) = if record_wrapped { (12, 16) } else { (4, 8) };
+    // headerToken: 0xE391C05F (not encrypted) or 0xF3D1C4DF (encrypted).
+    let token = u32_at(current_user, token_offset)?;
     if token != 0xE391_C05F && token != 0xF3D1_C4DF {
         return None;
     }
-    Some(u32_at(current_user, 8)? as usize)
+    Some(u32_at(current_user, edit_offset)? as usize)
 }
 
 // ──────────────────────────────── slide build ────────────────────────────────
@@ -429,6 +447,8 @@ impl TextType {
 struct TextRun {
     kind: Option<TextType>,
     paragraphs: Vec<ModelPara>,
+    frame: Option<Rect>,
+    is_placeholder: bool,
 }
 
 /// A decoded paragraph: its inline content and resolved paragraph alignment.
@@ -438,18 +458,71 @@ struct ModelPara {
     align: Align,
 }
 
+fn master_for_slide(
+    stream: &[u8],
+    slide: &RecHeader,
+    masters: &[PersistRef],
+    persist: &PersistDirectory,
+) -> Option<RecHeader> {
+    let master_id = find_child(stream, slide.data_start, slide.data_end, RT_SLIDE_ATOM)
+        .and_then(|atom| u32_at(atom.data(stream)?, 8))
+        .filter(|id| *id != 0);
+    let reference = master_id
+        .and_then(|id| masters.iter().find(|master| master.persist_id == id))
+        .or_else(|| masters.first())?;
+    let master = read_header(stream, persist.offset_of(reference.persist_id)?)?;
+    (master.rec_type == RT_MAIN_MASTER).then_some(master)
+}
+
+fn inherited_master_content(
+    stream: &[u8],
+    master: Option<RecHeader>,
+    pictures: &[Vec<u8>],
+    resources: &mut BTreeMap<u64, crate::model::ImageResource>,
+) -> (Vec<Block>, Vec<Placeholder>) {
+    let Some(master) = master else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut shapes = slide_shape_blocks(stream, &master);
+    shapes.extend(slide_picture_blocks(stream, &master, pictures, resources));
+    let mut placeholders = Vec::new();
+    collect_drawing_text(stream, &master, &mut |tr| {
+        if tr.is_placeholder {
+            return;
+        }
+        let blocks = paras_to_blocks(&tr.paragraphs);
+        if !blocks.is_empty() {
+            placeholders.push(Placeholder {
+                role: role_of(tr.kind),
+                block: textbox_block(blocks, tr.frame),
+            });
+        }
+    });
+    (shapes, placeholders)
+}
+
 /// Walk the resolved persist directory and build the model slides. Each slide's
 /// persist id (from the document's `SlideListWithText`) resolves to a
 /// `SlideContainer`; notes ids resolve to `NotesContainer`s and attach to the
 /// owning slide.
-fn build_slides(stream: &[u8], persist: &PersistDirectory) -> Vec<Slide> {
+fn build_slides(
+    stream: &[u8],
+    persist: &PersistDirectory,
+    pictures: &[Vec<u8>],
+    resources: &mut BTreeMap<u64, crate::model::ImageResource>,
+) -> Vec<Slide> {
     // Locate the DocumentContainer via the newest edit's docPersistIdRef.
     let Some(doc) = locate_document(stream, persist) else {
         return Vec::new();
     };
+    let geometry = document_slide_geometry(stream, doc).unwrap_or_else(slide_geometry);
 
     // Slide + notes persist ids in document order, from SlideListWithText.
-    let SlideListing { slides, notes } = read_slide_listing(stream, doc);
+    let SlideListing {
+        slides,
+        masters,
+        notes,
+    } = read_slide_listing(stream, doc);
 
     // Map "slide persist id" → decoded notes paragraphs (resolved from the notes
     // containers, keyed by the slide id each note references).
@@ -492,6 +565,10 @@ fn build_slides(stream: &[u8], persist: &PersistDirectory) -> Vec<Slide> {
         if h.rec_type != RT_SLIDE {
             continue;
         }
+        let master = master_for_slide(stream, &h, &masters, persist);
+        let (mut shapes, inherited) = inherited_master_content(stream, master, pictures, resources);
+        shapes.extend(slide_shape_blocks(stream, &h));
+        shapes.extend(slide_picture_blocks(stream, &h, pictures, resources));
         let mut placeholders: Vec<Placeholder> = Vec::new();
         let mut title_first: Vec<Placeholder> = Vec::new();
 
@@ -503,7 +580,7 @@ fn build_slides(stream: &[u8], persist: &PersistDirectory) -> Vec<Slide> {
             }
             let ph = Placeholder {
                 role: role.clone(),
-                block: textbox_block(blocks),
+                block: textbox_block(blocks, tr.frame),
             };
             if role == PlaceholderRole::Title {
                 title_first.push(ph);
@@ -512,8 +589,9 @@ fn build_slides(stream: &[u8], persist: &PersistDirectory) -> Vec<Slide> {
             }
         });
 
-        // Title placeholders lead, then the body/other placeholders in order.
-        let mut all = title_first;
+        // Master objects sit behind the slide's own title/body content.
+        let mut all = inherited;
+        all.append(&mut title_first);
         all.append(&mut placeholders);
 
         // Notes for this slide (matched by the slide's own persist id).
@@ -524,11 +602,16 @@ fn build_slides(stream: &[u8], persist: &PersistDirectory) -> Vec<Slide> {
 
         // Emit a slide even if it carries no text placeholders but has notes, so
         // a notes-only slide still appears; skip a truly empty slide.
-        if all.is_empty() && notes_blocks.as_ref().map(|b| b.is_empty()).unwrap_or(true) {
+        if all.is_empty()
+            && shapes.is_empty()
+            && notes_blocks.as_ref().map(|b| b.is_empty()).unwrap_or(true)
+        {
             continue;
         }
 
         out.push(Slide {
+            geometry: geometry.clone(),
+            shapes,
             placeholders: all,
             notes: notes_blocks.filter(|b| !b.is_empty()),
             ..Slide::default()
@@ -560,6 +643,22 @@ fn locate_document(stream: &[u8], persist: &PersistDirectory) -> Option<RecHeade
     }
     // Last resort: scan the whole stream for a DocumentContainer record.
     scan_for_record(stream, RT_DOCUMENT)
+}
+
+fn document_slide_geometry(stream: &[u8], doc: RecHeader) -> Option<PageGeometry> {
+    let atom = find_child(stream, doc.data_start, doc.data_end, RT_DOCUMENT_ATOM)?;
+    let data = atom.data(stream)?;
+    let x = u32_at(data, 0)?;
+    let y = u32_at(data, 4)?;
+    if !(0x240..=0x7E00).contains(&x) || !(0x240..=0x7E00).contains(&y) {
+        return None;
+    }
+    Some(PageGeometry {
+        width: x as f64 / 8.0,
+        height: y as f64 / 8.0,
+        column_count: 1,
+        ..PageGeometry::default()
+    })
 }
 
 /// Scan the whole stream for the first record of `rec_type` at a record
@@ -599,6 +698,7 @@ struct PersistRef {
 #[derive(Debug, Default)]
 struct SlideListing {
     slides: Vec<PersistRef>,
+    masters: Vec<PersistRef>,
     notes: Vec<PersistRef>,
 }
 
@@ -613,15 +713,14 @@ fn read_slide_listing(stream: &[u8], doc: RecHeader) -> SlideListing {
         if h.rec_type != RT_SLIDE_LIST_WITH_TEXT {
             return;
         }
-        // instance 2 ⇒ notes list; anything else with SlidePersistAtoms ⇒ slides.
-        let is_notes_list = h.rec_instance == 2;
         for_each_child(stream, h.data_start, h.data_end, |c| {
             if c.rec_type == RT_SLIDE_PERSIST_ATOM {
                 if let Some(r) = read_slide_persist_atom(stream, *c) {
-                    if is_notes_list {
-                        listing.notes.push(r);
-                    } else {
-                        listing.slides.push(r);
+                    match h.rec_instance {
+                        0 => listing.slides.push(r),
+                        1 => listing.masters.push(r),
+                        2 => listing.notes.push(r),
+                        _ => {}
                     }
                 }
             }
@@ -678,10 +777,157 @@ fn collect_drawing_text<F: FnMut(TextRun)>(stream: &[u8], container: &RecHeader,
     walk_escher(stream, dg.data_start, dg.data_end, 0, f);
 }
 
+fn child_anchor_frame(anchor: escher::ChildAnchor) -> Rect {
+    Rect::new(
+        anchor.x as f64 / 8.0,
+        anchor.y as f64 / 8.0,
+        (anchor.right - anchor.x).max(0) as f64 / 8.0,
+        (anchor.bottom - anchor.y).max(0) as f64 / 8.0,
+    )
+}
+
+fn slide_picture_blocks(
+    stream: &[u8],
+    container: &RecHeader,
+    pictures: &[Vec<u8>],
+    resources: &mut BTreeMap<u64, crate::model::ImageResource>,
+) -> Vec<Block> {
+    let Some(ppd) = find_child(
+        stream,
+        container.data_start,
+        container.data_end,
+        RT_PPDRAWING,
+    ) else {
+        return Vec::new();
+    };
+    let Some(dg) = find_child(stream, ppd.data_start, ppd.data_end, RT_DG_CONTAINER) else {
+        return Vec::new();
+    };
+    let Some(data) = dg.data(stream) else {
+        return Vec::new();
+    };
+    escher::picture_references(data)
+        .into_iter()
+        .filter_map(|reference| {
+            let bytes = pictures.get(reference.picture_id.checked_sub(1)? as usize)?;
+            let resource = super::office_import::intern_media_bytes(bytes, resources)?;
+            let frame = child_anchor_frame(reference.anchor);
+            (frame.w > 0.0 && frame.h > 0.0).then(|| Block {
+                frame: Some(frame),
+                kind: BlockKind::Image(ImageRef {
+                    resource,
+                    size_pt: Some((frame.w, frame.h)),
+                    ..ImageRef::default()
+                }),
+                ..Block::default()
+            })
+        })
+        .collect()
+}
+
+fn slide_shape_blocks(stream: &[u8], container: &RecHeader) -> Vec<Block> {
+    let Some(ppd) = find_child(
+        stream,
+        container.data_start,
+        container.data_end,
+        RT_PPDRAWING,
+    ) else {
+        return Vec::new();
+    };
+    let Some(dg) = find_child(stream, ppd.data_start, ppd.data_end, RT_DG_CONTAINER) else {
+        return Vec::new();
+    };
+    let Some(data) = dg.data(stream) else {
+        return Vec::new();
+    };
+    escher::shape_references(data)
+        .into_iter()
+        .filter_map(|reference| {
+            let frame = child_anchor_frame(reference.anchor);
+            if frame.w < 0.0 || frame.h < 0.0 || (frame.w == 0.0 && frame.h == 0.0) {
+                return None;
+            }
+            let segments = match reference.shape_type {
+                3 => ellipse_segments(frame.w, frame.h),
+                20 => vec![PathSeg::Move(0.0, 0.0), PathSeg::Line(frame.w, frame.h)],
+                _ => rectangle_segments(frame.w, frame.h),
+            };
+            let fill = reference.fill.and_then(colorref_to_rgb);
+            let stroke = if reference.has_text {
+                None
+            } else {
+                reference.stroke.and_then(colorref_to_rgb)
+            };
+            if fill.is_none() && stroke.is_none() {
+                return None;
+            }
+            Some(Block {
+                frame: Some(frame),
+                kind: BlockKind::Shape(Shape {
+                    segments,
+                    fill,
+                    stroke,
+                    stroke_width: reference
+                        .stroke_width_emu
+                        .map(|width| width as f64 / 12700.0)
+                        .unwrap_or(1.0),
+                    ..Shape::default()
+                }),
+                ..Block::default()
+            })
+        })
+        .collect()
+}
+
+fn rectangle_segments(w: f64, h: f64) -> Vec<PathSeg> {
+    vec![
+        PathSeg::Move(0.0, 0.0),
+        PathSeg::Line(w, 0.0),
+        PathSeg::Line(w, h),
+        PathSeg::Line(0.0, h),
+        PathSeg::Close,
+    ]
+}
+
+fn ellipse_segments(w: f64, h: f64) -> Vec<PathSeg> {
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let (rx, ry) = (w / 2.0, h / 2.0);
+    const K: f64 = 0.552_284_749_830_793_4;
+    let (ox, oy) = (rx * K, ry * K);
+    vec![
+        PathSeg::Move(cx + rx, cy),
+        PathSeg::Cubic(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry),
+        PathSeg::Cubic(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy),
+        PathSeg::Cubic(cx - rx, cy - oy, cx - ox, cy - ry, cx, cy - ry),
+        PathSeg::Cubic(cx + ox, cy - ry, cx + rx, cy - oy, cx + rx, cy),
+        PathSeg::Close,
+    ]
+}
+
 /// Recursively walk an escher container range, descending into shape-group
 /// (`SpgrContainer`) and shape (`SpContainer`) containers, and decoding any
 /// `OfficeArtClientTextbox` into a [`TextRun`]. `depth` is bounded to stop a
 /// pathological nesting.
+fn shape_is_placeholder(stream: &[u8], shape: &RecHeader) -> bool {
+    let mut placeholder = false;
+    for_each_child(stream, shape.data_start, shape.data_end, |record| {
+        if record.rec_type != RT_FOPT {
+            return;
+        }
+        let Some(data) = record.data(stream) else {
+            return;
+        };
+        for property in data.chunks_exact(6).take(record.rec_instance as usize) {
+            let id = u16::from_le_bytes([property[0], property[1]]) & 0x3FFF;
+            let value = u32::from_le_bytes([property[2], property[3], property[4], property[5]]);
+            if id == 0x0301 || (id == 0x0201 && value & 0x2 != 0) {
+                placeholder = true;
+            }
+        }
+    });
+    placeholder
+}
+
 fn walk_escher<F: FnMut(TextRun)>(
     stream: &[u8],
     start: usize,
@@ -702,7 +948,12 @@ fn walk_escher<F: FnMut(TextRun)>(
             // further shapes, and recursing would re-find and double-count the same
             // client-textbox.
             if let Some(tb) = find_child(stream, h.data_start, h.data_end, RT_CLIENT_TEXTBOX) {
-                if let Some(tr) = decode_client_textbox(stream, &tb) {
+                if let Some(mut tr) = decode_client_textbox(stream, &tb) {
+                    tr.frame = h
+                        .data(stream)
+                        .and_then(escher::slide_anchor)
+                        .map(child_anchor_frame);
+                    tr.is_placeholder = shape_is_placeholder(stream, h);
                     f(tr);
                 }
             }
@@ -761,10 +1012,15 @@ fn decode_client_textbox(stream: &[u8], tb: &RecHeader) -> Option<TextRun> {
         return Some(TextRun {
             kind,
             paragraphs: Vec::new(),
+            ..TextRun::default()
         });
     }
     let paragraphs = build_paragraphs(&text, style_data.as_deref());
-    Some(TextRun { kind, paragraphs })
+    Some(TextRun {
+        kind,
+        paragraphs,
+        ..TextRun::default()
+    })
 }
 
 // ─────────────────────────── text → paragraphs/runs ──────────────────────────
@@ -892,88 +1148,145 @@ impl ParsedStyle {
 /// and bold/italic/underline/size/colour from the character mask; unknown masks
 /// are length-skipped so the table stays in sync. Best-effort and fully bounded.
 fn parse_style_text_prop(data: &[u8], text_len: usize) -> ParsedStyle {
-    let mut out = ParsedStyle::default();
-    let mut pos = 0usize;
-
-    // The paragraph-run table covers `text_len + 1` characters total.
     let target = text_len.saturating_add(1);
-
-    // --- paragraph-run table ---
-    let mut covered = 0usize;
-    let mut steps = 0usize;
-    while covered < target && pos + 8 <= data.len() && steps < MAX_RECORDS {
-        let count = u32_at(data, pos).unwrap_or(0) as usize;
-        pos += 4;
-        let mask = u32_at(data, pos).unwrap_or(0);
-        pos += 4;
-        let (align, consumed) = decode_paragraph_props(data, pos, mask);
-        pos += consumed;
-        let run = count.max(1);
-        covered += run;
-        out.para_runs.push((covered.min(target), align));
-        steps += 1;
-        if count == 0 {
-            break; // avoid a zero-length spin
-        }
+    let mut para_runs = Vec::new();
+    let mut budget = 16_384usize;
+    let Some(char_runs) = parse_style_tables(data, 0, 0, target, &mut para_runs, &mut budget, 0)
+    else {
+        return ParsedStyle::default();
+    };
+    ParsedStyle {
+        char_runs,
+        para_runs,
     }
-
-    // --- character-run table ---
-    let mut covered = 0usize;
-    let mut steps = 0usize;
-    while covered < target && pos + 8 <= data.len() && steps < MAX_RECORDS {
-        let count = u32_at(data, pos).unwrap_or(0) as usize;
-        pos += 4;
-        let mask = u32_at(data, pos).unwrap_or(0);
-        pos += 4;
-        let (style, consumed) = decode_character_props(data, pos, mask);
-        pos += consumed;
-        let run = count.max(1);
-        covered += run;
-        out.char_runs.push((covered.min(target), style));
-        steps += 1;
-        if count == 0 {
-            break;
-        }
-    }
-
-    out
 }
 
-/// Decode the alignment from a paragraph property mask, returning `(align,
-/// bytes_consumed)`. Only the fields preceding/at the alignment bit are sized;
-/// the rest are skipped by their known widths. Conservative: an unrecognised
-/// layout falls back to `Left` and consumes only what it can account for.
+fn parse_character_runs(
+    data: &[u8],
+    mut pos: usize,
+    target: usize,
+) -> Option<Vec<(usize, CharStyle)>> {
+    let mut covered = 0usize;
+    let mut out = Vec::new();
+    while covered < target {
+        let count = u32_at(data, pos)? as usize;
+        if count == 0 || count > target - covered {
+            return None;
+        }
+        let mask = u32_at(data, pos + 4)?;
+        let (style, consumed) = decode_character_props(data, pos + 8, mask);
+        pos = pos.checked_add(8)?.checked_add(consumed)?;
+        if pos > data.len() {
+            return None;
+        }
+        covered += count;
+        out.push((covered, style));
+    }
+    (pos == data.len()).then_some(out)
+}
+
+fn parse_style_tables(
+    data: &[u8],
+    pos: usize,
+    covered: usize,
+    target: usize,
+    para_runs: &mut Vec<(usize, Align)>,
+    budget: &mut usize,
+    depth: usize,
+) -> Option<Vec<(usize, CharStyle)>> {
+    if covered == target {
+        return parse_character_runs(data, pos, target);
+    }
+    if depth > 256 || pos + 8 > data.len() {
+        return None;
+    }
+    let count = u32_at(data, pos)? as usize;
+    if count == 0 || count > target - covered {
+        return None;
+    }
+    let mask = u32_at(data, pos + 4)?;
+    let (align, consumed) = decode_paragraph_props(data, pos + 8, mask);
+    let minimum = pos.checked_add(8)?.checked_add(consumed)?;
+    let next_covered = covered + count;
+    para_runs.push((next_covered, align));
+    for next in minimum..=data.len().saturating_sub(8) {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        if next_covered < target {
+            let next_count = u32_at(data, next).unwrap_or(0) as usize;
+            if next_count == 0 || next_count > target - next_covered {
+                continue;
+            }
+        }
+        if let Some(char_runs) = parse_style_tables(
+            data,
+            next,
+            next_covered,
+            target,
+            para_runs,
+            budget,
+            depth + 1,
+        ) {
+            return Some(char_runs);
+        }
+    }
+    para_runs.pop();
+    None
+}
+
+/// Decode paragraph fields in `PFMasks` order (MS-PPT `TextPFException`).
+/// Unknown extension tails are located by the bounded table validator above.
 fn decode_paragraph_props(data: &[u8], start: usize, mask: u32) -> (Align, usize) {
-    // PPF (paragraph property flags) field widths, in mask-bit order (MS-PPT
-    // §2.9.20 TextPFException). We only need `textAlignment` (bit 3, u16).
     let mut pos = start;
     let mut align = Align::default();
-
-    // hasBullet flags occupy bit 0..=2 collectively as a single u16 when any set.
     if mask & 0x0000_000F != 0 {
         pos = skip_u16(pos);
     }
     if mask & 0x0000_0010 != 0 {
-        // bulletChar (u16)
         pos = skip_u16(pos);
     }
     if mask & 0x0000_0020 != 0 {
-        // bulletFontRef (u16)
-        pos = skip_u16(pos);
+        pos = skip_u32(pos);
     }
     if mask & 0x0000_0040 != 0 {
-        // bulletSize (u16)
         pos = skip_u16(pos);
     }
     if mask & 0x0000_0080 != 0 {
-        // bulletColor (u32)
-        pos = skip_u32(pos);
+        pos = skip_u16(pos);
     }
     if mask & 0x0000_0100 != 0 {
-        // textAlignment (u16)
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0000_0400 != 0 {
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0000_0800 != 0 {
         if let Some(v) = u16_at(data, pos) {
             align = align_from_code(v);
         }
+        pos = skip_u16(pos);
+    }
+    for bit in [
+        0x0000_1000,
+        0x0000_2000,
+        0x0000_4000,
+        0x0000_8000,
+        0x0001_0000,
+    ] {
+        if mask & bit != 0 {
+            pos = skip_u16(pos);
+        }
+    }
+    if mask & 0x000E_0000 != 0 {
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0010_0000 != 0 {
+        let count = u16_at(data, pos).unwrap_or(0) as usize;
+        pos = skip_u16(pos).saturating_add(count.saturating_mul(4));
+    }
+    if mask & 0x0020_0000 != 0 {
         pos = skip_u16(pos);
     }
     (align, pos.saturating_sub(start))
@@ -1003,34 +1316,50 @@ fn decode_character_props(data: &[u8], start: usize, mask: u32) -> (CharStyle, u
         pos = skip_u16(pos);
     }
     if mask & 0x0002_0000 != 0 {
-        // oldEAFontRef (u16)
-        pos = skip_u16(pos);
-    }
-    if mask & 0x0004_0000 != 0 {
-        // ansiFontRef (u16)
-        pos = skip_u16(pos);
-    }
-    if mask & 0x0008_0000 != 0 {
-        // symbolFontRef (u16)
-        pos = skip_u16(pos);
-    }
-    if mask & 0x0010_0000 != 0 {
-        // fontSize (u16, points)
+        // fontSize (u16, points) — CFMasks.size
         if let Some(sz) = u16_at(data, pos) {
             st.size_pt = sz as f64;
         }
         pos = skip_u16(pos);
     }
-    if mask & 0x0020_0000 != 0 {
-        // color (u32 — OfficeArtCOLORREF: r,g,b,flags)
+    if mask & 0x0004_0000 != 0 {
+        // color (u32 — OfficeArtCOLORREF: r,g,b,flags) — CFMasks.color
         if let Some(c) = u32_at(data, pos) {
             st.color = colorref_to_rgb(c);
         }
         pos = skip_u32(pos);
     }
-    if mask & 0x0040_0000 != 0 {
-        // position (superscript/subscript, i16)
+    if mask & 0x0008_0000 != 0 {
+        // position (superscript/subscript, i16) — CFMasks.position
         pos = skip_u16(pos);
+    }
+    if mask & 0x0010_0000 != 0 {
+        // pp10runid (4 bits) + unused (28 bits) — CFMasks.pp10ext
+        pos = skip_u32(pos);
+    }
+    if mask & 0x0020_0000 != 0 {
+        // oldEAFontRef (u16) — CFMasks.oldEATypeface
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0040_0000 != 0 {
+        // ansiFontRef (u16) — CFMasks.ansiTypeface
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0080_0000 != 0 {
+        // symbolFontRef (u16) — CFMasks.symbolTypeface
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0100_0000 != 0 {
+        // newEAFontRef (u16) — TextCFException10
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0200_0000 != 0 {
+        // csFontRef (u16) — TextCFException10
+        pos = skip_u16(pos);
+    }
+    if mask & 0x0400_0000 != 0 {
+        // pp11ext (u32) — TextCFException10
+        pos = skip_u32(pos);
     }
     (st, pos.saturating_sub(start))
 }
@@ -1095,9 +1424,13 @@ fn paras_to_blocks(paras: &[ModelPara]) -> Vec<Block> {
 }
 
 /// Wrap paragraph blocks in a [`TextBox`] [`Block`] (the placeholder body).
-fn textbox_block(blocks: Vec<Block>) -> Block {
+fn textbox_block(blocks: Vec<Block>, frame: Option<Rect>) -> Block {
     Block {
-        kind: BlockKind::TextBox(TextBox { blocks }),
+        frame,
+        kind: BlockKind::TextBox(TextBox {
+            blocks,
+            paint: None,
+        }),
         ..Block::default()
     }
 }
@@ -1108,13 +1441,17 @@ fn textbox_block(blocks: Vec<Block>) -> Block {
 /// `..Default::default()` so concurrent additions to the model structs do not
 /// break this call site.
 fn slide_document(slides: Vec<Slide>) -> Document {
+    let geometry = slides
+        .first()
+        .map(|slide| slide.geometry.clone())
+        .unwrap_or_else(slide_geometry);
     let block = Block {
         kind: BlockKind::Slide(SlideBlock { slides }),
         ..Block::default()
     };
     Document {
         sections: vec![Section {
-            geometry: slide_geometry(),
+            geometry,
             pages: vec![Page {
                 blocks: vec![block],
                 absolute: false,
@@ -1374,8 +1711,21 @@ mod tests {
         slides: &[(u32, u32, Vec<u8>)],
         notes: &[(u32, u32, Vec<u8>)],
     ) -> DocStream {
+        build_doc_stream_with_master(slides, notes, None)
+    }
+
+    fn build_doc_stream_with_master(
+        slides: &[(u32, u32, Vec<u8>)],
+        notes: &[(u32, u32, Vec<u8>)],
+        master: Option<(u32, Vec<u8>)>,
+    ) -> DocStream {
         let mut stream = Vec::new();
         let mut offsets: Vec<(u32, u32)> = Vec::new();
+
+        if let Some((pid, sp)) = &master {
+            offsets.push((*pid, stream.len() as u32));
+            stream.extend_from_slice(&container(0x03F8, 0, drawing(sp.clone())));
+        }
 
         // 1) Each SlideContainer first; record its offset under its persist id.
         for (pid, sid, sp) in slides {
@@ -1402,6 +1752,13 @@ mod tests {
             let slides_list = container(RT_SLIDE_LIST_WITH_TEXT, 0, slist_inner);
 
             let mut doc_inner = slides_list;
+            if let Some((pid, _)) = &master {
+                doc_inner.extend_from_slice(&container(
+                    RT_SLIDE_LIST_WITH_TEXT,
+                    1,
+                    slide_persist_atom(*pid, 0),
+                ));
+            }
 
             if !notes.is_empty() {
                 let mut nlist_inner = Vec::new();
@@ -1677,6 +2034,44 @@ mod tests {
     }
 
     #[test]
+    fn slide_inherits_only_non_placeholder_master_content() {
+        let slide = sp_with_text(0, text_chars_atom("Titre"));
+        let mut instruction_shape = Vec::new();
+        rec_header(&mut instruction_shape, 0, 1, 0xF00B, 6);
+        instruction_shape.extend_from_slice(&0x0201u16.to_le_bytes());
+        instruction_shape.extend_from_slice(&2u32.to_le_bytes());
+        instruction_shape.extend_from_slice(&client_textbox(0, text_chars_atom("Instruction")));
+        let master = [
+            container(RT_SP_CONTAINER, 0, instruction_shape),
+            sp_with_text(8, text_chars_atom("MASQUE")),
+        ]
+        .concat();
+        let doc_stream = build_doc_stream_with_master(&[(4, 256, slide)], &[], Some((2, master)));
+        let bytes = build_ppt_cfb(
+            &current_user_stream(doc_stream.offset_user_edit),
+            &doc_stream.bytes,
+        );
+        let doc = ppt_to_model(&bytes).expect("PPT with master");
+        let slides = collect_slides(&doc);
+        assert_eq!(slides.len(), 1);
+        let text = slide_text(&slides[0]);
+        assert!(text.contains("MASQUE"), "master text inherited: {text}");
+        assert!(
+            !text.contains("Instruction"),
+            "placeholder prompt excluded: {text}"
+        );
+    }
+
+    #[test]
+    fn current_user_atom_record_header_is_supported() {
+        let body = current_user_stream(42);
+        let mut stream = Vec::new();
+        rec_header(&mut stream, 0, 0, 0x0FF6, body.len() as u32);
+        stream.extend_from_slice(&body);
+        assert_eq!(current_edit_offset(&stream), Some(42));
+    }
+
+    #[test]
     fn single_slide_title_via_text_bytes() {
         let sp = sp_with_text(0, text_bytes_atom("Slide Title"));
         let bytes = build_ppt(&[(2, 256, sp)], &[]);
@@ -1846,6 +2241,141 @@ mod tests {
             }
         }
         n
+    }
+
+    #[test]
+    fn document_atom_drives_slide_geometry() {
+        let mut atom = Vec::new();
+        rec_header(&mut atom, 1, 0, RT_DOCUMENT_ATOM, 40);
+        atom.extend_from_slice(&7680u32.to_le_bytes());
+        atom.extend_from_slice(&4320u32.to_le_bytes());
+        atom.resize(48, 0);
+        let stream = container(RT_DOCUMENT, 0, atom);
+        let doc = read_header(&stream, 0).expect("document container");
+        let geometry = document_slide_geometry(&stream, doc).expect("slide size");
+        assert_eq!((geometry.width, geometry.height), (960.0, 540.0));
+    }
+
+    #[test]
+    fn child_anchor_positions_a_slide_textbox() {
+        let mut anchor_body = Vec::new();
+        for value in [80i32, 160, 2480, 1440] {
+            anchor_body.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut anchor = Vec::new();
+        rec_header(&mut anchor, 0, 0, 0xF00F, 16);
+        anchor.extend_from_slice(&anchor_body);
+        anchor.extend_from_slice(&client_textbox(0, text_bytes_atom("Anchored title")));
+        let bytes = build_ppt(&[(2, 256, container(RT_SP_CONTAINER, 0, anchor))], &[]);
+        let doc = ppt_to_model(&bytes).expect("anchored slide must parse");
+        let slides = collect_slides(&doc);
+        let frame = slides[0].placeholders[0].block.frame;
+        assert_eq!(frame, Some(Rect::new(10.0, 20.0, 300.0, 160.0)));
+    }
+
+    #[test]
+    fn picture_shape_is_interned_and_positioned() {
+        let png = crate::raster::encode_png(1, 1, &[8, 127, 91, 255]);
+        let mut blip_body = vec![0x55; 17];
+        blip_body.extend_from_slice(&png);
+        let mut blip = Vec::new();
+        rec_header(&mut blip, 2, 0, 0xF01E, blip_body.len() as u32);
+        blip.extend_from_slice(&blip_body);
+        let pictures = escher::collect_blips(&blip);
+
+        let mut shape = Vec::new();
+        rec_header(&mut shape, 0, 1, 0xF00B, 6);
+        shape.extend_from_slice(&0x0104u16.to_le_bytes());
+        shape.extend_from_slice(&1u32.to_le_bytes());
+        let mut anchor_body = Vec::new();
+        for value in [80i32, 160, 2480, 1440] {
+            anchor_body.extend_from_slice(&value.to_le_bytes());
+        }
+        rec_header(&mut shape, 0, 0, 0xF00F, 16);
+        shape.extend_from_slice(&anchor_body);
+        let stream = slide_container(container(RT_SP_CONTAINER, 0, shape));
+        let slide = read_header(&stream, 0).expect("slide container");
+        let mut resources = BTreeMap::new();
+        let blocks = slide_picture_blocks(&stream, &slide, &pictures, &mut resources);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].frame, Some(Rect::new(10.0, 20.0, 300.0, 160.0)));
+        let BlockKind::Image(image) = &blocks[0].kind else {
+            panic!("picture shape must become an image");
+        };
+        assert_eq!(
+            resources.get(&image.resource).map(|r| r.bytes.as_slice()),
+            Some(png.as_slice())
+        );
+    }
+
+    #[test]
+    fn ppt_ellipse_becomes_a_painted_vector_shape() {
+        let mut shape = Vec::new();
+        rec_header(&mut shape, 2, 3, 0xF00A, 8);
+        shape.extend_from_slice(&[0; 8]);
+        rec_header(&mut shape, 0, 3, 0xF00B, 18);
+        for (id, value) in [
+            (0x0181u16, 0x0097C920u32),
+            (0x01C0, 0x00BB7E4A),
+            (0x01CB, 12700),
+        ] {
+            shape.extend_from_slice(&id.to_le_bytes());
+            shape.extend_from_slice(&value.to_le_bytes());
+        }
+        rec_header(&mut shape, 0, 0, 0xF010, 8);
+        for value in [1152u16, 5069, 6221, 2304] {
+            shape.extend_from_slice(&value.to_le_bytes());
+        }
+        let stream = slide_container(container(RT_SP_CONTAINER, 0, shape));
+        let slide = read_header(&stream, 0).expect("slide container");
+        let blocks = slide_shape_blocks(&stream, &slide);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].frame,
+            Some(Rect::new(633.625, 144.0, 144.0, 144.0))
+        );
+        let BlockKind::Shape(vector) = &blocks[0].kind else {
+            panic!("ellipse must become a vector shape");
+        };
+        assert_eq!(vector.fill, colorref_to_rgb(0x0097C920));
+        assert_eq!(vector.stroke, colorref_to_rgb(0x00BB7E4A));
+        assert_eq!(vector.stroke_width, 1.0);
+        assert!(vector
+            .segments
+            .iter()
+            .any(|segment| matches!(segment, crate::content::vector::PathSeg::Cubic(..))));
+    }
+
+    #[test]
+    fn style_atom_recovers_character_runs_after_paragraph_extensions() {
+        let data = [
+            0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x78, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x64, 0x00, 0xff, 0xff, 0xff, 0xff, 0x05, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x01, 0x00, 0x24, 0x00, 0x08, 0x7f, 0x5b, 0xfe,
+            0x00, 0x00,
+        ];
+        let parsed = parse_style_text_prop(&data, 24);
+        let style = parsed.char_style_at(0);
+        assert!(style.bold);
+        assert_eq!(style.size_pt, 36.0);
+        assert_eq!(style.color, colorref_to_rgb(0xfe5b7f08));
+    }
+
+    #[test]
+    fn character_mask_reads_size_colour_and_position_in_spec_order() {
+        let data = [
+            0x01, 0x00, // bold
+            0x01, 0x00, // typeface
+            0x24, 0x00, // 36pt
+            0x08, 0x7f, 0x5b, 0xfe, // literal RGB #087F5B
+            0x00, 0x00, // baseline position
+        ];
+        let (style, consumed) = decode_character_props(&data, 0, 0x000f_0001);
+        assert!(style.bold);
+        assert_eq!(style.size_pt, 36.0);
+        let color = style.color.expect("literal colour");
+        assert_eq!(color, [8.0 / 255.0, 127.0 / 255.0, 91.0 / 255.0]);
+        assert_eq!(consumed, data.len());
     }
 
     fn blocks_text(blocks: &[Block]) -> String {

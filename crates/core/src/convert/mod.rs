@@ -15,6 +15,7 @@ pub mod build;
 pub mod cfb;
 pub mod chart;
 pub mod csv_import;
+mod escher;
 pub mod export_model;
 pub mod grids;
 pub mod import;

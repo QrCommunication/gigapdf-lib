@@ -567,7 +567,7 @@ pub fn vector_paths_from_ops_with_pos(
                         segments: std::mem::take(&mut path),
                         fill,
                         stroke,
-                        stroke_width: st.line_width,
+                        stroke_width: st.line_width * ctm_scale(&st.ctm),
                         fill_alpha: st.fill_alpha,
                         stroke_alpha: st.stroke_alpha,
                         dash: st.dash.clone(),
@@ -584,6 +584,15 @@ pub fn vector_paths_from_ops_with_pos(
         }
     }
     out
+}
+
+fn ctm_scale(ctm: &Matrix) -> f64 {
+    let (ox, oy) = ctm.apply(0.0, 0.0);
+    let (px, py) = ctm.apply(1.0, 0.0);
+    let (qx, qy) = ctm.apply(0.0, 1.0);
+    let sx = ((px - ox).powi(2) + (py - oy).powi(2)).sqrt();
+    let sy = ((qx - ox).powi(2) + (qy - oy).powi(2)).sqrt();
+    (sx + sy) / 2.0
 }
 
 #[cfg(test)]
@@ -655,6 +664,16 @@ mod tests {
     fn clip_only_path_is_not_emitted() {
         // `W n` clips without painting → no shape.
         assert!(paths(b"0 0 50 50 re W n").is_empty());
+    }
+
+    #[test]
+    fn cm_scales_stroke_width_into_user_space() {
+        let scale = 1.0 / 508.0;
+        let content = format!("508 w {scale} 0 0 {scale} 0 0 cm 0 0 m 508 0 l S");
+        let p = paths(content.as_bytes());
+        assert!((p[0].stroke_width - 1.0).abs() < 1e-9);
+        let identity = paths(b"3 w 0 0 m 10 0 l S");
+        assert_eq!(identity[0].stroke_width, 3.0);
     }
 
     #[test]

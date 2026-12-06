@@ -36,8 +36,9 @@ use crate::model::{
 /// Convert a unified [`Document`] to **semantic, reflowable** HTML: headings
 /// become `<h1>`..`<h6>`, paragraphs `<p>`, lists `<ul>`/`<ol>` with `<li>`,
 /// tables real `<table>`/`<tr>`/`<td>` (with `colspan`/`rowspan`), inline runs
-/// styled `<span>`s, links `<a href>`, and images `<img>` data-URIs. This is
-/// flowing markup an author could edit.
+/// styled `<span>`s, links `<a href>`, and images `<img>` data-URIs. Frameless
+/// documents reflow; pages containing absolute frames keep their own geometry,
+/// page breaks, positioned content and full-page image backdrops.
 pub fn html_from_model(doc: &Document) -> String {
     let mut html = String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\">");
     if let Some(lang) = &doc.meta.lang {
@@ -49,9 +50,16 @@ pub fn html_from_model(doc: &Document) -> String {
         esc(title, &mut t);
         html.push_str(&format!("<title>{t}</title>"));
     }
+    let positioned = model_has_positioned_pages(doc);
+    let body_style = if positioned {
+        "body{font-family:sans-serif;max-width:none;margin:0;padding:0}"
+    } else {
+        "body{font-family:sans-serif;max-width:50em;margin:2em auto;padding:0 1em}"
+    };
+    html.push_str("<style>");
+    html.push_str(body_style);
     html.push_str(
-        "<style>body{font-family:sans-serif;max-width:50em;margin:2em auto;padding:0 1em}\
-table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.25em .5em}\
+        "table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.25em .5em}\
 img{max-width:100%}\
 pre{font-family:monospace;background:#f2f2f2;border:1px solid #ccc;padding:.5em;white-space:pre;overflow:auto}\
 blockquote{margin:0 0 0 1em;padding-left:.75em;border-left:3px solid #ccc;color:#555}\
@@ -65,6 +73,12 @@ aside.footnotes{margin-top:2em;border-top:1px solid #999;font-size:.9em;color:#3
 aside.footnotes h2{font-size:1em}</style></head><body>",
     );
     for section in &doc.sections {
+        if positioned {
+            for page in &section.pages {
+                html_positioned_page(page, section, doc, &mut html);
+            }
+            continue;
+        }
         if let Some(header) = &section.header {
             html.push_str("<header>");
             html_blocks(header, doc, &mut html);
@@ -97,6 +111,102 @@ aside.footnotes h2{font-size:1em}</style></head><body>",
     html
 }
 
+pub(crate) fn model_has_positioned_pages(doc: &Document) -> bool {
+    doc.sections.iter().any(|section| {
+        section.pages.iter().any(|page| {
+            page.absolute
+                || (!page.blocks.is_empty()
+                    && page.blocks.iter().all(|block| {
+                        block.frame.is_some()
+                            && !matches!(block.kind, BlockKind::Sheet(_) | BlockKind::Slide(_))
+                    }))
+        })
+    })
+}
+
+fn html_positioned_page(
+    page: &crate::model::Page,
+    section: &crate::model::Section,
+    doc: &Document,
+    out: &mut String,
+) {
+    let geometry = &section.geometry;
+    let width = geometry.width.max(1.0);
+    let height = geometry.height.max(1.0);
+    out.push_str(&format!(
+        "<section style=\"position:relative;overflow:hidden;width:{}pt;height:{}pt;page-break-after:always\">",
+        n(width),
+        n(height),
+    ));
+    let is_backdrop = |block: &&Block| {
+        matches!(block.kind, BlockKind::Image(_))
+            && block
+                .frame
+                .is_some_and(|frame| frame.w >= width * 0.9 && frame.h >= height * 0.9)
+    };
+    for block in page
+        .blocks
+        .iter()
+        .filter(|block| is_backdrop(block))
+        .chain(page.blocks.iter().filter(|block| !is_backdrop(block)))
+    {
+        if block.frame.is_some() {
+            html_positioned_block(block, doc, out);
+        }
+    }
+    let margins = &geometry.margins;
+    let flow_width = (width - margins.left - margins.right).max(1.0);
+    let flow_height = (height - margins.top - margins.bottom).max(1.0);
+    if let Some(header) = &section.header {
+        out.push_str(&format!(
+            "<header style=\"position:absolute;left:{}pt;top:0;width:{}pt\">",
+            n(margins.left),
+            n(flow_width),
+        ));
+        html_blocks(header, doc, out);
+        out.push_str("</header>");
+    }
+    let flowed: Vec<&Block> = page
+        .blocks
+        .iter()
+        .filter(|block| block.frame.is_none())
+        .collect();
+    if !flowed.is_empty() {
+        let columns = if geometry.column_count > 1 {
+            format!(
+                ";column-count:{};column-gap:{}pt",
+                geometry.column_count,
+                n(geometry.column_gap_pt.unwrap_or(36.0).max(0.0))
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt{}\">",
+            n(margins.left),
+            n(margins.top),
+            n(flow_width),
+            n(flow_height),
+            columns,
+        ));
+        for block in flowed {
+            html_block(block, doc, out);
+        }
+        out.push_str("</div>");
+    }
+    if let Some(footer) = &section.footer {
+        out.push_str(&format!(
+            "<footer style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt\">",
+            n(margins.left),
+            n(height - margins.bottom),
+            n(flow_width),
+        ));
+        html_blocks(footer, doc, out);
+        out.push_str("</footer>");
+    }
+    out.push_str("</section>");
+}
+
 /// Open the multi-column flow container for a section whose [`PageGeometry`]
 /// declares more than one text column. Emits `column-count` (the column count —
 /// the number of explicit [`column_widths_pt`] when given, else
@@ -118,7 +228,10 @@ fn multicol_open(geom: &crate::model::PageGeometry) -> String {
         .unwrap_or(geom.column_count as usize)
         .max(2);
     let gap = geom.column_gap_pt.unwrap_or(36.0).max(0.0);
-    format!("<div style=\"column-count:{count};column-gap:{}pt\">", n(gap))
+    format!(
+        "<div style=\"column-count:{count};column-gap:{}pt\">",
+        n(gap)
+    )
 }
 
 /// Append the document's foot-/endnotes as a bottom `<aside>`: each note's
@@ -597,9 +710,7 @@ fn html_image_inline(img: &ImageRef, doc: &Document, out: &mut String) {
             // Display at the authored (cropped) footprint when the extent is
             // known; otherwise the cropped pixel size at 1px→1pt. The engine
             // reads `<img>` width/height as points.
-            let (dw, dh) = img
-                .size_pt
-                .unwrap_or((f64::from(cw_px), f64::from(ch_px)));
+            let (dw, dh) = img.size_pt.unwrap_or((f64::from(cw_px), f64::from(ch_px)));
             out.push_str(&format!(
                 "<img alt=\"{alt}\" width=\"{}\" height=\"{}\" src=\"data:image/png;base64,{}\"/>",
                 n(dw),
@@ -616,8 +727,12 @@ fn html_image_inline(img: &ImageRef, doc: &Document, out: &mut String) {
         "webp" => "image/webp",
         _ => "image/png",
     };
+    let dimensions = img
+        .size_pt
+        .map(|(width, height)| format!(" width=\"{}\" height=\"{}\"", n(width), n(height)))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "<img alt=\"{alt}\" src=\"data:{mime};base64,{}\"/>",
+        "<img alt=\"{alt}\"{dimensions} src=\"data:{mime};base64,{}\"/>",
         base64(&res.bytes)
     ));
 }
@@ -684,7 +799,7 @@ fn decode_rgba(bytes: &[u8], format: &str) -> Option<(u32, u32, Vec<u8>)> {
         .or_else(|| avif::decode_avif(bytes))
 }
 
-fn html_shape(shape: &Shape, out: &mut String) {
+pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     // Preserve the vector geometry as a self-contained inline `<svg>`: the path's
     // bounds give a `viewBox` (and `width`/`height` in points so it scales in
     // reflow), the segments become the `d` attribute, and the shape's paint maps
@@ -729,6 +844,9 @@ fn html_shape(shape: &Shape, out: &mut String) {
         None => (String::new(), format!(" fill=\"{}\"", svg_fill(shape.fill))),
     };
     let mut paint = fill;
+    if let Some(alpha) = shape.fill_alpha {
+        paint.push_str(&format!(" fill-opacity=\"{}\"", n(alpha.clamp(0.0, 1.0))));
+    }
     if let Some(stroke) = shape.stroke {
         paint.push_str(&format!(" stroke=\"{}\"", rgb_hex(stroke)));
         if shape.stroke_width > 0.0 {
@@ -737,6 +855,9 @@ fn html_shape(shape: &Shape, out: &mut String) {
         if !shape.dash.is_empty() {
             let dashes: Vec<String> = shape.dash.iter().map(|v| n(*v)).collect();
             paint.push_str(&format!(" stroke-dasharray=\"{}\"", dashes.join(",")));
+        }
+        if let Some(alpha) = shape.stroke_alpha {
+            paint.push_str(&format!(" stroke-opacity=\"{}\"", n(alpha.clamp(0.0, 1.0))));
         }
     }
 
@@ -906,7 +1027,13 @@ fn html_sheet_table(sheet: &Sheet, out: &mut String) {
             let text = match &cell.value {
                 CellValue::Empty => String::new(),
                 CellValue::Text(t) => t.clone(),
-                CellValue::Number(num) => crate::content::num(*num),
+                CellValue::Number(num) => cell
+                    .number_format
+                    .as_deref()
+                    .and_then(|code| {
+                        super::office_import::format_cell_number(&num.to_string(), code)
+                    })
+                    .unwrap_or_else(|| crate::content::num(*num)),
                 CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             };
             esc(&text, out);
@@ -936,7 +1063,11 @@ fn cell_diagonal_background(diag: &crate::model::DiagonalBorder) -> Option<Strin
         return None;
     }
     let color = rgb_hex(diag.border.color);
-    let dir = if diag.down { "to top right" } else { "to bottom right" };
+    let dir = if diag.down {
+        "to top right"
+    } else {
+        "to bottom right"
+    };
     Some(format!(
         "background-image:linear-gradient({dir},transparent 49.3%,{color} 49.3%,{color} 50.7%,transparent 50.7%)"
     ))
@@ -979,11 +1110,11 @@ fn html_slide(slide: &Slide, doc: &Document, out: &mut String) {
             n(sh),
         ));
     }
-    for ph in &slide.placeholders {
-        html_positioned_block(&ph.block, doc, out);
-    }
     for shape in &slide.shapes {
         html_positioned_block(shape, doc, out);
+    }
+    for ph in &slide.placeholders {
+        html_positioned_block(&ph.block, doc, out);
     }
     out.push_str("</section>");
 }
@@ -1002,7 +1133,31 @@ fn html_positioned_block(block: &Block, doc: &Document, out: &mut String) {
                 n(f.w),
                 n(f.h),
             ));
-            html_block(block, doc, out);
+            if let BlockKind::Image(img) = &block.kind {
+                let mut sized = img.clone();
+                sized.size_pt = Some((f.w.max(1.0), f.h.max(1.0)));
+                html_image_inline(&sized, doc, out);
+            } else {
+                let mut normalized = block.clone();
+                match &mut normalized.kind {
+                    BlockKind::Paragraph(p) => {
+                        p.style.space_before_pt = 0.0;
+                        p.style.space_after_pt = 0.0;
+                        p.style.indent_left_pt = 0.0;
+                        p.style.indent_right_pt = 0.0;
+                        p.style.first_line_pt = 0.0;
+                    }
+                    BlockKind::Heading(h) => {
+                        h.para.style.space_before_pt = 0.0;
+                        h.para.style.space_after_pt = 0.0;
+                        h.para.style.indent_left_pt = 0.0;
+                        h.para.style.indent_right_pt = 0.0;
+                        h.para.style.first_line_pt = 0.0;
+                    }
+                    _ => {}
+                }
+                html_block(&normalized, doc, out);
+            }
             out.push_str("</div>");
         }
         None => html_block(block, doc, out),
@@ -1204,6 +1359,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn html_slide_paints_shapes_before_placeholder_text() {
+        use crate::model::{
+            Inline, InlineRun, Page, Paragraph, Placeholder, PlaceholderRole, Section, Slide,
+            SlideBlock, TextBox,
+        };
+        let slide = Slide {
+            shapes: vec![Block {
+                kind: BlockKind::Shape(Shape {
+                    segments: vec![
+                        PathSeg::Move(0.0, 0.0),
+                        PathSeg::Line(100.0, 0.0),
+                        PathSeg::Line(100.0, 50.0),
+                        PathSeg::Close,
+                    ],
+                    fill: Some([1.0, 0.0, 0.0]),
+                    ..Shape::default()
+                }),
+                ..Block::default()
+            }],
+            placeholders: vec![Placeholder {
+                block: Block {
+                    kind: BlockKind::TextBox(TextBox {
+                        blocks: vec![Block {
+                            kind: BlockKind::Paragraph(Paragraph {
+                                runs: vec![Inline::Run(InlineRun {
+                                    text: "Visible cell text".to_string(),
+                                    ..InlineRun::default()
+                                })],
+                                ..Paragraph::default()
+                            }),
+                            ..Block::default()
+                        }],
+                        paint: None,
+                    }),
+                    ..Block::default()
+                },
+                role: PlaceholderRole::Body,
+            }],
+            ..Slide::default()
+        };
+        let doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![Block {
+                        kind: BlockKind::Slide(SlideBlock {
+                            slides: vec![slide],
+                        }),
+                        ..Block::default()
+                    }],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        };
+        let html = html_from_model(&doc);
+        assert!(html.find("fill=\"#FF0000\"").unwrap() < html.find("Visible cell text").unwrap());
+    }
+
     /// Wrap a single [`Shape`] in a one-page document and render to HTML.
     fn html_for_shape(shape: Shape) -> String {
         use crate::model::{Page, Section};
@@ -1361,6 +1576,7 @@ mod tests {
                 pages: vec![Page {
                     blocks: vec![Block {
                         kind: BlockKind::TextBox(TextBox {
+                            paint: None,
                             blocks: vec![Block {
                                 kind: BlockKind::Paragraph(Paragraph {
                                     runs: vec![Inline::Run(InlineRun {
@@ -1441,7 +1657,9 @@ mod tests {
         }];
         let html = html_from_model(&doc);
         assert!(
-            html.contains("<sup class=\"fn-ref\" id=\"fnt-fn1-ref\"><a href=\"#fnt-fn1\">1</a></sup>"),
+            html.contains(
+                "<sup class=\"fn-ref\" id=\"fnt-fn1-ref\"><a href=\"#fnt-fn1\">1</a></sup>"
+            ),
             "superscript ordinal call marker: {html}"
         );
         assert!(
@@ -1790,7 +2008,10 @@ mod tests {
             }])
         };
         let html = html_from_model(&doc);
-        assert!(html.contains("data:image/png;base64,"), "png data uri: {html}");
+        assert!(
+            html.contains("data:image/png;base64,"),
+            "png data uri: {html}"
+        );
         assert!(
             html.contains("width=\"72\"") && html.contains("height=\"36\""),
             "authored footprint: {html}"
@@ -1837,8 +2058,14 @@ mod tests {
             ..Default::default()
         }]);
         let html = html_from_model(&doc);
-        assert!(html.contains("<linearGradient id=\"g\""), "gradient def: {html}");
-        assert!(html.contains("fill=\"url(#g)\""), "path uses the gradient: {html}");
+        assert!(
+            html.contains("<linearGradient id=\"g\""),
+            "gradient def: {html}"
+        );
+        assert!(
+            html.contains("fill=\"url(#g)\""),
+            "path uses the gradient: {html}"
+        );
         assert!(
             html.contains("#FF0000") && html.contains("#0000FF"),
             "both stop colours: {html}"
@@ -1897,6 +2124,33 @@ mod tests {
     }
 
     #[test]
+    fn sheet_number_format_applies_to_dates() {
+        use crate::model::{Sheet, SheetBlock, SheetCell, SheetRow};
+        let doc = doc_with_blocks(vec![Block {
+            kind: BlockKind::Sheet(SheetBlock {
+                sheets: vec![Sheet {
+                    rows: vec![SheetRow {
+                        cells: vec![SheetCell {
+                            value: CellValue::Number(45000.0),
+                            number_format: Some("yyyy-mm-dd".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        }]);
+        let html = html_from_model(&doc);
+        assert!(html.contains("2023-03-15"), "formatted date: {html}");
+        assert!(
+            !html.contains(">45000</td>"),
+            "raw serial must not leak: {html}"
+        );
+    }
+
+    #[test]
     fn multi_column_section_emits_and_renders_two_columns() {
         use crate::model::{PageGeometry, Section};
         let blocks: Vec<Block> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
@@ -1919,7 +2173,10 @@ mod tests {
             ..Document::default()
         };
         let html = html_from_model(&doc);
-        assert!(html.contains("column-count:2"), "two-column container: {html}");
+        assert!(
+            html.contains("column-count:2"),
+            "two-column container: {html}"
+        );
         assert!(html.contains("column-gap:18pt"), "column gutter: {html}");
         // Rendered: text lands at two distinct column x-origins.
         let content = rendered_page1(&html);

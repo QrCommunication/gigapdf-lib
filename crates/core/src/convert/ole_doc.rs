@@ -26,17 +26,18 @@
 //!   `Plcfpcd` (`n+1` CPs then `n` 8-byte `Pcd`s). Each piece is decoded as
 //!   CP1252 (when `fc & 0x4000_0000`, text at `(fc & 0x3FFF_FFFF)/2`, one byte per
 //!   char) or UTF-16LE (at `fc`).
-//! - **Structure**: split on paragraph marks (`\r`); cell marks (`\u{07}`) close a
-//!   table cell / row; the special control characters are stripped from the text.
+//! - **Structure**: split on paragraph marks (`\r`); cell marks (`\u{07}`) close
+//!   cells and PAPX row-end flags close rows, with column widths and cell shading
+//!   recovered from table sprms. Only the main story (`FibRgLw97.ccpText`) is read.
 //! - **Formatting**: `CHPX` → [`CharStyle`] per run (bold `sprmCFBold 0x0835`,
 //!   italic `0x0836`, underline `sprmCKul 0x2A3E`, size `sprmCHps 0x4A43`
 //!   half-points, colour `sprmCCv 0x6870` / `sprmCIco 0x2A42`); `PAPX` →
-//!   paragraph alignment (`sprmPJc 0x2403`).
+//!   paragraph alignment and table properties.
 //!
-//! ## Deferred (noted, not silently dropped)
+//! ## Scope notes
 //!
-//! - **Images** (Data-stream / `escher` `\u{01}` picture placeholders) — the
-//!   placeholder char is stripped; the picture bytes are not extracted.
+//! - **Images**: Escher BLIPs in the `Data` stream are interned and emitted at
+//!   their `\u{01}` picture placeholders, bounded to the text width.
 //! - **Field-result computation** — the field control characters
 //!   (`\u{13}`/`\u{14}`/`\u{15}`) are stripped, keeping the cached *result* text
 //!   that sits between them; no field code is evaluated.
@@ -132,8 +133,46 @@ pub fn doc_to_model(bytes: &[u8]) -> Option<Document> {
     // Paragraph formatting: PlcfBtePapx → FKP pages → PAPX keyed by FC range.
     let pap_runs = parse_papx_runs(&word, &table, &fib);
 
-    let blocks = build_blocks(&doc_text, &chp_runs, &pap_runs, &base_style);
-    Some(document_from_blocks(blocks, fib.n_fib))
+    let (images, resources) = legacy_doc_images(&cfb);
+    let blocks = build_blocks(&doc_text, &chp_runs, &pap_runs, &base_style, &images);
+    let mut document = document_from_blocks(blocks, fib.n_fib);
+    document.resources.images = resources;
+    Some(document)
+}
+
+fn legacy_doc_images(
+    cfb: &Cfb,
+) -> (
+    Vec<Block>,
+    std::collections::BTreeMap<u64, model::ImageResource>,
+) {
+    let mut blocks = Vec::new();
+    let mut resources = std::collections::BTreeMap::new();
+    let Some(data) = cfb.read_stream("Data") else {
+        return (blocks, resources);
+    };
+    for bytes in crate::convert::escher::collect_blips(&data) {
+        let Some(resource) =
+            crate::convert::office_import::intern_media_bytes(&bytes, &mut resources)
+        else {
+            continue;
+        };
+        let size_pt = crate::content::image::prepare_image(&bytes).map(|image| {
+            let width = image.width as f64 * 0.75;
+            let height = image.height as f64 * 0.75;
+            let scale = (482.0 / width).min(1.0);
+            (width * scale, height * scale)
+        });
+        blocks.push(Block {
+            kind: BlockKind::Image(model::ImageRef {
+                resource,
+                size_pt,
+                ..Default::default()
+            }),
+            ..Block::default()
+        });
+    }
+    (blocks, resources)
 }
 
 // ===========================================================================
@@ -190,11 +229,10 @@ impl Fib {
         off = off.checked_add(2)?; // past csw
         off = off.checked_add(csw.checked_mul(2)?)?; // past fibRgW (csw u16s)
 
-        // `ccpText` is the first field of `fibRgLw` (FibRgLw97). Read it relative
-        // to the start of fibRgLw, after its own `cslw` count.
+        // `FibRgLw97` starts with cbMac and two reserved longs; ccpText is index 3.
         let cslw = read_u16(w, off)? as usize;
         let fib_rg_lw_start = off.checked_add(2)?;
-        let ccp_text = read_u32(w, fib_rg_lw_start)?;
+        let ccp_text = read_u32(w, fib_rg_lw_start.checked_add(12)?)?;
         off = fib_rg_lw_start.checked_add(cslw.checked_mul(4)?)?; // past fibRgLw
 
         // `cbRgFcLcb` (count of 8-byte fc/lcb pairs) then the blob itself.
@@ -279,7 +317,8 @@ fn build_text(word: &[u8], table: &[u8], fib: &Fib) -> DocText {
 
     let mut out = DocText::default();
     for p in &pieces {
-        let count = p.cp_end.saturating_sub(p.cp_start) as usize;
+        let count = (p.cp_end.saturating_sub(p.cp_start) as usize)
+            .min(fib.ccp_text.saturating_sub(p.cp_start) as usize);
         if count == 0 {
             continue;
         }
@@ -403,6 +442,9 @@ struct PapRun {
     fc_start: u32,
     fc_end: u32,
     align: model::Align,
+    table_row_end: bool,
+    col_widths: Vec<f64>,
+    cell_shading: Vec<Option<[f64; 3]>>,
 }
 
 /// Read a `PlcfBteChpx`/`PlcfBtePapx` bin table: it is a `PLC` of `u32` FC keys
@@ -638,10 +680,14 @@ fn parse_papx_fkp(word: &[u8], pn: u32, out: &mut Vec<PapRun>) {
         }
         let bx_off = fc_area + i * 13;
         let mut align = model::Align::Left;
+        let mut table_row_end = false;
+        let mut col_widths = Vec::new();
+        let mut cell_shading = Vec::new();
         if let Some(&w_offset) = page.get(bx_off) {
             if w_offset != 0 {
                 if let Some(grpprl) = papx_grpprl_at(page, w_offset as usize * 2) {
-                    apply_papx(grpprl, &mut align);
+                    apply_papx(grpprl, &mut align, &mut table_row_end);
+                    table_layout(grpprl, &mut col_widths, &mut cell_shading);
                 }
             }
         }
@@ -649,6 +695,9 @@ fn parse_papx_fkp(word: &[u8], pn: u32, out: &mut Vec<PapRun>) {
             fc_start,
             fc_end,
             align,
+            table_row_end,
+            col_widths,
+            cell_shading,
         });
     }
 }
@@ -704,6 +753,12 @@ fn for_each_sprm(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) {
         let body = off + 2;
         let (operand_len, len_prefix) = match sprm_operand_len(opcode) {
             Some(n) => (n, 0usize),
+            None if opcode == 0xD608 => {
+                let Some(cb) = read_u16(grpprl, body) else {
+                    break;
+                };
+                (cb.saturating_sub(1) as usize, 2usize)
+            }
             None => {
                 // Variable length: a single length byte precedes the operand.
                 let Some(&n) = grpprl.get(body) else { break };
@@ -760,9 +815,61 @@ fn apply_chpx(grpprl: &[u8], style: &mut CharStyle) {
     });
 }
 
-/// Apply a PAPX `grpprl`, extracting paragraph alignment (`sprmPJc`).
-fn apply_papx(grpprl: &[u8], align: &mut model::Align) {
+fn tdef_table_widths(operand: &[u8]) -> Vec<f64> {
+    let count = operand.first().copied().unwrap_or(0) as usize;
+    if count == 0 || count > 63 || operand.len() < 1 + (count + 1) * 2 {
+        return Vec::new();
+    }
+    let mut widths = Vec::with_capacity(count);
+    for index in 0..count {
+        let left = read_u16(operand, 1 + index * 2).unwrap_or(0) as i16 as i32;
+        let right = read_u16(operand, 3 + index * 2).unwrap_or(0) as i16 as i32;
+        widths.push((right - left).max(0) as f64 / 20.0);
+    }
+    widths
+}
+
+fn def_table_shading(operand: &[u8], offset: usize) -> Vec<Option<[f64; 3]>> {
+    operand
+        .chunks_exact(10)
+        .skip(offset)
+        .map(|shd| {
+            if shd.get(7) == Some(&0xFF) {
+                None
+            } else {
+                rgb_from_operand(&shd[4..8])
+            }
+        })
+        .collect()
+}
+
+fn table_layout(
+    grpprl: &[u8],
+    col_widths: &mut Vec<f64>,
+    cell_shading: &mut Vec<Option<[f64; 3]>>,
+) {
+    for_each_sprm(grpprl, |opcode, operand| match opcode {
+        0xD608 => *col_widths = tdef_table_widths(operand),
+        0xD612 => *cell_shading = def_table_shading(operand, 0),
+        0xD616 => {
+            cell_shading.resize(22, None);
+            cell_shading.extend(def_table_shading(operand, 0));
+        }
+        0xD60C => {
+            cell_shading.resize(44, None);
+            cell_shading.extend(def_table_shading(operand, 0));
+        }
+        _ => {}
+    });
+}
+
+/// Apply a PAPX `grpprl`, extracting paragraph alignment (`sprmPJc`) and the
+/// table row-end flags (`sprmPFTtp` and `sprmPFInnerTtp`).
+fn apply_papx(grpprl: &[u8], align: &mut model::Align, table_row_end: &mut bool) {
     for_each_sprm(grpprl, |opcode, operand| {
+        if opcode == 0x2417 || opcode == 0x244C {
+            *table_row_end = operand.first().is_some_and(|value| *value != 0);
+        }
         // sprmPJc80 (0x2403) and sprmPJc (0x2461) both carry the justification
         // code as a 1-byte operand: 0=left, 1=center, 2=right, 3/4=justify.
         if opcode == 0x2403 || opcode == 0x2461 {
@@ -847,6 +954,8 @@ struct RawPara {
     fc: Vec<u32>,
     /// `true` when this paragraph's terminator was a cell mark, not a `\r`.
     ends_cell: bool,
+    has_picture: bool,
+    terminator_fc: Option<u32>,
 }
 
 /// Split the decoded text into logical paragraphs at `\r`, `\u{07}` (cell), page
@@ -864,15 +973,17 @@ fn split_paragraphs(doc: &DocText) -> Vec<RawPara> {
         match ch {
             CH_PARA | CH_PAGE => {
                 cur.ends_cell = false;
+                cur.terminator_fc = Some(fc);
                 paras.push(std::mem::take(&mut cur));
             }
             CH_CELL => {
                 cur.ends_cell = true;
+                cur.terminator_fc = Some(fc);
                 paras.push(std::mem::take(&mut cur));
             }
-            // Stripped control characters (field markers + inline-picture
-            // placeholder): they carry no visible text.
-            CH_FIELD_BEGIN | CH_FIELD_SEP | CH_FIELD_END | CH_PIC | CH_SECTION => {}
+            CH_PIC => cur.has_picture = true,
+            // Other control characters carry no visible text.
+            CH_FIELD_BEGIN | CH_FIELD_SEP | CH_FIELD_END | CH_SECTION => {}
             // Keep a hard line break as a real newline inside the paragraph text.
             CH_LINE => {
                 cur.chars.push('\n');
@@ -891,19 +1002,57 @@ fn split_paragraphs(doc: &DocText) -> Vec<RawPara> {
     paras
 }
 
+fn is_table_row_end(paragraph: &RawPara, pap: &[PapRun]) -> bool {
+    paragraph.terminator_fc.is_some_and(|fc| {
+        pap.iter()
+            .any(|run| run.table_row_end && fc >= run.fc_start && fc < run.fc_end)
+    })
+}
+
 /// Build the model blocks: consecutive cell-terminated paragraphs are grouped into
 /// table rows (and runs of rows into a [`Table`]); every other paragraph becomes a
 /// [`Paragraph`] block. Character runs within a paragraph are split where the CHPX
 /// formatting changes; paragraph alignment comes from the PAPX covering its text.
-fn build_blocks(doc: &DocText, chp: &[ChpRun], pap: &[PapRun], base: &CharStyle) -> Vec<Block> {
+fn build_blocks(
+    doc: &DocText,
+    chp: &[ChpRun],
+    pap: &[PapRun],
+    base: &CharStyle,
+    images: &[Block],
+) -> Vec<Block> {
     let paras = split_paragraphs(doc);
     let mut blocks: Vec<Block> = Vec::new();
+    let mut picture_index = 0usize;
     // Pending table rows being accumulated from consecutive cell-terminated paras.
     let mut pending_rows: Vec<Row> = Vec::new();
+    let mut pending_widths: Vec<f64> = Vec::new();
     // Cells of the row currently being built.
     let mut cur_cells: Vec<Cell> = Vec::new();
 
-    for rp in &paras {
+    for (para_index, rp) in paras.iter().enumerate() {
+        let row_end = is_table_row_end(rp, pap);
+        let next_is_cell = paras.get(para_index + 1).is_some_and(|next| next.ends_cell);
+        if rp.has_picture && !rp.ends_cell {
+            if let Some(image) = images.get(picture_index) {
+                if !cur_cells.is_empty() {
+                    pending_rows.push(Row {
+                        cells: std::mem::take(&mut cur_cells),
+                        ..Row::default()
+                    });
+                }
+                if !pending_rows.is_empty() {
+                    blocks.push(table_block(
+                        std::mem::take(&mut pending_rows),
+                        std::mem::take(&mut pending_widths),
+                    ));
+                }
+                blocks.push(image.clone());
+                picture_index += 1;
+                if rp.chars.is_empty() {
+                    continue;
+                }
+            }
+        }
         if rp.ends_cell {
             // This paragraph is a table cell. Build the cell's paragraph block and
             // push it as a one-paragraph cell.
@@ -912,11 +1061,29 @@ fn build_blocks(doc: &DocText, chp: &[ChpRun], pap: &[PapRun], base: &CharStyle)
                 blocks: vec![para_block],
                 ..Cell::default()
             });
-            // Heuristic row break: in well-formed MS-DOC the last cell of a row is
-            // immediately followed by a paragraph mark belonging to the row-end
-            // paragraph; lacking the TAP we close the row when the next paragraph
-            // is not itself a cell. That decision is made by peeking below, so here
-            // we only keep accumulating cells.
+            if row_end {
+                if let Some(run) = rp
+                    .terminator_fc
+                    .and_then(|fc| pap.iter().find(|run| fc >= run.fc_start && fc < run.fc_end))
+                {
+                    if !run.col_widths.is_empty() {
+                        pending_widths = run.col_widths.clone();
+                    }
+                    for (index, cell) in cur_cells.iter_mut().enumerate() {
+                        cell.shading = run.cell_shading.get(index).copied().flatten();
+                    }
+                }
+                pending_rows.push(Row {
+                    cells: std::mem::take(&mut cur_cells),
+                    ..Row::default()
+                });
+                if !next_is_cell && !pending_rows.is_empty() {
+                    blocks.push(table_block(
+                        std::mem::take(&mut pending_rows),
+                        std::mem::take(&mut pending_widths),
+                    ));
+                }
+            }
             continue;
         }
 
@@ -927,8 +1094,14 @@ fn build_blocks(doc: &DocText, chp: &[ChpRun], pap: &[PapRun], base: &CharStyle)
                 ..Row::default()
             });
         }
-        if !pending_rows.is_empty() {
-            blocks.push(table_block(std::mem::take(&mut pending_rows)));
+        if !pending_rows.is_empty() && !next_is_cell {
+            blocks.push(table_block(
+                std::mem::take(&mut pending_rows),
+                std::mem::take(&mut pending_widths),
+            ));
+        }
+        if row_end && rp.chars.is_empty() {
+            continue;
         }
 
         // Skip an empty paragraph that is purely a structural artifact (e.g. the
@@ -947,7 +1120,7 @@ fn build_blocks(doc: &DocText, chp: &[ChpRun], pap: &[PapRun], base: &CharStyle)
         });
     }
     if !pending_rows.is_empty() {
-        blocks.push(table_block(pending_rows));
+        blocks.push(table_block(pending_rows, pending_widths));
     }
     blocks
 }
@@ -955,12 +1128,16 @@ fn build_blocks(doc: &DocText, chp: &[ChpRun], pap: &[PapRun], base: &CharStyle)
 /// Wrap accumulated rows into a `Table` block, computing the column count as the
 /// widest row so the model's `col_widths` length is sensible (widths default to
 /// `0.0`, meaning "auto" to the exporters).
-fn table_block(rows: Vec<Row>) -> Block {
+fn table_block(rows: Vec<Row>, col_widths: Vec<f64>) -> Block {
     let cols = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
     Block {
         kind: BlockKind::Table(Table {
             rows,
-            col_widths: vec![0.0; cols],
+            col_widths: if col_widths.is_empty() {
+                vec![0.0; cols]
+            } else {
+                col_widths
+            },
             border: model::BorderStyle::default(),
         }),
         ..Block::default()
@@ -1224,7 +1401,7 @@ mod tests {
         /// Write the FIB at offset 0 of `word`, wiring `fWhichTblStm = 1` (use
         /// `1Table`) and the four fc/lcb pairs we exercise. The count-prefixed
         /// `csw`/`cslw`/`cbRgFcLcb` arrays are emitted so [`Fib::parse`]'s generic
-        /// walk lands the blob exactly — `csw=0`, `cslw=1` (just `ccpText`),
+        /// walk lands the blob exactly — `csw=0`, `cslw=4` (through `ccpText`),
         /// `cbRgFcLcb=0x5D` (the 93-pair FibRgFcLcb97).
         #[allow(clippy::too_many_arguments)]
         fn fib(
@@ -1244,15 +1421,15 @@ mod tests {
 
             // Count-prefixed arrays after the 32-byte base:
             //   off 32: csw (u16) = 0  → no fibRgW shorts
-            //   off 34: cslw (u16) = 1 → one fibRgLw long (ccpText)
-            //   off 36: ccpText (u32)
-            //   off 40: cbRgFcLcb (u16) = 0x5D
-            //   off 42: fibRgFcLcbBlob start (93 × 8 bytes)
+            //   off 34: cslw (u16) = 4 → cbMac, reserved1, reserved2, ccpText
+            //   off 48: ccpText (u32), the fourth fibRgLw long
+            //   off 52: cbRgFcLcb (u16) = 0x5D
+            //   off 54: fibRgFcLcbBlob start (93 × 8 bytes)
             DocBuilder::put_u16(w, 32, 0); // csw
-            DocBuilder::put_u16(w, 34, 1); // cslw
-            DocBuilder::put_u32(w, 36, ccp_text); // ccpText (first fibRgLw long)
-            DocBuilder::put_u16(w, 40, 0x5D); // cbRgFcLcb (93 pairs)
-            let blob = 42usize;
+            DocBuilder::put_u16(w, 34, 4); // cslw
+            DocBuilder::put_u32(w, 48, ccp_text);
+            DocBuilder::put_u16(w, 52, 0x5D); // cbRgFcLcb (93 pairs)
+            let blob = 54usize;
             let mut pair = |idx: usize, fc: u32, lcb: u32| {
                 let base = blob + idx * 8;
                 DocBuilder::put_u32(w, base, fc);
@@ -1607,6 +1784,19 @@ mod tests {
     }
 
     #[test]
+    fn main_story_excludes_following_header_text() {
+        let text = "Body\rHeader\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(5, 0, lcb_clx, 0, 0, 0, 0);
+        let doc = doc_to_model(&b.build()).expect("valid multi-story document");
+        assert_eq!(page_paragraphs(&doc), vec!["Body".to_string()]);
+    }
+
+    #[test]
     fn two_piece_table_reassembles_in_order() {
         // Piece 0 (UTF-16): "Foo" at fc0. Piece 1 (CP1252): "Bar\r" at fc1.
         // The é (CP1252 0xE9) proves the 8-bit decode path.
@@ -1633,6 +1823,46 @@ mod tests {
             vec!["FooBär".to_string()],
             "pieces reassemble in CP order"
         );
+    }
+
+    #[test]
+    fn papx_inner_ttp_marks_a_table_row_end() {
+        let mut align = model::Align::Left;
+        let mut row_end = false;
+        apply_papx(&[0x4C, 0x24, 0x01], &mut align, &mut row_end);
+        assert!(row_end);
+        assert_eq!(align, model::Align::Left);
+    }
+
+    #[test]
+    fn word_table_operands_recover_widths_and_shading() {
+        let mut definition = vec![2];
+        for edge in [0i16, 2000, 4000] {
+            definition.extend_from_slice(&edge.to_le_bytes());
+        }
+        assert_eq!(tdef_table_widths(&definition), vec![100.0, 100.0]);
+        let shading = [0, 0, 0, 0xFF, 0x08, 0x7F, 0x5B, 0x00, 0x00, 0x00];
+        assert_eq!(
+            def_table_shading(&shading, 0),
+            vec![Some([8.0 / 255.0, 127.0 / 255.0, 91.0 / 255.0])]
+        );
+    }
+
+    #[test]
+    fn tdef_table_does_not_consume_the_following_shading_sprm() {
+        let mut data = vec![0x08, 0xD6, 0x04, 0x00, 0xAA, 0xBB, 0xCC];
+        data.extend_from_slice(&[0x12, 0xD6, 0x00]);
+        let mut opcodes = Vec::new();
+        for_each_sprm(&data, |opcode, _| opcodes.push(opcode));
+        assert_eq!(opcodes, vec![0xD608, 0xD612]);
+    }
+
+    #[test]
+    fn papx_ttp_marks_a_table_row_end() {
+        let mut align = model::Align::Left;
+        let mut row_end = false;
+        apply_papx(&[0x17, 0x24, 0x01], &mut align, &mut row_end);
+        assert!(row_end);
     }
 
     #[test]
@@ -1669,6 +1899,38 @@ mod tests {
             |c: &Cell| -> String { c.blocks.first().map(para_text).unwrap_or_default() };
         assert_eq!(cell_text(&table.rows[0].cells[0]), "A", "first cell = A");
         assert_eq!(cell_text(&table.rows[0].cells[1]), "B", "second cell = B");
+    }
+
+    #[test]
+    fn table_papx_reaches_widths_and_shading_in_the_model() {
+        let text = "A\u{07}B\u{07}\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let mut papx = vec![0x17, 0x24, 0x01, 0x08, 0xD6, 0x08, 0x00, 0x02];
+        for edge in [0i16, 2000, 4000] {
+            papx.extend_from_slice(&edge.to_le_bytes());
+        }
+        papx.extend_from_slice(&[0x12, 0xD6, 10]);
+        papx.extend_from_slice(&[0, 0, 0, 0xFF, 0x08, 0x7F, 0x5B, 0, 0, 0]);
+        let lcb_papx = papx_one_run(&mut b, 0x80, 9, fc, fc + cp_end * 2, &papx);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        let doc = doc_to_model(&b.build()).expect("valid table document");
+        let table = doc.sections[0].pages[0]
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Table(table) => Some(table),
+                _ => None,
+            })
+            .expect("table");
+        assert_eq!(table.col_widths, vec![100.0, 100.0]);
+        assert_eq!(
+            table.rows[0].cells[0].shading,
+            Some([8.0 / 255.0, 127.0 / 255.0, 91.0 / 255.0])
+        );
     }
 
     #[test]

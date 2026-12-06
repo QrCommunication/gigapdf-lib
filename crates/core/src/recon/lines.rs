@@ -202,6 +202,53 @@ pub fn group_into_lines(runs: &[ReconRun]) -> Vec<ReconLine> {
     lines
 }
 
+/// Split baseline lines at large horizontal voids for column-aware prose layout.
+/// The returned map points each segment back to its source line, whose intact runs
+/// remain available to ruled/borderless table reconstruction.
+pub(crate) fn split_horizontal_segments(lines: &[ReconLine]) -> (Vec<ReconLine>, Vec<usize>) {
+    let mut segments = Vec::new();
+    let mut origins = Vec::new();
+    for (source, line) in lines.iter().enumerate() {
+        let mut runs: Vec<ReconRun> = Vec::new();
+        for run in &line.runs {
+            let split = runs.last().is_some_and(|previous: &ReconRun| {
+                let gap = run.x - previous.right();
+                gap > (run.h.max(previous.h).max(1.0) * 4.0).max(36.0)
+            });
+            if split && !runs.is_empty() {
+                segments.push(segment_from_runs(std::mem::take(&mut runs)));
+                origins.push(source);
+            }
+            runs.push(run.clone());
+        }
+        if !runs.is_empty() {
+            segments.push(segment_from_runs(runs));
+            origins.push(source);
+        }
+    }
+    (segments, origins)
+}
+
+fn segment_from_runs(runs: Vec<ReconRun>) -> ReconLine {
+    let x = runs.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+    let y = runs.iter().map(|r| r.y).fold(f64::INFINITY, f64::min);
+    let right = runs
+        .iter()
+        .map(|r| r.right())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let top = runs
+        .iter()
+        .map(|r| r.top())
+        .fold(f64::NEG_INFINITY, f64::max);
+    ReconLine {
+        runs,
+        x,
+        y,
+        w: right - x,
+        h: top - y,
+    }
+}
+
 /// Second banding pass: merge **fragment** lines whose vertical extent is engulfed
 /// by an adjacent line back into that line. The first pass anchors on the
 /// centroid, but a superscript/subscript footnote marker, an inline formula run,

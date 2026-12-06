@@ -6,6 +6,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.124.0] - 2026-12-06
+
+### Added
+
+- Expanded legacy DOC/XLS/PPT structure, image, master-content and chart import.
+- Image alt text survives Office, RTF and tagged PDF round-trips; multi-sheet CSV
+  exports reimport sheet names, row boundaries and typed date/time values.
+
+### Fixed
+
+- Preserve chart previews, TrueType text in WMF/EMF, explicit line breaks,
+  faux-bold, mixed-content pagination and linear page-content updates.
+- Prefer ordinary embedded-font mappings over private-use `/ToUnicode` entries
+  when both identify the same glyph.
+
 ## [0.123.1] - 2026-12-03
 
 ### Security

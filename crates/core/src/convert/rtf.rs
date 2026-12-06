@@ -148,6 +148,8 @@ struct RtfPicture {
     width_pt: f64,
     /// Display height in CSS points.
     height_pt: f64,
+    /// Accessible description from the picture's `Description` shape property.
+    alt: Option<String>,
 }
 
 /// How a `\pict` payload must be decoded, selected by its blip control word.
@@ -232,7 +234,20 @@ const CP1252_HIGH: [u16; 32] = [
 ];
 
 /// Decode a single RTF `\'xx` byte to a Unicode `char` using CP1252 semantics.
-fn cp1252_byte(b: u8) -> char {
+fn utf8_literal_at(bytes: &[u8]) -> Option<(char, usize)> {
+    let first = *bytes.first()?;
+    let width = match first {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return None,
+    };
+    let text = std::str::from_utf8(bytes.get(..width)?).ok()?;
+    let ch = text.chars().next()?;
+    (ch.len_utf8() == width).then_some((ch, width))
+}
+
+pub(crate) fn cp1252_byte(b: u8) -> char {
     if (0x80..=0x9F).contains(&b) {
         let cp = CP1252_HIGH[(b - 0x80) as usize];
         if cp == 0 {
@@ -244,6 +259,95 @@ fn cp1252_byte(b: u8) -> char {
         // 0x00–0x7F identical to ASCII; 0xA0–0xFF identical to Latin-1.
         b as char
     }
+}
+
+fn push_utf16(units: &mut Vec<u16>, ch: char) {
+    let mut encoded = [0u16; 2];
+    units.extend_from_slice(ch.encode_utf16(&mut encoded));
+}
+
+/// Decode the text of a shape property up to its group's closing brace.
+fn decode_shape_text(bytes: &[u8], start: usize, uc: i64) -> (String, usize) {
+    let mut units = Vec::new();
+    let mut p = start;
+    while p < bytes.len() {
+        match bytes[p] {
+            b'}' => break,
+            b'{' | b'\r' | b'\n' => p += 1,
+            b'\\' if bytes.get(p + 1) == Some(&b'\'') => {
+                if let (Some(hex), Some(end)) = (
+                    bytes.get(p + 2..p + 4),
+                    p.checked_add(4).filter(|end| *end <= bytes.len()),
+                ) {
+                    if let Some(value) = std::str::from_utf8(hex)
+                        .ok()
+                        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                    {
+                        push_utf16(&mut units, cp1252_byte(value));
+                    }
+                    p = end;
+                } else {
+                    p += 2;
+                }
+            }
+            b'\\' if bytes.get(p + 1).is_some_and(|b| !b.is_ascii_alphabetic()) => {
+                push_utf16(&mut units, bytes[p + 1] as char);
+                p += 2;
+            }
+            b'\\' => {
+                let word_start = p + 1;
+                let mut q = word_start;
+                while q < bytes.len() && bytes[q].is_ascii_alphabetic() {
+                    q += 1;
+                }
+                let word = &bytes[word_start..q];
+                let negative = q < bytes.len() && bytes[q] == b'-';
+                if negative {
+                    q += 1;
+                }
+                let number_start = q;
+                while q < bytes.len() && bytes[q].is_ascii_digit() {
+                    q += 1;
+                }
+                let number = std::str::from_utf8(&bytes[number_start..q])
+                    .ok()
+                    .and_then(|number| number.parse::<i64>().ok())
+                    .map(|number| if negative { -number } else { number });
+                if q < bytes.len() && bytes[q] == b' ' {
+                    q += 1;
+                }
+                match word {
+                    b"u" => {
+                        if let Some(unit) = number {
+                            units.push(unit as u16);
+                        }
+                        for _ in 0..uc.max(0) {
+                            if q < bytes.len() {
+                                q += 1;
+                            }
+                        }
+                    }
+                    b"bin" => {
+                        q = q
+                            .saturating_add(number.unwrap_or(0).max(0) as usize)
+                            .min(bytes.len());
+                    }
+                    _ => {}
+                }
+                p = q;
+            }
+            b => {
+                if let Some((ch, width)) = utf8_literal_at(&bytes[p..]) {
+                    push_utf16(&mut units, ch);
+                    p += width;
+                } else {
+                    push_utf16(&mut units, cp1252_byte(b));
+                    p += 1;
+                }
+            }
+        }
+    }
+    (String::from_utf16_lossy(&units), p)
 }
 
 // ─────────────────────────────── the parser ────────────────────────────────
@@ -573,8 +677,13 @@ impl<'a> Parser<'a> {
                 b'\\' => self.control(),
                 b'\r' | b'\n' => self.i += 1,
                 c => {
-                    self.push_char(cp1252_byte(c));
-                    self.i += 1;
+                    if let Some((ch, width)) = utf8_literal_at(&self.bytes[self.i..]) {
+                        self.push_char(ch);
+                        self.i += width;
+                    } else {
+                        self.push_char(cp1252_byte(c));
+                        self.i += 1;
+                    }
                 }
             }
         }
@@ -1167,6 +1276,8 @@ impl<'a> Parser<'a> {
         let (mut scalex, mut scaley) = (100i64, 100i64); // \picscalex / \picscaley (%)
         let mut hex = String::new(); // collected hex digits of the payload
         let mut bin: Option<Vec<u8>> = None; // raw bytes from a `\bin<N>` payload
+        let mut description_property = false;
+        let mut alt: Option<String> = None;
 
         while p < b.len() {
             match b[p] {
@@ -1177,6 +1288,9 @@ impl<'a> Parser<'a> {
                 b'}' => {
                     if depth == 0 {
                         break; // close of the \pict group itself
+                    }
+                    if depth == 1 {
+                        description_property = false;
                     }
                     depth -= 1;
                     p += 1;
@@ -1203,6 +1317,10 @@ impl<'a> Parser<'a> {
                             .parse()
                             .ok()
                             .map(|n: i64| if neg { -n } else { n });
+                    // A single trailing space delimits the control word.
+                    if q < b.len() && b[q] == b' ' {
+                        q += 1;
+                    }
 
                     match w {
                         "pngblip" => {
@@ -1222,11 +1340,17 @@ impl<'a> Parser<'a> {
                         "pichgoal" => goalh = np.unwrap_or(0),
                         "picscalex" => scalex = np.unwrap_or(100),
                         "picscaley" => scaley = np.unwrap_or(100),
+                        "sn" => {
+                            let (name, close) = decode_shape_text(b, q, self.uc);
+                            description_property = name == "Description";
+                            q = close;
+                        }
+                        "sv" if description_property => {
+                            let (value, close) = decode_shape_text(b, q, self.uc);
+                            alt = Some(value);
+                            q = close;
+                        }
                         _ => {}
-                    }
-                    // A single trailing space delimits the control word.
-                    if q < b.len() && b[q] == b' ' {
-                        q += 1;
                     }
                     // `\bin<N>`: the next N bytes are the raw (non-hex) payload.
                     // Capture them and jump past, so their arbitrary bytes never
@@ -1323,6 +1447,7 @@ impl<'a> Parser<'a> {
             subtype,
             width_pt: width_pt.max(1.0),
             height_pt: height_pt.max(1.0),
+            alt,
         }));
     }
 
@@ -1655,10 +1780,11 @@ impl<'a> Parser<'a> {
                     while q < b.len() && b[q].is_ascii_digit() {
                         q += 1;
                     }
-                    let np: Option<i64> = self.src[ns..q]
-                        .parse()
-                        .ok()
-                        .map(|n: i64| if neg { -n } else { n });
+                    let np: Option<i64> =
+                        self.src[ns..q]
+                            .parse()
+                            .ok()
+                            .map(|n: i64| if neg { -n } else { n });
                     if q < b.len() && b[q] == b' ' {
                         q += 1;
                     }
@@ -2111,12 +2237,18 @@ fn table_html(p: &Parser, rows: &[Vec<Vec<Para>>], out: &mut String) {
 /// `width`/`height` (HTML attributes, in points) drive its layout box.
 fn image_html(pic: &RtfPicture, out: &mut String) {
     out.push_str(&format!(
-        "<p><img src=\"data:image/{};base64,{}\" width=\"{:.1}\" height=\"{:.1}\"></p>",
+        "<p><img src=\"data:image/{};base64,{}\" width=\"{:.1}\" height=\"{:.1}\"",
         pic.subtype,
         super::base64(&pic.data),
         pic.width_pt,
         pic.height_pt,
     ));
+    if let Some(alt) = &pic.alt {
+        out.push_str(" alt=\"");
+        esc_attr(alt, out);
+        out.push('"');
+    }
+    out.push_str("></p>");
 }
 
 /// Parse RTF and serialize it to styled HTML for the [`crate::html`] engine.
@@ -2177,8 +2309,8 @@ pub fn rtf_to_html(rtf: &str) -> String {
 use crate::convert::style::Generic;
 use crate::model::{
     Block, BlockKind, Cell, CharStyle, Comment, Document, ImageRef, ImageResource, Inline,
-    InlineRun, LineHeight, LinkTarget, List, ListItem, ListMarker, Page, Paragraph,
-    ParagraphStyle, Row, Section, Table,
+    InlineRun, LineHeight, LinkTarget, List, ListItem, ListMarker, Page, Paragraph, ParagraphStyle,
+    Row, Section, Table,
 };
 use std::collections::BTreeMap;
 
@@ -2321,6 +2453,7 @@ fn lower_blocks(
                 });
                 out.push(model_block(BlockKind::Image(ImageRef {
                     resource: key,
+                    alt: pic.alt.clone(),
                     ..Default::default()
                 })));
                 i += 1;
@@ -2620,6 +2753,13 @@ mod tests {
         let rtf = r"{\rtf1\ansi caf\'e9\par}";
         let html = rtf_to_html(rtf);
         assert!(html.contains("café"), "{html}");
+    }
+
+    #[test]
+    fn literal_utf8_text_decodes_without_mojibake() {
+        let html = rtf_to_html("{\\rtf1\\ansi Rapport de contrôle : éàçœ, 12,50 €\\par}");
+        assert!(html.contains("contrôle : éàçœ, 12,50 €"), "{html}");
+        assert!(!html.contains("Ã"), "no UTF-8/CP1252 mojibake: {html}");
     }
 
     #[test]

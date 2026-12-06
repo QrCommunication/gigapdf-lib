@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use super::lines::ReconLine;
 use super::{median, ruling_orientation, run_char_style, runs_rotation, IdGen, ReconRun, Ruling};
-use crate::content::vector::VectorPath;
+use crate::content::{vector::VectorPath, Bounds};
 use crate::model::{
     geom::Rotation, Align, Block, BlockKind, BorderStyle, Cell, ParaBorder, Paragraph,
     ParagraphStyle, Rect, Row, Table,
@@ -310,11 +310,54 @@ fn plan_upright(
         .collect();
     let free: Vec<usize> = (0..lines.len()).filter(|i| !claimed.contains(i)).collect();
     for t in plan_borderless_all(lines, &free, &fills) {
-        if passes_table_sanity(&t, lines) {
+        if passes_table_sanity(&t, lines) && !spans_independent_panels(&t, lines, vpaths) {
             plan.tables.push(t);
         }
     }
     plan
+}
+
+/// Reject a borderless grid that joins text from two independent filled panels.
+/// Ruled tables are exempt: their painted grid is direct evidence of tabular
+/// structure. A grid contained in either panel is likewise unaffected.
+fn spans_independent_panels(
+    table: &PlannedTable,
+    lines: &[ReconLine],
+    paths: &[VectorPath],
+) -> bool {
+    if table.ruled {
+        return false;
+    }
+    let panels: Vec<Bounds> = paths
+        .iter()
+        .filter(|path| path.fill.is_some())
+        .filter_map(|path| path.bounds)
+        .filter(|bounds| bounds.width >= 40.0 && bounds.height >= 40.0)
+        .collect();
+    let contains_text = |panel: &Bounds| {
+        table.covered_lines.iter().any(|&i| {
+            lines[i].runs.iter().any(|run| {
+                let x = run.x + run.w / 2.0;
+                let y = run.y + run.h / 2.0;
+                x >= panel.x
+                    && x <= panel.x + panel.width
+                    && y >= panel.y
+                    && y <= panel.y + panel.height
+            })
+        })
+    };
+    for (i, left) in panels.iter().enumerate() {
+        for right in &panels[i + 1..] {
+            let disjoint_x = left.x + left.width < right.x || right.x + right.width < left.x;
+            let overlap_y =
+                (left.y + left.height).min(right.y + right.height) - left.y.max(right.y);
+            let coexist = overlap_y >= left.height.min(right.height) * 0.5;
+            if disjoint_x && coexist && contains_text(left) && contains_text(right) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Plan tables on a **cardinally-rotated** page. Every run box and ruling segment
@@ -1616,8 +1659,7 @@ fn plan_hrule_only_tables(
                 .partial_cmp(&lines[a].center_y())
                 .unwrap_or(core::cmp::Ordering::Equal)
         });
-        let Some(mut table) = build_borderless_region(lines, &region, h_med, col_gap, fills)
-        else {
+        let Some(mut table) = build_borderless_region(lines, &region, h_med, col_gap, fills) else {
             continue;
         };
 
@@ -2357,11 +2399,7 @@ fn line_has_gutter(line: &ReconLine, gutter_min: f64) -> bool {
 /// `fills` are the page's filled background rectangles — fix V3b-6: a borderless
 /// table backed by tints (zebra stripes, a shaded header) now carries them as
 /// cell shadings instead of dropping them.
-fn plan_borderless_all(
-    lines: &[ReconLine],
-    free: &[usize],
-    fills: &[Shade],
-) -> Vec<PlannedTable> {
+fn plan_borderless_all(lines: &[ReconLine], free: &[usize], fills: &[Shade]) -> Vec<PlannedTable> {
     if free.len() < 2 {
         return Vec::new();
     }
@@ -2883,6 +2921,49 @@ mod tests {
             line_join: "miter".to_string(),
             miter_limit: 10.0,
         }
+    }
+
+    #[test]
+    fn borderless_text_across_independent_cards_is_not_a_table() {
+        let runs = vec![
+            run("targeting.", 52.5, 247.0, 59.0),
+            run(" ", 513.75, 247.0, 7.8),
+            run("❌", 521.4, 247.0, 16.2),
+            run("No algorithmic feed → kills their ads", 537.5, 247.0, 220.0),
+            run("●", 62.5, 213.0, 7.9),
+            run("TikTok:", 88.5, 213.0, 46.5),
+            run(" bans, forced sales", 135.0, 213.0, 116.0),
+            run(" ", 513.75, 208.0, 3.7),
+            run("❌", 517.4, 208.0, 16.2),
+            run(
+                "No public metrics → kills aspiration growth",
+                533.5,
+                208.0,
+                261.0,
+            ),
+        ];
+        let runs: Vec<ReconRun> = runs
+            .into_iter()
+            .map(|run| ReconRun {
+                h: 15.6,
+                size: 13.0,
+                ..run
+            })
+            .collect();
+        let lines = group_into_lines(&runs);
+        let mut left = rect_path(30.0, 80.0, 438.0, 315.0);
+        let mut right = rect_path(491.0, 80.0, 438.0, 315.0);
+        left.segments
+            .insert(3, PathSeg::Cubic(30.0, 80.0, 30.0, 80.0, 30.0, 80.0));
+        right
+            .segments
+            .insert(3, PathSeg::Cubic(491.0, 80.0, 491.0, 80.0, 491.0, 80.0));
+        let cards = vec![left, right];
+        let plan = plan_tables(&lines, &cards, &BTreeSet::new());
+        assert!(
+            (0..lines.len()).all(|i| plan.take_if_starts_at(i).is_none()),
+            "two independent cards are page layout, not one borderless table"
+        );
     }
 
     #[test]
@@ -3408,7 +3489,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(per_run, vec![vec![4], vec![9]], "one line = one run = its own ordinals");
+        assert_eq!(
+            per_run,
+            vec![vec![4], vec![9]],
+            "one line = one run = its own ordinals"
+        );
     }
 
     #[test]
@@ -4439,7 +4524,11 @@ mod tests {
             let y = 700.0 - f64::from(i) * 14.0;
             // Last line of each column is a short paragraph ender (realism: the
             // veto tolerates a minority of short lines).
-            let (lw, rw) = if i == 9 { (120.0, 110.0) } else { (200.0, 200.0) };
+            let (lw, rw) = if i == 9 {
+                (120.0, 110.0)
+            } else {
+                (200.0, 200.0)
+            };
             runs.push(ReconRun {
                 h: 12.0,
                 size: 12.0,
@@ -4510,7 +4599,12 @@ mod tests {
             run("Time", 400.0, 195.0, 40.0),
         ];
         for (i, y) in [170.0, 150.0, 130.0, 110.0].into_iter().enumerate() {
-            runs.push(run(["Baseline", "Ours", "Ablated", "Prior"][i], 80.0, y, 60.0));
+            runs.push(run(
+                ["Baseline", "Ours", "Ablated", "Prior"][i],
+                80.0,
+                y,
+                60.0,
+            ));
             runs.push(run("0,84", 250.0, y, 32.0));
             runs.push(run("12s", 400.0, y, 26.0));
         }
@@ -4642,7 +4736,10 @@ mod tests {
             right <= 540.0 + 20.0 + 1e-6,
             "right edge ≤ content + half-gap margin (≤ 560), got {right}"
         );
-        assert!(right >= 540.0, "the content itself stays covered, got {right}");
+        assert!(
+            right >= 540.0,
+            "the content itself stays covered, got {right}"
+        );
         // Left edge: content-true too (min run x − half gap), so a left-aligned
         // first column whose centre-of-mass sits right of its runs cannot lose
         // them off-grid.

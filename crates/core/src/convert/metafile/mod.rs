@@ -28,8 +28,8 @@
 //!   `PolyBezier` (EMF), `SetPixel[V]`, `FillRgn`/`PaintRgn` (region→bbox).
 //! - **Blits**: `BitBlt`/`StretchBlt`/`StretchDIBits`/`SetDIBitsToDevice` —
 //!   decoding the embedded DIB (1/4/8/24/32 bpp + RLE4/RLE8).
-//! - **Text**: `ExtTextOut`/`TextOut` rendered as a reasonable advance/box
-//!   strip (text is secondary; no font shaping).
+//! - **Text**: `ExtTextOut`/`TextOut` rasterised with real TrueType outlines,
+//!   including font metrics, colour, italic shear, faux-bold and escapement.
 //! - **Transforms**: `SetWindowOrg`/`Ext`, `SetViewportOrg`/`Ext`, `SetMapMode`,
 //!   `SetWorldTransform`/`ModifyWorldTransform` (EMF affine); plus the paint
 //!   modes `SetBkMode`/`SetBkColor`/`SetTextColor`/`SetROP2`/`SetPolyFillMode`.

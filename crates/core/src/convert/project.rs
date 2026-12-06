@@ -641,8 +641,8 @@ fn place_shape(page: &mut ConvPage, shape: &Shape, frame: Rect) {
         fill: shape.fill,
         stroke: shape.stroke,
         stroke_width: shape.stroke_width,
-        fill_alpha: 1.0,
-        stroke_alpha: 1.0,
+        fill_alpha: shape.fill_alpha.unwrap_or(1.0),
+        stroke_alpha: shape.stroke_alpha.unwrap_or(1.0),
         dash: shape.dash.clone(),
     });
 }
@@ -1172,8 +1172,9 @@ fn embed_page_images(pdf: Vec<u8>, pages: &[ConvPage]) -> Vec<u8> {
 /// [`pdf_from_model`] (which remains the dependency-free compat fallback).
 ///
 /// Page geometry: a slide-deck model pages at the first slide's size with zero
-/// margins (mirroring the PPTX/ODP `office→PDF` paths); everything else uses
-/// the first section's size and margins.
+/// margins (mirroring the PPTX/ODP `office→PDF` paths); positioned pages also
+/// use zero outer margins because their generated page sections carry the
+/// per-section geometry. Other documents use the first section's size/margins.
 pub fn pdf_from_model_rich(doc: &Document) -> Vec<u8> {
     let html = crate::convert::web::html_from_model(doc);
     let (geometry, margins) = match first_slide_geometry(doc) {
@@ -1185,20 +1186,105 @@ pub fn pdf_from_model_rich(doc: &Document) -> Vec<u8> {
                 .map(|s| s.geometry.clone())
                 .unwrap_or_default();
             let m = geom.margins;
-            (
-                geom,
+            let margins = if crate::convert::web::model_has_positioned_pages(doc) {
+                crate::html::Margins::uniform(0.0)
+            } else {
                 crate::html::Margins {
                     top: m.top,
                     right: m.right,
                     bottom: m.bottom,
                     left: m.left,
-                },
-            )
+                }
+            };
+            (geom, margins)
         }
     };
     let mut opts = crate::html::RenderOptions::new(geometry.width, geometry.height);
     opts.margins = margins;
-    crate::html::render_with(&html, &[], &opts)
+    let pdf = crate::html::render_with(&html, &[], &opts);
+    let alts = model_image_alts(doc);
+    if !alts.iter().any(Option::is_some) {
+        return pdf;
+    }
+    let Ok(mut rendered) = crate::Document::open(&pdf) else {
+        return pdf;
+    };
+    for (index, alt) in alts.into_iter().enumerate() {
+        if let Some(alt) = alt.filter(|alt| !alt.is_empty()) {
+            let _ = rendered.set_figure_alt(index, &alt);
+        }
+    }
+    rendered.to_tagged(false)
+}
+
+fn model_image_alts(doc: &Document) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for section in &doc.sections {
+        for page in &section.pages {
+            for block in &page.blocks {
+                collect_model_image_alts(block, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn collect_model_image_alts(block: &Block, out: &mut Vec<Option<String>>) {
+    match &block.kind {
+        BlockKind::Image(image) => out.push(image.alt.clone()),
+        BlockKind::Paragraph(p) => collect_inline_image_alts(&p.runs, out),
+        BlockKind::Heading(h) => collect_inline_image_alts(&h.para.runs, out),
+        BlockKind::List(list) => {
+            for item in &list.items {
+                for block in &item.blocks {
+                    collect_model_image_alts(block, out);
+                }
+            }
+        }
+        BlockKind::Table(table) => {
+            for row in &table.rows {
+                for cell in &row.cells {
+                    for block in &cell.blocks {
+                        collect_model_image_alts(block, out);
+                    }
+                }
+            }
+        }
+        BlockKind::TextBox(textbox) => {
+            for block in &textbox.blocks {
+                collect_model_image_alts(block, out);
+            }
+        }
+        BlockKind::Blockquote(quote) => {
+            for block in &quote.blocks {
+                collect_model_image_alts(block, out);
+            }
+        }
+        BlockKind::Slide(deck) => {
+            for slide in &deck.slides {
+                for block in &slide.shapes {
+                    collect_model_image_alts(block, out);
+                }
+                for placeholder in &slide.placeholders {
+                    collect_model_image_alts(&placeholder.block, out);
+                }
+            }
+        }
+        BlockKind::Sheet(_)
+        | BlockKind::Shape(_)
+        | BlockKind::CodeBlock(_)
+        | BlockKind::HorizontalRule => {}
+    }
+}
+
+fn collect_inline_image_alts(runs: &[Inline], out: &mut Vec<Option<String>>) {
+    for run in runs {
+        match run {
+            Inline::Image(image) => out.push(image.alt.clone()),
+            Inline::Link { children, .. } => collect_inline_image_alts(children, out),
+            _ => {}
+        }
+    }
 }
 
 /// The geometry of the first slide of a slide-deck model, or `None` when the
@@ -1275,6 +1361,7 @@ mod tests {
                     BlockKind::Paragraph(paragraph("Floating note")),
                     None,
                 )],
+                paint: None,
             }),
             Some(Rect::new(300.0, 250.0, 180.0, 40.0)),
         );
@@ -1867,6 +1954,203 @@ mod tests {
     }
 
     #[test]
+    fn rich_pdf_preserves_page_boundaries_frames_and_images_across_sections() {
+        let page = |text: &str, x: f64, with_image: bool| {
+            let mut blocks = vec![block(
+                BlockKind::Paragraph(paragraph(text)),
+                Some(Rect::new(x, 40.0, 140.0, 24.0)),
+            )];
+            if with_image {
+                blocks.push(block(
+                    BlockKind::Image(ImageRef {
+                        resource: 7,
+                        alt: None,
+                        ..Default::default()
+                    }),
+                    Some(Rect::new(180.0, 90.0, 40.0, 30.0)),
+                ));
+            }
+            Page {
+                blocks,
+                absolute: false,
+            }
+        };
+        let section = |margin: f64, page: Page| Section {
+            geometry: PageGeometry {
+                width: 320.0,
+                height: 200.0,
+                margins: crate::model::Margins::uniform(margin),
+                ..PageGeometry::default()
+            },
+            pages: vec![page],
+            ..Section::default()
+        };
+        let doc = with_tiny_png(Document {
+            sections: vec![
+                section(8.0, page("First page", 24.0, false)),
+                section(30.0, page("Second page", 140.0, true)),
+            ],
+            ..Document::default()
+        });
+
+        let reopened = crate::Document::open(&pdf_from_model_rich(&doc)).expect("valid rich PDF");
+        assert_eq!(reopened.page_count(), 2, "one output page per model page");
+        let first = reopened.page_text_elements(1);
+        let second = reopened.page_text_elements(2);
+        let first_text = first.iter().find(|e| e.text.contains("First"));
+        let second_text = second.iter().find(|e| e.text.contains("Second"));
+        assert!(first_text.is_some(), "first-page text stays on page 1");
+        assert!(second_text.is_some(), "second-page text stays on page 2");
+        assert!(!first.iter().any(|e| e.text.contains("Second")));
+        assert!(!second.iter().any(|e| e.text.contains("First")));
+        assert!((first_text.unwrap().x - 24.0).abs() < 1.0);
+        assert!((second_text.unwrap().x - 140.0).abs() < 1.0);
+        assert_eq!(reopened.page_image_elements(2).len(), 1);
+        assert!(reopened.page_image_elements(1).is_empty());
+    }
+
+    #[test]
+    fn positioned_text_does_not_reapply_flow_indentation() {
+        let mut para = paragraph("Framed text");
+        para.style.indent_left_pt = 50.0;
+        para.style.space_before_pt = 20.0;
+        let doc = doc_with(
+            BlockKind::Paragraph(para),
+            Some(Rect::new(24.0, 40.0, 180.0, 24.0)),
+        );
+        let reopened = crate::Document::open(&pdf_from_model_rich(&doc)).expect("valid rich PDF");
+        let text = reopened
+            .page_text_elements(1)
+            .into_iter()
+            .find(|e| e.text.contains("Framed"))
+            .expect("positioned text");
+        assert!(
+            (text.x - 24.0).abs() < 1.0,
+            "the frame owns x; flow indentation must not shift it again: {}",
+            text.x
+        );
+    }
+
+    #[test]
+    fn positioned_full_page_image_paints_behind_text() {
+        let doc = with_tiny_png(Document {
+            sections: vec![Section {
+                geometry: PageGeometry {
+                    width: 320.0,
+                    height: 200.0,
+                    margins: crate::model::Margins::uniform(0.0),
+                    ..PageGeometry::default()
+                },
+                pages: vec![Page {
+                    blocks: vec![
+                        block(
+                            BlockKind::Paragraph(paragraph("Visible title")),
+                            Some(Rect::new(24.0, 40.0, 180.0, 24.0)),
+                        ),
+                        block(
+                            BlockKind::Image(ImageRef {
+                                resource: 7,
+                                alt: None,
+                                ..Default::default()
+                            }),
+                            Some(Rect::new(0.0, 0.0, 320.0, 200.0)),
+                        ),
+                    ],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        });
+        let reopened = crate::Document::open(&pdf_from_model_rich(&doc)).expect("valid rich PDF");
+        let content = reopened.page_content(1).expect("page content");
+        let text = content
+            .windows(2)
+            .position(|bytes| bytes == b"BT")
+            .expect("text operator");
+        let image = content
+            .windows(2)
+            .position(|bytes| bytes == b"Do")
+            .expect("image operator");
+        assert!(image < text, "the backdrop must paint before the title");
+    }
+
+    #[test]
+    fn flowing_sheet_with_anchored_image_paginates_without_clipping() {
+        let rows = (0..80)
+            .map(|i| SheetRow {
+                cells: vec![crate::model::SheetCell {
+                    value: CellValue::Text(format!("ROW{i}")),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let doc = with_tiny_png(Document {
+            sections: vec![Section {
+                geometry: PageGeometry::a4(),
+                pages: vec![Page {
+                    blocks: vec![
+                        block(
+                            BlockKind::Sheet(SheetBlock {
+                                sheets: vec![Sheet {
+                                    name: "Long".into(),
+                                    rows,
+                                    ..Sheet::default()
+                                }],
+                            }),
+                            None,
+                        ),
+                        block(
+                            BlockKind::Image(ImageRef {
+                                resource: 7,
+                                alt: None,
+                                ..Default::default()
+                            }),
+                            Some(Rect::new(500.0, 20.0, 40.0, 40.0)),
+                        ),
+                    ],
+                    absolute: false,
+                }],
+                ..Section::default()
+            }],
+            ..Document::default()
+        });
+        let reopened = crate::Document::open(&pdf_from_model_rich(&doc)).expect("valid rich PDF");
+        assert!(reopened.page_count() > 1, "the long sheet must paginate");
+        assert!(reopened.to_text().contains("ROW79"), "last row survives");
+    }
+
+    #[test]
+    fn rich_pdf_preserves_image_alt_as_document_structure() {
+        let mut doc = with_tiny_png(doc_with(
+            BlockKind::Image(ImageRef {
+                resource: 7,
+                alt: Some("Accessible name".into()),
+                ..Default::default()
+            }),
+            Some(Rect::new(40.0, 40.0, 80.0, 80.0)),
+        ));
+        doc.sections[0].pages[0].blocks.push(block(
+            BlockKind::Paragraph(paragraph("Body after image")),
+            Some(Rect::new(40.0, 140.0, 180.0, 24.0)),
+        ));
+        let reopened = crate::Document::open(&pdf_from_model_rich(&doc)).expect("valid rich PDF");
+        let alt = reopened
+            .reconstruct_model()
+            .sections
+            .into_iter()
+            .flat_map(|section| section.pages)
+            .flat_map(|page| page.blocks)
+            .find_map(|block| match block.kind {
+                BlockKind::Image(image) => Some(image.alt),
+                _ => None,
+            })
+            .flatten();
+        assert_eq!(alt.as_deref(), Some("Accessible name"));
+    }
+
+    #[test]
     fn absolute_list_box_places_each_item_with_prefix_and_indent() {
         let list = List {
             marker_suffix: None,
@@ -1981,6 +2265,7 @@ mod tests {
                 block(BlockKind::Paragraph(paragraph("one")), None),
                 block(BlockKind::Paragraph(paragraph("two")), None),
             ],
+            paint: None,
         };
         let frame = Rect::new(15.0, 25.0, 200.0, 100.0);
         let pages: Vec<ConvPage> = (&doc_with(BlockKind::TextBox(tb), Some(frame))).into();

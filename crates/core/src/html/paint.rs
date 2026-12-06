@@ -18,7 +18,8 @@ use super::css::{
 };
 use super::dom::{self, Element, Node};
 use super::layout::{
-    fragment_bbox, layout_document_framed, shift_fragment, Fragment, Frame, Layout, Measure,
+    fragment_bbox, layout_document_framed_with_resources, shift_fragment, Fragment, Frame, Layout,
+    Measure,
 };
 use super::page::{substitute_tokens, Margins, RenderOptions};
 
@@ -536,7 +537,8 @@ pub fn render_with(html: &str, fonts: &[ProvidedFont], opts: &RenderOptions) -> 
         bottom: opts.margins.bottom,
         left: opts.margins.left,
     };
-    let layout = layout_document_framed(&nodes, &sheet, &book, &frame);
+    let layout =
+        layout_document_framed_with_resources(&nodes, &sheet, &book, &frame, &opts.resources);
     let n_pages = layout.pages.len().max(1);
 
     // Per-page header/footer fragments (token substitution + positioning).
@@ -575,6 +577,7 @@ fn build_running(
             opts.page_w,
             opts.margins.left,
             opts.margins.right,
+            &opts.resources,
         );
         // Header sits at `header_offset` from the top; footer's bottom sits at
         // `footer_offset` from the page bottom.
@@ -596,6 +599,7 @@ fn layout_band(
     page_w: f64,
     left: f64,
     right: f64,
+    resources: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> (Vec<Fragment>, f64) {
     let nodes = dom::parse(html);
     let sheet = Stylesheet::with_viewport(&collect_style_css(&nodes), Some(page_w / 0.75));
@@ -607,7 +611,7 @@ fn layout_band(
         bottom: 0.0,
         left,
     };
-    let layout = layout_document_framed(&nodes, &sheet, book, &frame);
+    let layout = layout_document_framed_with_resources(&nodes, &sheet, book, &frame, resources);
     let frags = layout.pages.into_iter().next().unwrap_or_default();
     let h = frags.iter().fold(0.0_f64, |m, f| {
         let bottom = match f {
@@ -1006,6 +1010,39 @@ fn paint(
                         }
                     };
 
+                    let matched_weight = book
+                        .provided_match(style)
+                        .map(|(_, weight)| weight)
+                        .unwrap_or(400);
+                    let faux_bold = style.bold && style.font_weight > matched_weight;
+                    let paint_plain = |doc: &mut Document, x: f64, text: &str| {
+                        if faux_bold {
+                            doc.add_text_faux_bold(
+                                page,
+                                x,
+                                baseline,
+                                style.font_size,
+                                text,
+                                id,
+                                style.color,
+                                text_opacity,
+                                0.0,
+                            )
+                        } else {
+                            doc.add_text(
+                                page,
+                                x,
+                                baseline,
+                                style.font_size,
+                                text,
+                                id,
+                                style.color,
+                                text_opacity,
+                                0.0,
+                            )
+                        }
+                    };
+
                     // text-shadow: offset silhouettes painted UNDER the run (in
                     // reverse so the first listed shadow ends up on top).
                     for sh in style.text_shadows.iter().rev() {
@@ -1165,46 +1202,40 @@ fn paint(
                             }
                         }
                         if !seg.is_empty() {
-                            let _ = doc.add_text(
-                                page,
-                                seg_x,
-                                baseline,
-                                style.font_size,
-                                &seg,
-                                id,
-                                style.color,
-                                text_opacity,
-                                0.0,
-                            );
+                            let _ = paint_plain(doc, seg_x, &seg);
                         }
                     } else if crate::font::shape::detect_complex_script(trimmed).is_some() {
                         // Arabic-family joining, Hebrew, or any combining diacritic:
                         // draw the run shaped so GPOS mark attachment / cursive forms
                         // take effect. Latin/simple runs skip this and keep the plain
                         // `add_text` path (byte-identical output).
-                        let _ = doc.add_text_shaped(
-                            page,
-                            *x,
-                            baseline,
-                            style.font_size,
-                            trimmed,
-                            id,
-                            style.color,
-                            text_opacity,
-                            0.0,
-                        );
+                        let _ = if faux_bold {
+                            doc.add_text_shaped_faux_bold(
+                                page,
+                                *x,
+                                baseline,
+                                style.font_size,
+                                trimmed,
+                                id,
+                                style.color,
+                                text_opacity,
+                                0.0,
+                            )
+                        } else {
+                            doc.add_text_shaped(
+                                page,
+                                *x,
+                                baseline,
+                                style.font_size,
+                                trimmed,
+                                id,
+                                style.color,
+                                text_opacity,
+                                0.0,
+                            )
+                        };
                     } else {
-                        let _ = doc.add_text(
-                            page,
-                            *x,
-                            baseline,
-                            style.font_size,
-                            trimmed,
-                            id,
-                            style.color,
-                            text_opacity,
-                            0.0,
-                        );
+                        let _ = paint_plain(doc, *x, trimmed);
                     }
 
                     // Decoration rules (underline / line-through / overline).
@@ -2832,7 +2863,7 @@ fn resolve_image(
 }
 
 /// Decode a `data:[mime];base64,…` image URI to raw bytes (PNG/JPEG).
-fn decode_data_uri(src: &str) -> Option<Vec<u8>> {
+pub(crate) fn decode_data_uri(src: &str) -> Option<Vec<u8>> {
     let rest = src.strip_prefix("data:")?;
     let comma = rest.find(',')?;
     let meta = &rest[..comma];
@@ -3057,6 +3088,31 @@ mod tests {
             0,
             "no tofu — the embedded /ToUnicode CMap maps the glyphs ({text:?})"
         );
+    }
+
+    #[test]
+    fn bold_run_on_regular_fallback_uses_fill_and_stroke() {
+        let pdf = render(
+            "<p style=\"font-family:NoSuchFont;font-weight:700\">Bold</p>",
+            &[],
+            612.0,
+            792.0,
+            36.0,
+        );
+        let doc = Document::open(&pdf).expect("rendered PDF");
+        let content = doc.page_content(1).expect("page content");
+        assert!(
+            String::from_utf8_lossy(&content).contains("2 Tr\n"),
+            "faux-bold run: {}",
+            String::from_utf8_lossy(&content)
+        );
+        let text: String = doc
+            .page_text_runs(1)
+            .expect("text runs")
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(text, "Bold");
     }
 
     #[test]
@@ -4401,7 +4457,10 @@ mod tests {
         );
         // none: the intrinsic 4×2 pixels, centred.
         let (w, h) = fitted_image_size("none");
-        assert!((w - 4.0).abs() < 0.5 && (h - 2.0).abs() < 0.5, "none {w}x{h}");
+        assert!(
+            (w - 4.0).abs() < 0.5 && (h - 2.0).abs() < 0.5,
+            "none {w}x{h}"
+        );
         // scale-down: min(none, contain) → the intrinsic 4×2 here.
         let (w, h) = fitted_image_size("scale-down");
         assert!(

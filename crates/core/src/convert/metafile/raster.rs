@@ -1307,59 +1307,87 @@ impl Gdi {
         );
     }
 
-    /// Render a run of `glyphs` visible characters as a light **glyph strip** at
-    /// logical origin `(x, y)`, honouring the current font's metrics, escapement
-    /// (rotation, tenths of a degree, CCW), bold (heavier ink), and italic
-    /// (shear). Text is secondary — this is the reasonable advance/box fallback,
-    /// not a shaped-glyph rasterizer. `runs` is the per-cell visibility mask so a
-    /// caller can skip spaces while preserving advance.
-    pub fn draw_text(&mut self, x: f64, y: f64, runs: &[bool]) {
-        if runs.is_empty() {
+    /// Rasterize text with the bundled TrueType outlines, preserving the logical
+    /// origin, font metrics, text colour and GDI escapement/italic transform.
+    pub fn draw_text(&mut self, x: f64, y: f64, text: &str) {
+        static FONT: std::sync::OnceLock<Option<crate::font::truetype::TrueTypeFont>> =
+            std::sync::OnceLock::new();
+        let Some(font) = FONT
+            .get_or_init(|| {
+                crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
+            })
+            .as_ref()
+        else {
             return;
-        }
-        let fh = if self.cur_font.height > 0.0 {
-            self.cur_font.height
-        } else {
+        };
+        let fh = if self.cur_font.height == 0.0 {
             12.0
-        };
-        let cw = if self.cur_font.width > 0.0 {
-            self.cur_font.width
         } else {
-            fh * 0.5
+            self.cur_font.height.abs()
         };
-        let ink = if self.cur_font.bold { 190 } else { 150 };
+        let scale = fh / font.units_per_em();
         let slant = if self.cur_font.italic { 0.22 } else { 0.0 };
-        // Escapement: rotate the advance direction by `esc` tenths-of-degree CCW.
-        // GDI Y is down, so a positive (CCW in logical) escapement steps the
-        // baseline up-right — express the advance vector in logical units.
         let theta = -(self.cur_font.escapement as f64) * std::f64::consts::PI / 1800.0;
         let (ct, st) = (theta.cos(), theta.sin());
-        let color = Rgba {
-            a: ink,
-            ..self.text_color
-        };
-        for (i, &visible) in runs.iter().enumerate() {
-            if !visible {
+        let mut advance = 0.0;
+        for ch in text.chars() {
+            if ch == '\0' {
                 continue;
             }
-            let ax = (i as f64) * cw;
-            // Cell corners in glyph-local space (advance along +x, up is -y).
-            let cell = [
-                (cw * 0.1, 0.0),
-                (cw * 0.85, 0.0),
-                (cw * 0.85 + slant * fh, -fh * 0.9),
-                (cw * 0.1 + slant * fh, -fh * 0.9),
-            ];
-            let poly: Vec<Pt> = cell
-                .iter()
-                .map(|&(lx, ly)| {
-                    // Place along the (rotated) baseline, then map logical→device.
-                    let gx = x + (ax + lx) * ct - ly * st;
-                    let gy = y + (ax + lx) * st + ly * ct + fh * 0.9;
-                    self.to_device(gx, gy)
+            let Some(gid) = font.gid_for_unicode(ch as u32) else {
+                continue;
+            };
+            let polygons: Vec<Vec<Pt>> = font
+                .glyph_polygons(gid)
+                .into_iter()
+                .filter(|polygon| polygon.len() >= 3)
+                .map(|polygon| {
+                    polygon
+                        .into_iter()
+                        .map(|(gx, gy)| {
+                            let lx = advance + gx * scale + gy * scale * slant;
+                            let ly = fh - gy * scale;
+                            self.to_device(x + lx * ct - ly * st, y + lx * st + ly * ct)
+                        })
+                        .collect()
                 })
                 .collect();
-            fill_polygons(&mut self.canvas, &[poly], color, true, self.clip.as_ref());
+            if gid != 0 && !polygons.is_empty() {
+                fill_polygons(
+                    &mut self.canvas,
+                    &polygons,
+                    self.text_color,
+                    false,
+                    self.clip.as_ref(),
+                );
+                if self.cur_font.bold {
+                    let spread = (fh * 0.02).max(0.25);
+                    let emboldened: Vec<Vec<Pt>> = polygons
+                        .iter()
+                        .map(|polygon| {
+                            polygon
+                                .iter()
+                                .map(|point| Pt {
+                                    x: point.x + spread * ct,
+                                    y: point.y + spread * st,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    fill_polygons(
+                        &mut self.canvas,
+                        &emboldened,
+                        self.text_color,
+                        false,
+                        self.clip.as_ref(),
+                    );
+                }
+            }
+            advance += if self.cur_font.width > 0.0 {
+                self.cur_font.width
+            } else {
+                font.advance_width(gid) * scale
+            };
         }
     }
 }
@@ -2257,6 +2285,13 @@ mod tests {
     }
 
     // ── Affine transform ─────────────────────────────────────────────────────
+
+    #[test]
+    fn text_on_identity_canvas_has_visible_outline_pixels() {
+        let mut gdi = Gdi::new(100, 100, Affine::identity());
+        gdi.draw_text(10.0, 30.0, "A");
+        assert!(gdi.canvas.pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
+    }
 
     #[test]
     fn affine_identity_apply_and_concat() {

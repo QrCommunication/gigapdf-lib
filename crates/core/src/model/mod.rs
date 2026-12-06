@@ -37,9 +37,7 @@ pub mod style;
 
 pub use edit::{apply_ops, parse_ops, BlockAddr, ModelOp, StylePatch};
 pub use geom::{Margins, PageGeometry, Rect, Rotation};
-pub use sheet::{
-    CellValue, DiagonalBorder, MergeRange, Sheet, SheetBlock, SheetCell, SheetRow,
-};
+pub use sheet::{CellValue, DiagonalBorder, MergeRange, Sheet, SheetBlock, SheetCell, SheetRow};
 pub use slide::{Placeholder, PlaceholderRole, Slide, SlideBlock};
 pub use style::{
     Align, CellVAlign, CharStyle, Direction, LineHeight, NamedStyle, ParaBorder, ParagraphStyle,
@@ -533,6 +531,10 @@ pub struct Shape {
     pub stroke: Option<[f64; 3]>,
     pub stroke_width: f64,
     pub dash: Vec<f64>,
+    /// Fill/stroke opacity (`0.0..=1.0`). `None` keeps the historical opaque
+    /// default. PDF reconstruction and Office imports preserve non-opaque paint.
+    pub fill_alpha: Option<f64>,
+    pub stroke_alpha: Option<f64>,
     /// Gradient fill (PPTX/ODP `a:gradFill`). When set it **primes over**
     /// [`fill`](Self::fill), which keeps the first stop's colour as the flat
     /// fallback for gradient-unaware consumers. Additive: never serialized
@@ -547,6 +549,10 @@ pub struct Shape {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TextBox {
     pub blocks: Vec<Block>,
+    /// Paint of the text-box container itself (fill/stroke/gradient/shadow).
+    /// Kept separately from the text runs so a painted PowerPoint shape does not
+    /// lose its background when it contains text. Additive: omitted when unset.
+    pub paint: Option<Shape>,
 }
 
 /// A preformatted code block: a single string of source `code` (newlines kept

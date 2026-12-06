@@ -885,14 +885,28 @@ impl TextDecoder {
     /// predefined CJK CMap and/or a reordering `/CIDToGIDMap` resolve to the same
     /// glyph the rasterizer draws. `None` ⇒ no source maps the code.
     fn decode_two_byte(&self, code: u16) -> Option<&str> {
-        if let Some(text) = self.to_unicode.as_ref().and_then(|c| c.decode(code as u32)) {
-            return Some(text);
-        }
         let gid = self.code_to_gid_id(code);
-        self.cid_to_unicode
+        let embedded = self
+            .cid_to_unicode
             .as_ref()
             .and_then(|m| m.get(&gid))
-            .map(String::as_str)
+            .map(String::as_str);
+        if let Some(text) = self.to_unicode.as_ref().and_then(|c| c.decode(code as u32)) {
+            let private = text
+                .chars()
+                .any(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch));
+            if private
+                && embedded.is_some_and(|text| {
+                    !text
+                        .chars()
+                        .any(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch))
+                })
+            {
+                return embedded;
+            }
+            return Some(text);
+        }
+        embedded
     }
 
     /// Map a 2-byte character code to its CID through the `/Encoding` CMap. With
@@ -1209,6 +1223,20 @@ mod tests {
         // its Unicode lives nowhere in the file — exactly what reference
         // extractors (pdftotext/Adobe) drop. So the run is "AB", not "AB\u{FFFD}".
         assert_eq!(dec.decode(&[0x00, 0x41, 0x00, 0x42, 0x00, 0x43]), "AB");
+    }
+
+    #[test]
+    fn private_tounicode_prefers_ordinary_embedded_cmap_mapping() {
+        let to = ToUnicode::parse(b"beginbfchar <0041> <E092> endbfchar");
+        let mut cid = std::collections::BTreeMap::new();
+        cid.insert(0x41u16, ":".to_string());
+        let dec = TextDecoder {
+            two_byte: true,
+            to_unicode: Some(to),
+            cid_to_unicode: Some(cid),
+            ..TextDecoder::default()
+        };
+        assert_eq!(dec.decode(&[0x00, 0x41]), ":");
     }
 
     #[test]

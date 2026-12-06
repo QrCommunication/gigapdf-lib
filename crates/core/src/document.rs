@@ -26,6 +26,8 @@ use crate::ocg::{self, Layer};
 use crate::outline::OutlineItem;
 use crate::parser::Parser;
 
+type ReconstructedImageCache = BTreeMap<Vec<u8>, Vec<(u32, u32, u64)>>;
+
 /// A parsed PDF document held in memory.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -67,6 +69,7 @@ pub struct Document {
     /// string as its `/Alt`; a figure without one keeps the generic placeholder so
     /// existing callers stay structurally PDF/UA-valid (ISO 32000-1 §14.9.3).
     figure_alt: BTreeMap<usize, String>,
+    content_stream_sharing: BTreeMap<ObjectId, bool>,
 }
 
 /// The frozen state of a PAdES-B-LTA document timestamp between Phase 1 (append
@@ -503,6 +506,106 @@ fn count_image_blocks(block: &crate::model::Block) -> usize {
     }
 }
 
+fn image_alts_from_blocks(blocks: &[crate::model::Block]) -> Vec<Option<String>> {
+    fn visit(block: &crate::model::Block, out: &mut Vec<Option<String>>) {
+        match &block.kind {
+            crate::model::BlockKind::Image(image) => out.push(image.alt.clone()),
+            crate::model::BlockKind::TextBox(textbox) => {
+                for child in &textbox.blocks {
+                    visit(child, out);
+                }
+            }
+            crate::model::BlockKind::List(list) => {
+                for item in &list.items {
+                    for child in &item.blocks {
+                        visit(child, out);
+                    }
+                }
+            }
+            crate::model::BlockKind::Table(table) => {
+                for row in &table.rows {
+                    for cell in &row.cells {
+                        for child in &cell.blocks {
+                            visit(child, out);
+                        }
+                    }
+                }
+            }
+            crate::model::BlockKind::Blockquote(quote) => {
+                for child in &quote.blocks {
+                    visit(child, out);
+                }
+            }
+            crate::model::BlockKind::Slide(deck) => {
+                for slide in &deck.slides {
+                    for child in &slide.shapes {
+                        visit(child, out);
+                    }
+                    for placeholder in &slide.placeholders {
+                        visit(&placeholder.block, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for block in blocks {
+        visit(block, &mut out);
+    }
+    out
+}
+
+fn merge_image_alts_into_blocks(
+    blocks: &mut [crate::model::Block],
+    alts: &[Option<String>],
+    index: &mut usize,
+) {
+    for block in blocks {
+        match &mut block.kind {
+            crate::model::BlockKind::Image(image) => {
+                if image.alt.is_none() {
+                    if let Some(Some(alt)) = alts.get(*index) {
+                        image.alt = Some(alt.clone());
+                    }
+                }
+                *index += 1;
+            }
+            crate::model::BlockKind::TextBox(textbox) => {
+                merge_image_alts_into_blocks(&mut textbox.blocks, alts, index);
+            }
+            crate::model::BlockKind::List(list) => {
+                for item in &mut list.items {
+                    merge_image_alts_into_blocks(&mut item.blocks, alts, index);
+                }
+            }
+            crate::model::BlockKind::Table(table) => {
+                for row in &mut table.rows {
+                    for cell in &mut row.cells {
+                        merge_image_alts_into_blocks(&mut cell.blocks, alts, index);
+                    }
+                }
+            }
+            crate::model::BlockKind::Blockquote(quote) => {
+                merge_image_alts_into_blocks(&mut quote.blocks, alts, index);
+            }
+            crate::model::BlockKind::Slide(deck) => {
+                for slide in &mut deck.slides {
+                    merge_image_alts_into_blocks(&mut slide.shapes, alts, index);
+                    for placeholder in &mut slide.placeholders {
+                        merge_image_alts_into_blocks(
+                            std::slice::from_mut(&mut placeholder.block),
+                            alts,
+                            index,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Render a reconstructed/imported [`crate::model::Document`] tree to clean plain
 /// text, **preserving semantic structure** the flat PDF-layer extraction loses:
 /// headings/paragraphs become clean lines, lists keep their marker + nesting
@@ -690,11 +793,7 @@ fn unordered_marker(marker: crate::model::ListMarker) -> String {
 /// (`a`,`b`,…,`aa`,…) or lower/upper roman. Reuses the document's existing
 /// page-label formatters ([`alpha_label`], [`roman_numeral`]) so the letter/roman
 /// sequences match the rest of the engine.
-fn ordered_marker(
-    marker: crate::model::ListMarker,
-    n: usize,
-    suffix: Option<char>,
-) -> String {
+fn ordered_marker(marker: crate::model::ListMarker, n: usize, suffix: Option<char>) -> String {
     use crate::model::ListMarker;
     let v = n.max(1) as u32;
     let body = match marker {
@@ -1379,7 +1478,11 @@ fn build_text_field_appearance(
         // Single line: fit the height, then shrink to fit the width.
         let fit_h = (h * 0.6).clamp(6.0, 14.0);
         let unit = measure(value, 1.0);
-        let fit_w = if unit > 0.0 { usable / unit } else { f64::INFINITY };
+        let fit_w = if unit > 0.0 {
+            usable / unit
+        } else {
+            f64::INFINITY
+        };
         fit_h.min(fit_w).max(4.0)
     };
     let leading = size * 1.15;
@@ -1393,12 +1496,7 @@ fn build_text_field_appearance(
     // bottom — the clip guarantees nothing paints outside, whether or not a
     // renderer also honours the form's `/BBox`.
     content.extend_from_slice(
-        format!(
-            "0 0 {} {} re W n\nBT\n",
-            content::num(w),
-            content::num(h)
-        )
-        .as_bytes(),
+        format!("0 0 {} {} re W n\nBT\n", content::num(w), content::num(h)).as_bytes(),
     );
     content.extend_from_slice(
         format!(
@@ -3065,6 +3163,7 @@ impl Document {
             pending_timestamp: None,
             pending_doc_timestamp: None,
             figure_alt: BTreeMap::new(),
+            content_stream_sharing: BTreeMap::new(),
         })
     }
 
@@ -3090,6 +3189,7 @@ impl Document {
             pending_timestamp: None,
             pending_doc_timestamp: None,
             figure_alt: BTreeMap::new(),
+            content_stream_sharing: BTreeMap::new(),
         })
     }
 
@@ -4694,7 +4794,10 @@ impl Document {
     /// and a visited-`ObjectId` set breaks self/mutual cycles. The returned map
     /// backs the `resolve_form` closure passed to
     /// [`content::extract_text_runs_resolved`] / [`content::extract_elements_resolved`].
-    pub(crate) fn page_form_xobjects(&self, page_no: u32) -> BTreeMap<Vec<u8>, content::FormXObject> {
+    pub(crate) fn page_form_xobjects(
+        &self,
+        page_no: u32,
+    ) -> BTreeMap<Vec<u8>, content::FormXObject> {
         let mut forms = BTreeMap::new();
         let Ok(page) = self.page_dict(page_no) else {
             return forms;
@@ -5040,7 +5143,10 @@ impl Document {
     /// font's `/FontDescriptor` so bold/italic survive when the name omits the
     /// style tokens (subset-prefixed / renamed fonts). Used by the Office
     /// exporters to carry real fonts, not just sizes.
-    pub(crate) fn page_base_fonts(&self, page_no: u32) -> BTreeMap<String, crate::convert::TextStyle> {
+    pub(crate) fn page_base_fonts(
+        &self,
+        page_no: u32,
+    ) -> BTreeMap<String, crate::convert::TextStyle> {
         let mut out = BTreeMap::new();
         let Ok(page) = self.page_dict(page_no) else {
             return out;
@@ -5259,7 +5365,9 @@ impl Document {
                 if text.is_empty() {
                     continue;
                 }
-                let Some(code) = code_of_gid(gid) else { continue };
+                let Some(code) = code_of_gid(gid) else {
+                    continue;
+                };
                 // The `/ToUnicode` is consulted before this gid fallback, so a
                 // code may only serve as inverse of what it *really* decodes to.
                 if decoder.decode(&code.to_be_bytes()) != *text {
@@ -5648,17 +5756,15 @@ impl Document {
             let ca_stroke = state.get(b"CA").and_then(Object::as_f64);
             // `/BM` may be a single name or an array of names (PDF §11.6.3);
             // we take the first name when present.
-            let bm = state
-                .get(b"BM")
-                .and_then(|o| match o {
-                    Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
-                    Object::Array(arr) => arr.first().and_then(|first| {
-                        self.resolve(first)
-                            .as_name()
-                            .map(|n| String::from_utf8_lossy(n).into_owned())
-                    }),
-                    _ => None,
-                });
+            let bm = state.get(b"BM").and_then(|o| match o {
+                Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
+                Object::Array(arr) => arr.first().and_then(|first| {
+                    self.resolve(first)
+                        .as_name()
+                        .map(|n| String::from_utf8_lossy(n).into_owned())
+                }),
+                _ => None,
+            });
             if ca.is_some() || ca_stroke.is_some() || bm.is_some() {
                 out.insert(
                     String::from_utf8_lossy(name).into_owned(),
@@ -9186,6 +9292,7 @@ impl Document {
         let page_count = self.page_count() as u32;
         let mut sections: Vec<Section> = Vec::new();
         let mut resources = crate::model::ResourceTable::default();
+        let mut image_cache = ReconstructedImageCache::default();
 
         for page_no in 1..=page_count {
             let Ok(page) = self.page_dict(page_no) else {
@@ -9233,6 +9340,7 @@ impl Document {
                 (x0, y0, page_w, page_h),
                 &mut ids,
                 Some(&mut resources),
+                &mut image_cache,
                 page_tags,
             );
 
@@ -9420,12 +9528,33 @@ impl Document {
             recon::fold_outline(&flat)
         };
 
-        crate::model::Document {
+        let mut model = crate::model::Document {
             meta,
             sections,
             resources,
             outline,
             ..crate::model::Document::default()
+        };
+        self.merge_tagged_image_alts(&mut model);
+        model
+    }
+
+    fn merge_tagged_image_alts(&self, model: &mut crate::model::Document) {
+        let Some(blocks) = crate::recon::tag_tree::reconstruct_from_struct_tree(
+            self,
+            &mut crate::recon::IdGen::default(),
+        ) else {
+            return;
+        };
+        let alts = image_alts_from_blocks(&blocks);
+        if alts.iter().all(Option::is_none) {
+            return;
+        }
+        let mut index = 0usize;
+        for section in &mut model.sections {
+            for page in &mut section.pages {
+                merge_image_alts_into_blocks(&mut page.blocks, &alts, &mut index);
+            }
         }
     }
 
@@ -9708,7 +9837,14 @@ impl Document {
         let page_h = (media[3] - media[1]).abs();
 
         let mut ids = IdGen::default();
-        self.reconstruct_page_blocks(page_no, (x0, y0, page_w, page_h), &mut ids, None, None)
+        self.reconstruct_page_blocks(
+            page_no,
+            (x0, y0, page_w, page_h),
+            &mut ids,
+            None,
+            &mut ReconstructedImageCache::default(),
+            None,
+        )
     }
 
     /// Per-page block-assembly worker shared by [`page_blocks`](Self::page_blocks)
@@ -9728,17 +9864,12 @@ impl Document {
         geom: (f64, f64, f64, f64),
         ids: &mut crate::recon::IdGen,
         mut resources: Option<&mut crate::model::ResourceTable>,
+        image_cache: &mut ReconstructedImageCache,
         tag_blocks: Option<Vec<crate::model::Block>>,
     ) -> Vec<crate::model::Block> {
         use crate::content::ElementKind;
         use crate::recon::{self, PlacedImageRef};
 
-        // Build the per-page inputs from the **deep** extraction (recursing into
-        // form XObjects) so reusable-template text (cerfa/invoice/letterhead) is
-        // reconstructed as blocks too, not just the top-level content stream.
-        // Nested runs are display-only (no editable source index — see
-        // `runs_from_elements`). Vector paths and images come from the top-level
-        // resources as before.
         let elements = self.page_elements_deep(page_no).unwrap_or_default();
         let font_styles = self.page_base_fonts(page_no);
         let runs = recon::runs_from_elements(&elements, &font_styles);
@@ -9757,16 +9888,31 @@ impl Document {
             let Some(img) = images.get(&key) else {
                 continue;
             };
-            let png = crate::raster::png::encode_png(img.width, img.height, &img.rgba);
-            let resource = Self::fnv1a(&png);
-            if let Some(res) = resources.as_deref_mut() {
-                res.images
-                    .entry(resource)
-                    .or_insert_with(|| crate::model::ImageResource {
-                        bytes: png,
-                        format: "png".to_string(),
-                    });
-            }
+            let resource = match image_cache.get(img.rgba.as_slice()).and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(width, height, _)| *width == img.width && *height == img.height)
+                    .map(|(_, _, resource)| *resource)
+            }) {
+                Some(resource) => resource,
+                None => {
+                    let png = crate::raster::png::encode_png(img.width, img.height, &img.rgba);
+                    let resource = Self::fnv1a(&png);
+                    if let Some(res) = resources.as_deref_mut() {
+                        res.images
+                            .entry(resource)
+                            .or_insert_with(|| crate::model::ImageResource {
+                                bytes: png,
+                                format: "png".to_string(),
+                            });
+                    }
+                    image_cache
+                        .entry(img.rgba.clone())
+                        .or_default()
+                        .push((img.width, img.height, resource));
+                    resource
+                }
+            };
             image_refs.push(PlacedImageRef {
                 resource,
                 x: b.x,
@@ -12173,7 +12319,9 @@ impl Document {
                 existing.wrapper_ids.push(*id);
                 continue;
             }
-            let Some(bytes) = self.font_file_bytes(&descriptor, key).filter(|b| !b.is_empty())
+            let Some(bytes) = self
+                .font_file_bytes(&descriptor, key)
+                .filter(|b| !b.is_empty())
             else {
                 continue;
             };
@@ -12568,10 +12716,7 @@ impl Document {
     fn is_sfnt(bytes: &[u8]) -> bool {
         matches!(
             bytes.get(0..4),
-            Some([0x00, 0x01, 0x00, 0x00])
-                | Some(b"OTTO")
-                | Some(b"true")
-                | Some(b"ttcf")
+            Some([0x00, 0x01, 0x00, 0x00]) | Some(b"OTTO") | Some(b"true") | Some(b"ttcf")
         )
     }
 
@@ -12709,9 +12854,17 @@ impl Document {
                             .and_then(|name| post_names.get(name).copied())
                             .filter(|&g| solid(g))
                     })
-                    .or_else(|| donor.and_then(|d| d.get(&cp).copied()).filter(|&g| solid(g)))
+                    .or_else(|| {
+                        donor
+                            .and_then(|d| d.get(&cp).copied())
+                            .filter(|&g| solid(g))
+                    })
                     .or_else(|| ttf.gid_for_unicode(cp).filter(|&g| in_range(g)))
-                    .or_else(|| donor.and_then(|d| d.get(&cp).copied()).filter(|&g| in_range(g)))
+                    .or_else(|| {
+                        donor
+                            .and_then(|d| d.get(&cp).copied())
+                            .filter(|&g| in_range(g))
+                    })
                     .unwrap_or(code as u16)
             } else {
                 // Non-TrueType with no `code_to_gid` (rare): donor or `code == gid`.
@@ -14616,6 +14769,36 @@ impl Document {
 
     /// Append `ops` to a page's content stream, on a fresh line.
     fn append_page_content(&mut self, page_no: u32, ops: &[u8]) -> Result<()> {
+        let page_id = self.page_object_id(page_no)?;
+        let existing = self
+            .objects
+            .get(&page_id)
+            .and_then(Object::as_dict)
+            .and_then(|page| page.get(b"Contents"))
+            .and_then(Object::as_reference)
+            .filter(|id| self.objects.get(id).and_then(Object::as_stream).is_some());
+        if let Some(id) = existing {
+            if !self.content_stream_is_shared(page_no, id) {
+                let decoded = self
+                    .objects
+                    .get(&id)
+                    .and_then(Object::as_stream)
+                    .filter(|stream| stream.dict.get(b"Filter").is_some())
+                    .map(decode_stream)
+                    .transpose()?;
+                if let Some(Object::Stream(stream)) = self.objects.get_mut(&id) {
+                    if let Some(decoded) = decoded {
+                        stream.dict = Dictionary::new();
+                        stream.raw = decoded;
+                    }
+                    stream.raw.push(b'\n');
+                    stream.raw.extend_from_slice(ops);
+                    let len = stream.raw.len() as i64;
+                    stream.dict.set(b"Length".to_vec(), Object::Integer(len));
+                }
+                return Ok(());
+            }
+        }
         let mut content = self.page_content(page_no)?;
         content.push(b'\n');
         content.extend_from_slice(ops);
@@ -15555,6 +15738,36 @@ impl Document {
         )
     }
 
+    /// Add a run with faux-bold fill+stroke when no real bold variant is active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_text_faux_bold(
+        &mut self,
+        page_no: u32,
+        x: f64,
+        y: f64,
+        size: f64,
+        text: &str,
+        font_obj: u32,
+        color: [f64; 3],
+        opacity: f64,
+        rotation_deg: f64,
+    ) -> Result<()> {
+        self.add_text_with_effects(
+            page_no,
+            x,
+            y,
+            size,
+            text,
+            font_obj,
+            color,
+            opacity,
+            rotation_deg,
+            false,
+            false,
+            true,
+        )
+    }
+
     /// Like [`add_text`](Self::add_text) but also bakes text **decorations**:
     /// `underline` draws a rule just below the baseline and `strikethrough` a rule
     /// near the x-height, both spanning the run's advance and filled in the text
@@ -15574,6 +15787,38 @@ impl Document {
         rotation_deg: f64,
         underline: bool,
         strikethrough: bool,
+    ) -> Result<()> {
+        self.add_text_with_effects(
+            page_no,
+            x,
+            y,
+            size,
+            text,
+            font_obj,
+            color,
+            opacity,
+            rotation_deg,
+            underline,
+            strikethrough,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_text_with_effects(
+        &mut self,
+        page_no: u32,
+        x: f64,
+        y: f64,
+        size: f64,
+        text: &str,
+        font_obj: u32,
+        color: [f64; 3],
+        opacity: f64,
+        rotation_deg: f64,
+        underline: bool,
+        strikethrough: bool,
+        faux_bold: bool,
     ) -> Result<()> {
         // Base-14 reference handle (from `embed_font` on a standard family): no
         // embedded program — draw the simple WinAnsi run referencing the bare
@@ -15622,13 +15867,25 @@ impl Document {
         // Rotation rides on the text matrix [cos sin -sin cos x y]; at 0° this is
         // the identity rotation (cos=1, sin=0), so glyphs sit at (x, y).
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
+        let effects = if faux_bold {
+            format!(
+                "2 Tr\n{} w\n{} {} {} RG\n",
+                content::num(size * 0.03),
+                content::num(color[0]),
+                content::num(color[1]),
+                content::num(color[2]),
+            )
+        } else {
+            String::new()
+        };
         let mut inner = format!(
-            "q\n{r} {g} {b} rg\nBT\n/{res} {size} Tf\n{ma} {mb} {mc} {md} {x} {y} Tm\n<{hex}> Tj\nET\nQ\n",
+            "q\n{r} {g} {b} rg\nBT\n/{res} {size} Tf\n{effects}{ma} {mb} {mc} {md} {x} {y} Tm\n<{hex}> Tj\nET\nQ\n",
             r = content::num(color[0]),
             g = content::num(color[1]),
             b = content::num(color[2]),
             res = res_name,
             size = content::num(size),
+            effects = effects,
             ma = content::num(cos),
             mb = content::num(sin),
             mc = content::num(-sin),
@@ -15666,6 +15923,34 @@ impl Document {
         Ok(())
     }
 
+    /// Shaped variant of [`add_text_faux_bold`](Self::add_text_faux_bold).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_text_shaped_faux_bold(
+        &mut self,
+        page_no: u32,
+        x: f64,
+        y: f64,
+        size: f64,
+        text: &str,
+        font_obj: u32,
+        color: [f64; 3],
+        opacity: f64,
+        rotation_deg: f64,
+    ) -> Result<()> {
+        self.add_text_shaped_with_effects(
+            page_no,
+            x,
+            y,
+            size,
+            text,
+            font_obj,
+            color,
+            opacity,
+            rotation_deg,
+            true,
+        )
+    }
+
     /// Like [`add_text`](Self::add_text) but **shaped**: GSUB standard ligatures
     /// and substitutions are applied (so `ffi` draws as one glyph) and GPOS pair
     /// kerning is emitted via a `TJ` array, so the drawn glyphs sit exactly where
@@ -15685,6 +15970,34 @@ impl Document {
         color: [f64; 3],
         opacity: f64,
         rotation_deg: f64,
+    ) -> Result<()> {
+        self.add_text_shaped_with_effects(
+            page_no,
+            x,
+            y,
+            size,
+            text,
+            font_obj,
+            color,
+            opacity,
+            rotation_deg,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_text_shaped_with_effects(
+        &mut self,
+        page_no: u32,
+        x: f64,
+        y: f64,
+        size: f64,
+        text: &str,
+        font_obj: u32,
+        color: [f64; 3],
+        opacity: f64,
+        rotation_deg: f64,
+        faux_bold: bool,
     ) -> Result<()> {
         // A base-14 reference handle carries no embedded program to shape with —
         // draw the plain simple-font run (identical to `add_text`).
@@ -15736,7 +16049,7 @@ impl Document {
                 let shaper = crate::font::shape::Shaper::new(&ttf);
                 if shaper.is_empty() {
                     // No layout tables → identical to the plain run (and cheaper).
-                    return self.add_text(
+                    return self.add_text_with_effects(
                         page_no,
                         x,
                         y,
@@ -15746,6 +16059,9 @@ impl Document {
                         color,
                         opacity,
                         rotation_deg,
+                        false,
+                        false,
+                        faux_bold,
                     );
                 }
                 // Latin / simple fast path: GSUB single+ligature substitution, then a
@@ -15774,13 +16090,25 @@ impl Document {
 
         let res_name = format!("GF{font_obj}");
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
+        let effects = if faux_bold {
+            format!(
+                "2 Tr\n{} w\n{} {} {} RG\n",
+                content::num(size * 0.03),
+                content::num(color[0]),
+                content::num(color[1]),
+                content::num(color[2]),
+            )
+        } else {
+            String::new()
+        };
         let inner = format!(
-            "q\n{r} {g} {b} rg\nBT\n/{res} {size} Tf\n{ma} {mb} {mc} {md} {x} {y} Tm\n{tj}\nET\nQ\n",
+            "q\n{r} {g} {b} rg\nBT\n/{res} {size} Tf\n{effects}{ma} {mb} {mc} {md} {x} {y} Tm\n{tj}\nET\nQ\n",
             r = content::num(color[0]),
             g = content::num(color[1]),
             b = content::num(color[2]),
             res = res_name,
             size = content::num(size),
+            effects = effects,
             ma = content::num(cos),
             mb = content::num(sin),
             mc = content::num(-sin),
@@ -19563,19 +19891,21 @@ impl Document {
         // filespec dictionary whose `/UF`/`/F` carries the path) for the
         // remote/launch families, the destination name for `/Named`.
         let operand = match kind {
-            b"GoToR" | b"Launch" => action
-                .get(b"F")
-                .map(|o| self.resolve(o))
-                .and_then(|o| match o {
-                    Object::String(bytes, _) => Some(crate::font::decode_pdf_text(bytes)),
-                    Object::Dictionary(fs) => fs
-                        .get(b"UF")
-                        .or_else(|| fs.get(b"F"))
-                        .map(|f| self.resolve(f))
-                        .and_then(Object::as_string)
-                        .map(crate::font::decode_pdf_text),
-                    _ => None,
-                }),
+            b"GoToR" | b"Launch" => {
+                action
+                    .get(b"F")
+                    .map(|o| self.resolve(o))
+                    .and_then(|o| match o {
+                        Object::String(bytes, _) => Some(crate::font::decode_pdf_text(bytes)),
+                        Object::Dictionary(fs) => fs
+                            .get(b"UF")
+                            .or_else(|| fs.get(b"F"))
+                            .map(|f| self.resolve(f))
+                            .and_then(Object::as_string)
+                            .map(crate::font::decode_pdf_text),
+                        _ => None,
+                    })
+            }
             b"Named" => action
                 .get(b"N")
                 .map(|o| self.resolve(o))
@@ -22649,7 +22979,12 @@ impl Document {
     /// **multiline** (`Ff` bit 13), and the AFM **measurement face** (the
     /// `/BaseFont` of the `/DR` font the `/DA` resolved to, falling back to
     /// the `/DA` resource name; non-base-14 faces measure as Helvetica).
-    fn field_layout(&self, field: &Dictionary, font_res: &[u8], font_id: ObjectId) -> TextFieldLayout {
+    fn field_layout(
+        &self,
+        field: &Dictionary,
+        font_res: &[u8],
+        font_id: ObjectId,
+    ) -> TextFieldLayout {
         let ft = self.inherited_field_attr(field, b"FT");
         let is_text = ft.as_ref().and_then(Object::as_name) == Some(b"Tx".as_slice());
         let ff = self
@@ -22811,8 +23146,7 @@ impl Document {
                 .iter()
                 .filter_map(|kid_id| {
                     let kid = self.objects.get(kid_id).and_then(Object::as_dict)?;
-                    let is_target =
-                        self.widget_on_state(kid).as_deref() == Some(target.as_slice());
+                    let is_target = self.widget_on_state(kid).as_deref() == Some(target.as_slice());
                     Some((*kid_id, is_target))
                 })
                 .collect();
@@ -22959,8 +23293,50 @@ impl Document {
 
     /// Replace a page's content with `content` bytes, stored as a single new
     /// uncompressed stream. The page `/Contents` is repointed at it.
+    fn content_stream_is_shared(&mut self, page_no: u32, id: ObjectId) -> bool {
+        if let Some(&shared) = self.content_stream_sharing.get(&id) {
+            return shared;
+        }
+        let shared = (1..=self.page_count() as u32)
+            .filter(|other| *other != page_no)
+            .any(|other| {
+                self.page_dict(other)
+                    .ok()
+                    .and_then(|page| page.get(b"Contents"))
+                    .is_some_and(|contents| match contents {
+                        Object::Reference(other_id) => *other_id == id,
+                        Object::Array(items) => items
+                            .iter()
+                            .any(|item| self.resolve(item).as_reference() == Some(id)),
+                        _ => false,
+                    })
+            });
+        self.content_stream_sharing.insert(id, shared);
+        shared
+    }
+
     pub fn set_page_content(&mut self, page_no: u32, content: Vec<u8>) -> Result<()> {
         let page_id = self.page_object_id(page_no)?;
+        let existing = self
+            .objects
+            .get(&page_id)
+            .and_then(Object::as_dict)
+            .and_then(|page| page.get(b"Contents"))
+            .and_then(Object::as_reference)
+            .filter(|id| self.objects.get(id).and_then(Object::as_stream).is_some());
+        if let Some(id) = existing {
+            let shared = self.content_stream_is_shared(page_no, id);
+            if !shared {
+                if let Some(Object::Stream(stream)) = self.objects.get_mut(&id) {
+                    stream.dict = Dictionary::new();
+                    stream
+                        .dict
+                        .set(b"Length".to_vec(), Object::Integer(content.len() as i64));
+                    stream.raw = content;
+                }
+                return Ok(());
+            }
+        }
 
         let new_id = (self.next_object_number(), 0u16);
         let mut dict = Dictionary::new();
@@ -26598,6 +26974,75 @@ mod tests {
     }
 
     #[test]
+    fn repeated_content_appends_reuse_the_existing_stream() {
+        let mut doc = Document::open(&crate::convert::reverse::txt_to_pdf("seed")).unwrap();
+        let before = doc.objects.len();
+        for _ in 0..40 {
+            doc.append_page_content(1, b"% marker\n").unwrap();
+        }
+        assert_eq!(
+            doc.objects.len(),
+            before,
+            "appends must not retain one obsolete stream per operation"
+        );
+        assert_eq!(
+            doc.page_content(1)
+                .unwrap()
+                .windows(b"% marker".len())
+                .filter(|window| *window == b"% marker")
+                .count(),
+            40
+        );
+    }
+
+    #[test]
+    fn replacing_content_does_not_mutate_a_stream_shared_by_another_page() {
+        let mut builder = crate::convert::build::PdfBuilder::new();
+        let first = builder.add_page(300.0, 200.0);
+        let second = builder.add_page(300.0, 200.0);
+        builder.text(
+            first,
+            20.0,
+            20.0,
+            12.0,
+            "first",
+            crate::convert::build::StdFont::Helvetica,
+            [0.0; 3],
+        );
+        builder.text(
+            second,
+            20.0,
+            20.0,
+            12.0,
+            "second",
+            crate::convert::build::StdFont::Helvetica,
+            [0.0; 3],
+        );
+        let mut doc = Document::open(&builder.finish()).unwrap();
+        let shared_id = (doc.next_object_number(), 0);
+        doc.objects.insert(
+            shared_id,
+            Object::Stream(Stream::new(Dictionary::new(), b"shared".to_vec())),
+        );
+        for page in 1..=2 {
+            let id = doc.page_object_id(page).unwrap();
+            let Some(Object::Dictionary(dict)) = doc.objects.get_mut(&id) else {
+                panic!("page dictionary")
+            };
+            dict.set(b"Contents".to_vec(), Object::Reference(shared_id));
+        }
+        doc.set_page_content(1, b"first only".to_vec()).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&doc.page_content(1).unwrap()).trim_end(),
+            "first only"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&doc.page_content(2).unwrap()).trim_end(),
+            "shared"
+        );
+    }
+
+    #[test]
     fn set_path_style_alpha_registers_extgstate_and_injects_gs() {
         // Restyling a path with fill_alpha must (1) create an /ExtGState resource
         // carrying /ca, and (2) inject a `/<name> gs` into the path's content. The
@@ -27848,7 +28293,12 @@ mod tests {
         let fields = doc.form_fields().unwrap();
         for f in &fields {
             // Backward-compat: the flat page/bounds equal the FIRST widget's.
-            assert_eq!(f.page, f.widgets.first().and_then(|w| w.page), "{} page", f.name);
+            assert_eq!(
+                f.page,
+                f.widgets.first().and_then(|w| w.page),
+                "{} page",
+                f.name
+            );
             assert_eq!(
                 f.bounds,
                 f.widgets.first().and_then(|w| w.bounds),
@@ -27864,7 +28314,11 @@ mod tests {
                 );
             }
             // Every listed widget has a real rectangle.
-            assert!(f.widgets.iter().all(|w| w.bounds.is_some()), "{} widget no rect", f.name);
+            assert!(
+                f.widgets.iter().all(|w| w.bounds.is_some()),
+                "{} widget no rect",
+                f.name
+            );
         }
         // The button field's widget(s) carry their on-state export (which button).
         let btn = fields
@@ -28412,7 +28866,10 @@ mod tests {
                         .to_vec();
                 }
             }
-            panic!("no widget with export {:?}", String::from_utf8_lossy(export));
+            panic!(
+                "no widget with export {:?}",
+                String::from_utf8_lossy(export)
+            );
         };
         let field_v = |doc: &Document| -> Vec<u8> {
             let id = doc.find_field_id("RAT").unwrap();
@@ -32260,8 +32717,14 @@ mod tests {
         };
 
         // 1. Direct document exports embed the picture.
-        assert!(entry(&doc.to_docx(), "media/image"), "docx embeds the image");
-        assert!(entry(&doc.to_pptx(), "media/image"), "pptx embeds the image");
+        assert!(
+            entry(&doc.to_docx(), "media/image"),
+            "docx embeds the image"
+        );
+        assert!(
+            entry(&doc.to_pptx(), "media/image"),
+            "pptx embeds the image"
+        );
         assert!(entry(&doc.to_odt(), "Pictures/"), "odt embeds the image");
         assert!(entry(&doc.to_odp(), "Pictures/"), "odp embeds the image");
         assert!(
@@ -32291,7 +32754,10 @@ mod tests {
             "modelToRtf keeps the image after a JSON round trip"
         );
         assert!(
-            entry(&crate::convert::export_model::epub_from_model(&round), "image"),
+            entry(
+                &crate::convert::export_model::epub_from_model(&round),
+                "image"
+            ),
             "modelToEpub packages the image after a JSON round trip"
         );
         assert!(
@@ -32308,7 +32774,7 @@ mod tests {
         let xlsx = crate::convert::zip::read_zip(&doc.to_xlsx());
         let sheet1 = xlsx
             .iter()
-            .find(|(k, _)| k.starts_with("xl/worksheets/"))
+            .find(|(k, _)| k.starts_with("xl/worksheets/sheet") && k.ends_with(".xml"))
             .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
             .unwrap_or_default();
         assert!(
@@ -32874,7 +33340,8 @@ mod tests {
     #[test]
     fn reconstruct_model_binds_marked_content_inside_form_xobject() {
         let page_content = "q /Fm0 Do Q";
-        let form_stream = "BT /F1 12 Tf 72 700 Td /P <</MCID 0>> BDC (Form template text.) Tj EMC ET";
+        let form_stream =
+            "BT /F1 12 Tf 72 700 Td /P <</MCID 0>> BDC (Form template text.) Tj EMC ET";
         let pdf = raw_pdf(&[
             (
                 1,
@@ -32942,16 +33409,12 @@ mod tests {
             .flat_map(|s| s.pages.iter())
             .flat_map(|p| p.blocks.iter())
             .find_map(|b| match &b.kind {
-                crate::model::BlockKind::Paragraph(p) => {
-                    p.runs.iter().find_map(|r| match r {
-                        crate::model::Inline::Run(run)
-                            if run.text.contains("Form template") =>
-                        {
-                            Some(run)
-                        }
-                        _ => None,
-                    })
-                }
+                crate::model::BlockKind::Paragraph(p) => p.runs.iter().find_map(|r| match r {
+                    crate::model::Inline::Run(run) if run.text.contains("Form template") => {
+                        Some(run)
+                    }
+                    _ => None,
+                }),
                 _ => None,
             })
             .expect("the form paragraph run");
@@ -37788,13 +38251,12 @@ mod tests {
         let stamped = doc.add_image_watermark(&png, &opts).unwrap();
         assert_eq!(stamped, 3, "all three pages stamped");
 
-        // Single embed: the image XObject is allocated ONCE (1 object), plus one
-        // ExtGState dict per page (opacity < 1) ⇒ growth is exactly 1 + pages,
-        // NOT 3 separate image copies.
+        // Single embed and no fresh content stream per page: only the image
+        // XObject is added; opacity dictionaries live in the page resources.
         assert_eq!(
             doc.object_count() - before,
-            1 + 3,
-            "image embedded once + one ExtGState per page"
+            1,
+            "image embedded once, with existing content streams reused"
         );
 
         // After a round-trip the 3×2 image is present (decodable) on every page.
@@ -39517,8 +39979,16 @@ mod tests {
             marker: ListMarker::LowerAlpha,
             marker_suffix: Some(')'),
             items: vec![
-                ListItem { blocks: vec![para_block("first")], level: 0, label: None },
-                ListItem { blocks: vec![para_block("second")], level: 0, label: None },
+                ListItem {
+                    blocks: vec![para_block("first")],
+                    level: 0,
+                    label: None,
+                },
+                ListItem {
+                    blocks: vec![para_block("second")],
+                    level: 0,
+                    label: None,
+                },
             ],
             ..Default::default()
         };
@@ -39534,14 +40004,22 @@ mod tests {
         let dot = List {
             ordered: true,
             marker: ListMarker::LowerAlpha,
-            items: vec![ListItem { blocks: vec![para_block("only")], level: 0, label: None }],
+            items: vec![ListItem {
+                blocks: vec![para_block("only")],
+                level: 0,
+                label: None,
+            }],
             ..Default::default()
         };
         let dot_text = text_from_model(&model_with_blocks(vec![Block {
             kind: BlockKind::List(dot),
             ..Block::default()
         }]));
-        assert_eq!(dot_text.lines().next().unwrap(), "a. only", "None suffix ⇒ period");
+        assert_eq!(
+            dot_text.lines().next().unwrap(),
+            "a. only",
+            "None suffix ⇒ period"
+        );
     }
 
     #[test]
@@ -40062,7 +40540,9 @@ mod tests {
             .and_then(Object::as_dict)
             .expect("second CIDFont dict")
             .clone();
-        let parent2 = doc.type0_for((10, 0), &cid2).expect("parent Type0 of CID 2");
+        let parent2 = doc
+            .type0_for((10, 0), &cid2)
+            .expect("parent Type0 of CID 2");
         assert_eq!(
             parent2.get(b"ToUnicode").and_then(Object::as_reference),
             Some((11, 0)),
@@ -40104,7 +40584,11 @@ mod tests {
         assert_eq!(tag, "truetype");
         let ttf = crate::font::truetype::TrueTypeFont::parse(&bytes).expect("served font parses");
         assert_eq!(ttf.gid_for_unicode(0x61), Some(1), "'a' from wrapper 1");
-        assert_eq!(ttf.gid_for_unicode(0x62), Some(2), "'b' unioned from wrapper 2");
+        assert_eq!(
+            ttf.gid_for_unicode(0x62),
+            Some(2),
+            "'b' unioned from wrapper 2"
+        );
 
         // Preferring wrapper 2 flips the 'a' conflict to ITS explicit entry.
         let (bytes, _) = doc
@@ -40196,7 +40680,8 @@ mod tests {
     fn replace_text_run_identical_text_is_noop_with_partial_tounicode() {
         let mut doc = Document::open(&shared_glyphless_fixture()).unwrap();
         assert_eq!(
-            doc.page_text_elements(1)[0].text, "a",
+            doc.page_text_elements(1)[0].text,
+            "a",
             "fixture decodes through the wrapper /ToUnicode"
         );
         doc.replace_text_run(1, 0, "a").unwrap();
@@ -40288,7 +40773,8 @@ mod tests {
         ]);
         let mut doc = Document::open(&pdf).unwrap();
         assert_eq!(
-            doc.page_text_elements(1)[0].text, " ",
+            doc.page_text_elements(1)[0].text,
+            " ",
             "byte 0x01 decodes to a space via /ToUnicode"
         );
         // "( " needs '(' on byte 0x20 and the space on byte 0x01 — exactly the
@@ -40297,7 +40783,8 @@ mod tests {
         // here) and "(" — an altered run.
         doc.replace_text_run(1, 0, "( ").unwrap();
         assert_eq!(
-            doc.page_text_elements(1)[0].text, "( ",
+            doc.page_text_elements(1)[0].text,
+            "( ",
             "identical round-trip through the font's own repacked encoding"
         );
     }
@@ -40411,9 +40898,16 @@ mod tests {
 
         // A permis-rejet-like last page: content from y=68 down to y=263 only
         // (raw bottom inset ≈ 579 pt on an 842 pt page).
-        let blocks = vec![block(57.0, 68.0, 480.0, 100.0), block(57.0, 200.0, 480.0, 63.0)];
+        let blocks = vec![
+            block(57.0, 68.0, 480.0, 100.0),
+            block(57.0, 200.0, 480.0, 63.0),
+        ];
         let m = Document::estimate_page_margins(&blocks, 595.0, 842.0);
-        assert!((m.top - 68.0).abs() < 0.01, "sane top inset kept: {}", m.top);
+        assert!(
+            (m.top - 68.0).abs() < 0.01,
+            "sane top inset kept: {}",
+            m.top
+        );
         assert_eq!(
             m.bottom, m.top,
             "extreme bottom inset snaps to the top margin (symmetric intent)"
@@ -40465,7 +40959,11 @@ mod tests {
             BlockKind::Paragraph(p) => p.style.indent_left_pt,
             _ => unreachable!(),
         };
-        assert_eq!(indent(&blocks[0]), 0.0, "margin-flush prose loses the double shift");
+        assert_eq!(
+            indent(&blocks[0]),
+            0.0,
+            "margin-flush prose loses the double shift"
+        );
         assert!(
             (indent(&blocks[1]) - 28.0).abs() < 0.01,
             "a real indent keeps its relative depth"

@@ -252,17 +252,18 @@ pub(crate) fn deduplicate_runs(runs: Vec<ReconRun>) -> Vec<ReconRun> {
         return runs;
     }
     let body = body_font_size(&runs, 12.0);
+    let mut candidates: Vec<Vec<usize>> = vec![Vec::new(); runs.len()];
+    for (i, j) in duplicate_candidate_pairs(&runs) {
+        candidates[i].push(j);
+    }
     // Indices of runs to drop.
     let mut drop = vec![false; runs.len()];
     for i in 0..runs.len() {
         if drop[i] {
             continue;
         }
-        for j in (i + 1)..runs.len() {
+        for &j in &candidates[i] {
             if drop[j] {
-                continue;
-            }
-            if !is_duplicate_run(&runs[i], &runs[j]) {
                 continue;
             }
             // Keep the run closer to the body size; drop the other. On a tie,
@@ -312,6 +313,65 @@ fn is_duplicate_run(a: &ReconRun, b: &ReconRun) -> bool {
         return false;
     }
     overlap / smaller > 0.80
+}
+
+fn duplicate_candidate_pairs(runs: &[ReconRun]) -> Vec<(usize, usize)> {
+    const CELL: f64 = 64.0;
+    let mut buckets: std::collections::BTreeMap<(String, i64, i64), Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut unbinned = Vec::new();
+    for (index, run) in runs.iter().enumerate() {
+        let text = run.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let min_x = run.x.floor();
+        let min_y = run.y.floor();
+        let max_x = (run.x + run.w).floor();
+        let max_y = (run.y + run.h).floor();
+        if ![min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite())
+            || max_x - min_x > CELL * 8.0
+            || max_y - min_y > CELL * 8.0
+        {
+            unbinned.push(index);
+            continue;
+        }
+        let (x0, y0) = ((min_x / CELL) as i64, (min_y / CELL) as i64);
+        let (x1, y1) = ((max_x / CELL) as i64, (max_y / CELL) as i64);
+        for x in x0..=x1 {
+            for y in y0..=y1 {
+                buckets
+                    .entry((text.to_string(), x, y))
+                    .or_default()
+                    .push(index);
+            }
+        }
+    }
+
+    let mut candidates: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>> =
+        std::collections::BTreeMap::new();
+    let mut add_pair = |a: usize, b: usize, runs: &[ReconRun]| {
+        let (i, j) = if a < b { (a, b) } else { (b, a) };
+        if i != j && is_duplicate_run(&runs[i], &runs[j]) {
+            candidates.entry(i).or_default().insert(j);
+        }
+    };
+    for bucket in buckets.values() {
+        for (position, &i) in bucket.iter().enumerate() {
+            for &j in &bucket[position + 1..] {
+                add_pair(i, j, runs);
+            }
+        }
+    }
+    for &i in &unbinned {
+        for j in 0..runs.len() {
+            add_pair(i, j, runs);
+        }
+    }
+    candidates
+        .into_iter()
+        .flat_map(|(i, js)| js.into_iter().map(move |j| (i, j)))
+        .collect()
 }
 
 /// Axis-aligned rectangle overlap area (PDF user space).
@@ -762,15 +822,17 @@ pub fn reconstruct_page(
     //    layout also ranks non-line placeables (shapes, images) so they slot into
     //    the reading order by region/column/Y instead of trailing all the text.
     let lines = lines::group_into_lines(&text_runs);
+    let (reading_lines, line_origins) = lines::split_horizontal_segments(&lines);
     let body = body_font_size(&text_runs, 12.0);
     // Cluster the distinct heading-candidate sizes present on the page once, so
     // heading promotion maps the document's real size hierarchy to stable,
     // monotonic levels (H1, H2, …) instead of fixed global ratio buckets.
-    let heading_levels = headings::HeadingLevels::from_lines(&lines, body);
-    let layout = columns::column_layout(&lines);
-    let order = layout.order_lines(&lines);
+    let heading_levels = headings::HeadingLevels::from_lines(&reading_lines, body);
+    let layout = columns::column_layout(&reading_lines);
+    let order = layout.order_lines(&reading_lines);
 
     let mut blocks: Vec<Block> = Vec::new();
+    let mut emitted_table_starts = std::collections::BTreeSet::new();
 
     // Ruling-line tables first, so the lines they cover are not also emitted as
     // prose. A table consumes the line indices that fall inside its grid.
@@ -793,23 +855,26 @@ pub fn reconstruct_page(
         .collect();
     let mut claimed_decor: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
 
-    for &line_idx in &order {
-        if let Some(tbl) = table_plan.take_if_starts_at(line_idx) {
-            // Build the Table block from its covered lines.
-            if let Some(block) = tables::build_table(&tbl, &lines, ids, |x, y, w, h| {
-                frame_top_down(x, y, w, h, x0, y0, page_h)
-            }) {
-                blocks.push(block);
+    for &reading_idx in &order {
+        let source_idx = line_origins[reading_idx];
+        if let Some(tbl) = table_plan.take_if_starts_at(source_idx) {
+            if emitted_table_starts.insert(source_idx) {
+                // Build the Table block from its covered lines.
+                if let Some(block) = tables::build_table(&tbl, &lines, ids, |x, y, w, h| {
+                    frame_top_down(x, y, w, h, x0, y0, page_h)
+                }) {
+                    blocks.push(block);
+                }
             }
             continue;
         }
-        if table_plan.is_consumed(line_idx) {
+        if table_plan.is_consumed(source_idx) {
             continue;
         }
         // Not in a table → paragraph / heading / list, decided over the
         // contiguous run of unconsumed lines this one begins. To keep the
         // walk simple we collect groups lazily in `flush_text` below.
-        blocks.push(make_pending(line_idx));
+        blocks.push(make_pending(reading_idx));
     }
 
     // Resolve the pending text-line placeholders into paragraphs/headings/lists.
@@ -817,7 +882,7 @@ pub fn reconstruct_page(
     // flow down so covered prose runs become `Inline::Link`.
     let blocks = resolve_text_blocks(
         blocks,
-        &lines,
+        &reading_lines,
         body,
         &heading_levels,
         x0,
@@ -844,12 +909,14 @@ pub fn reconstruct_page(
     let (_, _, page_w_geom, _) = geom;
     let page_background = |vp: &VectorPath| -> bool {
         vp.stroke.is_none()
-            && vp.bounds.is_some_and(|b| {
-                b.width >= page_w_geom * 0.9 && b.height >= page_h * 0.9
-            })
+            && vp
+                .bounds
+                .is_some_and(|b| b.width >= page_w_geom * 0.9 && b.height >= page_h * 0.9)
     };
     for vp in vpaths {
-        if (vp.fill.is_none() && vp.stroke.is_none())
+        let fill_visible = vp.fill.is_some() && vp.fill_alpha > 0.0;
+        let stroke_visible = vp.stroke.is_some() && vp.stroke_alpha > 0.0;
+        if (!fill_visible && !stroke_visible)
             || page_background(vp)
             || table_plan.uses_path(vp.index)
             || consumed_rule_paths.contains(&vp.index)
@@ -885,6 +952,8 @@ pub fn reconstruct_page(
                 stroke: vp.stroke,
                 stroke_width: vp.stroke_width,
                 dash: vp.dash.clone(),
+                fill_alpha: (vp.fill_alpha != 1.0).then_some(vp.fill_alpha),
+                stroke_alpha: (vp.stroke_alpha != 1.0).then_some(vp.stroke_alpha),
                 ..Default::default()
             }),
         });
@@ -1507,6 +1576,52 @@ mod tests {
             None,
         );
         assert!(blocks.is_empty());
+    }
+
+    #[test]
+    fn aligned_columns_do_not_merge_into_the_same_paragraph() {
+        let mut runs = Vec::new();
+        for i in 0..10 {
+            let y = 700.0 - i as f64 * 14.0;
+            runs.push(run(
+                &format!("Left row {i} lorem ipsum dolor sit amet"),
+                50.0,
+                y,
+                12.0,
+            ));
+            runs.push(run(
+                &format!("Right row {i} adipiscing elit sed do eiusmod"),
+                500.0,
+                y,
+                12.0,
+            ));
+        }
+        let blocks = reconstruct_page(
+            runs,
+            &[],
+            &[],
+            (0.0, 0.0, 600.0, 800.0),
+            &mut IdGen::default(),
+            &[],
+            None,
+        );
+        let texts: Vec<String> = blocks
+            .iter()
+            .filter_map(|block| match &block.kind {
+                BlockKind::Paragraph(p) => Some(paragraph_text(p)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.len() >= 2,
+            "two columns produce distinct text blocks: {blocks:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !(text.contains("Left row") && text.contains("Right row"))),
+            "left and right columns must never share a paragraph: {texts:?}"
+        );
     }
 
     #[test]
@@ -2688,9 +2803,7 @@ mod tests {
             None,
         );
         assert!(
-            !blocks
-                .iter()
-                .any(|b| matches!(b.kind, BlockKind::Shape(_))),
+            !blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))),
             "full-page background fill must not survive as a Shape block"
         );
         assert!(
@@ -2770,5 +2883,42 @@ mod tests {
         let out = deduplicate_runs(vec![r.clone()]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "Solo");
+    }
+
+    #[test]
+    fn duplicate_candidate_index_skips_unrelated_sparse_runs() {
+        let runs: Vec<ReconRun> = (0..10_000)
+            .map(|i| run(&format!("run-{i}"), 10.0, 10.0, 12.0))
+            .collect();
+        assert!(duplicate_candidate_pairs(&runs).is_empty());
+    }
+
+    #[test]
+    fn duplicate_candidate_index_keeps_overlapping_textual_pair() {
+        let runs = vec![
+            run("same", 10.0, 100.0, 12.0),
+            run("same", 11.0, 100.0, 24.0),
+        ];
+        assert_eq!(duplicate_candidate_pairs(&runs), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn fully_transparent_vector_path_never_becomes_an_opaque_shape() {
+        let mut invisible = rect_path(7, 20.0, 20.0, 100.0, 40.0, Some([0.0, 0.0, 0.0]), None);
+        invisible.fill_alpha = 0.0;
+        invisible.stroke_alpha = 0.0;
+        let blocks = reconstruct_page(
+            Vec::new(),
+            &[invisible],
+            &[],
+            (0.0, 0.0, 200.0, 200.0),
+            &mut IdGen::default(),
+            &[],
+            None,
+        );
+        assert!(
+            blocks.is_empty(),
+            "zero-alpha paths must stay invisible: {blocks:?}"
+        );
     }
 }

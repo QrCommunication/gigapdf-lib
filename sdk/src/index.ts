@@ -1705,6 +1705,9 @@ export interface GigaShape {
   stroke: [number, number, number] | null;
   stroke_width: number;
   dash: number[];
+  /** Non-opaque paint opacity (`0..=1`). Omitted = opaque. */
+  fill_alpha?: number;
+  stroke_alpha?: number;
   /**
    * Full gradient fill (PPTX/ODP `gradFill`). Primes over the flat `fill`,
    * which keeps the first stop's colour as the fallback. Present since 0.117.0.
@@ -1717,6 +1720,8 @@ export interface GigaShape {
 /** A free-floating text box holding a list of blocks (mirror of `model::TextBox`). */
 export interface GigaTextBox {
   blocks: GigaBlock[];
+  /** Fill/stroke/gradient/shadow of the text-box container. Omitted when unset. */
+  paint?: GigaShape;
 }
 
 /** A typed spreadsheet cell (mirror of `model::SheetCell`). */

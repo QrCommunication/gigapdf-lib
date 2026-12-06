@@ -290,6 +290,24 @@ pub fn layout_document_framed(
     measure: &dyn Measure,
     frame: &Frame,
 ) -> Layout {
+    layout_document_framed_with_resources(
+        nodes,
+        sheet,
+        measure,
+        frame,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Layout variant that also exposes host-provided image bytes to replaced-element
+/// sizing, so external images keep their intrinsic aspect ratio before paint.
+pub fn layout_document_framed_with_resources(
+    nodes: &[Node],
+    sheet: &Stylesheet,
+    measure: &dyn Measure,
+    frame: &Frame,
+    resources: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Layout {
     // `vw`/`vh` lengths resolve against THIS page's real size for the whole
     // layout (styles are computed lazily during the walk); the guard restores
     // the reference viewport on exit. Synthetic frames (the "endless page"
@@ -306,6 +324,7 @@ pub fn layout_document_framed(
         out: Vec::new(),
         m: measure,
         sheet,
+        resources,
         page_h: frame.page_h,
         top: frame.top,
         bottom: frame.bottom,
@@ -485,6 +504,7 @@ struct Flow<'a> {
     out: Vec<Abs>,
     m: &'a dyn Measure,
     sheet: &'a Stylesheet,
+    resources: &'a std::collections::BTreeMap<String, Vec<u8>>,
     /// Page height (for resolving `page-break-*` to the next page boundary).
     page_h: f64,
     /// Content-area top inset (page `margin-top`); the body band starts here.
@@ -780,6 +800,12 @@ impl Media {
     fn width(&self) -> f64 {
         match self {
             Media::Raster(w, ..) | Media::Svg(w, ..) => *w,
+        }
+    }
+
+    fn height(&self) -> f64 {
+        match self {
+            Media::Raster(_, h, ..) | Media::Svg(_, h, ..) => *h,
         }
     }
 }
@@ -1758,7 +1784,16 @@ impl Flow<'_> {
                 .measure_float_max_content(el, &hstyle, x, y, ancestors, avail_w)
                 .max(1.0),
         };
-        let bottom = self.block(el, &hstyle, parent_style, x, strip_w, y, ancestors, list_index);
+        let bottom = self.block(
+            el,
+            &hstyle,
+            parent_style,
+            x,
+            strip_w,
+            y,
+            ancestors,
+            list_index,
+        );
         let strip_h = (bottom - y).max(0.1);
 
         // Rotate the strip about its top-left, then slide it back so the
@@ -1794,7 +1829,16 @@ impl Flow<'_> {
         // `writing-mode: vertical-rl | vertical-lr` — the rotated-label model:
         // lay the block out horizontally, then rotate the subtree ±90°.
         if style.writing_mode != WritingMode::HorizontalTb {
-            return self.vertical_block(el, style, _parent_style, x, avail_w, y, ancestors, list_index);
+            return self.vertical_block(
+                el,
+                style,
+                _parent_style,
+                x,
+                avail_w,
+                y,
+                ancestors,
+                list_index,
+            );
         }
         // Mermaid flowchart blocks (`<pre class="mermaid">`, `<div class="mermaid">`,
         // `<pre><code class="language-mermaid">`) render as native vector diagrams.
@@ -2108,11 +2152,26 @@ impl Flow<'_> {
                     return;
                 }
                 if e.tag == "img" {
-                    // Intrinsic size from the HTML attributes (64pt fallback).
+                    let src = e.attr("src").unwrap_or_default().to_string();
+                    // Intrinsic size from the real image bytes, with the historical
+                    // 64pt fallback only when the resource is unavailable/invalid.
+                    let intrinsic = if src.starts_with("data:") {
+                        super::paint::decode_data_uri(&src)
+                    } else {
+                        self.resources.get(&src).cloned()
+                    }
+                    .and_then(|bytes| crate::content::image::prepare_image(&bytes))
+                    .map(|image| (image.width as f64, image.height as f64));
                     let attr_w = e.attr("width").and_then(|v| v.parse::<f64>().ok());
                     let attr_h = e.attr("height").and_then(|v| v.parse::<f64>().ok());
-                    let iw = attr_w.filter(|v| *v > 0.0).unwrap_or(64.0);
-                    let ih = attr_h.filter(|v| *v > 0.0).unwrap_or(64.0);
+                    let iw = attr_w
+                        .filter(|v| *v > 0.0)
+                        .or(intrinsic.map(|size| size.0))
+                        .unwrap_or(64.0);
+                    let ih = attr_h
+                        .filter(|v| *v > 0.0)
+                        .or(intrinsic.map(|size| size.1))
+                        .unwrap_or(64.0);
                     // CSS `width`/`height` override the attributes; a single CSS
                     // dimension preserves the intrinsic aspect ratio (percentages
                     // resolve against the inline containing block width).
@@ -2133,7 +2192,6 @@ impl Flow<'_> {
                             w = mw;
                         }
                     }
-                    let src = e.attr("src").unwrap_or_default().to_string();
                     // A `data:image/svg+xml` source renders as native vector, not a bitmap.
                     let media = crate::svg::parse_data_uri_with_aspect(&src)
                         .map(|(img, par)| Media::Svg(w, h, img, par))
@@ -2241,6 +2299,13 @@ impl Flow<'_> {
                 if !trimmed.is_empty() {
                     push_text(&mut words, trimmed.to_string(), &it.style, true);
                 }
+                continue;
+            }
+            // `collect_inline` represents `<br>` as its own newline item. Keep it
+            // out of whitespace collapsing, which would otherwise turn it into a
+            // space before the line breaker can see it.
+            if it.text == "\n" {
+                push_newline(&mut words, &it.style);
                 continue;
             }
             let normalized = collapse_ws(&it.text);
@@ -2496,7 +2561,13 @@ impl Flow<'_> {
         }
         let line_h = line
             .iter()
-            .map(|w| w.style.font_size * w.style.line_height.max(1.0))
+            .map(|w| {
+                let text_h = w.style.font_size * w.style.line_height.max(1.0);
+                w.media
+                    .as_ref()
+                    .map(|media| text_h.max(media.height()))
+                    .unwrap_or(text_h)
+            })
             .fold(0.0_f64, f64::max);
         // Resolve direction-relative alignment (`start`/`end`) to a physical edge.
         let align = align.resolve(dir);
@@ -2656,7 +2727,13 @@ impl Flow<'_> {
         // (mirrors the computation in `emit_line`).
         let line_h = line
             .iter()
-            .map(|w| w.style.font_size * w.style.line_height.max(1.0))
+            .map(|w| {
+                let text_h = w.style.font_size * w.style.line_height.max(1.0);
+                w.media
+                    .as_ref()
+                    .map(|media| text_h.max(media.height()))
+                    .unwrap_or(text_h)
+            })
             .fold(0.0_f64, f64::max);
         for (i, w) in line.iter().enumerate() {
             let spaced = i != last_idx && w.space_after;
@@ -4737,8 +4814,11 @@ impl Flow<'_> {
             self.top + (page + 1) as f64 * content_h
         };
         // Page groups: unit indices + the group's column-area top + capacity.
-        let mut groups: Vec<(Vec<usize>, f64, f64)> =
-            vec![(Vec::new(), content_top, (first_band_bottom - content_top).max(1.0))];
+        let mut groups: Vec<(Vec<usize>, f64, f64)> = vec![(
+            Vec::new(),
+            content_top,
+            (first_band_bottom - content_top).max(1.0),
+        )];
         {
             let (mut col, mut col_y) = (0usize, 0.0_f64);
             for (i, uh) in heights.iter().enumerate() {
@@ -8648,6 +8728,34 @@ mod tests {
         assert!((w - 120.0).abs() < 0.01 && (h - 90.0).abs() < 0.01);
     }
 
+    #[test]
+    fn inline_image_reserves_its_height_before_following_text() {
+        let layout = run(r#"<p><img src="x.png" width="120" height="90"></p><p>After image</p>"#);
+        let (image_y, image_h) = layout
+            .pages
+            .iter()
+            .flatten()
+            .find_map(|f| match f {
+                Fragment::Image { y, h, .. } => Some((*y, *h)),
+                _ => None,
+            })
+            .expect("image fragment");
+        let text_y = layout
+            .pages
+            .iter()
+            .flatten()
+            .find_map(|f| match f {
+                Fragment::Text { y, text, .. } if text == "After" => Some(*y),
+                _ => None,
+            })
+            .expect("following text");
+        assert!(
+            text_y >= image_y + image_h,
+            "following text must start below the image (text={text_y}, image bottom={})",
+            image_y + image_h
+        );
+    }
+
     // ── parent/child margin collapsing ──────────────────────────────────────
 
     #[test]
@@ -8894,6 +9002,12 @@ mod tests {
     }
 
     #[test]
+    fn br_forces_a_new_line_in_normal_whitespace() {
+        let layout = run("<p>first<br>second</p>");
+        assert_eq!(line_ys(&layout).len(), 2, "the br forces a second line");
+    }
+
+    #[test]
     fn nowrap_disables_line_breaking() {
         let long = "word ".repeat(60);
         let wrapped = run(&format!("<p>{long}</p>"));
@@ -8976,7 +9090,11 @@ mod tests {
             })
             .collect();
         assert_eq!(texts.len(), 1, "single truncated run");
-        assert!(texts[0].ends_with('\u{2026}'), "ends with …: {:?}", texts[0]);
+        assert!(
+            texts[0].ends_with('\u{2026}'),
+            "ends with …: {:?}",
+            texts[0]
+        );
         // The truncated run fits the content box (page 612 − 2×36 margins).
         let w = layout.pages[0]
             .iter()
@@ -9028,10 +9146,8 @@ mod tests {
 
     #[test]
     fn max_height_clamps_the_box_height() {
-        let layout = run(
-            "<div style=\"background:#eee;max-height:30pt\">\
-             <p>a</p><p>b</p><p>c</p><p>d</p><p>e</p></div>",
-        );
+        let layout = run("<div style=\"background:#eee;max-height:30pt\">\
+             <p>a</p><p>b</p><p>c</p><p>d</p><p>e</p></div>");
         let rect_h = layout.pages[0]
             .iter()
             .find_map(|f| match f {
@@ -9075,18 +9191,14 @@ mod tests {
         let tl = matrix_of(r#"<div style="transform:scale(2);transform-origin:0 0">x</div>"#);
         assert!((tl[4] + 36.0).abs() < 1e-6, "top-left pivot: {tl:?}");
         // The keyword pair in either order lands on the same corner.
-        let kw = matrix_of(
-            r#"<div style="transform:scale(2);transform-origin:top left">x</div>"#,
-        );
+        let kw = matrix_of(r#"<div style="transform:scale(2);transform-origin:top left">x</div>"#);
         assert!((kw[4] - tl[4]).abs() < 1e-6 && (kw[5] - tl[5]).abs() < 1e-6);
     }
 
     #[test]
     fn caption_side_bottom_renders_below_the_grid() {
-        let layout = run(
-            "<table style=\"caption-side:bottom\">\
-             <caption>CAPT</caption><tr><td>CellA</td></tr></table>",
-        );
+        let layout = run("<table style=\"caption-side:bottom\">\
+             <caption>CAPT</caption><tr><td>CellA</td></tr></table>");
         let y_capt = text_xy(&layout)
             .into_iter()
             .find(|(_, _, s)| s == "CAPT")
@@ -9130,13 +9242,11 @@ mod tests {
         // The classic case: A(z:1) contains X(z:9999); a sibling B(z:2)
         // follows. X paints above A's own flow content but UNDER B — the
         // descendant z-index never escapes its context.
-        let layout = run(
-            r#"<div style="position:relative;z-index:1">
+        let layout = run(r#"<div style="position:relative;z-index:1">
                  <p>InA</p>
                  <div style="position:relative;z-index:9999"><p>DeepX</p></div>
                </div>
-               <div style="position:relative;z-index:2"><p>TopB</p></div>"#,
-        );
+               <div style="position:relative;z-index:2"><p>TopB</p></div>"#);
         let order: Vec<String> = layout
             .pages
             .iter()
@@ -9269,7 +9379,12 @@ mod tests {
         let (x0, y0, x1, y1) = fragment_bbox(inner);
         let [a, b, c, d, e, f] = *matrix;
         let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-        let mut bb = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut bb = (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        );
         for (px, py) in pts {
             let tx = a * px + c * py + e;
             let ty = b * px + d * py + f;
@@ -9318,7 +9433,10 @@ mod tests {
             "the label text is present in the rotated fragment"
         );
         // Top of the rotated box stays at the flow position (content top).
-        assert!(by0 >= 35.0, "rotated box starts inside the content area ({by0})");
+        assert!(
+            by0 >= 35.0,
+            "rotated box starts inside the content area ({by0})"
+        );
     }
 
     #[test]
@@ -9400,5 +9518,22 @@ mod tests {
             (dw - 200.0).abs() < 1.0 && (dh - 200.0).abs() < 1.0,
             "slice scales the square up to cover ({dw}×{dh})"
         );
+    }
+
+    #[test]
+    fn raster_image_without_html_dimensions_uses_its_real_intrinsic_size() {
+        let png = crate::raster::png::encode_png(200, 100, &vec![255; 200 * 100 * 4]);
+        let uri = format!("data:image/png;base64,{}", crate::convert::base64(&png));
+        let layout = run(&format!("<img src=\"{uri}\">"));
+        let (w, h) = layout
+            .pages
+            .iter()
+            .flatten()
+            .find_map(|f| match f {
+                Fragment::Image { w, h, .. } => Some((*w, *h)),
+                _ => None,
+            })
+            .expect("a raster image fragment");
+        assert_eq!((w, h), (200.0, 100.0), "no arbitrary 64×64 square");
     }
 }

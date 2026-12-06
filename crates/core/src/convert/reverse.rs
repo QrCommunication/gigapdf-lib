@@ -292,17 +292,12 @@ fn rtf_escape(text: &str, out: &mut String) {
             '}' => out.push_str("\\}"),
             c if (c as u32) < 0x80 => out.push(c),
             c => {
-                // RTF \uN uses a signed 16-bit code unit + an ASCII fallback char.
-                let code = c as u32;
-                if code <= 0xFFFF {
-                    let signed = if code > 0x7FFF {
-                        code as i32 - 0x10000
-                    } else {
-                        code as i32
-                    };
+                // RTF \uN uses signed UTF-16 code units + ASCII fallback chars.
+                let mut encoded = [0u16; 2];
+                c.encode_utf16(&mut encoded);
+                for unit in encoded.into_iter().take(c.len_utf16()) {
+                    let signed = (unit as i16) as i32;
                     out.push_str(&format!("\\u{signed}?"));
-                } else {
-                    out.push('?');
                 }
             }
         }
@@ -342,8 +337,9 @@ use crate::model::{
 /// * **Images** ([`BlockKind::Image`]) interned in [`Document::resources`] emit a
 ///   `{\pict …}` group — `\pngblip` for PNG, `\jpegblip` for JPEG, with
 ///   `\picwgoal`/`\pichgoal` from the block's placement frame when set (else
-///   the pixel size) and a hex payload. GIF / WebP / AVIF are transcoded to
-///   PNG first, then emitted as `\pngblip`.
+///   the pixel size) and a hex payload. `ImageRef.alt` becomes the standard
+///   `Description` shape property and survives re-import. GIF / WebP / AVIF are
+///   transcoded to PNG first, then emitted as `\pngblip`.
 /// * **Hyperlinks** ([`Inline::Link`]) emit
 ///   `{\field{\*\fldinst HYPERLINK "url"}{\fldrslt <styled children>}}` for an
 ///   external URL / page jump, or `HYPERLINK \l "name"` (the local-jump
@@ -654,6 +650,9 @@ fn rtf_block_from_model(
             for slide in &sb.slides {
                 for ph in &slide.placeholders {
                     rtf_block_from_model(&ph.block, colors, fonts, res, footnotes, first, out);
+                }
+                for shape in &slide.shapes {
+                    rtf_block_from_model(shape, colors, fonts, res, footnotes, first, out);
                 }
             }
         }
@@ -1331,9 +1330,13 @@ fn rtf_image_from_model(
     };
     let goalw = goalw.max(15);
     let goalh = goalh.max(15);
-    out.push_str(&format!(
-        "{{\\pict\\{blip}\\picwgoal{goalw}\\pichgoal{goalh} "
-    ));
+    out.push_str("{\\pict");
+    if let Some(alt) = &img.alt {
+        out.push_str("{\\sp{\\sn Description}{\\sv ");
+        rtf_escape(alt, out);
+        out.push_str("}}");
+    }
+    out.push_str(&format!("\\{blip}\\picwgoal{goalw}\\pichgoal{goalh} "));
     push_hex(&data, out);
     out.push('}');
 }
@@ -1699,6 +1702,25 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn model_slide_textboxes_emit_rtf_text() {
+        use crate::model::{Slide, SlideBlock, TextBox};
+        let doc = doc_with_block(BlockKind::Slide(SlideBlock {
+            slides: vec![Slide {
+                shapes: vec![Block {
+                    kind: BlockKind::TextBox(TextBox {
+                        blocks: vec![para_block("Slide shape text")],
+                        paint: None,
+                    }),
+                    ..Block::default()
+                }],
+                ..Slide::default()
+            }],
+        }));
+        let rtf = String::from_utf8(rtf_from_model(&doc)).unwrap();
+        assert!(rtf.contains("Slide shape text"), "shape text in RTF: {rtf}");
     }
 
     #[test]
@@ -2428,7 +2450,10 @@ mod tests {
         };
         let rtf =
             String::from_utf8(rtf_from_model(&doc_with_block(BlockKind::Paragraph(para)))).unwrap();
-        assert!(rtf.contains("\\rtlpar"), "direction control word emitted: {rtf}");
+        assert!(
+            rtf.contains("\\rtlpar"),
+            "direction control word emitted: {rtf}"
+        );
 
         // Round-trips: the importer reads `\rtlpar` back into the same typed
         // direction.
@@ -2448,9 +2473,12 @@ mod tests {
 
         // A paragraph with no direction set (the default) emits no `\rtlpar` at
         // all — additive-only, byte-identical to before this field existed.
-        let ltr = String::from_utf8(rtf_from_model(&doc_with_block(para_block("hello").kind)))
-            .unwrap();
-        assert!(!ltr.contains("\\rtlpar"), "no direction set emits nothing: {ltr}");
+        let ltr =
+            String::from_utf8(rtf_from_model(&doc_with_block(para_block("hello").kind))).unwrap();
+        assert!(
+            !ltr.contains("\\rtlpar"),
+            "no direction set emits nothing: {ltr}"
+        );
     }
 
     #[test]

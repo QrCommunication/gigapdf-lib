@@ -10,8 +10,10 @@
 //! The output is the *same* editable [`Document`] the modern XLSX importer
 //! (`xlsx_to_model`) produces — typed [`SheetCell`]s in a rectangular grid,
 //! shared strings, per-cell font styling and number format, merge ranges and
-//! per-column widths — not a rasterised page. Charts, drawings and pivot
-//! caches are **out of scope** (their records are skipped).
+//! per-column widths — not a rasterised page. BIFF chart substreams resolve their
+//! `AI` cell ranges into the shared vector chart renderer and an accessible data
+//! table. Pivot caches are not editable objects; their computed result cells are
+//! imported like other worksheet values.
 //!
 //! Every read is length-bounded: a truncated or garbage stream yields whatever
 //! parsed so far (or `None` when nothing did), never a panic or an infinite
@@ -37,6 +39,11 @@ const REC_STRING: u16 = 0x0207;
 const REC_ROW: u16 = 0x0208;
 const REC_INDEX: u16 = 0x020B;
 const REC_BOF: u16 = 0x0809;
+const REC_MSODRAWING_GROUP: u16 = 0x00EB;
+const REC_MSODRAWING: u16 = 0x00EC;
+const REC_CHART_SERIES: u16 = 0x1003;
+const REC_CHART_TEXT: u16 = 0x100D;
+const REC_CHART_AI: u16 = 0x1051;
 const REC_MULRK: u16 = 0x00BD;
 const REC_MULBLANK: u16 = 0x00BE;
 const REC_COLINFO: u16 = 0x007D;
@@ -52,6 +59,7 @@ const REC_SST: u16 = 0x00FC;
 /// BIFF substream kind, taken from the `dt` field of a `BOF` record.
 const BOF_GLOBALS: u16 = 0x0005;
 const BOF_WORKSHEET: u16 = 0x0010;
+const BOF_CHART: u16 = 0x0020;
 
 /// Single record extracted from the stream, with any `CONTINUE` payload already
 /// concatenated onto `data`.
@@ -583,8 +591,277 @@ pub fn xls_to_model(bytes: &[u8]) -> Option<Document> {
     for bs in &globals.bound_sheets {
         sheets.push(parse_worksheet(&stream, bs, &globals));
     }
+    let (mut images, resources) = legacy_drawing_images(&stream, &sheets);
+    images.extend(legacy_chart_blocks(&stream, &sheets));
 
-    Some(build_document(sheets))
+    Some(build_document(sheets, images, resources))
+}
+
+fn legacy_drawing_images(
+    stream: &[u8],
+    sheets: &[Sheet],
+) -> (
+    Vec<Block>,
+    std::collections::BTreeMap<u64, crate::model::ImageResource>,
+) {
+    let mut blips = Vec::new();
+    let mut references: std::collections::BTreeMap<
+        usize,
+        Vec<crate::convert::escher::DrawingReference>,
+    > = std::collections::BTreeMap::new();
+    let mut worksheet = None;
+    let mut records = RecordReader::new(stream);
+    while let Some(record) = records.next() {
+        match record.typ {
+            REC_BOF if bof_substream(&record.data) == Some(BOF_WORKSHEET) => {
+                let next = worksheet.map_or(0, |index: usize| index + 1);
+                worksheet = Some(next);
+            }
+            REC_MSODRAWING_GROUP => {
+                blips.extend(crate::convert::escher::collect_blips(&record.data));
+            }
+            REC_MSODRAWING => {
+                if let Some(index) = worksheet {
+                    references
+                        .entry(index)
+                        .or_default()
+                        .extend(crate::convert::escher::drawing_references(&record.data));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut blocks = Vec::new();
+    let mut resources = std::collections::BTreeMap::new();
+    for (sheet_index, references) in references {
+        let Some(sheet) = sheets.get(sheet_index) else {
+            continue;
+        };
+        let row_heights: std::collections::BTreeMap<usize, f64> = sheet
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.height.map(|height| (index, height)))
+            .collect();
+        for reference in references {
+            let Some(bytes) = reference
+                .picture_id
+                .checked_sub(1)
+                .and_then(|id| blips.get(id as usize))
+            else {
+                continue;
+            };
+            let Some(resource) =
+                crate::convert::office_import::intern_media_bytes(bytes, &mut resources)
+            else {
+                continue;
+            };
+            let (x, y, width, height) = crate::convert::escher::anchor_extent(
+                &reference.anchor,
+                &sheet.col_widths,
+                &row_heights,
+            );
+            blocks.push(Block {
+                frame: Some(crate::model::Rect::new(x, y, width, height)),
+                kind: BlockKind::Image(crate::model::ImageRef {
+                    resource,
+                    size_pt: Some((width, height)),
+                    ..Default::default()
+                }),
+                ..Block::default()
+            });
+        }
+    }
+    (blocks, resources)
+}
+
+#[derive(Default)]
+struct LegacyChartSeries {
+    name: String,
+    categories: Vec<String>,
+    values: Vec<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct ChartCellRange {
+    row_first: usize,
+    row_last: usize,
+    col_first: usize,
+    col_last: usize,
+}
+
+fn chart_cell_range(data: &[u8]) -> Option<ChartCellRange> {
+    let formula_len = u16_at(data, 6)? as usize;
+    let formula = data.get(8..8usize.checked_add(formula_len)?)?;
+    let token = *formula.first()?;
+    let (row_first, row_last, col_first, col_last) = match token {
+        0x25 => (
+            u16_at(formula, 1)?,
+            u16_at(formula, 3)?,
+            u16_at(formula, 5)? & 0x3FFF,
+            u16_at(formula, 7)? & 0x3FFF,
+        ),
+        0x3B => (
+            u16_at(formula, 3)?,
+            u16_at(formula, 5)?,
+            u16_at(formula, 7)? & 0x3FFF,
+            u16_at(formula, 9)? & 0x3FFF,
+        ),
+        0x24 => {
+            let row = u16_at(formula, 1)?;
+            let col = u16_at(formula, 3)? & 0x3FFF;
+            (row, row, col, col)
+        }
+        0x3A => {
+            let row = u16_at(formula, 3)?;
+            let col = u16_at(formula, 5)? & 0x3FFF;
+            (row, row, col, col)
+        }
+        _ => return None,
+    };
+    let point_count = row_last.abs_diff(row_first) as usize + 1;
+    let column_count = col_last.abs_diff(col_first) as usize + 1;
+    if point_count.saturating_mul(column_count) > 65_536 {
+        return None;
+    }
+    Some(ChartCellRange {
+        row_first: row_first as usize,
+        row_last: row_last as usize,
+        col_first: col_first as usize,
+        col_last: col_last as usize,
+    })
+}
+
+fn chart_cell_text(cell: &SheetCell) -> String {
+    match &cell.value {
+        CellValue::Empty => String::new(),
+        CellValue::Text(text) => text.clone(),
+        CellValue::Bool(value) => value.to_string(),
+        CellValue::Number(number) if number.fract() == 0.0 => format!("{number:.0}"),
+        CellValue::Number(number) => number.to_string(),
+    }
+}
+
+fn chart_range_cells(sheet: &Sheet, range: ChartCellRange) -> Vec<Option<&SheetCell>> {
+    let mut cells = Vec::new();
+    for row_index in range.row_first..=range.row_last {
+        for col_index in range.col_first..=range.col_last {
+            cells.push(
+                sheet
+                    .rows
+                    .get(row_index)
+                    .and_then(|row| row.cells.get(col_index)),
+            );
+        }
+    }
+    cells
+}
+
+fn chart_text(data: &[u8]) -> Option<String> {
+    let count = *data.get(2)? as usize;
+    let wide = data.get(3)? & 1 != 0;
+    let payload = data.get(4..)?;
+    let text = if wide {
+        let units: Vec<u16> = payload
+            .get(..count.checked_mul(2)?)?
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(payload.get(..count)?).into_owned()
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn finish_legacy_chart(texts: &[String], series: Vec<LegacyChartSeries>) -> Vec<Block> {
+    let categories = series
+        .iter()
+        .map(|series| series.categories.clone())
+        .max_by_key(Vec::len)
+        .unwrap_or_default();
+    let series: Vec<(String, Vec<f64>)> = series
+        .into_iter()
+        .filter(|series| !series.values.is_empty())
+        .map(|series| (series.name, series.values))
+        .collect();
+    crate::convert::chart::column_chart_from_cells(
+        texts.last().cloned().unwrap_or_default(),
+        categories,
+        series,
+    )
+}
+
+fn legacy_chart_blocks(stream: &[u8], sheets: &[Sheet]) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut records = RecordReader::new(stream);
+    let mut in_chart = false;
+    let mut texts = Vec::new();
+    let mut series: Vec<LegacyChartSeries> = Vec::new();
+    let mut current: Option<LegacyChartSeries> = None;
+    while let Some(record) = records.next() {
+        if record.typ == REC_BOF {
+            in_chart = bof_substream(&record.data) == Some(BOF_CHART);
+            continue;
+        }
+        if !in_chart {
+            continue;
+        }
+        match record.typ {
+            REC_CHART_SERIES => {
+                if let Some(current) = current.take() {
+                    series.push(current);
+                }
+            }
+            REC_CHART_AI => {
+                let current = current.get_or_insert_with(LegacyChartSeries::default);
+                let Some(range) = chart_cell_range(&record.data) else {
+                    continue;
+                };
+                let cells = chart_range_cells(&sheets[0], range);
+                match record.data.first().copied() {
+                    Some(0) => {
+                        current.name = cells
+                            .first()
+                            .and_then(|cell| cell.map(chart_cell_text))
+                            .unwrap_or_default();
+                    }
+                    Some(1) => {
+                        current.values = cells
+                            .into_iter()
+                            .map(|cell| match cell.map(|cell| &cell.value) {
+                                Some(CellValue::Number(number)) => *number,
+                                _ => 0.0,
+                            })
+                            .collect();
+                    }
+                    Some(2) => {
+                        current.categories = cells
+                            .into_iter()
+                            .map(|cell| cell.map(chart_cell_text).unwrap_or_default())
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+            REC_CHART_TEXT => {
+                if let Some(text) = chart_text(&record.data) {
+                    texts.push(text);
+                }
+            }
+            REC_EOF => {
+                if let Some(current) = current.take() {
+                    series.push(current);
+                }
+                out.extend(finish_legacy_chart(&texts, std::mem::take(&mut series)));
+                in_chart = false;
+                texts.clear();
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The `dt` (substream type) field of a `BOF` record body — at offset 2 in
@@ -1172,7 +1449,11 @@ fn finalize_col_widths(col_w: &std::collections::BTreeMap<usize, f64>) -> Vec<f6
 /// Wrap the parsed sheets in a single-page, single-block [`Document`], using the
 /// same A4-landscape "tabular" geometry as the XLSX importer (`flow_document` +
 /// `page_geometry(PageGeom::tabular_default())`).
-fn build_document(sheets: Vec<Sheet>) -> Document {
+fn build_document(
+    sheets: Vec<Sheet>,
+    images: Vec<Block>,
+    resources: std::collections::BTreeMap<u64, crate::model::ImageResource>,
+) -> Document {
     // A4 landscape, 0.5in (36 pt) uniform margins — the XLSX/ODS tabular default.
     const A4_W: f64 = 595.276;
     const A4_H: f64 = 841.890;
@@ -1192,15 +1473,18 @@ fn build_document(sheets: Vec<Sheet>) -> Document {
         kind: BlockKind::Sheet(SheetBlock { sheets }),
         ..Block::default()
     };
+    let mut blocks = vec![block];
+    blocks.extend(images);
     Document {
         sections: vec![Section {
             geometry,
             pages: vec![Page {
-                blocks: vec![block],
+                blocks,
                 absolute: false,
             }],
             ..Default::default()
         }],
+        resources: crate::model::ResourceTable { images: resources },
         ..Document::default()
     }
 }
@@ -1689,6 +1973,46 @@ mod tests {
         assert_eq!(
             first_sheet(&doc).rows[0].cells[0].value,
             CellValue::Number(5.0)
+        );
+    }
+
+    #[test]
+    fn biff_chart_resolves_cell_ranges_and_title() {
+        let mut workbook = Biff::new();
+        workbook.bof(BOF_GLOBALS);
+        let sheet = workbook.rec(REC_BOUNDSHEET, &boundsheet(0, "S"));
+        workbook.eof();
+        workbook.patch_boundsheet_bof(sheet);
+        workbook.bof(BOF_WORKSHEET);
+        let values: [(u16, u16, f64); 4] = [(1, 0, 1.0), (2, 0, 2.0), (1, 1, 10.0), (2, 1, 20.0)];
+        for (row, col, value) in values {
+            let mut number = cell_header(row, col, 0);
+            number.extend_from_slice(&value.to_le_bytes());
+            workbook.rec(REC_NUMBER, &number);
+        }
+        workbook.eof();
+        workbook.bof(BOF_CHART);
+        for (kind, first_col) in [(1u8, 1u16), (2, 0)] {
+            let mut ai = vec![kind, 2, 0, 0, 0, 0];
+            ai.extend_from_slice(&9u16.to_le_bytes());
+            ai.push(0x25);
+            for value in [1u16, 2, first_col, first_col] {
+                ai.extend_from_slice(&value.to_le_bytes());
+            }
+            workbook.rec(REC_CHART_AI, &ai);
+        }
+        let mut title = vec![0, 0, 6, 1];
+        for unit in "Ventes".encode_utf16() {
+            title.extend_from_slice(&unit.to_le_bytes());
+        }
+        workbook.rec(REC_CHART_TEXT, &title);
+        workbook.eof();
+        let doc = xls_to_model(&build_cfb("Workbook", &workbook.buf)).expect("chart workbook");
+        let json = doc.to_json();
+        assert!(json.contains("Ventes"), "chart title recovered: {json}");
+        assert!(
+            json.contains("10") && json.contains("20"),
+            "chart values recovered"
         );
     }
 
