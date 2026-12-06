@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.4] - 2026-12-06
+
+### Fixed
+
+- Prevent regular runs from inheriting a parent heading's bold weight and
+  selecting an incompatible font subset during model-to-PDF rendering.
+
 ## [0.125.3] - 2026-12-06
 
 ### Added

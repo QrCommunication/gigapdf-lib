@@ -530,6 +530,10 @@ fn char_style_css(style: &CharStyle) -> String {
         css.push_str(&format!(";font-weight:{}", weight.clamp(1, 1000)));
     } else if style.bold {
         css.push_str(";font-weight:bold");
+    } else {
+        // Do not let a regular run inherit a parent heading's bold weight:
+        // that would select a different provided subset with other metrics.
+        css.push_str(";font-weight:400");
     }
     if style.italic {
         css.push_str(";font-style:italic");
@@ -1757,12 +1761,18 @@ mod tests {
             caps: true,
             ..CharStyle::default()
         };
-        assert_eq!(char_style_css(&caps), "text-transform:uppercase");
+        assert_eq!(
+            char_style_css(&caps),
+            "font-weight:400;text-transform:uppercase"
+        );
         let small = CharStyle {
             small_caps: true,
             ..CharStyle::default()
         };
-        assert_eq!(char_style_css(&small), "font-variant:small-caps");
+        assert_eq!(
+            char_style_css(&small),
+            "font-weight:400;font-variant:small-caps"
+        );
         // The transform never rewrites the emitted text itself.
         let doc = doc_with_blocks(vec![Block {
             kind: BlockKind::Paragraph(Paragraph {
@@ -1808,7 +1818,9 @@ mod tests {
         }
         let html = html_from_model(&doc_with_blocks(vec![block]));
         assert!(
-            html.contains("<a href=\"#sec-2\">see §2</a>"),
+            html.contains(
+                "<a href=\"#sec-2\"><span style=\"font-weight:400\">see §2</span></a>"
+            ),
             "anchor renders as a fragment link: {html}"
         );
         assert!(
@@ -2544,6 +2556,18 @@ mod tests {
         });
         assert!(css.contains("font-weight:500"), "weight: {css}");
         assert!(!css.contains("font-weight:bold"), "weight: {css}");
+    }
+
+    #[test]
+    fn char_style_css_regular_run_resets_inherited_heading_weight() {
+        let css = char_style_css(&CharStyle {
+            family: "Arial".into(),
+            bold: false,
+            font_weight: None,
+            ..CharStyle::default()
+        });
+        assert!(css.contains("font-weight:400"), "regular run: {css}");
+        assert!(!css.contains("font-weight:bold"), "regular run: {css}");
     }
 
     #[test]

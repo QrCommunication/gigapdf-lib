@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.4] - 2026-12-06
+
+### Fixed
+
+- Emit `font-weight:400` for regular model runs without an explicit weight, so
+  parent headings cannot select a bold subset with different glyphs/metrics.
+
 ## [0.125.3] - 2026-12-06
 
 ### Added
