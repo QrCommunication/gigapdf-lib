@@ -769,7 +769,7 @@ fn paint(
     // family embed as distinct font objects and stay individually selectable.
     let mut objs: Vec<(String, u16, bool, u32)> = Vec::new();
     for f in fonts {
-        if let Ok(id) = doc.embed_truetype_font(&f.family, &f.ttf) {
+        if let Ok(id) = doc.embed_font_exact(&f.family, &f.ttf) {
             objs.push((f.family.to_ascii_lowercase(), f.weight, f.italic, id));
         }
     }
@@ -3147,6 +3147,27 @@ mod tests {
             !std::ptr::eq(chosen, &book.fallback.as_ref().unwrap().ttf),
             "the bundled fallback does not shadow a provided font"
         );
+    }
+
+    #[test]
+    fn provided_base14_named_font_keeps_its_program_and_unicode_glyphs() {
+        let provided = ProvidedFont {
+            family: "Arial".into(),
+            weight: 400,
+            italic: false,
+            ttf: bundled::FALLBACK_TTF.to_vec(),
+        };
+        let pdf = render_with(
+            "<p>money ≠ performance</p>",
+            &[provided],
+            &RenderOptions::new(612.0, 792.0),
+        );
+        let rendered = Document::open(&pdf).expect("rendered PDF");
+        assert!(
+            !rendered.embedded_fonts_v2().is_empty(),
+            "an explicitly provided program must not collapse to a base-14 reference"
+        );
+        assert!(rendered.to_text().contains("money ≠ performance"));
     }
 
     #[test]

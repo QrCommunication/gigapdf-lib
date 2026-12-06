@@ -102,6 +102,17 @@ if (face) {
 }
 ```
 
+Font programs transported in `toModel().resources.fonts` are embedded as the exact
+supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times
+or Courier. This preserves every glyph covered by the original program (for
+example `≠`) instead of silently substituting a base-14 face. The direct
+`embedFont()` API keeps its base-14 size optimisation for newly added text.
+
+For editable conversions, PDF axial shading patterns become `fill_gradient`
+entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
+them back as real gradients. Radial and mesh shadings currently retain a flat
+representative colour, and soft masks are not yet transported by the model.
+
 ## Recipes
 
 Task-oriented snippets using the high-level classes. Each assumes

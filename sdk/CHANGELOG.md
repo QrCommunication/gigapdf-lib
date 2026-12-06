@@ -4,7 +4,20 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.125.2] - 2026-12-06
+
+### Added
+
+- `toModel()` now carries PDF axial shading patterns as editable gradient fills,
+  and `modelToPdf()` paints them as real axial shadings. `GigaGradient.axis`
+  exposes exact bbox-relative endpoints; `angle_deg` remains the fallback.
+
+### Fixed
+
+- Preserve non-white full-page vector backgrounds in `toModel()` instead of
+  dropping them with the Office white-base-coat filter.
+- Preserve explicitly supplied font programs and Unicode glyphs when their family
+  has a base-14 name, instead of substituting a non-embedded standard face.
 
 ## [0.125.1] - 2026-12-06
 

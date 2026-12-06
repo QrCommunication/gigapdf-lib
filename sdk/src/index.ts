@@ -1545,6 +1545,12 @@ export interface GigaParaBorder {
 export interface GigaGradient {
   stops: { pos: number; color: [number, number, number]; alpha: number }[];
   angle_deg: number;
+  /**
+   * Exact axis endpoints `[x1, y1, x2, y2]` as fractions of the filled shape's
+   * bounding box (top-left origin, Y down). Values may lie outside `0..=1`.
+   * When present, this takes precedence over `angle_deg`.
+   */
+  axis?: [number, number, number, number];
 }
 
 /**

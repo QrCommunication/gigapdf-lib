@@ -139,10 +139,18 @@ fn html_positioned_page(
         n(height),
     ));
     let is_backdrop = |block: &&Block| {
-        matches!(block.kind, BlockKind::Image(_))
-            && block
-                .frame
-                .is_some_and(|frame| frame.w >= width * 0.9 && frame.h >= height * 0.9)
+        let covers_page = block
+            .frame
+            .is_some_and(|frame| frame.w >= width * 0.9 && frame.h >= height * 0.9);
+        covers_page
+            && match &block.kind {
+                BlockKind::Image(_) => true,
+                BlockKind::Shape(shape) => {
+                    shape.stroke.is_none()
+                        && (shape.fill.is_some() || shape.fill_gradient.is_some())
+                }
+                _ => false,
+            }
     };
     for block in page
         .blocks
@@ -962,10 +970,17 @@ fn css_linear_gradient(g: &crate::model::Gradient) -> String {
 /// `(cos θ, sin θ)` and the line is centred and spans the box. Each stop keeps
 /// its position (as a fraction) and colour, with `stop-opacity` for alpha < 1.
 fn svg_gradient_defs(g: &crate::model::Gradient) -> String {
-    let theta = g.angle_deg.to_radians();
-    let (dx, dy) = (theta.cos(), theta.sin());
-    let (x1, y1) = (0.5 - 0.5 * dx, 0.5 - 0.5 * dy);
-    let (x2, y2) = (0.5 + 0.5 * dx, 0.5 + 0.5 * dy);
+    // An exact captured axis (PDF shading `/Coords`) primes over the angle
+    // approximation; both are bounding-box fractions, so out-of-`0..=1` values
+    // are legal and land the axis exactly where the source shading had it.
+    let (x1, y1, x2, y2) = match g.axis {
+        Some([ax1, ay1, ax2, ay2]) => (ax1, ay1, ax2, ay2),
+        None => {
+            let theta = g.angle_deg.to_radians();
+            let (dx, dy) = (theta.cos(), theta.sin());
+            (0.5 - 0.5 * dx, 0.5 - 0.5 * dy, 0.5 + 0.5 * dx, 0.5 + 0.5 * dy)
+        }
+    };
     let mut stops = String::new();
     for s in &g.stops {
         stops.push_str(&format!(
@@ -2076,6 +2091,7 @@ mod tests {
             segments: rect,
             fill: Some([1.0, 0.0, 0.0]), // the flat first-stop fallback
             fill_gradient: Some(Gradient {
+                axis: None,
                 angle_deg: 0.0,
                 stops: vec![
                     GradientStop {
@@ -2269,6 +2285,72 @@ mod tests {
             out.contains("TRUE") && out.contains("FALSE"),
             "bool cells: {out}"
         );
+    }
+
+    #[test]
+    fn positioned_page_preserves_fill_before_full_bleed_image_order() {
+        use crate::model::{ImageResource, Rect, ResourceTable, Shape};
+        let frame = Rect::new(0.0, 0.0, 960.0, 540.0);
+        let page = Page {
+            absolute: true,
+            blocks: vec![
+                Block {
+                    frame: Some(frame),
+                    kind: BlockKind::Shape(Shape {
+                        segments: vec![
+                            crate::content::vector::PathSeg::Move(0.0, 0.0),
+                            crate::content::vector::PathSeg::Line(960.0, 0.0),
+                            crate::content::vector::PathSeg::Line(960.0, 540.0),
+                            crate::content::vector::PathSeg::Close,
+                        ],
+                        fill: Some([0.102, 0.102, 0.18]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Block {
+                    frame: Some(frame),
+                    kind: BlockKind::Image(ImageRef {
+                        resource: 42,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Block {
+                    frame: Some(Rect::new(30.0, 30.0, 200.0, 30.0)),
+                    ..para("Visible text")
+                },
+            ],
+        };
+        let section = Section {
+            geometry: crate::model::PageGeometry {
+                width: 960.0,
+                height: 540.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut images = std::collections::BTreeMap::new();
+        images.insert(
+            42,
+            ImageResource {
+                bytes: vec![1, 2, 3],
+                format: "jpeg".into(),
+            },
+        );
+        let doc = Document {
+            resources: ResourceTable {
+                images,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut html = String::new();
+        html_positioned_page(&page, &section, &doc, &mut html);
+        let fill = html.find("fill=\"#1A1A2E\"").expect("page fill");
+        let image = html.find("<img").expect("full-bleed image");
+        let text = html.find("Visible text").expect("page text");
+        assert!(fill < image && image < text, "paint order: {html}");
     }
 
     #[test]

@@ -38,10 +38,13 @@ pub mod paragraphs;
 pub mod tables;
 pub mod tag_tree;
 
-use crate::content::vector::{PathSeg, VectorPath};
+use crate::content::vector::{PathGradient, PathSeg, VectorPath};
 use crate::content::{ContentElement, ElementKind};
 use crate::convert::style::TextStyle;
-use crate::model::{geom::Rotation, Block, BlockId, BlockKind, CharStyle, ImageRef, Rect, Shape};
+use crate::model::{
+    geom::Rotation, Block, BlockId, BlockKind, CharStyle, Gradient, GradientStop, ImageRef, Rect,
+    Shape,
+};
 
 /// A single extracted text run in **PDF user space** (origin bottom-left). This
 /// is the unit every heuristic stage consumes; it bundles the geometry the
@@ -555,6 +558,81 @@ pub(crate) fn frame_top_down(
     Rect::new(x - x0, page_h - (y - y0) - h, w, h)
 }
 
+/// Lower a user-space [`PathGradient`] to a model [`Gradient`]: stops carry
+/// over verbatim; the axis endpoints get the same top-down transform as the
+/// shape's segments and are then expressed as fractions of the segments'
+/// bounding box (y-down — the exact convention [`Gradient::axis`] and the SVG
+/// exporter's `pt()` mapping share), so the gradient lands where the path is
+/// drawn. `angle_deg` stays populated as the DrawingML-style fallback for
+/// axis-unaware consumers. A degenerate (zero-area) bbox keeps the stops with
+/// an angle-only axis.
+fn shape_gradient(
+    pg: &PathGradient,
+    segments: &[PathSeg],
+    x0: f64,
+    y0: f64,
+    page_h: f64,
+) -> Gradient {
+    let stops = pg
+        .stops
+        .iter()
+        .map(|&(pos, color)| GradientStop {
+            pos,
+            color,
+            alpha: 1.0,
+        })
+        .collect();
+    let to_seg = |x: f64, y: f64| (x - x0, page_h - (y - y0));
+    let (ax0, ay0) = to_seg(pg.x0, pg.y0);
+    let (ax1, ay1) = to_seg(pg.x1, pg.y1);
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let mut add = |x: f64, y: f64| match &mut bounds {
+        Some((min_x, min_y, max_x, max_y)) => {
+            *min_x = min_x.min(x);
+            *min_y = min_y.min(y);
+            *max_x = max_x.max(x);
+            *max_y = max_y.max(y);
+        }
+        None => bounds = Some((x, y, x, y)),
+    };
+    for seg in segments {
+        match *seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => add(x, y),
+            PathSeg::Cubic(x1, y1, x2, y2, x3, y3) => {
+                add(x1, y1);
+                add(x2, y2);
+                add(x3, y3);
+            }
+            PathSeg::Close => {}
+        }
+    }
+    let (axis, angle_deg) = match bounds {
+        Some((min_x, min_y, max_x, max_y)) if max_x > min_x && max_y > min_y => {
+            let (w, h) = (max_x - min_x, max_y - min_y);
+            // `pt()` of the SVG exporter maps (x, y) → (x - min, max_y - y):
+            // fractions in that space keep gradient and path aligned whatever
+            // the segment coordinate convention.
+            let fx0 = (ax0 - min_x) / w;
+            let fy0 = (max_y - ay0) / h;
+            let fx1 = (ax1 - min_x) / w;
+            let fy1 = (max_y - ay1) / h;
+            let angle = (fy1 - fy0).atan2(fx1 - fx0).to_degrees().rem_euclid(360.0);
+            (Some([fx0, fy0, fx1, fy1]), angle)
+        }
+        _ => {
+            // No usable bbox: angle-only fallback (segment space is y-down, so
+            // the axis direction reads directly).
+            let angle = (ay1 - ay0).atan2(ax1 - ax0).to_degrees().rem_euclid(360.0);
+            (None, angle)
+        }
+    };
+    Gradient {
+        stops,
+        angle_deg,
+        axis,
+    }
+}
+
 /// Whether a painted path is an **axis-aligned straight ruling line** — a thin
 /// rectangle or a single horizontal/vertical `Line`. These are the table grid
 /// candidates; curves, diagonals and big filled boxes are not.
@@ -902,14 +980,15 @@ pub fn reconstruct_page(
     //  * a path that paints NOTHING (no fill, no stroke — the typical `re W n`
     //    clip rectangle a converter leaves around the page) is invisible by
     //    definition and must not become a block;
-    //  * an UNSTROKED fill covering (nearly) the whole page is the page
-    //    background a renderer painted (our own Office→PDF white base coat),
-    //    not content — exported into a flowing document it lands as a
-    //    full-page drawing that blanks the first page and poisons
-    //    `estimate_page_margins` down to ~0.
+    //  * an UNSTROKED WHITE fill covering (nearly) the whole page is the
+    //    base coat our own Office→PDF renderer paints, not content. Restrict
+    //    this filter to white: a dark/coloured full-page fill is the actual
+    //    design background and must survive reconstruction.
     let (_, _, page_w_geom, _) = geom;
     let page_background = |vp: &VectorPath| -> bool {
         vp.stroke.is_none()
+            && vp.fill_gradient.is_none()
+            && vp.fill.is_some_and(|rgb| rgb.iter().all(|c| *c >= 1.0 - 1e-6))
             && vp
                 .bounds
                 .is_some_and(|b| b.width >= page_w_geom * 0.9 && b.height >= page_h * 0.9)
@@ -948,6 +1027,10 @@ pub fn reconstruct_page(
             frame: Some(frame_top_down(b.x, b.y, b.width, b.height, x0, y0, page_h)),
             rotation: Rotation::D0,
             kind: BlockKind::Shape(Shape {
+                fill_gradient: vp
+                    .fill_gradient
+                    .as_ref()
+                    .map(|pg| shape_gradient(pg, &segments, x0, y0, page_h)),
                 segments,
                 fill: vp.fill,
                 stroke: vp.stroke,
@@ -987,6 +1070,18 @@ pub fn reconstruct_page(
     // its region/column/Y. Single-column pages keep their text order (band is
     // always 0) and simply gain top→bottom placement of figures.
     interleave_by_reading_order(&mut out, &layout, x0, y0, page_h);
+    // A retained full-page fill is a paint background, not reading-order
+    // content. Keep it behind every text/image even when a full-bleed image's
+    // fractional overscan gives that image a slightly earlier geometric rank.
+    out.sort_by_key(|block| {
+        let is_page_fill = matches!(&block.kind, BlockKind::Shape(shape)
+            if shape.stroke.is_none()
+                && (shape.fill.is_some() || shape.fill_gradient.is_some()))
+            && block.frame.is_some_and(|f| {
+                f.w >= page_w_geom * 0.9 && f.h >= page_h * 0.9
+            });
+        !is_page_fill
+    });
 
     out
 }
@@ -1889,6 +1984,7 @@ mod tests {
         runs[0].w = 100.0;
         // A 0.6pt-tall rule just under the baseline, spanning the run width.
         let rule = VectorPath {
+            fill_gradient: None,
             index: 5,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -1927,6 +2023,7 @@ mod tests {
         runs[0].w = 100.0;
         // A rule 200pt below the run — not an underline of it.
         let rule = VectorPath {
+            fill_gradient: None,
             index: 1,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -1965,6 +2062,7 @@ mod tests {
         runs[0].w = 100.0;
         // A 0.6pt-tall rule at ~0.45·h above the box bottom (y ≈ 700 + 5.4).
         let rule = VectorPath {
+            fill_gradient: None,
             index: 7,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2006,6 +2104,7 @@ mod tests {
         use crate::content::vector::{PathSeg, VectorPath};
         use crate::content::Bounds;
         let thin = |index: usize, y: f64| VectorPath {
+            fill_gradient: None,
             index,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2536,6 +2635,7 @@ mod tests {
         use crate::content::vector::{PathSeg, VectorPath};
         use crate::content::Bounds;
         VectorPath {
+            fill_gradient: None,
             index,
             bounds: Some(Bounds {
                 x,
@@ -2669,6 +2769,7 @@ mod tests {
         ];
         // A 120×60 filled box centred in the gap (PDF user space y≈600..660).
         let box_shape = VectorPath {
+            fill_gradient: None,
             index: 0,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2763,9 +2864,10 @@ mod tests {
     /// used to blank the first exported page and drag the estimated margins
     /// to ~0).
     #[test]
-    fn full_page_unstroked_fill_is_dropped_as_page_background() {
+    fn full_page_background_filter_only_drops_white_base_coat() {
         use crate::content::vector::{PathSeg, VectorPath};
         let bg = VectorPath {
+            fill_gradient: None,
             index: 0,
             bounds: Some(crate::content::Bounds {
                 x: 0.0,
@@ -2792,6 +2894,10 @@ mod tests {
             line_join: "miter".to_string(),
             miter_limit: 10.0,
         };
+        let dark = VectorPath {
+            fill: Some([0.102, 0.102, 0.18]),
+            ..bg.clone()
+        };
         let runs = vec![run("du texte ordinaire", 72.0, 600.0, 12.0)];
         let mut ids = IdGen::default();
         let blocks = reconstruct_page(
@@ -2812,6 +2918,34 @@ mod tests {
                 .iter()
                 .any(|b| matches!(b.kind, BlockKind::Paragraph(_))),
             "the text still reconstructs"
+        );
+
+        let images = [PlacedImageRef {
+            resource: 1,
+            x: 0.00004,
+            y: 0.108,
+            w: 596.0,
+            h: 841.946,
+        }];
+        let dark_blocks = reconstruct_page(
+            vec![run("du texte ordinaire", 72.0, 600.0, 12.0)],
+            &[dark],
+            &images,
+            (0.0, 0.0, 596.0, 842.0),
+            &mut IdGen::default(),
+            &[],
+            None,
+        );
+        assert!(
+            dark_blocks.iter().any(|b| matches!(
+                &b.kind,
+                BlockKind::Shape(shape) if shape.fill == Some([0.102, 0.102, 0.18])
+            )),
+            "a dark full-page fill is real content, not an Office white base coat"
+        );
+        assert!(
+            matches!(&dark_blocks[0].kind, BlockKind::Shape(shape) if shape.fill == Some([0.102, 0.102, 0.18])),
+            "a page fill must paint before the page's text and images"
         );
     }
 

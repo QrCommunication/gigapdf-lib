@@ -1069,6 +1069,15 @@ impl Writer {
         }
         self.arr_close();
         self.k_f64("angle_deg", g.angle_deg);
+        if let Some(axis) = g.axis {
+            self.key("axis");
+            self.arr_open();
+            for v in axis {
+                self.elem();
+                self.f64(v);
+            }
+            self.arr_close();
+        }
         self.obj_close();
     }
 
@@ -2566,6 +2575,10 @@ impl<'a> Reader<'a> {
             match k {
                 "stops" => g.stops = r.array(Reader::gradient_stop)?,
                 "angle_deg" => g.angle_deg = r.number()?,
+                "axis" => {
+                    let v: Vec<f64> = r.array(Reader::number)?;
+                    g.axis = <[f64; 4]>::try_from(v).ok();
+                }
                 _ => return None,
             }
             Some(())
@@ -3945,6 +3958,7 @@ mod tests {
                             fill_alpha: Some(0.75),
                             stroke_alpha: Some(0.5),
                             fill_gradient: Some(Gradient {
+                                axis: None,
                                 stops: vec![
                                     GradientStop {
                                         pos: 0.0,
@@ -4002,6 +4016,7 @@ mod tests {
                             slides: vec![Slide {
                                 background: Some([0.9, 0.9, 0.9]),
                                 background_gradient: Some(Gradient {
+                                    axis: None,
                                     stops: vec![GradientStop {
                                         pos: 0.5,
                                         color: [0.9, 0.9, 0.9],

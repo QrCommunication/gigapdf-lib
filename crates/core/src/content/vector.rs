@@ -44,6 +44,10 @@ pub struct VectorPath {
     pub segments: Vec<PathSeg>,
     /// Fill colour (RGB `0..=1`) when the paint op fills; `None` for stroke-only.
     pub fill: Option<[f64; 3]>,
+    /// The full gradient when the fill is an axial shading pattern; `fill`
+    /// then holds its flat representative stand-in. `None` for flat fills and
+    /// for shading kinds the model can't carry (radial, mesh, function).
+    pub fill_gradient: Option<PathGradient>,
     /// Stroke colour (RGB `0..=1`) when the paint op strokes; `None` for fill-only.
     pub stroke: Option<[f64; 3]>,
     /// Line width (`w`) in user-space units.
@@ -102,6 +106,73 @@ pub trait NamedColorResolver {
     fn resolve_pattern(&self, _name: &[u8]) -> Option<[f64; 3]> {
         None
     }
+
+    /// Resolve a `/Pattern` `scn` operand to the **full gradient** it paints
+    /// (a PatternType-2 shading pattern wrapping an axial shading), with the
+    /// axis already mapped into page user space. `ctm` is the extractor's CTM
+    /// at the `scn`, forwarded for implementors whose pattern semantics need
+    /// it; the document-backed resolver maps shading coords by the pattern's
+    /// own `/Matrix` alone, matching the engine's rasterizer. The default
+    /// returns `None` (shading kinds the model can't carry — radial, mesh,
+    /// function-based — and tiling patterns), and the caller falls back to the
+    /// [`resolve_pattern`](Self::resolve_pattern) flat stand-in.
+    fn resolve_pattern_gradient(&self, _name: &[u8], _ctm: &Matrix) -> Option<PathGradient> {
+        None
+    }
+}
+
+/// An axial gradient recovered from a PDF shading pattern (PatternType 2
+/// wrapping a ShadingType-2 shading), transported alongside the flat
+/// representative `fill` so a consumer that *can* paint a gradient doesn't
+/// have to settle for the flat stand-in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathGradient {
+    /// Colour stops along the axis: `(t, rgb)` with `t` in `0..=1` ascending
+    /// and components `0..=1`, simplified from the shading's colour ramp.
+    pub stops: Vec<(f64, [f64; 3])>,
+    /// Axis start point, in page user space (pattern `/Matrix` ∘ CTM applied).
+    pub x0: f64,
+    /// Axis start point, in page user space (pattern `/Matrix` ∘ CTM applied).
+    pub y0: f64,
+    /// Axis end point, in page user space (pattern `/Matrix` ∘ CTM applied).
+    pub x1: f64,
+    /// Axis end point, in page user space (pattern `/Matrix` ∘ CTM applied).
+    pub y1: f64,
+    /// `[extend_start, extend_end]` — the shading's `/Extend`: pad the end
+    /// colours beyond `t<0` / `t>1`.
+    pub extend: [bool; 2],
+}
+
+impl PathGradient {
+    /// A flat stand-in colour: the stops linearly interpolated at the axis
+    /// midpoint (`t = 0.5`) — the same "ramp mid" convention
+    /// [`NamedColorResolver::resolve_pattern`] documents.
+    pub fn representative(&self) -> [f64; 3] {
+        let Some(first) = self.stops.first() else {
+            return [0.0, 0.0, 0.0];
+        };
+        let Some(last) = self.stops.last() else {
+            return first.1;
+        };
+        if self.stops.len() == 1 || last.0 <= first.0 {
+            return first.1;
+        }
+        // Find the stop pair bracketing t = 0.5 and interpolate.
+        let t = 0.5_f64.clamp(first.0, last.0);
+        for pair in self.stops.windows(2) {
+            let (t0, c0) = pair[0];
+            let (t1, c1) = pair[1];
+            if t >= t0 && t <= t1 {
+                let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
+                return [
+                    c0[0] + f * (c1[0] - c0[0]),
+                    c0[1] + f * (c1[1] - c0[1]),
+                    c0[2] + f * (c1[2] - c0[2]),
+                ];
+            }
+        }
+        last.1
+    }
 }
 
 /// A resolver that resolves nothing — every named space falls back to operand-
@@ -134,6 +205,9 @@ struct GfxState {
     ctm: Matrix,
     fill: [f64; 3],
     stroke: [f64; 3],
+    /// The gradient the current non-stroking colour is a stand-in for (set by
+    /// a shading-pattern `scn`, cleared by any flat fill-colour change).
+    fill_gradient: Option<PathGradient>,
     /// Current non-stroking / stroking colour spaces (set by `cs`/`CS`), used to
     /// interpret subsequent `scn`/`SCN` components.
     fill_space: CsKind,
@@ -342,6 +416,7 @@ pub fn vector_paths_from_ops_with_pos(
         ctm: Matrix::IDENTITY,
         fill: [0.0, 0.0, 0.0],
         stroke: [0.0, 0.0, 0.0],
+        fill_gradient: None,
         // Initial colour space is DeviceGray (ISO 32000-1 §8.6.3): black fill.
         fill_space: CsKind::Device(ColorSpace::Gray),
         stroke_space: CsKind::Device(ColorSpace::Gray),
@@ -397,14 +472,17 @@ pub fn vector_paths_from_ops_with_pos(
             b"rg" if n.len() == 3 => {
                 st.fill = [n[0], n[1], n[2]];
                 st.fill_space = CsKind::Device(ColorSpace::Rgb);
+                st.fill_gradient = None;
             }
             b"g" if n.len() == 1 => {
                 st.fill = [n[0], n[0], n[0]];
                 st.fill_space = CsKind::Device(ColorSpace::Gray);
+                st.fill_gradient = None;
             }
             b"k" if n.len() == 4 => {
                 st.fill = cmyk_to_rgb(n[0], n[1], n[2], n[3]);
                 st.fill_space = CsKind::Device(ColorSpace::Cmyk);
+                st.fill_gradient = None;
             }
             // Stroke colour.
             b"RG" if n.len() == 3 => {
@@ -440,10 +518,18 @@ pub fn vector_paths_from_ops_with_pos(
             b"scn" | b"sc" => {
                 if let Some(rgb) = resolve_color(&st.fill_space, &n, resolver) {
                     st.fill = rgb;
-                } else if let Some(rgb) =
-                    pattern_operand(op).and_then(|p| resolver.resolve_pattern(p))
-                {
-                    st.fill = rgb;
+                    st.fill_gradient = None;
+                } else if let Some(p) = pattern_operand(op) {
+                    // A shading pattern carries its whole gradient; the flat
+                    // fill becomes its mid-axis representative. Anything else
+                    // keeps the flat stand-in (tiling, radial, mesh…).
+                    if let Some(g) = resolver.resolve_pattern_gradient(p, &st.ctm) {
+                        st.fill = g.representative();
+                        st.fill_gradient = Some(g);
+                    } else if let Some(rgb) = resolver.resolve_pattern(p) {
+                        st.fill = rgb;
+                        st.fill_gradient = None;
+                    }
                 }
             }
             b"SCN" | b"SC" => {
@@ -546,6 +632,11 @@ pub fn vector_paths_from_ops_with_pos(
                     path.push(PathSeg::Close);
                 }
                 let fill = paints_fill(operator).then_some(st.fill);
+                let fill_gradient = if paints_fill(operator) {
+                    st.fill_gradient.clone()
+                } else {
+                    None
+                };
                 let stroke = paints_stroke(operator).then_some(st.stroke);
                 let bounds = path_bounds(&path);
                 let line_cap = match st.line_cap {
@@ -566,6 +657,7 @@ pub fn vector_paths_from_ops_with_pos(
                         bounds,
                         segments: std::mem::take(&mut path),
                         fill,
+                        fill_gradient,
                         stroke,
                         stroke_width: st.line_width * ctm_scale(&st.ctm),
                         fill_alpha: st.fill_alpha,
@@ -796,5 +888,68 @@ mod tests {
             &GreenPattern,
         );
         assert_eq!(p[0].fill, Some([1.0, 0.0, 0.0]));
+    }
+
+    /// A resolver that maps `/P0` to a red→blue axial gradient. The endpoints
+    /// are pushed through the CTM the extractor hands over, so the test proves
+    /// the extractor forwards the pattern-instantiation matrix.
+    #[derive(Debug)]
+    struct AxialPattern;
+    impl NamedColorResolver for AxialPattern {
+        fn resolve(&self, _name: &[u8], _comps: &[f64]) -> Option<[f64; 3]> {
+            None
+        }
+        fn resolve_pattern_gradient(&self, name: &[u8], ctm: &Matrix) -> Option<PathGradient> {
+            if name != b"P0" {
+                return None;
+            }
+            let (x0, y0) = ctm.apply(0.0, 0.0);
+            let (x1, y1) = ctm.apply(100.0, 0.0);
+            Some(PathGradient {
+                stops: vec![(0.0, [1.0, 0.0, 0.0]), (1.0, [0.0, 0.0, 1.0])],
+                x0,
+                y0,
+                x1,
+                y1,
+                extend: [true, true],
+            })
+        }
+    }
+
+    #[test]
+    fn pattern_fill_transports_gradient_with_user_space_axis() {
+        // `/Pattern cs /P0 scn` under a CTM: the path carries the full gradient
+        // (stops + axis in user space), and `fill` keeps a flat representative
+        // stand-in (the ramp's mid colour) for gradient-unaware consumers.
+        let p = paths_with(
+            b"2 0 0 2 10 20 cm /Pattern cs /P0 scn 0 0 10 10 re f",
+            &AxialPattern,
+        );
+        assert_eq!(p.len(), 1);
+        let g = p[0]
+            .fill_gradient
+            .as_ref()
+            .expect("shading pattern must transport a gradient, not only a flat fill");
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(g.stops[0], (0.0, [1.0, 0.0, 0.0]));
+        assert_eq!(g.stops[1], (1.0, [0.0, 0.0, 1.0]));
+        // Axis transformed by the CTM at pattern-instantiation time.
+        assert_eq!((g.x0, g.y0), (10.0, 20.0));
+        assert_eq!((g.x1, g.y1), (210.0, 20.0));
+        assert_eq!(g.extend, [true, true]);
+        // Flat fallback: the gradient's mid colour, not the previous colour.
+        assert_eq!(p[0].fill, Some([0.5, 0.0, 0.5]));
+    }
+
+    #[test]
+    fn flat_colour_after_pattern_clears_the_gradient() {
+        // A gradient pattern followed by a plain `rg`: the second paint must
+        // not inherit the first's gradient.
+        let p = paths_with(
+            b"/Pattern cs /P0 scn 0 1 0 rg 0 0 10 10 re f",
+            &AxialPattern,
+        );
+        assert!(p[0].fill_gradient.is_none(), "flat fill clears gradient");
+        assert_eq!(p[0].fill, Some([0.0, 1.0, 0.0]));
     }
 }

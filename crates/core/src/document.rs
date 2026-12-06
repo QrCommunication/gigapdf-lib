@@ -8736,6 +8736,54 @@ impl Document {
         }
     }
 
+    /// Resolve a `/Pattern` resource `name` to the **full axial gradient** it
+    /// paints (PatternType 2 wrapping a ShadingType-2 shading), with the axis
+    /// mapped into page user space **by the pattern's own `/Matrix` alone** —
+    /// the same mapping the rasterizer paints (`pattern_shading`'s `to_device`
+    /// is the pattern matrix relative to the page base, *without* the CTM in
+    /// effect at the `scn`, see `paint_pattern_fill`), so the extracted
+    /// geometry matches what the engine renders. The `_ctm` argument is the
+    /// extractor's CTM at the `scn`, forwarded for resolvers whose pattern
+    /// semantics do need it.
+    ///
+    /// `None` for anything the model can't carry — radial (type 3), mesh
+    /// (types 4–7), function-based (type 1) shadings and tiling patterns — and
+    /// the extractor falls back to [`resolve_pattern_color_f`](Self::resolve_pattern_color_f)'s
+    /// flat stand-in. The colour ramp is simplified to a handful of stops
+    /// (piecewise-linear within ~1/128 per channel), so a simple two-colour
+    /// exponential function round-trips as exactly two stops.
+    pub(crate) fn resolve_pattern_gradient_f(
+        &self,
+        resources: &Dictionary,
+        name: &[u8],
+        _ctm: &content::PageMatrix,
+    ) -> Option<content::vector::PathGradient> {
+        let (_, obj) = self.resource_entry(resources, b"Pattern", name)?;
+        let dict = obj.as_dict()?;
+        if dict.get(b"PatternType").and_then(Object::as_i64) != Some(2) {
+            return None;
+        }
+        let shading = dict.get(b"Shading").map(|o| self.resolve(o))?;
+        let sh = self.read_shading(shading, None)?;
+        let crate::raster::render::ShadingKind::Axial { x0, y0, x1, y1 } = sh.kind else {
+            return None; // radial / mesh / function shadings stay flat stand-ins
+        };
+        if sh.ramp.len() < 2 {
+            return None;
+        }
+        let m = self.form_matrix(dict);
+        let (ax0, ay0) = m.apply(x0, y0);
+        let (ax1, ay1) = m.apply(x1, y1);
+        Some(content::vector::PathGradient {
+            stops: simplify_ramp(&sh.ramp),
+            x0: ax0,
+            y0: ay0,
+            x1: ax1,
+            y1: ay1,
+            extend: sh.extend,
+        })
+    }
+
     /// A representative device-RGB colour (`0..=1`) for a shading object: the
     /// midpoint of the rasterizer's axial/radial ramp, the centre of a
     /// function-based (type 1) shading's pre-sampled colour grid, or — for a mesh
@@ -15634,6 +15682,20 @@ impl Document {
     /// face extracted from the document itself). Kept under the historical name
     /// [`embed_truetype_font`](Self::embed_truetype_font) too.
     pub fn embed_font(&mut self, family: &str, program: &[u8]) -> Result<u32> {
+        self.embed_font_impl(family, program, true)
+    }
+
+    /// Embed the exact supplied program even when its family has a base-14 name.
+    pub(crate) fn embed_font_exact(&mut self, family: &str, program: &[u8]) -> Result<u32> {
+        self.embed_font_impl(family, program, false)
+    }
+
+    fn embed_font_impl(
+        &mut self,
+        family: &str,
+        program: &[u8],
+        allow_base14: bool,
+    ) -> Result<u32> {
         // Base-14 standard families (`Helvetica`, `Arial`, `Times`, `Courier`,
         // `Symbol`, `ZapfDingbats`, with any weight/style) need NO embedded
         // program: every viewer ships them and the rasterizer draws them from a
@@ -15644,7 +15706,7 @@ impl Document {
         // few characters). A non-base-14 `family` (a real custom face, including
         // a substitute deliberately named e.g. `LiberationSans-Regular`) falls
         // through and is subset + embedded as before.
-        if let Some(base) = Self::base14_postscript_name(family) {
+        if let Some(base) = Self::base14_postscript_name(family).filter(|_| allow_base14) {
             return Ok(self.register_base14_ref_font(&base));
         }
         // glyf TrueType parses with the strict reader; OpenType-CFF (no glyf) is
@@ -24159,6 +24221,58 @@ impl crate::content::vector::NamedColorResolver for PageColorResolver<'_> {
         self.doc
             .resolve_pattern_color_f(&self.resources, name, self.pattern_depth)
     }
+
+    fn resolve_pattern_gradient(
+        &self,
+        name: &[u8],
+        ctm: &content::PageMatrix,
+    ) -> Option<content::vector::PathGradient> {
+        self.doc
+            .resolve_pattern_gradient_f(&self.resources, name, ctm)
+    }
+}
+
+/// Simplify a shading's 256-entry RGB ramp to the stops a consumer needs:
+/// keep the endpoints plus every point where the ramp bends by more than
+/// ~1/128 in any channel off the straight line between its neighbours. A
+/// single exponential function collapses to its two ends; a stitched function
+/// keeps one stop per segment boundary.
+fn simplify_ramp(ramp: &[[u8; 3]]) -> Vec<(f64, [f64; 3])> {
+    const TOL: f64 = 2.0 / 255.0;
+    let n = ramp.len();
+    let at = |i: usize| {
+        (
+            i as f64 / (n - 1) as f64,
+            [
+                ramp[i][0] as f64 / 255.0,
+                ramp[i][1] as f64 / 255.0,
+                ramp[i][2] as f64 / 255.0,
+            ],
+        )
+    };
+    let mut out = vec![at(0)];
+    let mut anchor = 0usize;
+    let mut end = 2usize;
+    while end < n {
+        // Max per-channel deviation of the interior points from the straight
+        // line anchor→end (in t, each channel interpolates linearly).
+        let (t0, c0) = at(anchor);
+        let (t1, c1) = at(end);
+        let bent = (anchor + 1..end).any(|i| {
+            let (ti, ci) = at(i);
+            let f = (ti - t0) / (t1 - t0);
+            (0..3).any(|k| (ci[k] - (c0[k] + f * (c1[k] - c0[k]))).abs() > TOL)
+        });
+        if bent {
+            out.push(at(end - 1));
+            anchor = end - 1;
+            end = anchor + 2;
+        } else {
+            end += 1;
+        }
+    }
+    out.push(at(n - 1));
+    out
 }
 
 /// Decrypt every object's strings and stream bytes in place when the trailer
@@ -41306,5 +41420,121 @@ mod tests {
         let mut untouched = vec![para_at(10.0)];
         Document::reanchor_left_indents(&mut untouched, 0.0);
         assert_eq!(indent(&untouched[0]), 10.0);
+    }
+
+    /// A 100×100 page whose only paint is an 80×40 rect filled with an axial
+    /// (ShadingType 2) shading pattern: red (t=0) → blue (t=1) along the
+    /// user-space axis (10,10)→(90,10), `/Extend [true true]`.
+    fn gradient_pattern_fixture() -> Vec<u8> {
+        let content = "/Pattern cs /P0 scn 10 10 80 40 re f";
+        raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                   /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                ),
+            ),
+            (
+                5,
+                "<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".into(),
+            ),
+            (
+                6,
+                "<< /ShadingType 2 /ColorSpace /DeviceRGB \
+                   /Coords [10 10 90 10] /Function 7 0 R /Extend [true true] >>"
+                    .into(),
+            ),
+            (
+                7,
+                "<< /FunctionType 2 /Domain [0 1] /Range [0 1 0 1 0 1] \
+                   /C0 [1 0 0] /C1 [0 0 1] /N 1 >>"
+                    .into(),
+            ),
+        ])
+    }
+
+    /// The first `BlockKind::Shape` of the first model page.
+    fn first_model_shape(model: &crate::model::Document) -> crate::model::Shape {
+        use crate::model::BlockKind;
+        model.sections[0].pages[0]
+            .blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Shape(s) => Some(s.clone()),
+                _ => None,
+            })
+            .expect("a shape block")
+    }
+
+    #[test]
+    fn shading_pattern_fill_becomes_model_gradient() {
+        let doc = Document::open(&gradient_pattern_fixture()).unwrap();
+        let model = doc.reconstruct_model();
+        let shape = first_model_shape(&model);
+        let g = shape
+            .fill_gradient
+            .as_ref()
+            .expect("shading pattern fill must reach the model as a gradient");
+        assert!(g.stops.len() >= 2, "at least the two ramp ends");
+        let first = g.stops.first().unwrap();
+        let last = g.stops.last().unwrap();
+        assert!(
+            (first.pos - 0.0).abs() < 1e-9 && first.color[0] > 0.9 && first.color[2] < 0.1,
+            "first stop ≈ red, got {first:?}"
+        );
+        assert!(
+            (last.pos - 1.0).abs() < 1e-9 && last.color[2] > 0.9 && last.color[0] < 0.1,
+            "last stop ≈ blue, got {last:?}"
+        );
+        // The exact axis as bbox fractions (y-down): the user-space axis
+        // (10,10)→(90,10) spans the rect's full width along its bottom edge,
+        // which the shape's SVG-space mapping expresses as the [0,0]→[1,0] edge.
+        let axis = g.axis.expect("exact gradient axis, not only an angle");
+        for (got, want) in axis.iter().zip([0.0, 0.0, 1.0, 0.0]) {
+            assert!((got - want).abs() < 0.02, "axis {axis:?} ≈ [0 0 1 0]");
+        }
+        // The flat representative fill stays for gradient-unaware consumers.
+        let fill = shape.fill.expect("flat fallback fill kept");
+        assert!(
+            (fill[0] - 0.5).abs() < 0.05 && fill[1] < 0.05 && (fill[2] - 0.5).abs() < 0.05,
+            "flat stand-in ≈ ramp mid colour, got {fill:?}"
+        );
+        // The gradient (axis included) survives the model JSON round-trip.
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model json round-trip");
+        assert_eq!(first_model_shape(&back).fill_gradient, shape.fill_gradient);
+    }
+
+    #[test]
+    fn model_gradient_rebuilds_axial_shading_pdf() {
+        let doc = Document::open(&gradient_pattern_fixture()).unwrap();
+        let model = doc.reconstruct_model();
+        let pdf = crate::convert::project::pdf_from_model_rich(&model);
+        let rebuilt = Document::open(&pdf).expect("rebuilt pdf parses");
+        // The rebuild paints a real left→right red→blue ramp, not a flat fill.
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        let left = px(&canvas, 15, 70);
+        let right = px(&canvas, 85, 70);
+        assert!(
+            left[0] > 150 && left[2] < 110,
+            "left of rebuilt gradient ≈ red, got {left:?}"
+        );
+        assert!(
+            right[2] > 150 && right[0] < 110,
+            "right of rebuilt gradient ≈ blue, got {right:?}"
+        );
+        assert!(
+            left != right,
+            "a gradient varies across the shape; a flat fill would not ({left:?} vs {right:?})"
+        );
     }
 }

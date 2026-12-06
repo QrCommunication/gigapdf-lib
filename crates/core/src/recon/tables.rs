@@ -2895,6 +2895,7 @@ mod tests {
     fn rect_path(x: f64, y: f64, w: f64, h: f64) -> VectorPath {
         use crate::content::Bounds;
         VectorPath {
+            fill_gradient: None,
             index: 0,
             bounds: Some(Bounds {
                 x,
@@ -3330,6 +3331,7 @@ mod tests {
     fn fill_rect(x: f64, y: f64, w: f64, h: f64, color: [f64; 3]) -> VectorPath {
         use crate::content::Bounds;
         VectorPath {
+            fill_gradient: None,
             index: 0,
             bounds: Some(Bounds {
                 x,

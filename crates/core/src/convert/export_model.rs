@@ -18825,6 +18825,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
                 ],
                 fill: Some([1.0, 0.0, 0.0]),
                 fill_gradient: Some(Gradient {
+                    axis: None,
                     stops: vec![
                         GradientStop {
                             pos: 0.0,
@@ -18855,6 +18856,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
             ..Default::default()
         };
         slide.background_gradient = Some(crate::model::Gradient {
+            axis: None,
             stops: vec![
                 crate::model::GradientStop {
                     pos: 0.0,
@@ -19005,6 +19007,7 @@ activePane=\"bottomRight\" state=\"frozen\"/>"
         // ODP: a gradient page background registers a draw:gradient definition.
         let slide = Slide {
             background_gradient: Some(crate::model::Gradient {
+                axis: None,
                 stops: vec![
                     crate::model::GradientStop {
                         pos: 0.0,

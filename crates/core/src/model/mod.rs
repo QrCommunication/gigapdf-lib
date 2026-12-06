@@ -505,6 +505,14 @@ pub struct GradientStop {
 pub struct Gradient {
     pub stops: Vec<GradientStop>,
     pub angle_deg: f64,
+    /// The exact axis endpoints `[x1, y1, x2, y2]` as fractions of the filled
+    /// shape's bounding box (origin top-left, y **down**; values may leave
+    /// `0.0..=1.0` when the axis doesn't span the whole box). Captured from a
+    /// PDF axial shading's `/Coords`; when set it **primes over**
+    /// [`angle_deg`](Self::angle_deg), which stays populated as the
+    /// DrawingML-style fallback for consumers that only understand an angle.
+    /// Additive: never serialized when unset.
+    pub axis: Option<[f64; 4]>,
 }
 
 /// An outer drop shadow (DrawingML `a:effectLst/a:outerShdw`): offset

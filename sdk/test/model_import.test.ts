@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { GigaPdfEngine } from "../src/index";
-import type { GigaBlock } from "../src/index";
+import type { GigaBlock, GigaGradient } from "../src/index";
 
 // Exercises the model-producing importers that complete the bidirectional
 // conversion matrix: `rtfToModel` / `txtToModel` / `imageToModel` are the
@@ -103,5 +103,17 @@ describe("model importers (production WASM)", () => {
 
   it("imageToModel rejects non-image bytes (null)", () => {
     expect(giga.imageToModel(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]))).toBeNull();
+  });
+
+  it("gradients expose the exact PDF axis alongside the angle fallback", () => {
+    const gradient: GigaGradient = {
+      stops: [
+        { pos: 0, color: [1, 0, 0], alpha: 1 },
+        { pos: 1, color: [0, 0, 1], alpha: 1 },
+      ],
+      angle_deg: 0,
+      axis: [0, 0, 1, 0],
+    };
+    expect(gradient.axis).toEqual([0, 0, 1, 0]);
   });
 });

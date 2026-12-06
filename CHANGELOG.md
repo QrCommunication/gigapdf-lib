@@ -7,7 +7,24 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
-## [Unreleased]
+## [0.125.2] - 2026-12-06
+
+### Added
+
+- Transport PDF axial shading-pattern fills through the unified model and back to
+  PDF as real gradients. `Gradient.axis` preserves the exact bbox-relative axis,
+  with `angle_deg` retained as a fallback; colour stops survive JSON round-trips.
+  Radial/mesh shadings and soft masks retain their existing fallbacks.
+
+### Fixed
+
+- Keep non-white full-page vector fills during PDF model reconstruction. The
+  Office white-base-coat filter no longer erases actual dark/coloured page
+  backgrounds.
+- Embed the exact host/model-provided font program even when its family is named
+  Arial/Helvetica/Times/Courier. The HTML/PDF renderer no longer collapses these
+  faces to base-14 references, preserving covered Unicode glyphs such as `≠`.
+  The legacy public `embed_font` base-14 optimisation remains unchanged.
 
 ## [0.125.1] - 2026-12-06
 
