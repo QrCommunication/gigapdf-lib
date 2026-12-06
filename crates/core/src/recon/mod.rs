@@ -2189,6 +2189,7 @@ mod tests {
         // A 0.6pt-tall rule just under the baseline, spanning the run width.
         let rule = VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 5,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2229,6 +2230,7 @@ mod tests {
         // A rule 200pt below the run — not an underline of it.
         let rule = VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 1,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2269,6 +2271,7 @@ mod tests {
         // A 0.6pt-tall rule at ~0.45·h above the box bottom (y ≈ 700 + 5.4).
         let rule = VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 7,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2312,6 +2315,7 @@ mod tests {
         use crate::content::Bounds;
         let thin = |index: usize, y: f64| VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -2845,6 +2849,7 @@ mod tests {
         use crate::content::Bounds;
         VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index,
             bounds: Some(Bounds {
                 x,
@@ -2980,6 +2985,7 @@ mod tests {
         // A 120×60 filled box centred in the gap (PDF user space y≈600..660).
         let box_shape = VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 0,
             bounds: Some(Bounds {
                 x: 72.0,
@@ -3079,6 +3085,7 @@ mod tests {
         use crate::content::vector::{PathSeg, VectorPath};
         let bg = VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 0,
             bounds: Some(crate::content::Bounds {
                 x: 0.0,

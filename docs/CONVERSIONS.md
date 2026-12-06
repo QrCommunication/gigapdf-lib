@@ -283,10 +283,12 @@ repeated paint that a single gradient cannot represent. The rasteriser repeats
 tiles with `/XStep`/`/YStep`, clips them to `/BBox`, and resolves a `PaintType 2`
 numeric base colour (with a 65,536-tile safety cap per paint). Reconstruction
 rasterises these fills at 2× into a cropped RGBA resource placed at its original
-coordinates. These fallbacks preserve the source appearance through model JSON
-and PDF/HTML export; they are not editable vector meshes, parametric colour
-functions, or repeated vector tiles. A failed rasterisation keeps the
-representative flat fill rather than dropping the paint.
+coordinates. Shading and tiling patterns on strokes use the real stroke coverage
+and the same RGBA fallback, without introducing a fill. These fallbacks preserve
+the source appearance through model JSON and PDF/HTML export; they are not
+editable vector meshes, parametric colour functions, or repeated vector tiles.
+A failed rasterisation keeps the representative flat paint rather than dropping
+the path.
 
 **Optional content (layers, ISO 32000-1 §8.11):** when rendering an existing
 PDF, content on a layer that is **OFF in the default configuration**

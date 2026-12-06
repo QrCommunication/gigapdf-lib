@@ -22,6 +22,10 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   clips each one to `/BBox`, and resolves a `PaintType 2` pattern's numeric base
   colour. Pathological patterns are bounded to 65,536 tiles per paint. Tiling
   geometry remains raster rather than becoming an editable repeated vector tile.
+- Honour shading and tiling patterns on stroked paths. `S`, `s`, `b`, `b*`, `B`
+  and `B*` paint the pattern through the real stroke coverage, and reconstruction
+  uses a separate `stroke_pattern` marker to emit RGBA without inventing a fill.
+  This covers axial/radial/function/mesh shadings as well as tiling patterns.
 
 ## [0.125.10] - 2026-12-06
 

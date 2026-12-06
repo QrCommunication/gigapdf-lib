@@ -2921,6 +2921,7 @@ mod tests {
         use crate::content::Bounds;
         VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 0,
             bounds: Some(Bounds {
                 x,
@@ -3389,6 +3390,7 @@ mod tests {
         use crate::content::Bounds;
         VectorPath {
             fill_gradient: None,
+            stroke_pattern: false,
             index: 0,
             bounds: Some(Bounds {
                 x,

@@ -10210,7 +10210,8 @@ impl Document {
         // mask in the shape model (a `Shape` carries flat/gradient fills and a
         // constant alpha, no mask). Function-based 2-D shadings, per-vertex
         // mesh shadings, and repeated tiling patterns likewise exceed the
-        // axial/radial gradient model. Bake these paints to an RGBA raster and place
+        // axial/radial gradient model. Patterned strokes need the same fallback
+        // through their own coverage. Bake these paints to an RGBA raster and place
         // them as image blocks instead —
         // otherwise the rebuild paints the raw fill where the source dimmed or
         // faded it. Skipped when there is no resource table to intern into
@@ -10223,6 +10224,7 @@ impl Document {
             let mut i = 0;
             while i < vpaths.len() {
                 if !vpaths[i].soft_masked
+                    && !vpaths[i].stroke_pattern
                     && !vpaths[i]
                         .fill_gradient
                         .as_ref()
@@ -42257,6 +42259,105 @@ mod tests {
                 assert!(
                     (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
                     "uncoloured tile pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tiling_pattern_stroke_round_trips_as_a_faithful_raster_resource() {
+        let content = "/Pattern CS /P0 SCN 10 w 10 50 m 90 50 l S";
+        let tile = "1 0 0 rg 0 0 10 20 re f 0 0 1 rg 10 0 10 20 re f";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (
+                5,
+                stream_obj_body(
+                    "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+                     /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << >>",
+                    tile.as_bytes(),
+                ),
+            ),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&original, 15, 50), [0, 0, 255], "blue source stroke tile");
+        assert_eq!(px(&original, 25, 50), [255, 0, 0], "red source stroke tile");
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "a patterned stroke becomes an RGBA image without adding a fill"
+        );
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt patterned-stroke PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(15, 50), (25, 50), (35, 50), (45, 50), (75, 50)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
+                    "stroke tile pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn axial_shading_stroke_round_trips_as_a_faithful_raster_resource() {
+        let content = "/Pattern CS /P0 SCN 10 w 10 50 m 90 50 l S";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Pattern << /P0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (
+                5,
+                b"<< /Type /Pattern /PatternType 2 /Shading \
+                 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                 /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [0 0 1] /N 1 >> \
+                 /Extend [true true] >> >>"
+                    .to_vec(),
+            ),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert!(
+            px(&original, 20, 50)[2] < px(&original, 80, 50)[2],
+            "the source stroke is a blue gradient, not a flat colour"
+        );
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "a shading-pattern stroke becomes an RGBA image without adding a fill"
+        );
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt shading-stroke PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(20, 50), (40, 50), (60, 50), (80, 50)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
+                    "stroke gradient pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
                 );
             }
         }

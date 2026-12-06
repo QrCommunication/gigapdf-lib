@@ -67,6 +67,8 @@ pub struct VectorPath {
     pub fill_gradient: Option<PathGradient>,
     /// Stroke colour (RGB `0..=1`) when the paint op strokes; `None` for fill-only.
     pub stroke: Option<[f64; 3]>,
+    /// The stroke uses a shading or tiling pattern and needs raster fallback.
+    pub stroke_pattern: bool,
     /// Line width (`w`) in user-space units.
     pub stroke_width: f64,
     /// Non-stroking alpha (`/ca`), `0..=1`.
@@ -244,6 +246,8 @@ struct GfxState {
     /// The gradient the current non-stroking colour is a stand-in for (set by
     /// a shading-pattern `scn`, cleared by any flat fill-colour change).
     fill_gradient: Option<PathGradient>,
+    /// A shading or tiling pattern is active on the stroking colour.
+    stroke_pattern: bool,
     /// Current non-stroking / stroking colour spaces (set by `cs`/`CS`), used to
     /// interpret subsequent `scn`/`SCN` components.
     fill_space: CsKind,
@@ -455,6 +459,7 @@ pub fn vector_paths_from_ops_with_pos(
         fill: [0.0, 0.0, 0.0],
         stroke: [0.0, 0.0, 0.0],
         fill_gradient: None,
+        stroke_pattern: false,
         // Initial colour space is DeviceGray (ISO 32000-1 §8.6.3): black fill.
         fill_space: CsKind::Device(ColorSpace::Gray),
         stroke_space: CsKind::Device(ColorSpace::Gray),
@@ -532,14 +537,17 @@ pub fn vector_paths_from_ops_with_pos(
             b"RG" if n.len() == 3 => {
                 st.stroke = [n[0], n[1], n[2]];
                 st.stroke_space = CsKind::Device(ColorSpace::Rgb);
+                st.stroke_pattern = false;
             }
             b"G" if n.len() == 1 => {
                 st.stroke = [n[0], n[0], n[0]];
                 st.stroke_space = CsKind::Device(ColorSpace::Gray);
+                st.stroke_pattern = false;
             }
             b"K" if n.len() == 4 => {
                 st.stroke = cmyk_to_rgb(n[0], n[1], n[2], n[3]);
                 st.stroke_space = CsKind::Device(ColorSpace::Cmyk);
+                st.stroke_pattern = false;
             }
             // Colour-space selection (`/Name cs|CS`). The name is a device/CIE
             // family (resolved inline by arity) or a `/ColorSpace` resource
@@ -551,6 +559,7 @@ pub fn vector_paths_from_ops_with_pos(
                 }
             }
             b"CS" => {
+                st.stroke_pattern = false;
                 if let Some(Object::Name(name)) = op.operands.first() {
                     st.stroke_space = cs_kind_for(name);
                 }
@@ -578,12 +587,17 @@ pub fn vector_paths_from_ops_with_pos(
                 }
             }
             b"SCN" | b"SC" => {
-                if let Some(rgb) = resolve_color(&st.stroke_space, &n, resolver) {
-                    st.stroke = rgb;
-                } else if let Some(rgb) =
-                    pattern_operand(op).and_then(|p| resolver.resolve_pattern(p))
-                {
-                    st.stroke = rgb;
+                let base = resolve_color(&st.stroke_space, &n, resolver);
+                if let Some(p) = pattern_operand(op) {
+                    st.stroke_pattern = true;
+                    if let Some(rgb) = resolver.resolve_pattern(p).or(base) {
+                        st.stroke = rgb;
+                    }
+                } else {
+                    st.stroke_pattern = false;
+                    if let Some(rgb) = base {
+                        st.stroke = rgb;
+                    }
                 }
             }
             b"w" if !n.is_empty() => st.line_width = n[0],
@@ -704,6 +718,7 @@ pub fn vector_paths_from_ops_with_pos(
                         fill,
                         fill_gradient,
                         stroke,
+                        stroke_pattern: paints_stroke(operator) && st.stroke_pattern,
                         stroke_width: st.line_width * ctm_scale(&st.ctm),
                         fill_alpha: st.fill_alpha,
                         stroke_alpha: st.stroke_alpha,

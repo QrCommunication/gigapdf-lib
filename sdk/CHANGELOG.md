@@ -19,6 +19,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `/BBox`, and paints `PaintType 2` tiles with their numeric base colour. Pattern
   expansion is capped at 65,536 tiles per paint; reconstructed tiles remain a
   raster fallback rather than editable vector pattern geometry.
+- Paint shading and tiling patterns through real stroke coverage in
+  `renderPage()`, including `S`, `s`, `b`, `b*`, `B` and `B*`. Patterned strokes
+  also survive `toModel()`/`modelToPdf()` as RGBA resources, without introducing
+  a phantom fill.
 
 ## [0.125.10] - 2026-12-06
 

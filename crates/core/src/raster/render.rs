@@ -421,6 +421,8 @@ struct GState {
     /// Name of the fill colour's shading pattern, if the fill colour space is
     /// `/Pattern` and `scn` named a pattern (axial/radial or tiling).
     fill_pattern: Option<Vec<u8>>,
+    /// Name of the stroking pattern selected by `SCN`, if any.
+    stroke_pattern: Option<Vec<u8>>,
     /// Name of the current *non-stroking* colour space set by `cs`, used to
     /// resolve `sc`/`scn` operands through [`ResourceCtx::resolve_color`] (named
     /// Separation/DeviceN/Indexed/ICCBased/Lab spaces). `None` = device space
@@ -442,6 +444,7 @@ impl GState {
             fill_alpha: 1.0,
             soft_mask: None,
             fill_pattern: None,
+            stroke_pattern: None,
             fill_cs: None,
             stroke_cs: None,
         }
@@ -739,6 +742,7 @@ pub fn render_content_into_ctx(
             b"RG" if n.len() == 3 => {
                 state.stroke = rgb(n[0], n[1], n[2]);
                 state.stroke_cs = None;
+                state.stroke_pattern = None;
             }
             b"g" if !n.is_empty() => {
                 state.fill = gray(n[0]);
@@ -748,6 +752,7 @@ pub fn render_content_into_ctx(
             b"G" if !n.is_empty() => {
                 state.stroke = gray(n[0]);
                 state.stroke_cs = None;
+                state.stroke_pattern = None;
             }
             b"k" if n.len() == 4 => {
                 state.fill = cmyk_to_rgb(n[0], n[1], n[2], n[3]);
@@ -757,6 +762,7 @@ pub fn render_content_into_ctx(
             b"K" if n.len() == 4 => {
                 state.stroke = cmyk_to_rgb(n[0], n[1], n[2], n[3]);
                 state.stroke_cs = None;
+                state.stroke_pattern = None;
             }
             // Non-stroking colour space: remember the name so `sc`/`scn` can
             // resolve it. `/Pattern` flips the fill into pattern mode; any other
@@ -777,6 +783,7 @@ pub fn render_content_into_ctx(
                 let name = op.operands.first().and_then(Object::as_name);
                 if name == Some(b"Pattern".as_slice()) {
                     state.stroke_cs = None;
+                state.stroke_pattern = None;
                 } else {
                     state.stroke_cs = name.map(|n| n.to_vec());
                     state.stroke = [0, 0, 0];
@@ -798,7 +805,12 @@ pub fn render_content_into_ctx(
                 }
             }
             b"SC" | b"SCN" => {
-                if op.operands.last().and_then(Object::as_name).is_none() {
+                if let Some(Object::Name(name)) = op.operands.last() {
+                    state.stroke = resolve_set_color(ctx, state.stroke_cs.as_deref(), &n)
+                        .unwrap_or(state.stroke);
+                    state.stroke_pattern = Some(name.clone());
+                } else {
+                    state.stroke_pattern = None;
                     state.stroke = resolve_set_color(ctx, state.stroke_cs.as_deref(), &n)
                         .unwrap_or(state.stroke);
                 }
@@ -864,6 +876,7 @@ pub fn render_content_into_ctx(
                             canvas,
                             &subpaths,
                             even_odd,
+                            false,
                             &pat,
                             &state,
                             &base,
@@ -883,6 +896,54 @@ pub fn render_content_into_ctx(
                         );
                     }
                     if matches!(op.operator.as_slice(), b"b" | b"b*" | b"B" | b"B*") {
+                        if let Some(pat) = state.stroke_pattern.clone() {
+                            paint_pattern_fill(
+                                canvas,
+                                &subpaths,
+                                false,
+                                true,
+                                &pat,
+                                &state,
+                                &base,
+                                global_alpha,
+                                ctx,
+                                depth,
+                                skip_text,
+                            );
+                        } else {
+                            let lw = device_scale(&state.ctm, &base) * state.line_width;
+                            canvas.fill_ext(
+                                &stroke_edges(&subpaths, lw),
+                                state.stroke,
+                                false,
+                                global_alpha,
+                                clip.as_ref(),
+                                state.blend,
+                            );
+                        }
+                    }
+                }
+                commit_pending_clip(&mut state, &subpaths, &mut pending_clip, canvas);
+                subpaths.clear();
+            }
+            b"S" | b"s" => {
+                let clip = state.paint_clip();
+                if !skip_paint {
+                    if let Some(pat) = state.stroke_pattern.clone() {
+                        paint_pattern_fill(
+                            canvas,
+                            &subpaths,
+                            false,
+                            true,
+                            &pat,
+                            &state,
+                            &base,
+                            global_alpha,
+                            ctx,
+                            depth,
+                            skip_text,
+                        );
+                    } else {
                         let lw = device_scale(&state.ctm, &base) * state.line_width;
                         canvas.fill_ext(
                             &stroke_edges(&subpaths, lw),
@@ -893,22 +954,6 @@ pub fn render_content_into_ctx(
                             state.blend,
                         );
                     }
-                }
-                commit_pending_clip(&mut state, &subpaths, &mut pending_clip, canvas);
-                subpaths.clear();
-            }
-            b"S" | b"s" => {
-                let lw = device_scale(&state.ctm, &base) * state.line_width;
-                let clip = state.paint_clip();
-                if !skip_paint {
-                    canvas.fill_ext(
-                        &stroke_edges(&subpaths, lw),
-                        state.stroke,
-                        false,
-                        global_alpha,
-                        clip.as_ref(),
-                        state.blend,
-                    );
                 }
                 commit_pending_clip(&mut state, &subpaths, &mut pending_clip, canvas);
                 subpaths.clear();
@@ -1852,15 +1897,16 @@ fn fill_gouraud_triangle(
     }
 }
 
-/// Fill the current path with a `/Pattern` colour: build a coverage mask from the
-/// path, intersect with the active clip, and either paint a shading pattern
-/// (PatternType 2) across it or stamp a tiling pattern (PatternType 1) form
-/// clipped to it. Falls back to nothing if the pattern can't be resolved.
+/// Paint the current fill or stroke with a `/Pattern` colour: build the matching
+/// coverage mask, intersect with the active clip, and either paint a shading
+/// pattern (PatternType 2) or repeat a tiling pattern (PatternType 1) through it.
+/// Falls back to nothing if the pattern can't be resolved.
 #[allow(clippy::too_many_arguments)]
 fn paint_pattern_fill(
     canvas: &mut Canvas,
     subpaths: &[Vec<(f64, f64)>],
     even_odd: bool,
+    stroke: bool,
     name: &[u8],
     state: &GState,
     base: &Matrix,
@@ -1869,28 +1915,37 @@ fn paint_pattern_fill(
     depth: usize,
     skip_text: bool,
 ) {
-    let path_mask = ClipMask::from_edges(
-        canvas.width,
-        canvas.height,
-        &subpath_edges(subpaths),
-        even_odd,
-    );
+    let path_mask = if stroke {
+        let lw = device_scale(&state.ctm, base) * state.line_width;
+        ClipMask::from_edges(
+            canvas.width,
+            canvas.height,
+            &stroke_edges(subpaths, lw),
+            false,
+        )
+    } else {
+        ClipMask::from_edges(
+            canvas.width,
+            canvas.height,
+            &subpath_edges(subpaths),
+            even_odd,
+        )
+    };
     let clip = match state.paint_clip() {
         Some(active) => active.intersect(&path_mask),
         None => path_mask,
     };
 
+    let alpha = if stroke {
+        global_alpha
+    } else {
+        global_alpha * state.fill_alpha
+    };
     if let Some(mut shading) = ctx.pattern_shading(name) {
         // The pattern's matrix (already in `to_device` relative to the page base)
         // composes with `base`: shading space → page user space → device.
         shading.to_device = shading.to_device.then(base);
-        paint_shading(
-            canvas,
-            &shading,
-            Some(&clip),
-            global_alpha * state.fill_alpha,
-            state.blend,
-        );
+        paint_shading(canvas, &shading, Some(&clip), alpha, state.blend);
         return;
     }
     if depth < crate::content::MAX_FORM_DEPTH {
@@ -1979,7 +2034,7 @@ fn paint_pattern_fill(
                         tile_base,
                         &form.fonts,
                         &form.images,
-                        global_alpha * state.fill_alpha,
+                        alpha,
                         form.ctx.as_ref(),
                         depth + 1,
                         Some(&tile_clip),
