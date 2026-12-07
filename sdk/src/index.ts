@@ -1738,6 +1738,8 @@ export interface GigaShape {
   stroke: [number, number, number] | null;
   stroke_width: number;
   dash: number[];
+  /** Phase into the dash pattern, in points. Omitted = zero. */
+  dash_phase?: number;
   /** Non-opaque paint opacity (`0..=1`). Omitted = opaque. */
   fill_alpha?: number;
   stroke_alpha?: number;
@@ -2207,6 +2209,8 @@ export interface VectorPathInfo {
   strokeAlpha: number;
   /** Dash pattern (`d` array); empty for a solid line. */
   dash: number[];
+  /** Phase into the dash pattern (`d`'s second operand). */
+  dashPhase: number;
   /** The `/BM` blend mode the path was painted with, verbatim, or `null` when unset. */
   blendMode: string | null;
   /** Fill rule selected by the painting operator. */

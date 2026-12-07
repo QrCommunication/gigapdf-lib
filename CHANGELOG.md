@@ -27,9 +27,10 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   uses a separate `stroke_pattern` marker to emit RGBA without inventing a fill.
   This covers axial/radial/function/mesh shadings as well as tiling patterns.
 - Render PDF `/d` dash arrays with phase and continuity across each subpath
-  instead of painting a solid line. Zero-phase dashed strokes survive model JSON,
-  HTML/SVG and PDF reconstruction. Horizontal and vertical strokes also receive a
-  nonzero SVG viewport expanded by their stroke width, with compensated origin.
+  instead of painting a solid line. Dashed strokes and their nonzero phase survive
+  model JSON (`dash_phase`), HTML/SVG (`stroke-dashoffset`) and PDF reconstruction.
+  Horizontal and vertical strokes also receive a nonzero SVG viewport expanded by
+  their stroke width, with compensated origin.
 
 ## [0.125.10] - 2026-12-06
 

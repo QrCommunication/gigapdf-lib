@@ -924,6 +924,9 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
         if !shape.dash.is_empty() {
             let dashes: Vec<String> = shape.dash.iter().map(|v| n(*v)).collect();
             paint.push_str(&format!(" stroke-dasharray=\"{}\"", dashes.join(",")));
+            if let Some(phase) = shape.dash_phase {
+                paint.push_str(&format!(" stroke-dashoffset=\"{}\"", n(phase)));
+            }
         }
         if let Some(alpha) = shape.stroke_alpha {
             paint.push_str(&format!(" stroke-opacity=\"{}\"", n(alpha.clamp(0.0, 1.0))));

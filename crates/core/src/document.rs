@@ -42395,6 +42395,19 @@ mod tests {
         assert_eq!(px(&phased_canvas, 20, 50), [255, 255, 255], "phase advances the gap");
         assert_eq!(px(&phased_canvas, 30, 50), [255, 0, 0], "phase advances the next dash");
 
+        let phased_model = phased.reconstruct_model();
+        let phased_json = phased_model.to_json();
+        let phased_back =
+            crate::model::Document::from_json(&phased_json).expect("phased model JSON round-trip");
+        let phased_pdf = crate::convert::project::pdf_from_model_rich(&phased_back);
+        let phased_rebuilt = Document::open(&phased_pdf).expect("rebuilt phased-stroke PDF parses");
+        let phased_actual = phased_rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(15, 50), (20, 50), (30, 50), (40, 50), (55, 50)] {
+            let expected = px(&phased_canvas, x, y);
+            let actual = px(&phased_actual, x, y);
+            assert_eq!(actual, expected, "phased pixel ({x},{y})");
+        }
+
         let model = doc.reconstruct_model();
         let json = model.to_json();
         let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");

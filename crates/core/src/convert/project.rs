@@ -410,6 +410,7 @@ impl<'a> Flow<'a> {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             dash: Vec::new(),
+            dash_phase: 0.0,
         });
         self.y += MIN_LINE_HEIGHT;
     }
@@ -645,6 +646,7 @@ fn place_shape(page: &mut ConvPage, shape: &Shape, frame: Rect) {
         fill_alpha: shape.fill_alpha.unwrap_or(1.0),
         stroke_alpha: shape.stroke_alpha.unwrap_or(1.0),
         dash: shape.dash.clone(),
+        dash_phase: shape.dash_phase.unwrap_or(0.0),
     });
 }
 
@@ -987,6 +989,7 @@ fn place_rule(page: &mut ConvPage, frame: Rect) {
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         dash: Vec::new(),
+        dash_phase: 0.0,
     });
 }
 

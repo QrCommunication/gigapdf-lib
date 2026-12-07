@@ -24,8 +24,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   also survive `toModel()`/`modelToPdf()` as RGBA resources, without introducing
   a phantom fill.
 - Honour PDF `/d` dash arrays and phase in `renderPage()`, with continuous dash
-  timing across each subpath. Zero-phase dashes survive `toModel()`/`modelToPdf()`;
-  horizontal and vertical strokes no longer disappear into a zero-sized SVG.
+  timing across each subpath. `GigaShape.dash_phase` carries nonzero phase through
+  `toModel()`/`modelToPdf()` and `stroke-dashoffset`; horizontal and vertical
+  strokes no longer disappear into a zero-sized SVG.
 
 ## [0.125.10] - 2026-12-06
 

@@ -77,6 +77,8 @@ pub struct VectorPath {
     pub stroke_alpha: f64,
     /// Dash pattern (`d` array), empty for a solid line.
     pub dash: Vec<f64>,
+    /// Phase into the dash pattern (`d`'s second operand), zero by default.
+    pub dash_phase: f64,
     /// Blend mode (`/BM`) active when this path was painted (`"Normal"`,
     /// `"Multiply"`, `"Screen"`, …). `None` when the graphics state does not
     /// override the default. Lets the host match compositing behaviour.
@@ -254,6 +256,7 @@ struct GfxState {
     stroke_space: CsKind,
     line_width: f64,
     dash: Vec<f64>,
+    dash_phase: f64,
     fill_alpha: f64,
     stroke_alpha: f64,
     /// Blend mode (`/BM`) from the active `/ExtGState`. `None` when default.
@@ -465,6 +468,7 @@ pub fn vector_paths_from_ops_with_pos(
         stroke_space: CsKind::Device(ColorSpace::Gray),
         line_width: 1.0,
         dash: Vec::new(),
+        dash_phase: 0.0,
         fill_alpha: 1.0,
         stroke_alpha: 1.0,
         blend_mode: None,
@@ -624,6 +628,16 @@ pub fn vector_paths_from_ops_with_pos(
                         .collect(),
                     _ => Vec::new(),
                 };
+                st.dash_phase = op
+                    .operands
+                    .get(1)
+                    .and_then(|o| match o {
+                        Object::Integer(i) => Some(*i as f64),
+                        Object::Real(r) => Some(*r),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0)
+                    .max(0.0);
             }
             // Path construction (operands transformed into user space by the CTM).
             b"m" if n.len() >= 2 => {
@@ -723,6 +737,7 @@ pub fn vector_paths_from_ops_with_pos(
                         fill_alpha: st.fill_alpha,
                         stroke_alpha: st.stroke_alpha,
                         dash: st.dash.clone(),
+                        dash_phase: st.dash_phase,
                         blend_mode: st.blend_mode.clone(),
                         soft_masked: st.soft_masked,
                         fill_rule: fill_rule_of(operator).to_string(),

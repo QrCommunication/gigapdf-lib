@@ -95,6 +95,8 @@ pub struct PlacedShape {
     pub stroke_alpha: f64,
     /// Dash pattern (point lengths); empty ⇒ solid line.
     pub dash: Vec<f64>,
+    /// Phase into the dash pattern, in points.
+    pub dash_phase: f64,
 }
 
 impl Default for PlacedShape {
@@ -111,6 +113,7 @@ impl Default for PlacedShape {
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             dash: Vec::new(),
+            dash_phase: 0.0,
         }
     }
 }

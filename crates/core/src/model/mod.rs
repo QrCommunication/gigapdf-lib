@@ -568,6 +568,8 @@ pub struct Shape {
     pub stroke: Option<[f64; 3]>,
     pub stroke_width: f64,
     pub dash: Vec<f64>,
+    /// Phase into the dash pattern, in points. `None` keeps the historical zero.
+    pub dash_phase: Option<f64>,
     /// Fill/stroke opacity (`0.0..=1.0`). `None` keeps the historical opaque
     /// default. PDF reconstruction and Office imports preserve non-opaque paint.
     pub fill_alpha: Option<f64>,

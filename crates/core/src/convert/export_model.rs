@@ -8911,6 +8911,7 @@ fn shape_to_placed(shape: &Shape) -> PlacedShape {
         fill_alpha: shape.fill_alpha.unwrap_or(1.0),
         stroke_alpha: shape.stroke_alpha.unwrap_or(1.0),
         dash: shape.dash.clone(),
+        dash_phase: shape.dash_phase.unwrap_or(0.0),
     }
 }
 

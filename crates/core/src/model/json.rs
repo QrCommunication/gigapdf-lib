@@ -1045,6 +1045,9 @@ impl Writer {
         self.k_f64("stroke_width", s.stroke_width);
         self.key("dash");
         self.f64_array(&s.dash);
+        if let Some(phase) = s.dash_phase {
+            self.k_f64("dash_phase", phase);
+        }
         if let Some(alpha) = s.fill_alpha {
             self.k_f64("fill_alpha", alpha);
         }
@@ -2602,6 +2605,7 @@ impl<'a> Reader<'a> {
                 "stroke" => s.stroke = r.opt_rgb()?,
                 "stroke_width" => s.stroke_width = r.number()?,
                 "dash" => s.dash = r.array(Reader::number)?,
+                "dash_phase" => s.dash_phase = Some(r.number()?),
                 "fill_alpha" => s.fill_alpha = Some(r.number()?),
                 "stroke_alpha" => s.stroke_alpha = Some(r.number()?),
                 "fill_gradient" => s.fill_gradient = Some(r.gradient()?),
