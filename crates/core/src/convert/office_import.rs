@@ -5401,6 +5401,13 @@ enum PptxGeom {
     },
     /// A rounded rectangle with its literal `adj` radius (default 16667).
     RoundedRect { adj: f64 },
+    /// A partially rounded rectangle with its preset-specific adjustments.
+    PartialRoundedRect {
+        name: String,
+        adj: f64,
+        adj1: f64,
+        adj2: f64,
+    },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
     /// extent (`a:pt` coordinates are in `[0..w]×[0..h]`, top-left origin).
     Custom {
@@ -5413,6 +5420,14 @@ enum PptxGeom {
 fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
     match name {
         "roundRect" => PptxGeom::RoundedRect { adj },
+        "round1Rect" | "round2SameRect" | "round2DiagRect" => {
+            PptxGeom::PartialRoundedRect {
+                name: name.to_string(),
+                adj,
+                adj1,
+                adj2,
+            }
+        }
         "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
         | "upDownArrow" => PptxGeom::Arrow {
             name: name.to_string(),
@@ -5546,6 +5561,10 @@ fn pptx_parse_sp_pr(
                         preset_adj1 = 50_000.0;
                         preset_adj2 = 50_000.0;
                         preset_adj = 16_667.0;
+                        if matches!(preset_name.as_str(), "round2SameRect" | "round2DiagRect") {
+                            preset_adj1 = 16_667.0;
+                            preset_adj2 = 0.0;
+                        }
                         in_prst_geom = !sc;
                         style.geom =
                             pptx_preset_geom(&preset_name, preset_adj1, preset_adj2, preset_adj);
@@ -5835,6 +5854,9 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
                 .unwrap_or_else(|| pptx_rect_segments(w_pt, h_pt))
         }
         PptxGeom::RoundedRect { adj } => pptx_rounded_rect_segments(w_pt, h_pt, *adj),
+        PptxGeom::PartialRoundedRect { name, adj, adj1, adj2 } => {
+            pptx_partial_rounded_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
+        }
         // No geometry (or an empty custom path): the bounding rectangle.
         _ => pptx_rect_segments(w_pt, h_pt),
     }
@@ -5873,9 +5895,57 @@ fn pptx_rounded_rect_segments(w: f64, h: f64, adj: f64) -> Vec<PathSeg> {
     ]
 }
 
+/// Partial rounded-rectangle presets mapped to `(top-left, top-right,
+/// bottom-right, bottom-left)` radii according to their ECMA definitions.
+fn pptx_partial_rounded_rect_segments(
+    prst: &str,
+    w: f64,
+    h: f64,
+    adj: f64,
+    adj1: f64,
+    adj2: f64,
+) -> Vec<PathSeg> {
+    let radius = |value: f64| w.min(h) * value.clamp(0.0, 50_000.0) / 100_000.0;
+    let (a, a1, a2) = (radius(adj), radius(adj1), radius(adj2));
+    let radii = match prst {
+        "round1Rect" => [0.0, a, 0.0, 0.0],
+        "round2SameRect" => [a1, a1, a2, a2],
+        "round2DiagRect" => [a1, a2, a1, a2],
+        _ => [0.0; 4],
+    };
+    corner_rect_segments(w, h, radii)
+}
+
+fn corner_rect_segments(w: f64, h: f64, radii: [f64; 4]) -> Vec<PathSeg> {
+    const K: f64 = 0.552_284_749_830_793_4;
+    let [tl, tr, br, bl] = radii;
+    let mut out = vec![PathSeg::Move(tl, 0.0), PathSeg::Line(w - tr, 0.0)];
+    if tr > 0.0 {
+        let k = tr * K;
+        out.push(PathSeg::Cubic(w - tr + k, 0.0, w, tr - k, w, tr));
+    }
+    out.push(PathSeg::Line(w, h - br));
+    if br > 0.0 {
+        let k = br * K;
+        out.push(PathSeg::Cubic(w, h - br + k, w - br + k, h, w - br, h));
+    }
+    out.push(PathSeg::Line(bl, h));
+    if bl > 0.0 {
+        let k = bl * K;
+        out.push(PathSeg::Cubic(bl - k, h, 0.0, h - bl + k, 0.0, h - bl));
+    }
+    if tl > 0.0 {
+        let k = tl * K;
+        out.push(PathSeg::Line(0.0, tl));
+        out.push(PathSeg::Cubic(0.0, tl - k, tl - k, 0.0, tl, 0.0));
+    }
+    out.push(PathSeg::Close);
+    out
+}
+
 /// Lower a DrawingML preset auto-shape to segments. Exact for the geometric
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
-/// rectangles, rounded rectangles with literal `adj` radius, ellipses
+/// rectangles, fully or partially rounded rectangles with literal radii, ellipses
 /// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
@@ -5886,6 +5956,10 @@ fn pptx_rounded_rect_segments(w: f64, h: f64, adj: f64) -> Vec<PathSeg> {
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
     match prst {
         "roundRect" => pptx_rounded_rect_segments(w, h, 16_667.0),
+        "round1Rect" => pptx_partial_rounded_rect_segments(prst, w, h, 16_667.0, 0.0, 0.0),
+        "round2SameRect" | "round2DiagRect" => {
+            pptx_partial_rounded_rect_segments(prst, w, h, 0.0, 16_667.0, 0.0)
+        }
         // Round shapes → an inscribed ellipse.
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
             ellipse_segments(w, h)
@@ -29692,6 +29766,51 @@ mod tests {
                 PathSeg::Close,
             ]
         );
+    }
+
+    #[test]
+    fn pptx_model_partial_round_rects_preserve_corner_specific_radii() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="round1Rect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="round2SameRect"><a:avLst><a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 12500"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="round2DiagRect"><a:avLst><a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 12500"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        const K: f64 = 0.552_284_749_830_793_4;
+        let BlockKind::Shape(one) = &slide.shapes[0].kind else {
+            panic!("expected round1Rect Shape");
+        };
+        assert_eq!(
+            one.segments,
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Cubic(80.0 + 20.0 * K, 0.0, 100.0, 20.0 - 20.0 * K, 100.0, 20.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        let BlockKind::Shape(same) = &slide.shapes[1].kind else {
+            panic!("expected round2SameRect Shape");
+        };
+        assert_eq!(same.segments[0], PathSeg::Move(20.0, 0.0));
+        assert!(same.segments.contains(&PathSeg::Line(10.0, 80.0)));
+        assert_eq!(same.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 4);
+        let BlockKind::Shape(diag) = &slide.shapes[2].kind else {
+            panic!("expected round2DiagRect Shape");
+        };
+        assert_eq!(diag.segments[0], PathSeg::Move(20.0, 0.0));
+        assert_eq!(diag.segments[1], PathSeg::Line(90.0, 0.0));
+        assert!(diag.segments.contains(&PathSeg::Line(10.0, 80.0)));
+        assert_eq!(diag.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 4);
     }
 
     #[test]

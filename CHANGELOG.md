@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.26] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `round1Rect`, `round2SameRect` and `round2DiagRect` outlines with
+  their corner-specific radii. Literal `adj`/`adj1`/`adj2` values select the exact
+  rounded top-right, top/bottom, or diagonal corners instead of falling back to a
+  sharp rectangle; zero-radius corners remain sharp as authored.
+
 ## [0.125.25] - 2026-12-07
 
 ### Fixed
