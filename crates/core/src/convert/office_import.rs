@@ -5445,7 +5445,8 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
                 adj2,
             }
         }
-        "parallelogram" | "trapezoid" | "homePlate" | "chevron" => {
+        "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "hexagon" | "octagon"
+        | "pentagon" => {
             PptxGeom::AdjustablePolygon {
                 name: name.to_string(),
                 adj,
@@ -5584,7 +5585,8 @@ fn pptx_parse_sp_pr(
                         preset_adj1 = 50_000.0;
                         preset_adj2 = 50_000.0;
                         preset_adj = match preset_name.as_str() {
-                            "parallelogram" | "trapezoid" => 25_000.0,
+                            "parallelogram" | "trapezoid" | "hexagon" => 25_000.0,
+                            "octagon" => 29_289.0,
                             "homePlate" | "chevron" => 50_000.0,
                             _ => 16_667.0,
                         };
@@ -6057,6 +6059,40 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
                 (d, h / 2.0),
             ]
         }
+        "hexagon" => {
+            let d = offset.min(w / 2.0);
+            vec![
+                (0.0, h / 2.0),
+                (d, 0.0),
+                (w - d, 0.0),
+                (w, h / 2.0),
+                (w - d, h),
+                (d, h),
+            ]
+        }
+        "octagon" => {
+            let d = offset.min(w.min(h) / 2.0);
+            vec![
+                (0.0, d),
+                (d, 0.0),
+                (w - d, 0.0),
+                (w, d),
+                (w, h - d),
+                (w - d, h),
+                (d, h),
+                (0.0, h - d),
+            ]
+        }
+        "pentagon" => {
+            let shoulder_y = h * 0.381_966_011_250_105_1;
+            vec![
+                (0.0, shoulder_y),
+                (w / 2.0, 0.0),
+                (w, shoulder_y),
+                (w * 0.809_016_994_374_947_5, h),
+                (w * 0.190_983_005_625_052_55, h),
+            ]
+        }
         _ => return pptx_rect_segments(w, h),
     };
     let mut out = Vec::with_capacity(points.len() + 1);
@@ -6075,7 +6111,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
 /// adjustments, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
-/// polygons, straight lines/connectors
+/// polygons, regular pentagon/hexagon/octagon outlines, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
 /// literal `a:avLst` adjustments. Every other preset (`star*`, callout shapes,
@@ -6093,7 +6129,11 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
         "snip2SameRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 16_667.0, 0.0),
         "snip2DiagRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 0.0, 16_667.0),
         "snipRoundRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 16_667.0, 16_667.0),
-        "parallelogram" | "trapezoid" => pptx_adjustable_polygon_segments(prst, w, h, 25_000.0),
+        "parallelogram" | "trapezoid" | "hexagon" => {
+            pptx_adjustable_polygon_segments(prst, w, h, 25_000.0)
+        }
+        "octagon" => pptx_adjustable_polygon_segments(prst, w, h, 29_289.0),
+        "pentagon" => pptx_adjustable_polygon_segments(prst, w, h, 0.0),
         "homePlate" | "chevron" => pptx_adjustable_polygon_segments(prst, w, h, 50_000.0),
         // Round shapes → an inscribed ellipse.
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
@@ -17720,8 +17760,9 @@ fn odf_line_endpoints(ln: &str, attrs: &[(String, String)]) -> Option<(f64, f64,
 /// and `draw:polyline`/`draw:polygon`/`draw:regular-polygon` point lists
 /// (`svg:viewBox` + `draw:points`). `draw:path` reuses the SVG path parser and
 /// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape`
-/// enhanced ellipse/rounded-rectangle/triangle/right-triangle/diamond and default
-/// single-arrow types reuse the same exact geometry; other enhanced-geometry
+/// enhanced ellipse/rounded-rectangle/triangle/right-triangle/diamond, regular
+/// pentagon/hexagon/octagon, and default single-arrow types reuse the same exact
+/// geometry; other enhanced-geometry
 /// paths fall back to the bounding rectangle — placement, fill and stroke are
 /// still imported, only the decorative outline is approximated.
 fn odf_shape_segments(
@@ -17735,6 +17776,9 @@ fn odf_shape_segments(
     match enhanced_type {
         Some("ellipse" | "ooxml-ellipse" | "circle") => return ellipse_segments(w, h),
         Some("round-rectangle") => return pptx_preset_segments("roundRect", w, h),
+        Some("hexagon") => return pptx_preset_segments("hexagon", w, h),
+        Some("octagon") => return pptx_preset_segments("octagon", w, h),
+        Some("pentagon" | "regular-pentagon") => return pptx_preset_segments("pentagon", w, h),
         Some("triangle") => return pptx_preset_segments("triangle", w, h),
         Some("right-triangle") => return pptx_preset_segments("rtTriangle", w, h),
         Some("diamond") => return pptx_preset_segments("diamond", w, h),
@@ -28324,6 +28368,24 @@ mod tests {
     }
 
     #[test]
+    fn odp_model_enhanced_octagon_preserves_default_outline() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="go" style:family="graphic">
+                 <style:graphic-properties draw:fill="solid" draw:fill-color="#FF0000"/>
+               </style:style>"##,
+            r#"<draw:custom-shape draw:style-name="go" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm">
+                 <draw:enhanced-geometry draw:type="octagon"/>
+               </draw:custom-shape>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        assert_eq!(shape.segments.len(), 9, "eight vertices plus close");
+        assert!(shape.segments.iter().all(|seg| !matches!(seg, PathSeg::Cubic(..))));
+        assert_ne!(shape.segments, pptx_rect_segments(4.0 * 28.3464567, 2.0 * 28.3464567));
+    }
+
+    #[test]
     fn odp_model_path_preserves_svg_path_geometry() {
         let slide = odp_model_slide_with_styles(
             r##"<style:style style:name="gp" style:family="graphic">
@@ -30025,6 +30087,43 @@ mod tests {
             PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 40.0),
             PathSeg::Line(80.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Line(20.0, 40.0),
             PathSeg::Close,
+        ]);
+    }
+
+    #[test]
+    fn pptx_model_regular_polygons_preserve_exact_vertices() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="hexagon"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="octagon"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="pentagon"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        assert_eq!(shapes[0], &vec![
+            PathSeg::Move(0.0, 40.0), PathSeg::Line(16.0, 0.0), PathSeg::Line(84.0, 0.0),
+            PathSeg::Line(100.0, 40.0), PathSeg::Line(84.0, 80.0), PathSeg::Line(16.0, 80.0),
+            PathSeg::Close,
+        ]);
+        assert_eq!(shapes[1], &vec![
+            PathSeg::Move(0.0, 20.0), PathSeg::Line(20.0, 0.0), PathSeg::Line(80.0, 0.0),
+            PathSeg::Line(100.0, 20.0), PathSeg::Line(100.0, 60.0), PathSeg::Line(80.0, 80.0),
+            PathSeg::Line(20.0, 80.0), PathSeg::Line(0.0, 60.0), PathSeg::Close,
+        ]);
+        let y = 80.0 * 0.381_966_011_250_105_1;
+        assert_eq!(shapes[2], &vec![
+            PathSeg::Move(0.0, y), PathSeg::Line(50.0, 0.0), PathSeg::Line(100.0, y),
+            PathSeg::Line(100.0 * 0.809_016_994_374_947_5, 80.0),
+            PathSeg::Line(100.0 * 0.190_983_005_625_052_55, 80.0), PathSeg::Close,
         ]);
     }
 

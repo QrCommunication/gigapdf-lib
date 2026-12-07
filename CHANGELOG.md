@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.29] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `pentagon`, `hexagon` and `octagon` outlines with exact regular
+  vertices and literal `adj` offsets where applicable. Equivalent ODP/ODG enhanced
+  custom shapes reuse the default pentagon/hexagon/octagon geometry instead of
+  becoming bounding rectangles.
+
 ## [0.125.28] - 2026-12-07
 
 ### Fixed
