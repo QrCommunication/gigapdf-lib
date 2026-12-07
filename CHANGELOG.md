@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.28] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `parallelogram`, `trapezoid`, `homePlate` and `chevron` as their
+  exact polygons with literal `adj` offsets. Slanted sides, the homePlate point,
+  and both chevron points now use the ECMA shorter-side formulas and main-axis
+  bounds instead of becoming bounding rectangles.
+
 ## [0.125.27] - 2026-12-07
 
 ### Fixed

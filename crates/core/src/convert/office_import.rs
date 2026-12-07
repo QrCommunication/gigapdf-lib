@@ -5415,6 +5415,8 @@ enum PptxGeom {
         adj1: f64,
         adj2: f64,
     },
+    /// An adjustable parallelogram, trapezoid, homePlate, or chevron.
+    AdjustablePolygon { name: String, adj: f64 },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
     /// extent (`a:pt` coordinates are in `[0..w]×[0..h]`, top-left origin).
     Custom {
@@ -5441,6 +5443,12 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
                 adj,
                 adj1,
                 adj2,
+            }
+        }
+        "parallelogram" | "trapezoid" | "homePlate" | "chevron" => {
+            PptxGeom::AdjustablePolygon {
+                name: name.to_string(),
+                adj,
             }
         }
         "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
@@ -5575,7 +5583,11 @@ fn pptx_parse_sp_pr(
                         preset_name = p.to_string();
                         preset_adj1 = 50_000.0;
                         preset_adj2 = 50_000.0;
-                        preset_adj = 16_667.0;
+                        preset_adj = match preset_name.as_str() {
+                            "parallelogram" | "trapezoid" => 25_000.0,
+                            "homePlate" | "chevron" => 50_000.0,
+                            _ => 16_667.0,
+                        };
                         match preset_name.as_str() {
                             "round2SameRect" | "round2DiagRect" | "snip2SameRect" => {
                                 preset_adj1 = 16_667.0;
@@ -5886,6 +5898,9 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
         PptxGeom::SnippedRect { name, adj, adj1, adj2 } => {
             pptx_snipped_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
         }
+        PptxGeom::AdjustablePolygon { name, adj } => {
+            pptx_adjustable_polygon_segments(name, w_pt, h_pt, *adj)
+        }
         // No geometry (or an empty custom path): the bounding rectangle.
         _ => pptx_rect_segments(w_pt, h_pt),
     }
@@ -6015,11 +6030,52 @@ fn corner_rect_segments_with_rounding(
     out
 }
 
+/// Adjustable polygon presets with the ECMA shorter-side and main-axis bounds.
+fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec<PathSeg> {
+    let offset = w.min(h) * adj.max(0.0) / 100_000.0;
+    let points: Vec<(f64, f64)> = match prst {
+        "parallelogram" => {
+            let d = offset.min(w);
+            vec![(0.0, h), (d, 0.0), (w, 0.0), (w - d, h)]
+        }
+        "trapezoid" => {
+            let d = offset.min(w / 2.0);
+            vec![(0.0, h), (d, 0.0), (w - d, 0.0), (w, h)]
+        }
+        "homePlate" => {
+            let d = offset.min(w);
+            vec![(0.0, 0.0), (w - d, 0.0), (w, h / 2.0), (w - d, h), (0.0, h)]
+        }
+        "chevron" => {
+            let d = offset.min(w);
+            vec![
+                (0.0, 0.0),
+                (w - d, 0.0),
+                (w, h / 2.0),
+                (w - d, h),
+                (0.0, h),
+                (d, h / 2.0),
+            ]
+        }
+        _ => return pptx_rect_segments(w, h),
+    };
+    let mut out = Vec::with_capacity(points.len() + 1);
+    for (index, (x, y)) in points.into_iter().enumerate() {
+        out.push(if index == 0 {
+            PathSeg::Move(x, y)
+        } else {
+            PathSeg::Line(x, y)
+        });
+    }
+    out.push(PathSeg::Close);
+    out
+}
+
 /// Lower a DrawingML preset auto-shape to segments. Exact for the geometric
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
-/// adjustments, ellipses
-/// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
+/// adjustments, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
+/// polygons, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
 /// literal `a:avLst` adjustments. Every other preset (`star*`, callout shapes,
@@ -6037,6 +6093,8 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
         "snip2SameRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 16_667.0, 0.0),
         "snip2DiagRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 0.0, 16_667.0),
         "snipRoundRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 16_667.0, 16_667.0),
+        "parallelogram" | "trapezoid" => pptx_adjustable_polygon_segments(prst, w, h, 25_000.0),
+        "homePlate" | "chevron" => pptx_adjustable_polygon_segments(prst, w, h, 50_000.0),
         // Round shapes → an inscribed ellipse.
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
             ellipse_segments(w, h)
@@ -29927,6 +29985,47 @@ mod tests {
         assert_eq!(mixed.segments[1], PathSeg::Line(90.0, 0.0));
         assert_eq!(mixed.segments[2], PathSeg::Line(100.0, 10.0));
         assert_eq!(mixed.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 1);
+    }
+
+    #[test]
+    fn pptx_model_adjustable_polygons_preserve_exact_vertices() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="parallelogram"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="trapezoid"><a:avLst><a:gd name="adj" fmla="val 20000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="homePlate"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="chevron"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FFFF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        assert_eq!(shapes[0], &vec![
+            PathSeg::Move(0.0, 80.0), PathSeg::Line(16.0, 0.0),
+            PathSeg::Line(100.0, 0.0), PathSeg::Line(84.0, 80.0), PathSeg::Close,
+        ]);
+        assert_eq!(shapes[1], &vec![
+            PathSeg::Move(0.0, 80.0), PathSeg::Line(16.0, 0.0),
+            PathSeg::Line(84.0, 0.0), PathSeg::Line(100.0, 80.0), PathSeg::Close,
+        ]);
+        assert_eq!(shapes[2], &vec![
+            PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 40.0),
+            PathSeg::Line(80.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Close,
+        ]);
+        assert_eq!(shapes[3], &vec![
+            PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 40.0),
+            PathSeg::Line(80.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Line(20.0, 40.0),
+            PathSeg::Close,
+        ]);
     }
 
     #[test]
