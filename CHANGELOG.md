@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.30] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `star5` outlines with the ten normalized DrawingML vertices and
+  the literal `adj` inner radius instead of becoming a bounding rectangle.
+
 ## [0.125.29] - 2026-12-07
 
 ### Fixed
