@@ -5393,6 +5393,12 @@ enum PptxGeom {
     /// A preset auto-shape name (`rect`, `roundRect`, `ellipse`, `line`,
     /// `straightConnector1`, …); lowered by [`pptx_preset_segments`].
     Preset(String),
+    /// A single arrow with its literal `a:avLst` adjustments (defaults 50000).
+    Arrow {
+        name: String,
+        adj1: f64,
+        adj2: f64,
+    },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
     /// extent (`a:pt` coordinates are in `[0..w]×[0..h]`, top-left origin).
     Custom {
@@ -5400,6 +5406,17 @@ enum PptxGeom {
         guide_w: f64,
         guide_h: f64,
     },
+}
+
+fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64) -> PptxGeom {
+    match name {
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => PptxGeom::Arrow {
+            name: name.to_string(),
+            adj1,
+            adj2,
+        },
+        _ => PptxGeom::Preset(name.to_string()),
+    }
 }
 
 /// One parsed `a:custGeom` path command (coordinates in the path's guide space,
@@ -5505,6 +5522,11 @@ fn pptx_parse_sp_pr(
     // Custom-dash stops (each `a:ds@d` is a per-mille of the line width).
     let mut dash_perm: Vec<f64> = Vec::new();
     let mut in_cust_dash = false;
+    // Preset geometry adjustments (`a:prstGeom/a:avLst/a:gd`).
+    let mut in_prst_geom = false;
+    let mut preset_name = String::new();
+    let mut preset_adj1 = 50_000.0;
+    let mut preset_adj2 = 50_000.0;
 
     while let Some(tok) = x.next() {
         match tok {
@@ -5515,7 +5537,27 @@ fn pptx_parse_sp_pr(
                 }
                 "prstGeom" => {
                     if let Some(p) = attr(&attrs, "prst") {
-                        style.geom = PptxGeom::Preset(p.to_string());
+                        preset_name = p.to_string();
+                        preset_adj1 = 50_000.0;
+                        preset_adj2 = 50_000.0;
+                        in_prst_geom = !sc;
+                        style.geom =
+                            pptx_preset_geom(&preset_name, preset_adj1, preset_adj2);
+                    }
+                }
+                "gd" if in_prst_geom => {
+                    let value = attr(&attrs, "fmla")
+                        .and_then(|fmla| fmla.strip_prefix("val "))
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        .filter(|value| value.is_finite());
+                    if let (Some(name), Some(value)) = (attr(&attrs, "name"), value) {
+                        match name {
+                            "adj1" => preset_adj1 = value,
+                            "adj2" => preset_adj2 = value,
+                            _ => continue,
+                        }
+                        style.geom =
+                            pptx_preset_geom(&preset_name, preset_adj1, preset_adj2);
                     }
                 }
                 "custGeom" if !sc => in_cust = true,
@@ -5698,6 +5740,7 @@ fn pptx_parse_sp_pr(
                         }
                     }
                     "gradFill" => in_shape_grad = false,
+                    "prstGeom" => in_prst_geom = false,
                     "outerShdw" => in_shdw = false,
                     "ln" => in_ln = false,
                     "custGeom" => {
@@ -5780,6 +5823,10 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
             guide_h,
         } if !cmds.is_empty() => pptx_custom_segments(cmds, *guide_w, *guide_h, w_pt, h_pt),
         PptxGeom::Preset(p) => pptx_preset_segments(p, w_pt, h_pt),
+        PptxGeom::Arrow { name, adj1, adj2 } => {
+            pptx_arrow_segments_adjusted(name, w_pt, h_pt, *adj1, *adj2)
+                .unwrap_or_else(|| pptx_rect_segments(w_pt, h_pt))
+        }
         // No geometry (or an empty custom path): the bounding rectangle.
         _ => pptx_rect_segments(w_pt, h_pt),
     }
@@ -5800,9 +5847,9 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles (incl. rounded/snipped, approximated as plain rectangles), ellipses
 /// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
-/// (the box diagonal), exact triangle/right-triangle/diamond polygons, and the
-/// default ECMA right/left/up/down-arrow outlines. Every other preset (`star*`,
-/// callout shapes, bent/curved connectors…) falls back to the bounding rectangle so the
+/// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
+/// right/left/up/down-arrow outlines with literal `a:avLst` adjustments. Every
+/// other preset (`star*`, callout shapes, bent/curved connectors…) falls back to the bounding rectangle so the
 /// shape's placement, fill and stroke are still imported — its decorative outline
 /// is the only thing approximated (the model has no preset-shape library).
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
@@ -5843,49 +5890,81 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
     }
 }
 
-/// Default ECMA-376 single-arrow outlines (`adj1 = adj2 = 50000`): the head
-/// length is half the shorter box side and the shaft spans half the cross-axis.
+/// Default ECMA-376 single-arrow outlines (`adj1 = adj2 = 50000`).
 fn pptx_arrow_segments(prst: &str, w: f64, h: f64) -> Option<Vec<PathSeg>> {
-    let head = w.min(h) / 2.0;
-    let (x1, x2) = (w / 4.0, 3.0 * w / 4.0);
-    let (y1, y2) = (h / 4.0, 3.0 * h / 4.0);
+    pptx_arrow_segments_adjusted(prst, w, h, 50_000.0, 50_000.0)
+}
+
+/// ECMA-376 single-arrow outlines with literal `a:avLst` adjustments. `adj1`
+/// controls the shaft's half-width and `adj2` the head length, bounded to the
+/// main axis as prescribed by the preset guide formulas.
+fn pptx_arrow_segments_adjusted(
+    prst: &str,
+    w: f64,
+    h: f64,
+    adj1: f64,
+    adj2: f64,
+) -> Option<Vec<PathSeg>> {
+    let a1 = adj1.clamp(0.0, 100_000.0);
+    let a2 = adj2.clamp(0.0, 100_000.0);
+    let head = w.min(h) * a2 / 100_000.0;
+    let (x1, x2) = (
+        w / 2.0 - w * a1 / 200_000.0,
+        w / 2.0 + w * a1 / 200_000.0,
+    );
+    let (y1, y2) = (
+        h / 2.0 - h * a1 / 200_000.0,
+        h / 2.0 + h * a1 / 200_000.0,
+    );
     let points: Vec<(f64, f64)> = match prst {
-        "rightArrow" => vec![
-            (0.0, y1),
-            (w - head, y1),
-            (w - head, 0.0),
-            (w, h / 2.0),
-            (w - head, h),
-            (w - head, y2),
-            (0.0, y2),
-        ],
-        "leftArrow" => vec![
-            (w, y1),
-            (head, y1),
-            (head, 0.0),
-            (0.0, h / 2.0),
-            (head, h),
-            (head, y2),
-            (w, y2),
-        ],
-        "upArrow" => vec![
-            (0.0, head),
-            (w / 2.0, 0.0),
-            (w, head),
-            (x2, head),
-            (x2, h),
-            (x1, h),
-            (x1, head),
-        ],
-        "downArrow" => vec![
-            (0.0, h - head),
-            (x1, h - head),
-            (x1, 0.0),
-            (x2, 0.0),
-            (x2, h - head),
-            (w, h - head),
-            (w / 2.0, h),
-        ],
+        "rightArrow" => {
+            let head = head.min(w);
+            vec![
+                (0.0, y1),
+                (w - head, y1),
+                (w - head, 0.0),
+                (w, h / 2.0),
+                (w - head, h),
+                (w - head, y2),
+                (0.0, y2),
+            ]
+        }
+        "leftArrow" => {
+            let head = head.min(w);
+            vec![
+                (w, y1),
+                (head, y1),
+                (head, 0.0),
+                (0.0, h / 2.0),
+                (head, h),
+                (head, y2),
+                (w, y2),
+            ]
+        }
+        "upArrow" => {
+            let head = head.min(h);
+            vec![
+                (0.0, head),
+                (w / 2.0, 0.0),
+                (w, head),
+                (x2, head),
+                (x2, h),
+                (x1, h),
+                (x1, head),
+            ]
+        }
+        "downArrow" => {
+            let head = head.min(h);
+            vec![
+                (0.0, h - head),
+                (x1, h - head),
+                (x1, 0.0),
+                (x2, 0.0),
+                (x2, h - head),
+                (w, h - head),
+                (w / 2.0, h),
+            ]
+        }
         _ => return None,
     };
     let mut out = Vec::with_capacity(points.len() + 1);
@@ -29378,6 +29457,58 @@ mod tests {
                 PathSeg::Line(75.0, 40.0),
                 PathSeg::Line(100.0, 40.0),
                 PathSeg::Line(50.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_model_arrow_adjustments_override_defaults() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="rightArrow"><a:avLst>
+                  <a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 25000"/>
+                </a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+              </p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="upArrow"><a:avLst>
+                  <a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 25000"/>
+                </a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>
+              </p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::Shape(right) = &slide.shapes[0].kind else {
+            panic!("expected right arrow Shape");
+        };
+        assert_eq!(
+            right.segments,
+            vec![
+                PathSeg::Move(0.0, 30.0),
+                PathSeg::Line(80.0, 30.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(80.0, 80.0),
+                PathSeg::Line(80.0, 50.0),
+                PathSeg::Line(0.0, 50.0),
+                PathSeg::Close,
+            ]
+        );
+        let BlockKind::Shape(up) = &slide.shapes[1].kind else {
+            panic!("expected up arrow Shape");
+        };
+        assert_eq!(
+            up.segments,
+            vec![
+                PathSeg::Move(0.0, 20.0),
+                PathSeg::Line(50.0, 0.0),
+                PathSeg::Line(100.0, 20.0),
+                PathSeg::Line(62.5, 20.0),
+                PathSeg::Line(62.5, 80.0),
+                PathSeg::Line(37.5, 80.0),
+                PathSeg::Line(37.5, 20.0),
                 PathSeg::Close,
             ]
         );

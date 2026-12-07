@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.23] - 2026-12-07
+
+### Fixed
+
+- Honour literal PPTX `a:prstGeom/a:avLst/a:gd` values for single-arrow `adj1`
+  and `adj2`. Custom shaft widths and head lengths now drive the ECMA guide
+  formulas for right, left, up and down arrows instead of always using 50000;
+  values are finite-checked and clamped to the prescribed geometry bounds.
+
 ## [0.125.22] - 2026-12-07
 
 ### Fixed
