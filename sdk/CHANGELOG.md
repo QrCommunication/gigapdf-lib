@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.22] - 2026-12-07
+
+### Fixed
+
+- Import PPTX and ODP/ODG right/left/up/down arrows with their default ECMA
+  seven-vertex geometry rather than bounding rectangles. Custom non-default arrow
+  adjustments are not yet evaluated.
+
 ## [0.125.21] - 2026-12-07
 
 ### Fixed

@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.22] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `rightArrow`, `leftArrow`, `upArrow` and `downArrow` outlines and
+  equivalent ODP/ODG enhanced custom shapes using the ECMA default adjustments
+  (`adj1 = adj2 = 50000`). The seven-vertex paths honour the shorter-side head
+  length and shaft proportions instead of becoming bounding rectangles. Custom
+  non-default adjustment values remain a separate limitation.
+
 ## [0.125.21] - 2026-12-07
 
 ### Fixed

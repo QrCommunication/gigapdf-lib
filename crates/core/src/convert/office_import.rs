@@ -5800,8 +5800,9 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles (incl. rounded/snipped, approximated as plain rectangles), ellipses
 /// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
-/// (the box diagonal), and exact triangle/right-triangle/diamond polygons. Every
-/// other preset (`star*`, `arrow*`, callout shapes, bent/curved connectors…) falls back to the bounding rectangle so the
+/// (the box diagonal), exact triangle/right-triangle/diamond polygons, and the
+/// default ECMA right/left/up/down-arrow outlines. Every other preset (`star*`,
+/// callout shapes, bent/curved connectors…) falls back to the bounding rectangle so the
 /// shape's placement, fill and stroke are still imported — its decorative outline
 /// is the only thing approximated (the model has no preset-shape library).
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
@@ -5834,9 +5835,69 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             PathSeg::Line(0.0, h / 2.0),
             PathSeg::Close,
         ],
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => {
+            pptx_arrow_segments(prst, w, h).unwrap_or_else(|| pptx_rect_segments(w, h))
+        }
         // Rectangles and everything else: the bounding box rectangle.
         _ => pptx_rect_segments(w, h),
     }
+}
+
+/// Default ECMA-376 single-arrow outlines (`adj1 = adj2 = 50000`): the head
+/// length is half the shorter box side and the shaft spans half the cross-axis.
+fn pptx_arrow_segments(prst: &str, w: f64, h: f64) -> Option<Vec<PathSeg>> {
+    let head = w.min(h) / 2.0;
+    let (x1, x2) = (w / 4.0, 3.0 * w / 4.0);
+    let (y1, y2) = (h / 4.0, 3.0 * h / 4.0);
+    let points: Vec<(f64, f64)> = match prst {
+        "rightArrow" => vec![
+            (0.0, y1),
+            (w - head, y1),
+            (w - head, 0.0),
+            (w, h / 2.0),
+            (w - head, h),
+            (w - head, y2),
+            (0.0, y2),
+        ],
+        "leftArrow" => vec![
+            (w, y1),
+            (head, y1),
+            (head, 0.0),
+            (0.0, h / 2.0),
+            (head, h),
+            (head, y2),
+            (w, y2),
+        ],
+        "upArrow" => vec![
+            (0.0, head),
+            (w / 2.0, 0.0),
+            (w, head),
+            (x2, head),
+            (x2, h),
+            (x1, h),
+            (x1, head),
+        ],
+        "downArrow" => vec![
+            (0.0, h - head),
+            (x1, h - head),
+            (x1, 0.0),
+            (x2, 0.0),
+            (x2, h - head),
+            (w, h - head),
+            (w / 2.0, h),
+        ],
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(points.len() + 1);
+    for (index, (x, y)) in points.into_iter().enumerate() {
+        out.push(if index == 0 {
+            PathSeg::Move(x, y)
+        } else {
+            PathSeg::Line(x, y)
+        });
+    }
+    out.push(PathSeg::Close);
+    Some(out)
 }
 
 /// A circle/ellipse inscribed in the `w`×`h` box as four cubic Béziers (the
@@ -17308,10 +17369,10 @@ fn odf_line_endpoints(ln: &str, attrs: &[(String, String)]) -> Option<(f64, f64,
 /// and `draw:polyline`/`draw:polygon`/`draw:regular-polygon` point lists
 /// (`svg:viewBox` + `draw:points`). `draw:path` reuses the SVG path parser and
 /// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape`
-/// enhanced ellipse/triangle/right-triangle/diamond types reuse the same exact
-/// geometry; other enhanced-geometry mini-language paths fall back to the bounding
-/// rectangle — placement, fill and stroke are still imported, only the decorative
-/// outline is approximated.
+/// enhanced ellipse/triangle/right-triangle/diamond and default single-arrow
+/// types reuse the same exact geometry; other enhanced-geometry mini-language
+/// paths fall back to the bounding rectangle — placement, fill and stroke are
+/// still imported, only the decorative outline is approximated.
 fn odf_shape_segments(
     ln: &str,
     attrs: &[(String, String)],
@@ -17325,6 +17386,10 @@ fn odf_shape_segments(
         Some("triangle") => return pptx_preset_segments("triangle", w, h),
         Some("right-triangle") => return pptx_preset_segments("rtTriangle", w, h),
         Some("diamond") => return pptx_preset_segments("diamond", w, h),
+        Some("right-arrow") => return pptx_preset_segments("rightArrow", w, h),
+        Some("left-arrow") => return pptx_preset_segments("leftArrow", w, h),
+        Some("up-arrow") => return pptx_preset_segments("upArrow", w, h),
+        Some("down-arrow") => return pptx_preset_segments("downArrow", w, h),
         _ => {}
     }
     match ln {
@@ -27851,6 +27916,36 @@ mod tests {
     }
 
     #[test]
+    fn odp_model_enhanced_left_arrow_preserves_default_outline() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="ga" style:family="graphic">
+                 <style:graphic-properties draw:fill="solid" draw:fill-color="#FF0000"/>
+               </style:style>"##,
+            r#"<draw:custom-shape draw:style-name="ga" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm">
+                 <draw:enhanced-geometry draw:type="left-arrow"/>
+               </draw:custom-shape>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        let cm = 28.3464567;
+        let (w, h) = (4.0 * cm, 2.0 * cm);
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(w, h / 4.0),
+                PathSeg::Line(cm, h / 4.0),
+                PathSeg::Line(cm, 0.0),
+                PathSeg::Line(0.0, h / 2.0),
+                PathSeg::Line(cm, h),
+                PathSeg::Line(cm, 3.0 * h / 4.0),
+                PathSeg::Line(w, 3.0 * h / 4.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
     fn odp_model_path_preserves_svg_path_geometry() {
         let slide = odp_model_slide_with_styles(
             r##"<style:style style:name="gp" style:family="graphic">
@@ -29221,6 +29316,68 @@ mod tests {
                 PathSeg::Move(0.0, 0.0),
                 PathSeg::Line(100.0, 80.0),
                 PathSeg::Line(0.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_model_right_arrow_preset_preserves_default_outline() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp>
+                <p:spPr>
+                  <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                  <a:prstGeom prst="rightArrow"><a:avLst/></a:prstGeom>
+                  <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                </p:spPr>
+                <p:txBody><a:p/></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(0.0, 20.0),
+                PathSeg::Line(60.0, 20.0),
+                PathSeg::Line(60.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(60.0, 80.0),
+                PathSeg::Line(60.0, 60.0),
+                PathSeg::Line(0.0, 60.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_vertical_arrow_presets_use_exact_default_vertices() {
+        assert_eq!(
+            pptx_preset_segments("upArrow", 100.0, 80.0),
+            vec![
+                PathSeg::Move(0.0, 40.0),
+                PathSeg::Line(50.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(75.0, 40.0),
+                PathSeg::Line(75.0, 80.0),
+                PathSeg::Line(25.0, 80.0),
+                PathSeg::Line(25.0, 40.0),
+                PathSeg::Close,
+            ]
+        );
+        assert_eq!(
+            pptx_preset_segments("downArrow", 100.0, 80.0),
+            vec![
+                PathSeg::Move(0.0, 40.0),
+                PathSeg::Line(25.0, 40.0),
+                PathSeg::Line(25.0, 0.0),
+                PathSeg::Line(75.0, 0.0),
+                PathSeg::Line(75.0, 40.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(50.0, 80.0),
                 PathSeg::Close,
             ]
         );
