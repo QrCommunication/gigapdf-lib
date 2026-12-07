@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.39] - 2026-12-08
+
+### Fixed
+
+- Import PPTX diagonal stripes with their exact quadrilateral and literal offsets
+  rather than a bounding rectangle.
+
 ## [0.125.38] - 2026-12-07
 
 ### Fixed

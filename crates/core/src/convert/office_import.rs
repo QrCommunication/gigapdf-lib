@@ -5448,7 +5448,7 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
                 adj2,
             }
         }
-        "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "hexagon" | "octagon"
+        "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "diagStripe" | "hexagon" | "octagon"
         | "pentagon" | "star4" | "star5" | "star6" | "star7" | "star8" | "mathPlus" | "mathMinus"
         | "mathMultiply" => {
             PptxGeom::AdjustablePolygon {
@@ -5607,7 +5607,7 @@ fn pptx_parse_sp_pr(
                             "star6" => 28_868.0,
                             "star7" => 34_601.0,
                             "star8" => 37_500.0,
-                            "homePlate" | "chevron" => 50_000.0,
+                            "homePlate" | "chevron" | "diagStripe" => 50_000.0,
                             _ => 16_667.0,
                         };
                         match preset_name.as_str() {
@@ -6079,6 +6079,11 @@ fn corner_rect_segments_with_rounding(
 fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec<PathSeg> {
     let offset = w.min(h) * adj.max(0.0) / 100_000.0;
     let points: Vec<(f64, f64)> = match prst {
+        "diagStripe" => {
+            let x = w * adj.clamp(0.0, 100_000.0) / 100_000.0;
+            let y = h * adj.clamp(0.0, 100_000.0) / 100_000.0;
+            vec![(0.0, y), (x, 0.0), (w, 0.0), (0.0, h)]
+        }
         "parallelogram" => {
             let d = offset.min(w);
             vec![(0.0, h), (d, 0.0), (w, 0.0), (w - d, h)]
@@ -6388,7 +6393,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
 /// adjustments, concave-corner plaques, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
-/// polygons, regular pentagon/hexagon/octagon, normalized four-to-eight-point star
+/// polygons and diagonal stripes, regular pentagon/hexagon/octagon, normalized four-to-eight-point star
 /// and math-plus/math-minus/math-multiply outlines, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
@@ -6421,7 +6426,9 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
         "star7" => pptx_adjustable_polygon_segments(prst, w, h, 34_601.0),
         "star8" => pptx_adjustable_polygon_segments(prst, w, h, 37_500.0),
         "pentagon" => pptx_adjustable_polygon_segments(prst, w, h, 0.0),
-        "homePlate" | "chevron" => pptx_adjustable_polygon_segments(prst, w, h, 50_000.0),
+        "homePlate" | "chevron" | "diagStripe" => {
+            pptx_adjustable_polygon_segments(prst, w, h, 50_000.0)
+        }
         // Round shapes → an inscribed ellipse.
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
             ellipse_segments(w, h)
@@ -30711,6 +30718,33 @@ mod tests {
             assert_eq!(segments[1], PathSeg::Cubic(k, radius, radius, k, radius, 0.0));
             assert_eq!(segments[2], PathSeg::Line(100.0 - radius, 0.0));
             assert_eq!(segments[8], PathSeg::Close);
+        }
+    }
+
+    #[test]
+    fn pptx_model_diagonal_stripe_preserves_default_and_literal_adjustment() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="diagStripe"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="diagStripe"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        for (index, offset) in [50.0, 25.0].into_iter().enumerate() {
+            assert_eq!(shapes[index], &vec![
+                PathSeg::Move(0.0, offset),
+                PathSeg::Line(offset, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(0.0, 100.0),
+                PathSeg::Close,
+            ]);
         }
     }
 

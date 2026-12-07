@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.39] - 2026-12-08
+
+### Fixed
+
+- Preserve PPTX `diagStripe` quadrilaterals with the literal `adj` horizontal and
+  vertical offsets instead of becoming a bounding rectangle.
+
 ## [0.125.38] - 2026-12-07
 
 ### Fixed
