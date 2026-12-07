@@ -5799,9 +5799,9 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
 /// Lower a DrawingML preset auto-shape to segments. Exact for the geometric
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles (incl. rounded/snipped, approximated as plain rectangles), ellipses
-/// (a 4-cubic Bézier circle inscribed in the box) and straight lines/connectors
-/// (the box diagonal). Every other preset (`triangle`, `star*`, `arrow*`, callout
-/// shapes, bent/curved connectors…) falls back to the bounding rectangle so the
+/// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
+/// (the box diagonal), and exact triangle/right-triangle/diamond polygons. Every
+/// other preset (`star*`, `arrow*`, callout shapes, bent/curved connectors…) falls back to the bounding rectangle so the
 /// shape's placement, fill and stroke are still imported — its decorative outline
 /// is the only thing approximated (the model has no preset-shape library).
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
@@ -5815,6 +5815,25 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
         "line" | "straightConnector1" => {
             vec![PathSeg::Move(0.0, 0.0), PathSeg::Line(w, h)]
         }
+        "triangle" => vec![
+            PathSeg::Move(w / 2.0, 0.0),
+            PathSeg::Line(w, h),
+            PathSeg::Line(0.0, h),
+            PathSeg::Close,
+        ],
+        "rtTriangle" => vec![
+            PathSeg::Move(0.0, 0.0),
+            PathSeg::Line(w, h),
+            PathSeg::Line(0.0, h),
+            PathSeg::Close,
+        ],
+        "diamond" => vec![
+            PathSeg::Move(w / 2.0, 0.0),
+            PathSeg::Line(w, h / 2.0),
+            PathSeg::Line(w / 2.0, h),
+            PathSeg::Line(0.0, h / 2.0),
+            PathSeg::Close,
+        ],
         // Rectangles and everything else: the bounding box rectangle.
         _ => pptx_rect_segments(w, h),
     }
@@ -17288,8 +17307,9 @@ fn odf_line_endpoints(ln: &str, attrs: &[(String, String)]) -> Option<(f64, f64,
 /// (`draw:ellipse`/`draw:circle`), explicit `draw:line`/`draw:connector` endpoints
 /// and `draw:polyline`/`draw:polygon`/`draw:regular-polygon` point lists
 /// (`svg:viewBox` + `draw:points`). `draw:path` reuses the SVG path parser and
-/// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape` (its
-/// `draw:enhanced-geometry` path mini-language) falls back to the bounding
+/// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape`
+/// enhanced ellipse/triangle/right-triangle/diamond types reuse the same exact
+/// geometry; other enhanced-geometry mini-language paths fall back to the bounding
 /// rectangle — placement, fill and stroke are still imported, only the decorative
 /// outline is approximated.
 fn odf_shape_segments(
@@ -17300,8 +17320,12 @@ fn odf_shape_segments(
     endpoints: Option<(f64, f64, f64, f64)>,
     enhanced_type: Option<&str>,
 ) -> Vec<PathSeg> {
-    if matches!(enhanced_type, Some("ellipse" | "ooxml-ellipse" | "circle")) {
-        return ellipse_segments(w, h);
+    match enhanced_type {
+        Some("ellipse" | "ooxml-ellipse" | "circle") => return ellipse_segments(w, h),
+        Some("triangle") => return pptx_preset_segments("triangle", w, h),
+        Some("right-triangle") => return pptx_preset_segments("rtTriangle", w, h),
+        Some("diamond") => return pptx_preset_segments("diamond", w, h),
+        _ => {}
     }
     match ln {
         "ellipse" | "circle" => ellipse_segments(w, h),
@@ -27800,6 +27824,33 @@ mod tests {
     }
 
     #[test]
+    fn odp_model_enhanced_diamond_preserves_polygon_outline() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="gd" style:family="graphic">
+                 <style:graphic-properties draw:fill="solid" draw:fill-color="#FF0000"/>
+               </style:style>"##,
+            r#"<draw:custom-shape draw:style-name="gd" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm">
+                 <draw:enhanced-geometry draw:type="diamond"/>
+               </draw:custom-shape>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        let cm = 28.3464567;
+        let (w, h) = (4.0 * cm, 2.0 * cm);
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(w / 2.0, 0.0),
+                PathSeg::Line(w, h / 2.0),
+                PathSeg::Line(w / 2.0, h),
+                PathSeg::Line(0.0, h / 2.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
     fn odp_model_path_preserves_svg_path_geometry() {
         let slide = odp_model_slide_with_styles(
             r##"<style:style style:name="gp" style:family="graphic">
@@ -29131,6 +29182,47 @@ mod tests {
                 .iter()
                 .all(|s| matches!(s, PathSeg::Cubic(..))),
             "four cubic Béziers"
+        );
+    }
+
+    #[test]
+    fn pptx_model_triangle_preset_preserves_triangle_outline() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp>
+                <p:spPr>
+                  <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                  <a:prstGeom prst="triangle"><a:avLst/></a:prstGeom>
+                  <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                </p:spPr>
+                <p:txBody><a:p/></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(50.0, 0.0),
+                PathSeg::Line(100.0, 100.0),
+                PathSeg::Line(0.0, 100.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_right_triangle_preset_uses_exact_vertices() {
+        assert_eq!(
+            pptx_preset_segments("rtTriangle", 100.0, 80.0),
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Close,
+            ]
         );
     }
 

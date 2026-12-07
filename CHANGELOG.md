@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.21] - 2026-12-07
+
+### Fixed
+
+- Preserve exact polygon outlines for PPTX `triangle`, `rtTriangle` and `diamond`
+  presets and equivalent ODP/ODG enhanced custom-shape types. Their real vertices
+  now survive model reconstruction and direct Office→PDF instead of being replaced
+  by the shape's bounding rectangle; fill, stroke and placement are unchanged.
+
 ## [0.125.20] - 2026-12-07
 
 ### Fixed
