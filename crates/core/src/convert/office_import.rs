@@ -5403,7 +5403,7 @@ enum PptxGeom {
 }
 
 /// One parsed `a:custGeom` path command (coordinates in the path's guide space,
-/// top-left origin / Y-down — mapped to the box and Y-flipped in
+/// top-left origin / Y-down, mapped to the model's top-down local frame by
 /// [`pptx_custom_segments`]).
 enum PptxPathCmd {
     Move(f64, f64),
@@ -5769,11 +5769,9 @@ fn pptx_parse_sp_pr(
     (xfrm, have_xfrm, style)
 }
 
-/// Lower a shape's geometry to model [`Shape`] segments in **frame-local, Y-up**
-/// coordinates: `(0,0)` is the frame's lower-left corner and `(w,h)` its
-/// upper-right (the convention [`place_shape`](crate::convert::project) and the
-/// HTML/SVG exporters expect — segments are translated by the frame origin and
-/// Y-flipped at paint time). `w_pt`/`h_pt` are the shape box size in points.
+/// Lower a shape's geometry to frame-local model [`Shape`] segments. DrawingML
+/// and the model both use top-down coordinates; `w_pt`/`h_pt` are the shape box
+/// size in points.
 fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
     match geom {
         PptxGeom::Custom {
@@ -5787,7 +5785,7 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
     }
 }
 
-/// The box outline as a closed rectangle (frame-local, Y-up).
+/// The box outline as a closed rectangle in frame-local top-down coordinates.
 fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
     vec![
         PathSeg::Move(0.0, 0.0),
@@ -5812,8 +5810,8 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
             ellipse_segments(w, h)
         }
-        // Straight lines & straight connectors → the box diagonal (bottom-left to
-        // top-right, honouring the shape's flips via its frame rotation upstream).
+        // Straight lines & straight connectors → the box diagonal (top-left to
+        // bottom-right, honouring the shape's flips via its frame rotation upstream).
         "line" | "straightConnector1" => {
             vec![PathSeg::Move(0.0, 0.0), PathSeg::Line(w, h)]
         }
@@ -5823,8 +5821,7 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
 }
 
 /// A circle/ellipse inscribed in the `w`×`h` box as four cubic Béziers (the
-/// standard `k = 0.5522847498` control-point ratio), in frame-local Y-up
-/// coordinates.
+/// standard `k = 0.5522847498` control-point ratio), in frame-local coordinates.
 fn ellipse_segments(w: f64, h: f64) -> Vec<PathSeg> {
     let (cx, cy) = (w / 2.0, h / 2.0);
     let (rx, ry) = (w / 2.0, h / 2.0);
@@ -5841,10 +5838,10 @@ fn ellipse_segments(w: f64, h: f64) -> Vec<PathSeg> {
 }
 
 /// Map parsed custom-geometry commands (path guide space, top-left origin) to
-/// frame-local Y-up segments: scale `[0..guide]→[0..box]`, then flip Y
-/// (`y_local = h_pt - y_top`). A zero/absent guide extent falls back to the box
-/// size (treat coordinates as already in points). `a:quadBezTo` is degree-elevated
-/// to a cubic about the running point.
+/// frame-local top-down segments: scale `[0..guide]→[0..box]` without a Y flip.
+/// A zero/absent guide extent falls back to the box size (treat coordinates as
+/// already in points). `a:quadBezTo` is degree-elevated to a cubic about the
+/// running point.
 fn pptx_custom_segments(
     cmds: &[PptxPathCmd],
     guide_w: f64,
@@ -5854,8 +5851,8 @@ fn pptx_custom_segments(
 ) -> Vec<PathSeg> {
     let sx = if guide_w > 0.0 { w_pt / guide_w } else { 1.0 };
     let sy = if guide_h > 0.0 { h_pt / guide_h } else { 1.0 };
-    // (gx, gy) guide → frame-local Y-up point.
-    let map = |gx: f64, gy: f64| (gx * sx, h_pt - gy * sy);
+    // (gx, gy) guide → frame-local top-down point.
+    let map = |gx: f64, gy: f64| (gx * sx, gy * sy);
     let mut out: Vec<PathSeg> = Vec::new();
     // Running point (frame-local) for quad→cubic elevation.
     let mut cur = (0.0_f64, 0.0_f64);
@@ -29183,7 +29180,7 @@ mod tests {
     #[test]
     fn pptx_model_custom_geom_freeform_outline_is_preserved() {
         // A text-less `a:custGeom` triangle → a Shape whose outline is the parsed
-        // path (guide space mapped into the box, Y-flipped to frame-local).
+        // path (guide space mapped into the box in native top-down coordinates).
         let slide = pptx_model_slide(
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
               <p:sp>
@@ -29205,14 +29202,14 @@ mod tests {
         let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
             panic!("expected Shape");
         };
-        // 1270000 EMU = 100pt box; guide 100×100 → scale 1:1; Y flipped
-        // (guide top-left/Y-down → frame-local Y-up): (x, 100 - y).
+        // 1270000 EMU = 100pt box; guide 100×100 → scale 1:1. Both guide space
+        // and model space are top-down, so coordinates pass through unflipped.
         assert_eq!(
             shape.segments,
             vec![
-                PathSeg::Move(0.0, 0.0),
-                PathSeg::Line(100.0, 0.0),
-                PathSeg::Line(50.0, 100.0),
+                PathSeg::Move(0.0, 100.0),
+                PathSeg::Line(100.0, 100.0),
+                PathSeg::Line(50.0, 0.0),
                 PathSeg::Close,
             ]
         );

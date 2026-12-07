@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.19] - 2026-12-07
+
+### Fixed
+
+- Keep PPTX custom freeform paths top-down in `toModel()`. Asymmetric lines,
+  cubic curves and quadratic conversions are no longer mirrored vertically by
+  `modelToPdf()` or Office re-export.
+
 ## [0.125.18] - 2026-12-07
 
 ### Fixed

@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.19] - 2026-12-07
+
+### Fixed
+
+- Preserve the original orientation of PPTX `a:custGeom` freeform paths in model
+  reconstruction. Move, line, cubic and degree-elevated quadratic coordinates are
+  scaled from path-guide space into the model's native top-down local frame
+  without the former vertical flip, so `modelToPdf` and Office re-export retain
+  asymmetric custom shapes.
+
 ## [0.125.18] - 2026-12-07
 
 ### Fixed
