@@ -860,14 +860,29 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     // to `fill`/`stroke`/`stroke-width`/`stroke-dasharray`. PDF geometry is in
     // user space (origin bottom-left, Y up); SVG is top-left/Y down, so points
     // are translated to the bounds origin and flipped vertically.
-    let Some((min_x, min_y, max_x, max_y)) = shape_bounds(&shape.segments) else {
+    let Some((mut min_x, mut min_y, mut max_x, mut max_y)) = shape_bounds(&shape.segments) else {
         // No drawable geometry (empty path or a single point): fall back to a
         // tiny bordered box so the shape is acknowledged rather than dropped.
         out.push_str(&shape_placeholder(shape));
         return;
     };
+    let half_stroke = shape
+        .stroke
+        .map(|_| shape.stroke_width.max(0.0) * 0.5)
+        .unwrap_or(0.0);
+    let pad_x = if (max_x - min_x).abs() < 1e-9 { half_stroke } else { 0.0 };
+    let pad_y = if (max_y - min_y).abs() < 1e-9 { half_stroke } else { 0.0 };
+    min_x -= pad_x;
+    max_x += pad_x;
+    min_y -= pad_y;
+    max_y += pad_y;
     let width = max_x - min_x;
     let height = max_y - min_y;
+    let offset = if pad_x > 0.0 || pad_y > 0.0 {
+        format!("margin-left:{}pt;margin-top:{}pt", n(-pad_x), n(-pad_y))
+    } else {
+        String::new()
+    };
 
     let mut d = String::new();
     // (x, y) in PDF user space → (x - min_x, max_y - y) in SVG space.
@@ -918,7 +933,7 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     out.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" \
 viewBox=\"0 0 {vw} {vh}\" width=\"{vw}pt\" height=\"{vh}pt\" \
-style=\"display:inline-block\">{defs}<path d=\"{d}\"{paint}/></svg>",
+style=\"display:inline-block;{offset}\">{defs}<path d=\"{d}\"{paint}/></svg>",
         vw = n(width.max(0.0)),
         vh = n(height.max(0.0)),
     ));
@@ -926,8 +941,8 @@ style=\"display:inline-block\">{defs}<path d=\"{d}\"{paint}/></svg>",
 
 /// Axis-aligned bounding box `(min_x, min_y, max_x, max_y)` over every point of a
 /// path (Bézier control points included). `None` when the path has no points or
-/// is a single degenerate point (zero width *and* height) — neither yields a
-/// renderable `<svg>` viewBox, so the caller falls back to a placeholder.
+/// is a single degenerate point (zero width *and* height). A horizontal or
+/// vertical line is expanded by its stroke width by the caller.
 fn shape_bounds(segments: &[PathSeg]) -> Option<(f64, f64, f64, f64)> {
     let mut bounds: Option<(f64, f64, f64, f64)> = None;
     let mut add = |x: f64, y: f64| match &mut bounds {

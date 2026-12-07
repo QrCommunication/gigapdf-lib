@@ -23,6 +23,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `renderPage()`, including `S`, `s`, `b`, `b*`, `B` and `B*`. Patterned strokes
   also survive `toModel()`/`modelToPdf()` as RGBA resources, without introducing
   a phantom fill.
+- Honour PDF `/d` dash arrays and phase in `renderPage()`, with continuous dash
+  timing across each subpath. Zero-phase dashes survive `toModel()`/`modelToPdf()`;
+  horizontal and vertical strokes no longer disappear into a zero-sized SVG.
 
 ## [0.125.10] - 2026-12-06
 

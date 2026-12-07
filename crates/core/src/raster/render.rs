@@ -3,7 +3,7 @@
 //!
 //! This is slice 1 of the renderer — vector graphics only. Text glyphs and
 //! images are drawn by later slices on top of the same canvas and fill engine.
-//! Clipping (`W`) is currently ignored (paths over-paint rather than clip).
+//! Clipping (`W`/`W*`) is intersected with every subsequent paint operation.
 
 use std::collections::BTreeMap;
 
@@ -410,6 +410,10 @@ struct GState {
     fill: [u8; 3],
     stroke: [u8; 3],
     line_width: f64,
+    /// PDF dash array (`d`), empty for a solid stroke.
+    dash: Vec<f64>,
+    /// Phase into the dash array (`d`'s second operand).
+    dash_phase: f64,
     /// Active clip mask (per-pixel coverage). `None` = unclipped.
     clip: Option<ClipMask>,
     /// Current separable blend mode (from an ExtGState `/BM`).
@@ -439,6 +443,8 @@ impl GState {
             fill: [0, 0, 0],
             stroke: [0, 0, 0],
             line_width: 1.0,
+            dash: Vec::new(),
+            dash_phase: 0.0,
             clip: None,
             blend: BlendMode::Normal,
             fill_alpha: 1.0,
@@ -554,11 +560,45 @@ fn subpath_edges(subpaths: &[Vec<(f64, f64)>]) -> Vec<Edge> {
     edges
 }
 
-/// Build fill edges for a stroked path: a quad per segment (no joins/caps yet).
-fn stroke_edges(subpaths: &[Vec<(f64, f64)>], width: f64) -> Vec<Edge> {
+/// Build fill edges for a stroked path: one quad per painted dash segment
+/// (no joins/caps yet). The phase runs continuously across each subpath.
+fn stroke_edges(
+    subpaths: &[Vec<(f64, f64)>],
+    width: f64,
+    dash: &[f64],
+    dash_phase: f64,
+) -> Vec<Edge> {
+    fn push_quad(edges: &mut Vec<Edge>, p0: (f64, f64), p1: (f64, f64), half: f64) {
+        let (x0, y0) = p0;
+        let (x1, y1) = p1;
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-9 {
+            return;
+        }
+        let (nx, ny) = (-dy / len * half, dx / len * half);
+        let quad = [
+            (x0 + nx, y0 + ny),
+            (x1 + nx, y1 + ny),
+            (x1 - nx, y1 - ny),
+            (x0 - nx, y0 - ny),
+        ];
+        for i in 0..4 {
+            edges.push(Edge {
+                x0: quad[i].0,
+                y0: quad[i].1,
+                x1: quad[(i + 1) % 4].0,
+                y1: quad[(i + 1) % 4].1,
+            });
+        }
+    }
+
     let half = (width / 2.0).max(0.35);
+    let pattern: Vec<f64> = dash.iter().map(|v| v.max(0.0)).collect();
+    let total: f64 = pattern.iter().sum();
     let mut edges = Vec::new();
     for sub in subpaths {
+        let mut travelled = 0.0;
         for seg in sub.windows(2) {
             let (x0, y0) = seg[0];
             let (x1, y1) = seg[1];
@@ -567,21 +607,43 @@ fn stroke_edges(subpaths: &[Vec<(f64, f64)>], width: f64) -> Vec<Edge> {
             if len < 1e-6 {
                 continue;
             }
-            let (nx, ny) = (-dy / len * half, dx / len * half);
-            let quad = [
-                (x0 + nx, y0 + ny),
-                (x1 + nx, y1 + ny),
-                (x1 - nx, y1 - ny),
-                (x0 - nx, y0 - ny),
-            ];
-            for i in 0..4 {
-                edges.push(Edge {
-                    x0: quad[i].0,
-                    y0: quad[i].1,
-                    x1: quad[(i + 1) % 4].0,
-                    y1: quad[(i + 1) % 4].1,
-                });
+            if total <= 1e-12 {
+                push_quad(&mut edges, (x0, y0), (x1, y1), half);
+                travelled += len;
+                continue;
             }
+
+            let mut phase = (dash_phase.max(0.0) + travelled) % total;
+            let mut index = 0usize;
+            for _ in 0..pattern.len() {
+                if phase < pattern[index] {
+                    break;
+                }
+                phase -= pattern[index];
+                index = (index + 1) % pattern.len();
+            }
+            let mut remaining = pattern[index] - phase;
+            let mut position = 0.0;
+            while position < len - 1e-9 {
+                let step = remaining.min(len - position);
+                if index.is_multiple_of(2) && step > 1e-9 {
+                    let a = position / len;
+                    let b = (position + step) / len;
+                    push_quad(
+                        &mut edges,
+                        (x0 + dx * a, y0 + dy * a),
+                        (x0 + dx * b, y0 + dy * b),
+                        half,
+                    );
+                }
+                position += step;
+                remaining -= step;
+                if remaining <= 1e-9 {
+                    index = (index + 1) % pattern.len();
+                    remaining = pattern[index];
+                }
+            }
+            travelled += len;
         }
     }
     edges
@@ -732,6 +794,20 @@ pub fn render_content_into_ctx(
                 state.ctm = Matrix::new(n[0], n[1], n[2], n[3], n[4], n[5]).then(&state.ctm);
             }
             b"w" if !n.is_empty() => state.line_width = n[0],
+            b"d" => {
+                state.dash = op
+                    .operands
+                    .first()
+                    .and_then(Object::as_array)
+                    .map(|items| items.iter().filter_map(Object::as_f64).collect())
+                    .unwrap_or_default();
+                state.dash_phase = op
+                    .operands
+                    .get(1)
+                    .and_then(Object::as_f64)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+            }
             // The device-colour operators also reset the current colour space to
             // their device space (ISO 32000-1 §8.6.8), clearing any named `cs`.
             b"rg" if n.len() == 3 => {
@@ -913,7 +989,7 @@ pub fn render_content_into_ctx(
                         } else {
                             let lw = device_scale(&state.ctm, &base) * state.line_width;
                             canvas.fill_ext(
-                                &stroke_edges(&subpaths, lw),
+                                &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase),
                                 state.stroke,
                                 false,
                                 global_alpha,
@@ -946,7 +1022,7 @@ pub fn render_content_into_ctx(
                     } else {
                         let lw = device_scale(&state.ctm, &base) * state.line_width;
                         canvas.fill_ext(
-                            &stroke_edges(&subpaths, lw),
+                            &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase),
                             state.stroke,
                             false,
                             global_alpha,
@@ -1920,7 +1996,7 @@ fn paint_pattern_fill(
         ClipMask::from_edges(
             canvas.width,
             canvas.height,
-            &stroke_edges(subpaths, lw),
+            &stroke_edges(subpaths, lw, &state.dash, state.dash_phase),
             false,
         )
     } else {

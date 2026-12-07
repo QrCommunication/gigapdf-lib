@@ -290,6 +290,12 @@ editable vector meshes, parametric colour functions, or repeated vector tiles.
 A failed rasterisation keeps the representative flat paint rather than dropping
 the path.
 
+**Dash and line fidelity:** `/d` arrays and phase are evaluated continuously
+across each subpath, so on/off runs and gaps survive instead of becoming a solid
+stroke. Zero-phase dashes round-trip through model JSON, HTML/SVG and PDF. A
+horizontal or vertical stroke gets a nonzero SVG viewport expanded by its stroke
+width, with the origin compensated to preserve its position.
+
 **Optional content (layers, ISO 32000-1 §8.11):** when rendering an existing
 PDF, content on a layer that is **OFF in the default configuration**
 (`/OCProperties /D`, honouring `/BaseState` + the `/ON`/`/OFF` overrides) is

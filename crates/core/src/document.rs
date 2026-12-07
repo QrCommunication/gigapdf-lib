@@ -42362,4 +42362,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn dashed_stroke_round_trips_with_gaps() {
+        let content = "1 0 0 RG 12 w [12 8] 0 d 10 50 m 90 50 l S";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&original, 15, 50), [255, 0, 0], "first dash is painted");
+        assert_eq!(px(&original, 25, 50), [255, 255, 255], "first gap is empty");
+        assert_eq!(px(&original, 35, 50), [255, 0, 0], "second dash is painted");
+        assert_eq!(px(&original, 45, 50), [255, 255, 255], "second gap is empty");
+
+        let mut phased_objects = objects.clone();
+        phased_objects[3].1 = stream_obj_body(
+            "",
+            b"1 0 0 RG 12 w [12 8] 5 d 10 50 m 90 50 l S",
+        );
+        let phased = Document::open(&raw_pdf_binary(&phased_objects)).unwrap();
+        let phased_canvas = phased.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&phased_canvas, 15, 50), [255, 0, 0], "shortened first dash");
+        assert_eq!(px(&phased_canvas, 20, 50), [255, 255, 255], "phase advances the gap");
+        assert_eq!(px(&phased_canvas, 30, 50), [255, 0, 0], "phase advances the next dash");
+
+        let model = doc.reconstruct_model();
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt dashed-stroke PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(15, 50), (25, 50), (35, 50), (45, 50), (55, 50), (65, 50), (75, 50)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            assert_eq!(actual, expected, "dashed pixel ({x},{y})");
+        }
+    }
 }
