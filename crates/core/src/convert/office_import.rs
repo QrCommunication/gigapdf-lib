@@ -8997,7 +8997,7 @@ fn odp_group_model(
 
 /// Lower one positioned `draw:frame` (open consumed; `bx` = its `(x, y, w, h)`
 /// page box in points, `off` = the enclosing group offset). The block carries a
-/// lower-left-origin [`Rect`] frame and the CCW rotation parsed from the frame's
+/// top-down [`Rect`] frame and the CCW rotation parsed from the frame's
 /// [`draw:transform`](odp_transform_rotation). The frame body — a `draw:text-box`
 /// of paragraphs/lists, or a `draw:image` — chooses the block kind: a single image
 /// ⇒ [`BlockKind::Image`] (its `alt` taken from the frame's
@@ -9012,7 +9012,7 @@ fn odp_group_model(
 fn odp_frame_model(
     x: &mut Xml,
     ctx: &OdfModelCtx<'_>,
-    geom: PageGeom,
+    _geom: PageGeom,
     off: (f64, f64),
     bx: (f64, f64, f64, f64),
     frame_attrs: &[(String, String)],
@@ -9101,10 +9101,10 @@ fn odp_frame_model(
     }
 
     let (fx, fy, fw, fh) = bx;
-    // Top-left (ODF, offset by the enclosing group) → lower-left (model).
+    // ODF and the model both use top-left-origin, top-down page coordinates.
     let top_x = fx + off.0;
     let top_y = fy + off.1;
-    let rect = model::Rect::new(top_x, (geom.h - (top_y + fh)).max(0.0), fw, fh);
+    let rect = model::Rect::new(top_x, top_y, fw, fh);
     let rotation = odp_transform_rotation(frame_attrs);
 
     if !blocks.is_empty() {
@@ -17154,7 +17154,7 @@ fn odp_shape_model(
     x: &mut Xml,
     ctx: &OdfModelCtx<'_>,
     gstyles: &BTreeMap<String, OdfGraphicStyle>,
-    geom: PageGeom,
+    _geom: PageGeom,
     off: (f64, f64),
     ln: &str,
     self_closing: bool,
@@ -17223,7 +17223,7 @@ fn odp_shape_model(
     };
     let top_x = fx + off.0;
     let top_y = fy + off.1;
-    let rect = model::Rect::new(top_x, (geom.h - (top_y + fh)).max(0.0), fw, fh);
+    let rect = model::Rect::new(top_x, top_y, fw, fh);
     let rotation = odp_transform_rotation(attrs);
     let gs = attr(attrs, "style-name")
         .and_then(|n| gstyles.get(n))
@@ -17319,12 +17319,12 @@ fn odf_shape_segments(
         "line" | "connector" => {
             if let Some((x1, y1, x2, y2)) = endpoints {
                 // Endpoints are in ODF top-left/Y-down doc space; the box origin is
-                // their min corner, so subtract it and flip Y into frame-local.
+                // their min corner, so subtract it to obtain top-down local points.
                 let ox = x1.min(x2);
                 let oy_top = y1.min(y2);
                 vec![
-                    PathSeg::Move(x1 - ox, h - (y1 - oy_top)),
-                    PathSeg::Line(x2 - ox, h - (y2 - oy_top)),
+                    PathSeg::Move(x1 - ox, y1 - oy_top),
+                    PathSeg::Line(x2 - ox, y2 - oy_top),
                 ]
             } else {
                 // A connector with no explicit endpoints → the box diagonal.
@@ -17378,8 +17378,8 @@ fn odf_path_segments(attrs: &[(String, String)], w: f64, h: f64) -> Option<Vec<P
     )
 }
 
-/// Lower an ODF `draw:points` list (with its `svg:viewBox`) to frame-local Y-up
-/// segments scaled into the `w`×`h` box. `closed` appends a `Close` (for
+/// Lower an ODF `draw:points` list (with its `svg:viewBox`) to frame-local
+/// top-down segments scaled into the `w`×`h` box. `closed` appends a `Close` (for
 /// `draw:polygon`/`draw:regular-polygon`). `None` when `draw:points`/`svg:viewBox`
 /// are absent or unparseable (caller falls back to the box rectangle).
 fn odf_points_segments(
@@ -17406,10 +17406,9 @@ fn odf_points_segments(
         let (Some(px), Some(py)) = (px, py) else {
             continue;
         };
-        // viewBox space → box, then flip Y to frame-local (Y-up).
+        // viewBox space → top-down box-local coordinates.
         let fx = (px - vb_min_x) / vb_w * w;
-        let fy_top = (py - vb_min_y) / vb_h * h;
-        let fy = h - fy_top;
+        let fy = (py - vb_min_y) / vb_h * h;
         if i == 0 {
             out.push(PathSeg::Move(fx, fy));
         } else {
@@ -27825,6 +27824,8 @@ mod tests {
             panic!("expected a Shape, got {:?}", slide.shapes[0].kind);
         };
         let cm = 28.3464567;
+        let frame = slide.shapes[0].frame.expect("path frame");
+        assert!((frame.y - cm).abs() < 1e-3, "top-down y: {}", frame.y);
         let (w, h) = (10.0 * cm, 5.0 * cm);
         assert_eq!(
             shape.segments,
@@ -27838,9 +27839,29 @@ mod tests {
     }
 
     #[test]
+    fn odp_model_polyline_keeps_top_down_points() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="gpl" style:family="graphic">
+                 <style:graphic-properties draw:fill="none" draw:stroke="solid"
+                   svg:stroke-color="#123456" svg:stroke-width="0.05cm"/>
+               </style:style>"##,
+            r#"<draw:polyline draw:style-name="gpl" svg:x="1cm" svg:y="1cm" svg:width="10cm" svg:height="5cm"
+                 svg:viewBox="0 0 100 50" draw:points="0,0 100,50"/>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected a Shape, got {:?}", slide.shapes[0].kind);
+        };
+        let cm = 28.3464567;
+        assert_eq!(
+            shape.segments,
+            vec![PathSeg::Move(0.0, 0.0), PathSeg::Line(10.0 * cm, 5.0 * cm)]
+        );
+    }
+
+    #[test]
     fn odp_model_line_becomes_shape_with_endpoints() {
         // A `draw:line` with explicit `svg:x1/y1/x2/y2` → a Shape whose outline is
-        // those two endpoints (frame-local, Y-up), stroked. A line has no
+        // those two endpoints (frame-local, top-down), stroked. A line has no
         // width/height; its box comes from the endpoint bounds.
         let slide = odp_model_slide_with_styles(
             r##"<style:style style:name="gl" style:family="graphic">
@@ -27860,8 +27881,8 @@ mod tests {
         };
         let c = |v: u8| f64::from(v) / 255.0;
         assert_eq!(shape.stroke, Some([c(0x12), c(0x34), c(0x56)]));
-        // (x1,y1)=(2,2)cm is the box top-left → frame-local (0, h); (x2,y2)=(6,5)cm
-        // is bottom-right → (w, 0). Y is flipped into the model's Y-up space.
+        // (x1,y1)=(2,2)cm is the box top-left → frame-local (0, 0); (x2,y2)=(6,5)cm
+        // is bottom-right → (w, h), matching the model's top-down space.
         let w = 4.0 * cm;
         let h = 3.0 * cm;
         assert_eq!(shape.segments.len(), 2, "a line = Move + Line");
@@ -27872,11 +27893,11 @@ mod tests {
             panic!("second seg is Line");
         };
         assert!(
-            (mx - 0.0).abs() < 1e-3 && (my - h).abs() < 1e-3,
+            (mx - 0.0).abs() < 1e-3 && my.abs() < 1e-3,
             "start ({mx},{my})"
         );
         assert!(
-            (lx - w).abs() < 1e-3 && (ly - 0.0).abs() < 1e-3,
+            (lx - w).abs() < 1e-3 && (ly - h).abs() < 1e-3,
             "end ({lx},{ly})"
         );
     }
@@ -27913,7 +27934,7 @@ mod tests {
     #[test]
     fn odp_model_positioned_frame_becomes_shape_with_geometry() {
         // A positioned `draw:frame` (svg:x=2cm, y=1cm, w=8cm, h=3cm) holding a
-        // text box → a free shape carrying its lower-left-origin frame. Slide is
+        // text box → a free shape carrying its top-down frame. Slide is
         // 25.4×19.05cm = 720×540pt; 1cm = 28.3464567pt.
         let slide = odp_model_slide(
             r#"<draw:frame svg:x="2cm" svg:y="1cm" svg:width="8cm" svg:height="3cm">
@@ -27928,8 +27949,7 @@ mod tests {
         assert!((f.x - 2.0 * cm).abs() < 1e-3, "x: {}", f.x);
         assert!((f.w - 8.0 * cm).abs() < 1e-3, "w: {}", f.w);
         assert!((f.h - 3.0 * cm).abs() < 1e-3, "h: {}", f.h);
-        // top y=1cm, h=3cm → lower-left y = 540 - (1+3)cm.
-        let exp_y = 540.0 - (1.0 + 3.0) * cm;
+        let exp_y = cm;
         assert!((f.y - exp_y).abs() < 1e-3, "y: {} exp {}", f.y, exp_y);
         assert_eq!(block_text(s), "Boxed");
     }
@@ -28064,9 +28084,9 @@ mod tests {
             .find(|s| block_text(s) == "Grouped")
             .expect("the grouped shape");
         let f = grouped.frame.expect("grouped frame");
-        // x = (10 + 1)cm; top y = (5 + 1)cm, h = 3cm → lower-left = 540 - (6+3)cm.
+        // x = (10 + 1)cm; top-down y = (5 + 1)cm.
         assert!((f.x - 11.0 * cm).abs() < 1e-3, "x: {}", f.x);
-        let exp_y = 540.0 - (6.0 + 3.0) * cm;
+        let exp_y = 6.0 * cm;
         assert!((f.y - exp_y).abs() < 1e-3, "y: {} exp {}", f.y, exp_y);
     }
 
@@ -28108,10 +28128,10 @@ mod tests {
         }
         let f = s.frame.expect("frame from transform translate");
         let cm = 28.3464567;
-        // translate x → box x; translate y is the LL origin (Y up): top = 8cm - 2cm,
-        // lower-left model y = 540 - (top + h) = 540 - 8cm.
+        // translate x → box x; translate y is the lower-left ODF text origin, so
+        // odp_frame_box_xf converts it to the top-down model top at 8cm - 2cm.
         assert!((f.x - 4.0 * cm).abs() < 1e-3, "x: {}", f.x);
-        let exp_y = 540.0 - 8.0 * cm;
+        let exp_y = 6.0 * cm;
         assert!((f.y - exp_y).abs() < 1e-3, "y: {} exp {}", f.y, exp_y);
         assert_eq!(block_text(s), "Skewed");
     }

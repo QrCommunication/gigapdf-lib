@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.18] - 2026-12-07
+
+### Fixed
+
+- Keep ODP/ODG positioned frames and draw shapes in the model's native top-down
+  page coordinates instead of mirroring their vertical position. Group offsets,
+  transform-derived origins, explicit line/connector endpoints, and
+  `draw:points` polylines/polygons now survive model reconstruction, `modelToPdf`,
+  and Office re-export without a vertical flip.
+
 ## [0.125.17] - 2026-12-07
 
 ### Fixed

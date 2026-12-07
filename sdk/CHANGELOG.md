@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.18] - 2026-12-07
+
+### Fixed
+
+- Preserve ODP/ODG top-down frame positions, group offsets, line endpoints and
+  `draw:points` geometry in `toModel()`, so `modelToPdf()` and Office re-export no
+  longer mirror objects vertically.
+
 ## [0.125.17] - 2026-12-07
 
 ### Fixed
