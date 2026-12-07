@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.38] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `plaque` outlines with four concave quarter-circle Bézier corners
+  and the literal shorter-side `adj` radius.
+
 ## [0.125.37] - 2026-12-07
 
 ### Fixed

@@ -5415,6 +5415,8 @@ enum PptxGeom {
         adj1: f64,
         adj2: f64,
     },
+    /// A plaque with four concave quarter-circle corners.
+    Plaque { adj: f64 },
     /// An adjustable parallelogram, trapezoid, homePlate, or chevron.
     AdjustablePolygon { name: String, adj: f64 },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
@@ -5429,6 +5431,7 @@ enum PptxGeom {
 fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
     match name {
         "roundRect" => PptxGeom::RoundedRect { adj },
+        "plaque" => PptxGeom::Plaque { adj },
         "round1Rect" | "round2SameRect" | "round2DiagRect" => {
             PptxGeom::PartialRoundedRect {
                 name: name.to_string(),
@@ -5917,6 +5920,7 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
         PptxGeom::SnippedRect { name, adj, adj1, adj2 } => {
             pptx_snipped_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
         }
+        PptxGeom::Plaque { adj } => pptx_plaque_segments(w_pt, h_pt, *adj),
         PptxGeom::AdjustablePolygon { name, adj } => {
             pptx_adjustable_polygon_segments(name, w_pt, h_pt, *adj)
         }
@@ -5932,6 +5936,28 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
         PathSeg::Line(w, 0.0),
         PathSeg::Line(w, h),
         PathSeg::Line(0.0, h),
+        PathSeg::Close,
+    ]
+}
+
+/// ECMA-376 `plaque`: four concave quarter-circle corners with the shorter-side
+/// adjustment, represented by cubic Béziers in top-down coordinates.
+fn pptx_plaque_segments(w: f64, h: f64, adj: f64) -> Vec<PathSeg> {
+    let radius = w.min(h) * adj.clamp(0.0, 50_000.0) / 100_000.0;
+    if radius <= 0.0 {
+        return pptx_rect_segments(w, h);
+    }
+    const K: f64 = 0.552_284_749_830_793_4;
+    let k = radius * K;
+    vec![
+        PathSeg::Move(0.0, radius),
+        PathSeg::Cubic(k, radius, radius, k, radius, 0.0),
+        PathSeg::Line(w - radius, 0.0),
+        PathSeg::Cubic(w - radius, k, w - k, radius, w, radius),
+        PathSeg::Line(w, h - radius),
+        PathSeg::Cubic(w - k, h - radius, w - radius, h - k, w - radius, h),
+        PathSeg::Line(radius, h),
+        PathSeg::Cubic(radius, h - k, k, h - radius, 0.0, h - radius),
         PathSeg::Close,
     ]
 }
@@ -6361,7 +6387,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// Lower a DrawingML preset auto-shape to segments. Exact for the geometric
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
-/// adjustments, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
+/// adjustments, concave-corner plaques, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
 /// polygons, regular pentagon/hexagon/octagon, normalized four-to-eight-point star
 /// and math-plus/math-minus/math-multiply outlines, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
@@ -6373,6 +6399,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
     match prst {
         "roundRect" => pptx_rounded_rect_segments(w, h, 16_667.0),
+        "plaque" => pptx_plaque_segments(w, h, 16_667.0),
         "round1Rect" => pptx_partial_rounded_rect_segments(prst, w, h, 16_667.0, 0.0, 0.0),
         "round2SameRect" | "round2DiagRect" => {
             pptx_partial_rounded_rect_segments(prst, w, h, 0.0, 16_667.0, 0.0)
@@ -30657,6 +30684,34 @@ mod tests {
         };
         assert_point(&shapes[0][1], 15.354_500_000_000_002, 35.6495);
         assert_point(&shapes[1][1], 40.7612, 46.1732);
+    }
+
+    #[test]
+    fn pptx_model_plaque_preserves_concave_corners_and_literal_radius() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="plaque"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="plaque"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        const K: f64 = 0.552_284_749_830_793_4;
+        for (index, radius) in [16.667, 25.0].into_iter().enumerate() {
+            let segments = shapes[index];
+            let k = radius * K;
+            assert_eq!(segments.len(), 9, "four concave arcs, four sides and close");
+            assert_eq!(segments[0], PathSeg::Move(0.0, radius));
+            assert_eq!(segments[1], PathSeg::Cubic(k, radius, radius, k, radius, 0.0));
+            assert_eq!(segments[2], PathSeg::Line(100.0 - radius, 0.0));
+            assert_eq!(segments[8], PathSeg::Close);
+        }
     }
 
     #[test]
