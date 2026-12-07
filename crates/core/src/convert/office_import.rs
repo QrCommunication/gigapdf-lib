@@ -5393,7 +5393,7 @@ enum PptxGeom {
     /// A preset auto-shape name (`rect`, `roundRect`, `ellipse`, `line`,
     /// `straightConnector1`, …); lowered by [`pptx_preset_segments`].
     Preset(String),
-    /// A single arrow with its literal `a:avLst` adjustments (defaults 50000).
+    /// A single or double arrow with literal `a:avLst` adjustments (defaults 50000).
     Arrow {
         name: String,
         adj1: f64,
@@ -5410,7 +5410,8 @@ enum PptxGeom {
 
 fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64) -> PptxGeom {
     match name {
-        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => PptxGeom::Arrow {
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
+        | "upDownArrow" => PptxGeom::Arrow {
             name: name.to_string(),
             adj1,
             adj2,
@@ -5848,8 +5849,9 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
 /// rectangles (incl. rounded/snipped, approximated as plain rectangles), ellipses
 /// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
-/// right/left/up/down-arrow outlines with literal `a:avLst` adjustments. Every
-/// other preset (`star*`, callout shapes, bent/curved connectors…) falls back to the bounding rectangle so the
+/// right/left/up/down single and left-right/up-down double-arrow outlines with
+/// literal `a:avLst` adjustments. Every other preset (`star*`, callout shapes,
+/// bent/curved connectors…) falls back to the bounding rectangle so the
 /// shape's placement, fill and stroke are still imported — its decorative outline
 /// is the only thing approximated (the model has no preset-shape library).
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
@@ -5882,7 +5884,8 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             PathSeg::Line(0.0, h / 2.0),
             PathSeg::Close,
         ],
-        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" => {
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
+        | "upDownArrow" => {
             pptx_arrow_segments(prst, w, h).unwrap_or_else(|| pptx_rect_segments(w, h))
         }
         // Rectangles and everything else: the bounding box rectangle.
@@ -5890,13 +5893,13 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
     }
 }
 
-/// Default ECMA-376 single-arrow outlines (`adj1 = adj2 = 50000`).
+/// Default ECMA-376 supported single/double-arrow outlines (`adj1 = adj2 = 50000`).
 fn pptx_arrow_segments(prst: &str, w: f64, h: f64) -> Option<Vec<PathSeg>> {
     pptx_arrow_segments_adjusted(prst, w, h, 50_000.0, 50_000.0)
 }
 
-/// ECMA-376 single-arrow outlines with literal `a:avLst` adjustments. `adj1`
-/// controls the shaft's half-width and `adj2` the head length, bounded to the
+/// ECMA-376 single/double-arrow outlines with literal `a:avLst` adjustments.
+/// `adj1` controls the shaft's half-width and `adj2` the head length, bounded to
 /// main axis as prescribed by the preset guide formulas.
 fn pptx_arrow_segments_adjusted(
     prst: &str,
@@ -5963,6 +5966,36 @@ fn pptx_arrow_segments_adjusted(
                 (x2, h - head),
                 (w, h - head),
                 (w / 2.0, h),
+            ]
+        }
+        "leftRightArrow" => {
+            let head = head.min(w / 2.0);
+            vec![
+                (0.0, h / 2.0),
+                (head, 0.0),
+                (head, y1),
+                (w - head, y1),
+                (w - head, 0.0),
+                (w, h / 2.0),
+                (w - head, h),
+                (w - head, y2),
+                (head, y2),
+                (head, h),
+            ]
+        }
+        "upDownArrow" => {
+            let head = head.min(h / 2.0);
+            vec![
+                (0.0, head),
+                (w / 2.0, 0.0),
+                (w, head),
+                (x2, head),
+                (x2, h - head),
+                (w, h - head),
+                (w / 2.0, h),
+                (0.0, h - head),
+                (x1, h - head),
+                (x1, head),
             ]
         }
         _ => return None,
@@ -29508,6 +29541,64 @@ mod tests {
                 PathSeg::Line(62.5, 20.0),
                 PathSeg::Line(62.5, 80.0),
                 PathSeg::Line(37.5, 80.0),
+                PathSeg::Line(37.5, 20.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_model_double_arrow_adjustments_preserve_both_heads() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="leftRightArrow"><a:avLst>
+                  <a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 25000"/>
+                </a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+              </p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="upDownArrow"><a:avLst>
+                  <a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 25000"/>
+                </a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill>
+              </p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::Shape(horizontal) = &slide.shapes[0].kind else {
+            panic!("expected left-right arrow Shape");
+        };
+        assert_eq!(
+            horizontal.segments,
+            vec![
+                PathSeg::Move(0.0, 40.0),
+                PathSeg::Line(20.0, 0.0),
+                PathSeg::Line(20.0, 30.0),
+                PathSeg::Line(80.0, 30.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(80.0, 80.0),
+                PathSeg::Line(80.0, 50.0),
+                PathSeg::Line(20.0, 50.0),
+                PathSeg::Line(20.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        let BlockKind::Shape(vertical) = &slide.shapes[1].kind else {
+            panic!("expected up-down arrow Shape");
+        };
+        assert_eq!(
+            vertical.segments,
+            vec![
+                PathSeg::Move(0.0, 20.0),
+                PathSeg::Line(50.0, 0.0),
+                PathSeg::Line(100.0, 20.0),
+                PathSeg::Line(62.5, 20.0),
+                PathSeg::Line(62.5, 60.0),
+                PathSeg::Line(100.0, 60.0),
+                PathSeg::Line(50.0, 80.0),
+                PathSeg::Line(0.0, 60.0),
+                PathSeg::Line(37.5, 60.0),
                 PathSeg::Line(37.5, 20.0),
                 PathSeg::Close,
             ]

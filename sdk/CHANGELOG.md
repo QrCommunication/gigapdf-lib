@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.24] - 2026-12-07
+
+### Fixed
+
+- Import PPTX left-right and up-down double arrows with both heads, central shaft,
+  and literal `a:avLst` adjustments instead of a bounding rectangle.
+
 ## [0.125.23] - 2026-12-07
 
 ### Fixed

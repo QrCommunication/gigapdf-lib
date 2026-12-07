@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.24] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `leftRightArrow` and `upDownArrow` as their true ten-vertex paths
+  instead of bounding rectangles. Literal `adj1`/`adj2` values control the central
+  shaft and both arrowheads, with head lengths bounded to half the main axis as
+  required by the ECMA double-arrow guide formulas.
+
 ## [0.125.23] - 2026-12-07
 
 ### Fixed
