@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.36] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `star7` outlines with all fourteen ECMA vertices and the literal
+  `adj` inner radius instead of becoming a bounding rectangle.
+
 ## [0.125.35] - 2026-12-07
 
 ### Fixed
