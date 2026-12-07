@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.34] - 2026-12-07
+
+### Fixed
+
+- Import PPTX math-minus shapes with their exact ECMA extent and literal vertical
+  thickness rather than a full bounding rectangle.
+
 ## [0.125.33] - 2026-12-07
 
 ### Fixed

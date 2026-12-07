@@ -5446,10 +5446,14 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
             }
         }
         "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "hexagon" | "octagon"
-        | "pentagon" | "star4" | "star5" | "star6" | "mathPlus" => {
+        | "pentagon" | "star4" | "star5" | "star6" | "mathPlus" | "mathMinus" => {
             PptxGeom::AdjustablePolygon {
                 name: name.to_string(),
-                adj: if name == "mathPlus" { adj1 } else { adj },
+                adj: if matches!(name, "mathPlus" | "mathMinus") {
+                    adj1
+                } else {
+                    adj
+                },
             }
         }
         "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
@@ -5582,7 +5586,10 @@ fn pptx_parse_sp_pr(
                 "prstGeom" => {
                     if let Some(p) = attr(&attrs, "prst") {
                         preset_name = p.to_string();
-                        preset_adj1 = if preset_name == "mathPlus" {
+                        preset_adj1 = if matches!(
+                            preset_name.as_str(),
+                            "mathPlus" | "mathMinus"
+                        ) {
                             23_520.0
                         } else {
                             50_000.0
@@ -6090,6 +6097,15 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
                 (0.0, h - d),
             ]
         }
+        "mathMinus" => {
+            let dx = w * 73_490.0 / 200_000.0;
+            let dy = h * adj.clamp(0.0, 100_000.0) / 200_000.0;
+            let x1 = w / 2.0 - dx;
+            let x2 = w / 2.0 + dx;
+            let y1 = h / 2.0 - dy;
+            let y2 = h / 2.0 + dy;
+            vec![(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+        }
         "mathPlus" => {
             let outer_dx = w * 73_490.0 / 200_000.0;
             let outer_dy = h * 73_490.0 / 200_000.0;
@@ -6221,7 +6237,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
 /// adjustments, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
 /// polygons, regular pentagon/hexagon/octagon, normalized four/five/six-point star
-/// and math-plus outlines, straight lines/connectors
+/// and math-plus/math-minus outlines, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
 /// literal `a:avLst` adjustments. Every other preset (other `star*`, callout shapes,
@@ -6243,6 +6259,7 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             pptx_adjustable_polygon_segments(prst, w, h, 25_000.0)
         }
         "octagon" => pptx_adjustable_polygon_segments(prst, w, h, 29_289.0),
+        "mathMinus" => pptx_adjustable_polygon_segments(prst, w, h, 23_520.0),
         "mathPlus" => pptx_adjustable_polygon_segments(prst, w, h, 23_520.0),
         "star4" => pptx_adjustable_polygon_segments(prst, w, h, 12_500.0),
         "star5" => pptx_adjustable_polygon_segments(prst, w, h, 19_098.0),
@@ -30377,6 +30394,39 @@ mod tests {
         assert_point(&shapes[0][3], 61.76, 13.255);
         assert_point(&shapes[1][0], 13.255, 25.0);
         assert_point(&shapes[1][3], 75.0, 13.255);
+    }
+
+    #[test]
+    fn pptx_model_math_minus_preserves_extent_and_literal_thickness() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="mathMinus"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="mathMinus"><a:avLst><a:gd name="adj1" fmla="val 50000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        for segments in &shapes {
+            assert_eq!(segments.len(), 5, "four minus-sign vertices plus close");
+        }
+        let assert_point = |segment: &PathSeg, expected_x: f64, expected_y: f64| {
+            let (x, y) = match *segment {
+                PathSeg::Move(x, y) | PathSeg::Line(x, y) => (x, y),
+                _ => panic!("expected point"),
+            };
+            assert!((x - expected_x).abs() < 1e-9);
+            assert!((y - expected_y).abs() < 1e-9);
+        };
+        assert_point(&shapes[0][0], 13.255, 38.24);
+        assert_point(&shapes[1][0], 13.255, 25.0);
+        assert_point(&shapes[0][2], 86.745, 61.76);
+        assert_point(&shapes[1][2], 86.745, 75.0);
     }
 
     #[test]
