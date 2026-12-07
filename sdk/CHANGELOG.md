@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.32] - 2026-12-07
+
+### Fixed
+
+- Import PPTX six-point stars with their exact ECMA outline and literal inner-radius
+  adjustment rather than a bounding box.
+
 ## [0.125.31] - 2026-12-07
 
 ### Fixed
