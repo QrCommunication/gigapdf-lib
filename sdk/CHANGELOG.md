@@ -27,6 +27,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
   timing across each subpath. `GigaShape.dash_phase` carries nonzero phase through
   `toModel()`/`modelToPdf()` and `stroke-dashoffset`; horizontal and vertical
   strokes no longer disappear into a zero-sized SVG.
+- Accept `dashPhase` in `setPathStyle` and emit it with `dash` instead of forcing
+  `[…] 0 d`; omitting it keeps the previous zero-phase behaviour.
 
 ## [0.125.10] - 2026-12-06
 

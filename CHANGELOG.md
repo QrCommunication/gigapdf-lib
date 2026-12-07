@@ -31,6 +31,9 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   model JSON (`dash_phase`), HTML/SVG (`stroke-dashoffset`) and PDF reconstruction.
   Horizontal and vertical strokes also receive a nonzero SVG viewport expanded by
   their stroke width, with compensated origin.
+- Accept optional `dashPhase` in `setPathStyle` and `PathStyle.dash_phase`, so an
+  edited dash keeps the requested phase instead of being forced back to zero.
+  Existing calls still emit phase zero.
 
 ## [0.125.10] - 2026-12-06
 

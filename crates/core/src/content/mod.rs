@@ -3370,6 +3370,9 @@ pub struct PathStyle {
     pub stroke_alpha: Option<f64>,
     /// Dash pattern (`[ … ] 0 d`), empty array = solid.
     pub dash: Option<Vec<f64>>,
+    /// Phase into the dash pattern (`[ … ] phase d`), zero by default. Used
+    /// when `dash` is provided.
+    pub dash_phase: Option<f64>,
 }
 
 /// Re-style the **path** element at `index` in place, wrapping its operation
@@ -3383,7 +3386,7 @@ pub struct PathStyle {
 /// Returns `Err` if the element at `index` is not a [`ElementKind::Path`].
 ///
 /// Only `Some(_)` fields emit an operator (`fill`→`r g b rg`, `stroke`→
-/// `r g b RG`, `stroke_width`→`w w`, `dash`→`[ … ] 0 d`); `None` fields are left
+/// `r g b RG`, `stroke_width`→`w w`, `dash`→`[ … ] phase d`); `None` fields are left
 /// to the inherited state.
 ///
 /// **Opacity:** PDF alpha (`/ca`, `/CA`) can only be set via the `gs` operator,
@@ -3440,7 +3443,7 @@ pub fn set_path_style(
             operator: b"d".to_vec(),
             operands: vec![
                 Object::Array(dash.iter().map(|v| Object::Real(*v)).collect()),
-                Object::Integer(0),
+                Object::Real(style.dash_phase.unwrap_or(0.0).max(0.0)),
             ],
         });
     }
@@ -4592,6 +4595,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         assert_eq!(paths[0].stroke, Some([0.0, 0.0, 1.0]));
         assert!((paths[0].stroke_width - 3.0).abs() < 1e-9);
         assert_eq!(paths[0].dash, vec![4.0, 2.0]);
+        assert_eq!(paths[0].dash_phase, 0.0);
     }
 
     #[test]

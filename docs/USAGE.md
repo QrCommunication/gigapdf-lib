@@ -186,10 +186,11 @@ For a **shape** you can use this (one alpha for both fill and stroke) or
 
 `gp_set_path_style_json(handle, page, i, json_ptr, json_len)` re-styles a **path**
 element in place (it returns non-zero / `false` for a non-path index). The JSON is
-`{ fill?, stroke?, strokeWidth?, fillAlpha?, strokeAlpha?, dash? }` — colours are
-RGB `[r,g,b]` in `0..=1`, `dash` is the PDF dash array (`[]` = solid). Each
-provided field injects one override operator before the path's paint op
-(`fill`→`rg`, `stroke`→`RG`, `strokeWidth`→`w`, `dash`→`d`); the op range is
+`{ fill?, stroke?, strokeWidth?, fillAlpha?, strokeAlpha?, dash?, dashPhase? }` —
+colours are RGB `[r,g,b]` in `0..=1`, `dash` is the PDF dash array (`[]` = solid),
+and `dashPhase` is its phase (zero by default). Each provided field injects one
+override operator before the path's paint op
+(`fill`→`rg`, `stroke`→`RG`, `strokeWidth`→`w`, `dash`+`dashPhase`→`d`); the op range is
 wrapped in `q … Q` so following content is untouched.
 
 ```js

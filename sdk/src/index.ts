@@ -3441,6 +3441,8 @@ export class GigaPdfDoc {
       fillAlpha?: number;
       strokeAlpha?: number;
       dash?: number[];
+      /** Phase into the dash pattern. Omitted = zero. Used when `dash` is set. */
+      dashPhase?: number;
     }
   ): boolean {
     return (

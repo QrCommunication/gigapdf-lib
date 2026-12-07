@@ -297,6 +297,8 @@ stroke. Nonzero phase is stored as optional `Shape.dash_phase` and
 phase keeps the historical zero. Dashed strokes round-trip through model JSON,
 HTML/SVG and PDF. A horizontal or vertical stroke gets a nonzero SVG viewport
 expanded by its stroke width, with the origin compensated to preserve its position.
+The editor's `setPathStyle` accepts optional `dashPhase` alongside `dash` and
+emits the same phase instead of forcing zero.
 
 **Optional content (layers, ISO 32000-1 §8.11):** when rendering an existing
 PDF, content on a layer that is **OFF in the default configuration**

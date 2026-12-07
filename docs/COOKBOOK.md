@@ -1761,10 +1761,11 @@ doc.close();
 
 `setPathStyle(page, index, style)` re-styles a **path** element in place — it
 returns `false` for any non-path index. Colours are RGB `[r,g,b]` in `0..=1` and
-`dash` is the PDF dash array (`[]` = solid). For each field you set, one override
-operator is injected before the path's paint op (`fill`→`r g b rg`,
-`stroke`→`r g b RG`, `strokeWidth`→`w`, `dash`→`[…] 0 d`); omitted fields keep
-the inherited graphics state.
+`dash` is the PDF dash array (`[]` = solid), with optional `dashPhase` for its
+phase (zero by default). For each field you set, one override operator is
+injected before the path's paint op (`fill`→`r g b rg`, `stroke`→`r g b RG`,
+`strokeWidth`→`w`, `dash`+`dashPhase`→`[…] phase d`); omitted fields keep the
+inherited graphics state.
 
 ```ts
 const doc = giga.open(pdfBytes);

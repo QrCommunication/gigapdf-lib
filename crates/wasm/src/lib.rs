@@ -1465,7 +1465,8 @@ pub extern "C" fn gp_transform_element(
 
 /// Re-style the **path** element `index` on `page` in place. `json_ptr`/`json_len`
 /// is a small JSON object with optional keys: `fill`/`stroke` (`[r,g,b]` in
-/// `0..=1`), `strokeWidth` (number), `dash` (number array), and `fillAlpha`/
+/// `0..=1`), `strokeWidth` (number), `dash` (number array), `dashPhase` (number,
+/// zero by default), and `fillAlpha`/
 /// `strokeAlpha` (numbers, accepted but not emitted — opacity needs an
 /// `/ExtGState`). 0 on success; negative on error (incl. non-path element).
 #[no_mangle]
@@ -1623,6 +1624,7 @@ fn parse_path_style_json(json: &str) -> gigapdf_core::content::PathStyle {
         fill_alpha: json_number(json, "fillAlpha"),
         stroke_alpha: json_number(json, "strokeAlpha"),
         dash: json_number_array(json, "dash"),
+        dash_phase: json_number(json, "dashPhase"),
     }
 }
 
@@ -7023,4 +7025,29 @@ fn layers_json(layers: &[Layer]) -> String {
     }
     out.push(']');
     out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gigapdf_core::Object;
+
+    #[test]
+    fn path_style_json_preserves_dash_phase() {
+        let style = parse_path_style_json(r#"{"dash":[12,8],"dashPhase":5}"#);
+        let edited = gigapdf_core::content::set_path_style(
+            b"10 50 m 90 50 l S",
+            0,
+            &style,
+            None,
+        )
+        .unwrap();
+        let operations = gigapdf_core::content::parse_content(&edited).unwrap();
+        let dash = operations
+            .iter()
+            .find(|op| op.operator == b"d")
+            .expect("dash operator injected");
+        assert_eq!(dash.operands.get(1).and_then(Object::as_f64), Some(5.0));
+    }
 }
