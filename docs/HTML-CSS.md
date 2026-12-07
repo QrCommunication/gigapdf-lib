@@ -138,8 +138,8 @@ grammar — `M/L/H/V/C/S/Q/T/A/Z`, with **`A` arcs converted exactly** to Bézie
 `<g>` grouping; `<text>` (traced to filled glyph outlines from the bundled font);
 `<use href="#id">` (renders the referenced subtree, offset by `x`/`y`, with a
 recursion guard); `transform` (`translate`/`scale`/`rotate`/`matrix`/`skewX`/`skewY`);
-`viewBox`; `fill`, `stroke`, `stroke-width`, `stroke-linecap`,
-`stroke-dasharray`, `stroke-dashoffset`, `opacity`, `fill-opacity`,
+`viewBox`; `fill`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`,
+`stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `opacity`, `fill-opacity`,
 `stroke-opacity` (`none` honoured); and **gradients** —
 `<linearGradient>` / `<radialGradient>` (with `<stop>` colours, `gradientUnits`
 `objectBoundingBox`/`userSpaceOnUse`, `gradientTransform`, and `href`

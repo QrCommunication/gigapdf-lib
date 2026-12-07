@@ -857,9 +857,9 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     // Preserve the vector geometry as a self-contained inline `<svg>`: the path's
     // bounds give a `viewBox` (and `width`/`height` in points so it scales in
     // reflow), the segments become the `d` attribute, and the shape's paint maps
-    // to `fill`/`stroke`/`stroke-width`/`stroke-dasharray`. PDF geometry is in
-    // user space (origin bottom-left, Y up); SVG is top-left/Y down, so points
-    // are translated to the bounds origin and flipped vertically.
+    // to `fill`/`stroke`/`stroke-width`/`stroke-dasharray`. Model geometry is in
+    // top-down coordinates, like SVG, so points are only translated to the bounds
+    // origin without another Y flip.
     let Some((mut min_x, mut min_y, mut max_x, mut max_y)) = shape_bounds(&shape.segments) else {
         // No drawable geometry (empty path or a single point): fall back to a
         // tiny bordered box so the shape is acknowledged rather than dropped.
@@ -880,8 +880,8 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     let height = max_y - min_y;
 
     let mut d = String::new();
-    // (x, y) in PDF user space → (x - min_x, max_y - y) in SVG space.
-    let pt = |x: f64, y: f64| format!("{} {}", n(x - min_x), n(max_y - y));
+    // (x, y) in model space → (x - min_x, y - min_y) in SVG space.
+    let pt = |x: f64, y: f64| format!("{} {}", n(x - min_x), n(y - min_y));
     for seg in &shape.segments {
         match *seg {
             PathSeg::Move(x, y) => {
@@ -925,6 +925,12 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
         }
         if let Some(cap) = &shape.line_cap {
             paint.push_str(&format!(" stroke-linecap=\"{cap}\""));
+        }
+        if let Some(join) = &shape.line_join {
+            paint.push_str(&format!(" stroke-linejoin=\"{join}\""));
+        }
+        if let Some(limit) = shape.miter_limit {
+            paint.push_str(&format!(" stroke-miterlimit=\"{}\"", n(limit)));
         }
         if let Some(alpha) = shape.stroke_alpha {
             paint.push_str(&format!(" stroke-opacity=\"{}\"", n(alpha.clamp(0.0, 1.0))));
@@ -1642,8 +1648,8 @@ mod tests {
 
     #[test]
     fn html_shape_renders_filled_stroked_path_as_inline_svg() {
-        // A filled + stroked rectangle (10,20)-(110,70) in PDF user space → an
-        // inline <svg> with a real viewBox + geometry, NOT a 1em bordered box.
+        // A filled + stroked rectangle (10,20)-(110,70) in top-down model space →
+        // an inline <svg> with a real viewBox + geometry, NOT a 1em bordered box.
         let shape = Shape {
             segments: vec![
                 PathSeg::Move(10.0, 20.0),
@@ -1667,9 +1673,9 @@ mod tests {
                 && html.contains("height=\"50pt\""),
             "viewBox + size from bounds: {html}"
         );
-        // Geometry preserved (Y flipped: top of box at y=70 → SVG y=0).
+        // Geometry preserved in the model's top-down coordinates.
         assert!(
-            html.contains("<path d=\"M0 50 L100 50 L100 0 L0 0 Z\""),
+            html.contains("<path d=\"M0 0 L100 0 L100 50 L0 50 Z\""),
             "path geometry preserved: {html}"
         );
         assert!(html.contains("fill=\"#FF0000\""), "fill colour: {html}");
@@ -1743,8 +1749,8 @@ mod tests {
             "viewBox from curve extent: {html}"
         );
         assert!(
-            html.contains("<path d=\"M0 40 C10 0 20 0 30 40\""),
-            "cubic geometry preserved (Y flipped): {html}"
+            html.contains("<path d=\"M0 0 C10 40 20 40 30 0\""),
+            "cubic geometry preserved in top-down model space: {html}"
         );
         assert!(
             html.contains("fill=\"#008000\"") && !html.contains("stroke="),

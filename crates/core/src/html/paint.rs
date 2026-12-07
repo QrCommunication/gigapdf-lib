@@ -2475,6 +2475,8 @@ fn radial_gradient_svg_image(
         stroke: None,
         stroke_w: 0.0,
         line_cap: 0,
+        line_join: 0,
+        miter_limit: 10.0,
         fill_opacity: 1.0,
         stroke_opacity: 1.0,
     };
@@ -2550,6 +2552,8 @@ fn conic_gradient_svg_image(
             stroke: None,
             stroke_w: 0.0,
             line_cap: 0,
+            line_join: 0,
+            miter_limit: 10.0,
             fill_opacity: alpha * a,
             stroke_opacity: 1.0,
         });
@@ -2726,6 +2730,8 @@ fn gradient_svg_image(
         stroke: None,
         stroke_w: 0.0,
         line_cap: 0,
+        line_join: 0,
+        miter_limit: 10.0,
         fill_opacity: 1.0,
         stroke_opacity: 1.0,
     };

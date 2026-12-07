@@ -412,6 +412,10 @@ struct GState {
     line_width: f64,
     /// Line cap style (`J`): 0 butt, 1 round, 2 projecting square.
     line_cap: u8,
+    /// Line join style (`j`): 0 miter, 1 round, 2 bevel.
+    line_join: u8,
+    /// Miter limit (`M`), used when a miter join would be too long.
+    miter_limit: f64,
     /// PDF dash array (`d`), empty for a solid stroke.
     dash: Vec<f64>,
     /// Phase into the dash array (`d`'s second operand).
@@ -446,6 +450,8 @@ impl GState {
             stroke: [0, 0, 0],
             line_width: 1.0,
             line_cap: 0,
+            line_join: 0,
+            miter_limit: 10.0,
             dash: Vec::new(),
             dash_phase: 0.0,
             clip: None,
@@ -563,15 +569,17 @@ fn subpath_edges(subpaths: &[Vec<(f64, f64)>]) -> Vec<Edge> {
     edges
 }
 
-/// Build fill edges for a stroked path: one quad per painted dash segment
-/// (no joins yet), plus round or projecting-square caps. The dash phase runs
-/// continuously across each subpath.
+/// Build fill edges for a stroked path: one quad per painted dash segment,
+/// joins and round or projecting-square caps. The dash phase runs continuously
+/// across each subpath.
 fn stroke_edges(
     subpaths: &[Vec<(f64, f64)>],
     width: f64,
     dash: &[f64],
     dash_phase: f64,
     line_cap: u8,
+    line_join: u8,
+    miter_limit: f64,
 ) -> Vec<Edge> {
     fn push_quad(edges: &mut Vec<Edge>, p0: (f64, f64), p1: (f64, f64), half: f64) {
         let (x0, y0) = p0;
@@ -646,6 +654,87 @@ fn stroke_edges(
         )
     }
 
+    fn push_polygon(edges: &mut Vec<Edge>, points: &[(f64, f64)]) {
+        for i in 0..points.len() {
+            edges.push(Edge {
+                x0: points[i].0,
+                y0: points[i].1,
+                x1: points[(i + 1) % points.len()].0,
+                y1: points[(i + 1) % points.len()].1,
+            });
+        }
+    }
+
+    fn push_join(
+        edges: &mut Vec<Edge>,
+        previous: (f64, f64),
+        vertex: (f64, f64),
+        next: (f64, f64),
+        half: f64,
+        line_join: u8,
+        miter_limit: f64,
+    ) {
+        let incoming = (vertex.0 - previous.0, vertex.1 - previous.1);
+        let outgoing = (next.0 - vertex.0, next.1 - vertex.1);
+        let incoming_len = (incoming.0 * incoming.0 + incoming.1 * incoming.1).sqrt();
+        let outgoing_len = (outgoing.0 * outgoing.0 + outgoing.1 * outgoing.1).sqrt();
+        if incoming_len < 1e-9 || outgoing_len < 1e-9 {
+            return;
+        }
+        let cross = incoming.0 * outgoing.1 - incoming.1 * outgoing.0;
+        if cross.abs() < 1e-9 {
+            return;
+        }
+        if line_join == 1 {
+            push_round_cap(edges, vertex, half);
+            return;
+        }
+
+        let side = if cross > 0.0 { -1.0 } else { 1.0 };
+        let normal0 = (
+            -incoming.1 / incoming_len * half * side,
+            incoming.0 / incoming_len * half * side,
+        );
+        let normal1 = (
+            -outgoing.1 / outgoing_len * half * side,
+            outgoing.0 / outgoing_len * half * side,
+        );
+        let first = (vertex.0 + normal0.0, vertex.1 + normal0.1);
+        let second = (vertex.0 + normal1.0, vertex.1 + normal1.1);
+
+        if line_join == 0 {
+            let cosine = (incoming.0 * outgoing.0 + incoming.1 * outgoing.1)
+                / (incoming_len * outgoing_len);
+            let denominator = 1.0 + cosine;
+            let ratio = 1.0 / ((1.0 - cosine).max(0.0) * 0.5).sqrt();
+            if denominator > 1e-9 && ratio <= miter_limit {
+                let miter = (
+                    vertex.0 + (normal0.0 + normal1.0) / denominator,
+                    vertex.1 + (normal0.1 + normal1.1) / denominator,
+                );
+                push_polygon(edges, &[vertex, first, miter, second]);
+                return;
+            }
+        }
+        push_polygon(edges, &[vertex, first, second]);
+    }
+
+    fn dash_on_at(pattern: &[f64], total: f64, phase: f64, distance: f64) -> bool {
+        let mut position = (phase.max(0.0) + distance) % total;
+        let mut index = 0usize;
+        for _ in 0..pattern.len() {
+            if (position - pattern[index]).abs() < 1e-9 {
+                return false;
+            }
+            if position < pattern[index] {
+                return index.is_multiple_of(2);
+            }
+            position -= pattern[index];
+            index = (index + 1) % pattern.len();
+        }
+        index.is_multiple_of(2)
+    }
+
     let half = (width / 2.0).max(0.35);
     let pattern: Vec<f64> = dash.iter().map(|v| v.max(0.0)).collect();
     let total: f64 = pattern.iter().sum();
@@ -677,6 +766,17 @@ fn stroke_edges(
                     if last {
                         push_round_cap(&mut edges, (x1, y1), half);
                     }
+                }
+                if seg_index + 2 < sub.len() {
+                    push_join(
+                        &mut edges,
+                        (x0, y0),
+                        (x1, y1),
+                        sub[seg_index + 2],
+                        half,
+                        line_join,
+                        miter_limit,
+                    );
                 }
                 travelled += len;
                 continue;
@@ -718,7 +818,33 @@ fn stroke_edges(
                     remaining = pattern[index];
                 }
             }
+            if seg_index + 2 < sub.len()
+                && dash_on_at(&pattern, total, dash_phase, travelled + len)
+            {
+                push_join(
+                    &mut edges,
+                    (x0, y0),
+                    (x1, y1),
+                    sub[seg_index + 2],
+                    half,
+                    line_join,
+                    miter_limit,
+                );
+            }
             travelled += len;
+        }
+        if closed
+            && (total <= 1e-12 || dash_on_at(&pattern, total, dash_phase, travelled))
+        {
+            push_join(
+                &mut edges,
+                sub[sub.len() - 2],
+                sub[0],
+                sub[1],
+                half,
+                line_join,
+                miter_limit,
+            );
         }
     }
     edges
@@ -870,6 +996,8 @@ pub fn render_content_into_ctx(
             }
             b"w" if !n.is_empty() => state.line_width = n[0],
             b"J" if !n.is_empty() => state.line_cap = n[0].clamp(0.0, 2.0) as u8,
+            b"j" if !n.is_empty() => state.line_join = n[0].clamp(0.0, 2.0) as u8,
+            b"M" if !n.is_empty() => state.miter_limit = n[0].max(1.0),
             b"d" => {
                 state.dash = op
                     .operands
@@ -1065,7 +1193,7 @@ pub fn render_content_into_ctx(
                         } else {
                             let lw = device_scale(&state.ctm, &base) * state.line_width;
                             canvas.fill_ext(
-                                &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap),
+                                &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
                                 state.stroke,
                                 false,
                                 global_alpha,
@@ -1098,7 +1226,7 @@ pub fn render_content_into_ctx(
                     } else {
                         let lw = device_scale(&state.ctm, &base) * state.line_width;
                         canvas.fill_ext(
-                            &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap),
+                            &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
                             state.stroke,
                             false,
                             global_alpha,
@@ -2072,7 +2200,7 @@ fn paint_pattern_fill(
         ClipMask::from_edges(
             canvas.width,
             canvas.height,
-            &stroke_edges(subpaths, lw, &state.dash, state.dash_phase, state.line_cap),
+            &stroke_edges(subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
             false,
         )
     } else {

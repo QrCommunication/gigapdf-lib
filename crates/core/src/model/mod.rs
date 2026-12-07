@@ -572,6 +572,10 @@ pub struct Shape {
     pub dash_phase: Option<f64>,
     /// Line cap (`butt`, `round`, or `square`). `None` keeps the historical butt.
     pub line_cap: Option<String>,
+    /// Line join (`miter`, `round`, or `bevel`). `None` keeps the historical miter.
+    pub line_join: Option<String>,
+    /// Miter limit for miter joins. `None` keeps the PDF default of 10.
+    pub miter_limit: Option<f64>,
     /// Fill/stroke opacity (`0.0..=1.0`). `None` keeps the historical opaque
     /// default. PDF reconstruction and Office imports preserve non-opaque paint.
     pub fill_alpha: Option<f64>,

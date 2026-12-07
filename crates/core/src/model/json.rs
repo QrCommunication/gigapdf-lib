@@ -1051,6 +1051,12 @@ impl Writer {
         if let Some(cap) = &s.line_cap {
             self.k_str("line_cap", cap);
         }
+        if let Some(join) = &s.line_join {
+            self.k_str("line_join", join);
+        }
+        if let Some(limit) = s.miter_limit {
+            self.k_f64("miter_limit", limit);
+        }
         if let Some(alpha) = s.fill_alpha {
             self.k_f64("fill_alpha", alpha);
         }
@@ -2610,6 +2616,8 @@ impl<'a> Reader<'a> {
                 "dash" => s.dash = r.array(Reader::number)?,
                 "dash_phase" => s.dash_phase = Some(r.number()?),
                 "line_cap" => s.line_cap = Some(r.string()?),
+                "line_join" => s.line_join = Some(r.string()?),
+                "miter_limit" => s.miter_limit = Some(r.number()?),
                 "fill_alpha" => s.fill_alpha = Some(r.number()?),
                 "stroke_alpha" => s.stroke_alpha = Some(r.number()?),
                 "fill_gradient" => s.fill_gradient = Some(r.gradient()?),

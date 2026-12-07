@@ -4,6 +4,19 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.12] - 2026-12-07
+
+### Added
+
+- `GigaShape.line_join` and `miter_limit` preserve PDF joins through
+  `toModel()`/`modelToPdf()`. `renderPage()` paints round, bevel and bounded
+  miter joins, including closed paths and active dash joins.
+
+### Fixed
+
+- Do not vertically flip top-down model paths a second time when generating SVG;
+  asymmetric shapes and Béziers retain their original orientation.
+
 ## [0.125.11] - 2026-12-07
 
 ### Fixed

@@ -303,6 +303,14 @@ each painted dash and are omitted on closed paths.
 The editor's `setPathStyle` accepts optional `dashPhase` alongside `dash` and
 emits the same phase instead of forcing zero.
 
+**Join and orientation fidelity:** `j` line joins and `M` miter limits survive as
+optional `Shape.line_join`/`miter_limit` and matching `GigaShape` metadata. Round,
+bevel, and miter joins are constructed from the segment normals; a miter whose
+ratio exceeds its limit falls back to bevel. Joins apply at real painted joins,
+including closed paths and dash runs that meet at a vertex, not inside dash gaps.
+Model paths and Béziers remain in top-down coordinates when emitted to SVG instead
+of being vertically flipped a second time.
+
 **Optional content (layers, ISO 32000-1 §8.11):** when rendering an existing
 PDF, content on a layer that is **OFF in the default configuration**
 (`/OCProperties /D`, honouring `/BaseState` + the `/ON`/`/OFF` overrides) is

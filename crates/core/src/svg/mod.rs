@@ -236,6 +236,10 @@ struct Paint {
     dash: Option<DashSpec>,
     /// `stroke-linecap`: 0 butt, 1 round, 2 projecting square.
     line_cap: u8,
+    /// `stroke-linejoin`: 0 miter, 1 round, 2 bevel.
+    line_join: u8,
+    /// `stroke-miterlimit`, default 10.
+    miter_limit: f64,
 }
 
 impl Paint {
@@ -249,6 +253,8 @@ impl Paint {
             stroke_opacity: 1.0,
             dash: None,
             line_cap: 0,
+            line_join: 0,
+            miter_limit: 10.0,
         }
     }
 }
@@ -374,6 +380,8 @@ pub struct Prim {
     pub(crate) stroke: Option<Rgb>,
     pub(crate) stroke_w: f64,
     pub(crate) line_cap: u8,
+    pub(crate) line_join: u8,
+    pub(crate) miter_limit: f64,
     pub(crate) fill_opacity: f64,
     pub(crate) stroke_opacity: f64,
 }
@@ -965,6 +973,8 @@ fn emit_text(
                         stroke: None,
                         stroke_w: 0.0,
                         line_cap: 0,
+                        line_join: 0,
+                        miter_limit: 10.0,
                         fill_opacity: paint.fill_opacity,
                         stroke_opacity: paint.stroke_opacity,
                     });
@@ -1214,6 +1224,8 @@ fn push_stroke(
     stroke_opacity: f64,
     dash: Option<DashSpec>,
     line_cap: u8,
+    line_join: u8,
+    miter_limit: f64,
     scale: f64,
 ) {
     let final_segs = match dash {
@@ -1233,6 +1245,8 @@ fn push_stroke(
         stroke: Some(stroke),
         stroke_w,
         line_cap,
+        line_join,
+        miter_limit,
         fill_opacity,
         stroke_opacity,
     });
@@ -1282,6 +1296,8 @@ fn push(
                         paint.stroke_opacity,
                         paint.dash,
                         paint.line_cap,
+                        paint.line_join,
+                        paint.miter_limit,
                         ctm.scale_hint(),
                     );
                 }
@@ -1310,6 +1326,8 @@ fn push(
                 stroke: None,
                 stroke_w: 0.0,
                 line_cap: 0,
+                line_join: 0,
+                miter_limit: 10.0,
                 fill_opacity: paint.fill_opacity,
                 stroke_opacity: paint.stroke_opacity,
             });
@@ -1323,6 +1341,8 @@ fn push(
             paint.stroke_opacity,
             Some(dash),
             paint.line_cap,
+            paint.line_join,
+            paint.miter_limit,
             ctm.scale_hint(),
         );
         return;
@@ -1333,6 +1353,8 @@ fn push(
         stroke: paint.stroke,
         stroke_w: paint.stroke_w * ctm.scale_hint(),
         line_cap: paint.line_cap,
+        line_join: paint.line_join,
+        miter_limit: paint.miter_limit,
         fill_opacity: paint.fill_opacity,
         stroke_opacity: paint.stroke_opacity,
     });
@@ -1501,6 +1523,17 @@ fn inherit_paint(e: &Element, mut p: Paint) -> Paint {
             _ => p.line_cap,
         };
     }
+    if let Some(v) = e.attr("stroke-linejoin") {
+        p.line_join = match v {
+            "round" => 1,
+            "bevel" => 2,
+            "miter" => 0,
+            _ => p.line_join,
+        };
+    }
+    if let Some(v) = e.attr("stroke-miterlimit").and_then(parse_len) {
+        p.miter_limit = v.max(1.0);
+    }
     if let Some(v) = e.attr("stroke-dasharray") {
         p.dash = parse_dasharray(v);
     }
@@ -1537,6 +1570,19 @@ fn inherit_paint(e: &Element, mut p: Paint) -> Paint {
                         "butt" => 0,
                         _ => p.line_cap,
                     };
+                }
+                "stroke-linejoin" => {
+                    p.line_join = match v.as_str() {
+                        "round" => 1,
+                        "bevel" => 2,
+                        "miter" => 0,
+                        _ => p.line_join,
+                    };
+                }
+                "stroke-miterlimit" => {
+                    if let Some(limit) = parse_len(&v) {
+                        p.miter_limit = limit.max(1.0);
+                    }
                 }
                 "stroke-dasharray" => p.dash = parse_dasharray(&v),
                 "stroke-dashoffset" => {
@@ -2150,6 +2196,8 @@ fn clip_prim_to_shape(
         stroke: p.stroke,
         stroke_w: p.stroke_w,
         line_cap: p.line_cap,
+        line_join: p.line_join,
+        miter_limit: p.miter_limit,
         fill_opacity: p.fill_opacity,
         stroke_opacity: p.stroke_opacity,
     })

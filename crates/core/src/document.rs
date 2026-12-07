@@ -14450,6 +14450,8 @@ impl Document {
                     format!("{} w\n", num((prim.stroke_w * stroke_scale).max(0.0))).as_bytes(),
                 );
                 setup.extend_from_slice(format!("{} J\n", prim.line_cap).as_bytes());
+                setup.extend_from_slice(format!("{} j\n", prim.line_join).as_bytes());
+                setup.extend_from_slice(format!("{} M\n", num(prim.miter_limit)).as_bytes());
             }
             let has_stroke = prim.stroke.is_some();
             if !has_fill && !has_stroke {
@@ -28496,6 +28498,8 @@ mod tests {
                 stroke: None,
                 stroke_w: 0.0,
                 line_cap: 0,
+                line_join: 0,
+                miter_limit: 10.0,
                 fill_opacity: 1.0,
                 stroke_opacity: 1.0,
             }],
@@ -42453,6 +42457,56 @@ mod tests {
             let expected = px(&original, x, y);
             let actual = px(&canvas, x, y);
             assert_eq!(actual, expected, "cap pixel ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn round_and_bevel_joins_round_trip() {
+        let content = "1 0 0 RG 20 w 1 j 10 70 m 40 70 l 40 40 l S \
+             2 j 60 30 m 90 30 l 90 0 l S";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&original, 45, 25), [255, 0, 0], "round join fills the corner");
+        assert_eq!(px(&original, 95, 75), [255, 0, 0], "bevel join fills the corner");
+        let model = doc.reconstruct_model();
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt joined-stroke PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(45, 25), (95, 75)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            assert_eq!(actual, expected, "join pixel ({x},{y})");
+        }
+
+        for limit in [1, 10] {
+            let mut miter_objects = objects.clone();
+            let miter_content =
+                format!("1 0 0 RG 20 w 0 j {limit} M 10 50 m 50 50 l 90 80 l S");
+            miter_objects[3].1 = stream_obj_body("", miter_content.as_bytes());
+            let miter_doc = Document::open(&raw_pdf_binary(&miter_objects)).unwrap();
+            let miter_canvas = miter_doc.render_page_canvas(1, 1.0, false).unwrap();
+            let actual = px(&miter_canvas, 53, 59);
+            if limit == 1 {
+                assert_eq!(actual, [255, 255, 255], "long miter falls back to bevel");
+            } else {
+                assert!(
+                    actual[0] == 255 && actual[1] < 64 && actual[2] < 64,
+                    "miter tip is painted with antialiasing: {actual:?}"
+                );
+            }
         }
     }
 }

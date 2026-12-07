@@ -7,6 +7,22 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.12] - 2026-12-07
+
+### Added
+
+- Preserve PDF `j` line joins and `M` miter limits through direct rendering,
+  optional `line_join`/`miter_limit` model fields, `GigaShape`, JSON, SVG and PDF
+  reconstruction. Round, bevel and bounded miter joins apply at real painted
+  joins, including closed paths and active dash joins; long miters fall back to
+  bevel when their ratio exceeds the limit.
+
+### Fixed
+
+- Keep model shape geometry in its native top-down coordinates when emitting
+  SVG. Asymmetric paths, Béziers and joined polylines are no longer vertically
+  flipped a second time during HTML/PDF reconstruction.
+
 ## [0.125.11] - 2026-12-07
 
 ### Fixed

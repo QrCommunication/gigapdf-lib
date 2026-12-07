@@ -1742,6 +1742,10 @@ export interface GigaShape {
   dash_phase?: number;
   /** Line cap style. Omitted = butt. */
   line_cap?: 'butt' | 'round' | 'square';
+  /** Line join style. Omitted = miter. */
+  line_join?: 'miter' | 'round' | 'bevel';
+  /** Miter limit for miter joins. Omitted = 10. */
+  miter_limit?: number;
   /** Non-opaque paint opacity (`0..=1`). Omitted = opaque. */
   fill_alpha?: number;
   stroke_alpha?: number;

@@ -1098,6 +1098,8 @@ pub fn reconstruct_page(
                 dash: vp.dash.clone(),
                 dash_phase: (vp.dash_phase != 0.0).then_some(vp.dash_phase),
                 line_cap: (vp.line_cap != "butt").then(|| vp.line_cap.clone()),
+                line_join: (vp.line_join != "miter").then(|| vp.line_join.clone()),
+                miter_limit: (vp.miter_limit != 10.0).then_some(vp.miter_limit),
                 fill_alpha: (vp.fill_alpha != 1.0).then_some(vp.fill_alpha),
                 stroke_alpha: (vp.stroke_alpha != 1.0).then_some(vp.stroke_alpha),
                 ..Default::default()
