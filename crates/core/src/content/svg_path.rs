@@ -9,8 +9,8 @@
 //!   `pdf-lib`'s `drawSvgPath({ x: ox, y: oy })`;
 //! * convert quadratic Béziers to cubics (`c1 = p0 + ⅔(pc−p0)`,
 //!   `c2 = p2 + ⅔(pc−p2)`);
-//! * approximate elliptical arcs (`A`) by a straight segment to the endpoint —
-//!   a deliberate, documented simplification rather than a panic.
+//! * convert elliptical arcs (`A`) to cubic Bézier segments split at 90°;
+//!   degenerate radii fall back to a straight segment to the endpoint.
 
 use super::{num, Rgb};
 

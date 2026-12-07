@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.17] - 2026-12-07
+
+### Fixed
+
+- Import ODP/ODG `draw:path` `svg:d` geometry through `svg:viewBox`, preserving
+  lines, Béziers, arcs and orientation in `toModel()` and direct ODP→PDF rather
+  than reducing every path to its bounding rectangle.
+
 ## [0.125.16] - 2026-12-07
 
 ### Fixed

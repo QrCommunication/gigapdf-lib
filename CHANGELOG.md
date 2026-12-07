@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.17] - 2026-12-07
+
+### Fixed
+
+- Preserve the actual geometry of ODF `draw:path` elements in ODP and ODG imports.
+  `svg:d` path commands, including lines, quadratic/cubic Béziers and elliptical
+  arcs, are mapped through `svg:viewBox` into the shape's top-down local frame for
+  both model reconstruction and direct ODP→PDF instead of a bounding rectangle.
+
 ## [0.125.16] - 2026-12-07
 
 ### Fixed

@@ -299,6 +299,7 @@ fn tag_office_pdf(pdf: Vec<u8>) -> Vec<u8> {
 // `parse_shared_strings`/`parse_merges`/the PPTX/ODF helpers); only the
 // *emit* step differs. The HTML path is retained as the rendering fallback.
 
+use crate::content::svg_path::{parse as parse_svg_path, Seg as SvgPathSeg};
 use crate::content::vector::PathSeg;
 use crate::model::style::{Align as MAlign, LineHeight as MLineHeight};
 use crate::model::{
@@ -17293,15 +17294,15 @@ fn odf_line_endpoints(ln: &str, attrs: &[(String, String)]) -> Option<(f64, f64,
     Some((x1, y1, x2, y2))
 }
 
-/// Lower an ODF draw shape's geometry to model [`Shape`] segments (frame-local,
-/// Y-up — the convention [`place_shape`](crate::convert::project) expects). Exact
-/// for the primitives whose geometry maps cleanly: rectangles, inscribed ellipses
+/// Lower an ODF draw shape's geometry to frame-local model [`Shape`] segments.
+/// Exact for the primitives whose geometry maps cleanly: rectangles, inscribed ellipses
 /// (`draw:ellipse`/`draw:circle`), explicit `draw:line`/`draw:connector` endpoints
 /// and `draw:polyline`/`draw:polygon`/`draw:regular-polygon` point lists
-/// (`svg:viewBox` + `draw:points`). `draw:custom-shape` (its
-/// `draw:enhanced-geometry` path mini-language) and `draw:path` fall back to the
-/// bounding rectangle — placement, fill and stroke are still imported, only the
-/// decorative outline is approximated.
+/// (`svg:viewBox` + `draw:points`). `draw:path` reuses the SVG path parser and
+/// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape` (its
+/// `draw:enhanced-geometry` path mini-language) falls back to the bounding
+/// rectangle — placement, fill and stroke are still imported, only the decorative
+/// outline is approximated.
 fn odf_shape_segments(
     ln: &str,
     attrs: &[(String, String)],
@@ -17334,9 +17335,47 @@ fn odf_shape_segments(
             odf_points_segments(attrs, w, h, ln == "polygon" || ln == "regular-polygon")
                 .unwrap_or_else(|| pptx_rect_segments(w, h))
         }
-        // rect, custom-shape, path, regular-polygon-without-points: the box.
+        "path" => odf_path_segments(attrs, w, h).unwrap_or_else(|| pptx_rect_segments(w, h)),
+        // rect, custom-shape, regular-polygon-without-points: the box.
         _ => pptx_rect_segments(w, h),
     }
+}
+
+/// Lower an ODF `draw:path`'s SVG `d` data to frame-local top-down segments,
+/// scaled from `svg:viewBox` into the `w`×`h` box. `None` when the path or viewBox is
+/// absent or contains no drawable segment (caller falls back to the box).
+fn odf_path_segments(attrs: &[(String, String)], w: f64, h: f64) -> Option<Vec<PathSeg>> {
+    let d = attr(attrs, "d")?;
+    let vb: Vec<f64> = attr(attrs, "viewBox")?
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    let (vb_min_x, vb_min_y, vb_w, vb_h) = match vb.as_slice() {
+        [a, b, c, d] if *c > 0.0 && *d > 0.0 => (*a, *b, *c, *d),
+        _ => return None,
+    };
+    let parsed = parse_svg_path(d);
+    if !parsed
+        .iter()
+        .any(|seg| matches!(seg, SvgPathSeg::Line(..) | SvgPathSeg::Cubic(..)))
+    {
+        return None;
+    }
+    let tx = |x: f64| (x - vb_min_x) / vb_w * w;
+    let ty = |y: f64| (y - vb_min_y) / vb_h * h;
+    Some(
+        parsed
+            .iter()
+            .map(|seg| match *seg {
+                SvgPathSeg::Move(x, y) => PathSeg::Move(tx(x), ty(y)),
+                SvgPathSeg::Line(x, y) => PathSeg::Line(tx(x), ty(y)),
+                SvgPathSeg::Cubic(x1, y1, x2, y2, x3, y3) => {
+                    PathSeg::Cubic(tx(x1), ty(y1), tx(x2), ty(y2), tx(x3), ty(y3))
+                }
+                SvgPathSeg::Close => PathSeg::Close,
+            })
+            .collect(),
+    )
 }
 
 /// Lower an ODF `draw:points` list (with its `svg:viewBox`) to frame-local Y-up
@@ -27773,6 +27812,32 @@ mod tests {
     }
 
     #[test]
+    fn odp_model_path_preserves_svg_path_geometry() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="gp" style:family="graphic">
+                 <style:graphic-properties draw:fill="none" draw:stroke="solid"
+                   svg:stroke-color="#123456" svg:stroke-width="0.05cm"/>
+               </style:style>"##,
+            r#"<draw:path draw:style-name="gp" svg:x="1cm" svg:y="1cm" svg:width="10cm" svg:height="5cm"
+                 svg:viewBox="0 0 100 50" svg:d="M0,0 L100,0 C100,50 0,50 0,0 Z"/>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected a Shape, got {:?}", slide.shapes[0].kind);
+        };
+        let cm = 28.3464567;
+        let (w, h) = (10.0 * cm, 5.0 * cm);
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(w, 0.0),
+                PathSeg::Cubic(w, h, 0.0, h, 0.0, 0.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
     fn odp_model_line_becomes_shape_with_endpoints() {
         // A `draw:line` with explicit `svg:x1/y1/x2/y2` → a Shape whose outline is
         // those two endpoints (frame-local, Y-up), stroked. A line has no
@@ -30759,6 +30824,24 @@ mod tests {
         for needle in ["DirectSheet", "Alpha", "42"] {
             assert!(text.contains(needle), "missing {needle:?} in: {text}");
         }
+    }
+
+    #[test]
+    fn odp_direct_path_preserves_svg_curve_geometry() {
+        let content = r#"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:svg="s">
+  <office:body><office:presentation>
+    <draw:page draw:name="p1">
+      <draw:path svg:x="1cm" svg:y="1cm" svg:width="10cm" svg:height="5cm"
+        svg:viewBox="0 0 100 50" svg:d="M0,0 L100,0 C100,50 0,50 0,0 Z"/>
+    </draw:page>
+  </office:presentation></office:body>
+</office:document-content>"#;
+        let parts = odf_parts(b"application/vnd.oasis.opendocument.presentation", content);
+        let (body, _) = odp_body_geom(&parts);
+        assert!(
+            body.contains("C283.465 141.732 0 141.732 0 0"),
+            "direct ODP keeps the cubic path instead of a bounding rectangle: {body}"
+        );
     }
 
     #[test]
