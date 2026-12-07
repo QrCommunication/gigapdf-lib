@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.27] - 2026-12-07
+
+### Fixed
+
+- Import PPTX snipped and mixed snipped/rounded rectangles with their literal
+  corner cuts and placements instead of sharp bounding boxes.
+
 ## [0.125.26] - 2026-12-07
 
 ### Fixed

@@ -5408,6 +5408,13 @@ enum PptxGeom {
         adj1: f64,
         adj2: f64,
     },
+    /// A snipped or mixed snipped/rounded rectangle.
+    SnippedRect {
+        name: String,
+        adj: f64,
+        adj1: f64,
+        adj2: f64,
+    },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
     /// extent (`a:pt` coordinates are in `[0..w]×[0..h]`, top-left origin).
     Custom {
@@ -5422,6 +5429,14 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
         "roundRect" => PptxGeom::RoundedRect { adj },
         "round1Rect" | "round2SameRect" | "round2DiagRect" => {
             PptxGeom::PartialRoundedRect {
+                name: name.to_string(),
+                adj,
+                adj1,
+                adj2,
+            }
+        }
+        "snip1Rect" | "snip2SameRect" | "snip2DiagRect" | "snipRoundRect" => {
+            PptxGeom::SnippedRect {
                 name: name.to_string(),
                 adj,
                 adj1,
@@ -5561,9 +5576,20 @@ fn pptx_parse_sp_pr(
                         preset_adj1 = 50_000.0;
                         preset_adj2 = 50_000.0;
                         preset_adj = 16_667.0;
-                        if matches!(preset_name.as_str(), "round2SameRect" | "round2DiagRect") {
-                            preset_adj1 = 16_667.0;
-                            preset_adj2 = 0.0;
+                        match preset_name.as_str() {
+                            "round2SameRect" | "round2DiagRect" | "snip2SameRect" => {
+                                preset_adj1 = 16_667.0;
+                                preset_adj2 = 0.0;
+                            }
+                            "snip2DiagRect" => {
+                                preset_adj1 = 0.0;
+                                preset_adj2 = 16_667.0;
+                            }
+                            "snipRoundRect" => {
+                                preset_adj1 = 16_667.0;
+                                preset_adj2 = 16_667.0;
+                            }
+                            _ => {}
                         }
                         in_prst_geom = !sc;
                         style.geom =
@@ -5857,6 +5883,9 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
         PptxGeom::PartialRoundedRect { name, adj, adj1, adj2 } => {
             pptx_partial_rounded_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
         }
+        PptxGeom::SnippedRect { name, adj, adj1, adj2 } => {
+            pptx_snipped_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
+        }
         // No geometry (or an empty custom path): the bounding rectangle.
         _ => pptx_rect_segments(w_pt, h_pt),
     }
@@ -5916,28 +5945,71 @@ fn pptx_partial_rounded_rect_segments(
     corner_rect_segments(w, h, radii)
 }
 
+fn pptx_snipped_rect_segments(
+    prst: &str,
+    w: f64,
+    h: f64,
+    adj: f64,
+    adj1: f64,
+    adj2: f64,
+) -> Vec<PathSeg> {
+    let cut = |value: f64| w.min(h) * value.clamp(0.0, 50_000.0) / 100_000.0;
+    let (a, a1, a2) = (cut(adj), cut(adj1), cut(adj2));
+    let (cuts, rounded) = match prst {
+        "snip1Rect" => ([0.0, a, 0.0, 0.0], [false; 4]),
+        "snip2SameRect" => ([a1, a1, a2, a2], [false; 4]),
+        "snip2DiagRect" => ([a1, a2, a1, a2], [false; 4]),
+        "snipRoundRect" => ([a1, a2, 0.0, 0.0], [true, false, false, false]),
+        _ => ([0.0; 4], [false; 4]),
+    };
+    corner_rect_segments_with_rounding(w, h, cuts, rounded)
+}
+
 fn corner_rect_segments(w: f64, h: f64, radii: [f64; 4]) -> Vec<PathSeg> {
+    corner_rect_segments_with_rounding(w, h, radii, [true; 4])
+}
+
+fn corner_rect_segments_with_rounding(
+    w: f64,
+    h: f64,
+    radii: [f64; 4],
+    rounded: [bool; 4],
+) -> Vec<PathSeg> {
     const K: f64 = 0.552_284_749_830_793_4;
     let [tl, tr, br, bl] = radii;
     let mut out = vec![PathSeg::Move(tl, 0.0), PathSeg::Line(w - tr, 0.0)];
     if tr > 0.0 {
-        let k = tr * K;
-        out.push(PathSeg::Cubic(w - tr + k, 0.0, w, tr - k, w, tr));
+        if rounded[1] {
+            let k = tr * K;
+            out.push(PathSeg::Cubic(w - tr + k, 0.0, w, tr - k, w, tr));
+        } else {
+            out.push(PathSeg::Line(w, tr));
+        }
     }
     out.push(PathSeg::Line(w, h - br));
     if br > 0.0 {
-        let k = br * K;
-        out.push(PathSeg::Cubic(w, h - br + k, w - br + k, h, w - br, h));
+        if rounded[2] {
+            let k = br * K;
+            out.push(PathSeg::Cubic(w, h - br + k, w - br + k, h, w - br, h));
+        } else {
+            out.push(PathSeg::Line(w - br, h));
+        }
     }
     out.push(PathSeg::Line(bl, h));
     if bl > 0.0 {
-        let k = bl * K;
-        out.push(PathSeg::Cubic(bl - k, h, 0.0, h - bl + k, 0.0, h - bl));
+        if rounded[3] {
+            let k = bl * K;
+            out.push(PathSeg::Cubic(bl - k, h, 0.0, h - bl + k, 0.0, h - bl));
+        } else {
+            out.push(PathSeg::Line(0.0, h - bl));
+        }
     }
     if tl > 0.0 {
-        let k = tl * K;
         out.push(PathSeg::Line(0.0, tl));
-        out.push(PathSeg::Cubic(0.0, tl - k, tl - k, 0.0, tl, 0.0));
+        if rounded[0] {
+            let k = tl * K;
+            out.push(PathSeg::Cubic(0.0, tl - k, tl - k, 0.0, tl, 0.0));
+        }
     }
     out.push(PathSeg::Close);
     out
@@ -5945,7 +6017,8 @@ fn corner_rect_segments(w: f64, h: f64, radii: [f64; 4]) -> Vec<PathSeg> {
 
 /// Lower a DrawingML preset auto-shape to segments. Exact for the geometric
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
-/// rectangles, fully or partially rounded rectangles with literal radii, ellipses
+/// rectangles, fully/partially rounded or snipped rectangles with literal corner
+/// adjustments, ellipses
 /// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
@@ -5960,6 +6033,10 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
         "round2SameRect" | "round2DiagRect" => {
             pptx_partial_rounded_rect_segments(prst, w, h, 0.0, 16_667.0, 0.0)
         }
+        "snip1Rect" => pptx_snipped_rect_segments(prst, w, h, 16_667.0, 0.0, 0.0),
+        "snip2SameRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 16_667.0, 0.0),
+        "snip2DiagRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 0.0, 16_667.0),
+        "snipRoundRect" => pptx_snipped_rect_segments(prst, w, h, 0.0, 16_667.0, 16_667.0),
         // Round shapes → an inscribed ellipse.
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
             ellipse_segments(w, h)
@@ -29811,6 +29888,45 @@ mod tests {
         assert_eq!(diag.segments[1], PathSeg::Line(90.0, 0.0));
         assert!(diag.segments.contains(&PathSeg::Line(10.0, 80.0)));
         assert_eq!(diag.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 4);
+    }
+
+    #[test]
+    fn pptx_model_snipped_rects_preserve_corner_cuts() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="snip1Rect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="snip2SameRect"><a:avLst><a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 12500"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="snip2DiagRect"><a:avLst><a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 12500"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="snipRoundRect"><a:avLst><a:gd name="adj1" fmla="val 25000"/><a:gd name="adj2" fmla="val 12500"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FFFF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::Shape(one) = &slide.shapes[0].kind else { panic!("expected snip1Rect"); };
+        assert_eq!(one.segments, vec![
+            PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 20.0),
+            PathSeg::Line(100.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Close,
+        ]);
+        let BlockKind::Shape(same) = &slide.shapes[1].kind else { panic!("expected snip2SameRect"); };
+        assert_eq!(same.segments[0], PathSeg::Move(20.0, 0.0));
+        assert_eq!(same.segments[1], PathSeg::Line(80.0, 0.0));
+        assert!(same.segments.contains(&PathSeg::Line(10.0, 80.0)));
+        assert!(!same.segments.iter().any(|s| matches!(s, PathSeg::Cubic(..))));
+        let BlockKind::Shape(diag) = &slide.shapes[2].kind else { panic!("expected snip2DiagRect"); };
+        assert_eq!(diag.segments[0], PathSeg::Move(20.0, 0.0));
+        assert_eq!(diag.segments[1], PathSeg::Line(90.0, 0.0));
+        assert!(diag.segments.contains(&PathSeg::Line(80.0, 80.0)));
+        let BlockKind::Shape(mixed) = &slide.shapes[3].kind else { panic!("expected snipRoundRect"); };
+        assert_eq!(mixed.segments[0], PathSeg::Move(20.0, 0.0));
+        assert_eq!(mixed.segments[1], PathSeg::Line(90.0, 0.0));
+        assert_eq!(mixed.segments[2], PathSeg::Line(100.0, 10.0));
+        assert_eq!(mixed.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 1);
     }
 
     #[test]

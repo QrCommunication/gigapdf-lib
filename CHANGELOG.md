@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.27] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `snip1Rect`, `snip2SameRect`, `snip2DiagRect` and `snipRoundRect`
+  outlines. Literal adjustments now produce the authored diagonal corner cuts,
+  including same-side and diagonal placements; the mixed preset retains its rounded
+  top-left and snipped top-right corners instead of a sharp bounding rectangle.
+
 ## [0.125.26] - 2026-12-07
 
 ### Fixed
