@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.25] - 2026-12-07
+
+### Fixed
+
+- Import PPTX rounded rectangles with four rounded corners and literal `adj`
+  radius; ODP/ODG round rectangles use the same default geometry instead of sharp
+  bounding boxes.
+
 ## [0.125.24] - 2026-12-07
 
 ### Fixed

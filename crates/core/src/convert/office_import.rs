@@ -5399,6 +5399,8 @@ enum PptxGeom {
         adj1: f64,
         adj2: f64,
     },
+    /// A rounded rectangle with its literal `adj` radius (default 16667).
+    RoundedRect { adj: f64 },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
     /// extent (`a:pt` coordinates are in `[0..w]×[0..h]`, top-left origin).
     Custom {
@@ -5408,8 +5410,9 @@ enum PptxGeom {
     },
 }
 
-fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64) -> PptxGeom {
+fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
     match name {
+        "roundRect" => PptxGeom::RoundedRect { adj },
         "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
         | "upDownArrow" => PptxGeom::Arrow {
             name: name.to_string(),
@@ -5528,6 +5531,7 @@ fn pptx_parse_sp_pr(
     let mut preset_name = String::new();
     let mut preset_adj1 = 50_000.0;
     let mut preset_adj2 = 50_000.0;
+    let mut preset_adj = 16_667.0;
 
     while let Some(tok) = x.next() {
         match tok {
@@ -5541,9 +5545,10 @@ fn pptx_parse_sp_pr(
                         preset_name = p.to_string();
                         preset_adj1 = 50_000.0;
                         preset_adj2 = 50_000.0;
+                        preset_adj = 16_667.0;
                         in_prst_geom = !sc;
                         style.geom =
-                            pptx_preset_geom(&preset_name, preset_adj1, preset_adj2);
+                            pptx_preset_geom(&preset_name, preset_adj1, preset_adj2, preset_adj);
                     }
                 }
                 "gd" if in_prst_geom => {
@@ -5555,10 +5560,11 @@ fn pptx_parse_sp_pr(
                         match name {
                             "adj1" => preset_adj1 = value,
                             "adj2" => preset_adj2 = value,
+                            "adj" => preset_adj = value,
                             _ => continue,
                         }
                         style.geom =
-                            pptx_preset_geom(&preset_name, preset_adj1, preset_adj2);
+                            pptx_preset_geom(&preset_name, preset_adj1, preset_adj2, preset_adj);
                     }
                 }
                 "custGeom" if !sc => in_cust = true,
@@ -5828,6 +5834,7 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
             pptx_arrow_segments_adjusted(name, w_pt, h_pt, *adj1, *adj2)
                 .unwrap_or_else(|| pptx_rect_segments(w_pt, h_pt))
         }
+        PptxGeom::RoundedRect { adj } => pptx_rounded_rect_segments(w_pt, h_pt, *adj),
         // No geometry (or an empty custom path): the bounding rectangle.
         _ => pptx_rect_segments(w_pt, h_pt),
     }
@@ -5844,9 +5851,31 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
     ]
 }
 
+/// ECMA-376 `roundRect`: radius = shorter side × pinned `adj` / 100000, with
+/// four exact quarter-circle corners represented by cubic Béziers.
+fn pptx_rounded_rect_segments(w: f64, h: f64, adj: f64) -> Vec<PathSeg> {
+    let radius = w.min(h) * adj.clamp(0.0, 50_000.0) / 100_000.0;
+    if radius <= 0.0 {
+        return pptx_rect_segments(w, h);
+    }
+    const K: f64 = 0.552_284_749_830_793_4;
+    let k = radius * K;
+    vec![
+        PathSeg::Move(0.0, radius),
+        PathSeg::Cubic(0.0, radius - k, radius - k, 0.0, radius, 0.0),
+        PathSeg::Line(w - radius, 0.0),
+        PathSeg::Cubic(w - radius + k, 0.0, w, radius - k, w, radius),
+        PathSeg::Line(w, h - radius),
+        PathSeg::Cubic(w, h - radius + k, w - radius + k, h, w - radius, h),
+        PathSeg::Line(radius, h),
+        PathSeg::Cubic(radius - k, h, 0.0, h - radius + k, 0.0, h - radius),
+        PathSeg::Close,
+    ]
+}
+
 /// Lower a DrawingML preset auto-shape to segments. Exact for the geometric
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
-/// rectangles (incl. rounded/snipped, approximated as plain rectangles), ellipses
+/// rectangles, rounded rectangles with literal `adj` radius, ellipses
 /// (a 4-cubic Bézier circle inscribed in the box), straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
@@ -5856,6 +5885,7 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
 /// is the only thing approximated (the model has no preset-shape library).
 fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
     match prst {
+        "roundRect" => pptx_rounded_rect_segments(w, h, 16_667.0),
         // Round shapes → an inscribed ellipse.
         "ellipse" | "circle" | "oval" | "chord" | "pie" | "donut" | "blockArc" => {
             ellipse_segments(w, h)
@@ -17481,8 +17511,8 @@ fn odf_line_endpoints(ln: &str, attrs: &[(String, String)]) -> Option<(f64, f64,
 /// and `draw:polyline`/`draw:polygon`/`draw:regular-polygon` point lists
 /// (`svg:viewBox` + `draw:points`). `draw:path` reuses the SVG path parser and
 /// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape`
-/// enhanced ellipse/triangle/right-triangle/diamond and default single-arrow
-/// types reuse the same exact geometry; other enhanced-geometry mini-language
+/// enhanced ellipse/rounded-rectangle/triangle/right-triangle/diamond and default
+/// single-arrow types reuse the same exact geometry; other enhanced-geometry
 /// paths fall back to the bounding rectangle — placement, fill and stroke are
 /// still imported, only the decorative outline is approximated.
 fn odf_shape_segments(
@@ -17495,6 +17525,7 @@ fn odf_shape_segments(
 ) -> Vec<PathSeg> {
     match enhanced_type {
         Some("ellipse" | "ooxml-ellipse" | "circle") => return ellipse_segments(w, h),
+        Some("round-rectangle") => return pptx_preset_segments("roundRect", w, h),
         Some("triangle") => return pptx_preset_segments("triangle", w, h),
         Some("right-triangle") => return pptx_preset_segments("rtTriangle", w, h),
         Some("diamond") => return pptx_preset_segments("diamond", w, h),
@@ -28058,6 +28089,32 @@ mod tests {
     }
 
     #[test]
+    fn odp_model_enhanced_round_rect_preserves_arc_outline() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="grr" style:family="graphic">
+                 <style:graphic-properties draw:fill="solid" draw:fill-color="#FF0000"/>
+               </style:style>"##,
+            r#"<draw:custom-shape draw:style-name="grr" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm">
+                 <draw:enhanced-geometry draw:type="round-rectangle"/>
+               </draw:custom-shape>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        let radius = 2.0 * 28.3464567 * 16667.0 / 100000.0;
+        let PathSeg::Move(x, y) = shape.segments[0] else {
+            panic!("rounded rectangle starts with Move");
+        };
+        assert!(x.abs() < 1e-9 && (y - radius).abs() < 1e-6, "start ({x},{y})");
+        assert_eq!(
+            shape.segments.iter().filter(|seg| matches!(seg, PathSeg::Cubic(..))).count(),
+            4,
+            "four rounded corners: {:?}",
+            shape.segments
+        );
+    }
+
+    #[test]
     fn odp_model_path_preserves_svg_path_geometry() {
         let slide = odp_model_slide_with_styles(
             r##"<style:style style:name="gp" style:family="graphic">
@@ -29600,6 +29657,38 @@ mod tests {
                 PathSeg::Line(0.0, 60.0),
                 PathSeg::Line(37.5, 60.0),
                 PathSeg::Line(37.5, 20.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_model_round_rect_adjustment_preserves_rounded_outline() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr>
+                <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                <a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+              </p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        const K: f64 = 0.552_284_749_830_793_4;
+        let (r, k) = (20.0, 20.0 * K);
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(0.0, r),
+                PathSeg::Cubic(0.0, r - k, r - k, 0.0, r, 0.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Cubic(80.0 + k, 0.0, 100.0, r - k, 100.0, r),
+                PathSeg::Line(100.0, 60.0),
+                PathSeg::Cubic(100.0, 60.0 + k, 80.0 + k, 80.0, 80.0, 80.0),
+                PathSeg::Line(20.0, 80.0),
+                PathSeg::Cubic(r - k, 80.0, 0.0, 60.0 + k, 0.0, 60.0),
                 PathSeg::Close,
             ]
         );

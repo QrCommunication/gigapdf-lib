@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.25] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `roundRect` corners and literal `a:avLst` `adj` radius instead of
+  painting a sharp rectangle. The ECMA radius is pinned to 0..50000 of the shorter
+  side and each quarter-circle corner becomes a cubic Bézier. ODP/ODG
+  `round-rectangle` custom shapes use the same default rounded geometry.
+
 ## [0.125.24] - 2026-12-07
 
 ### Fixed
