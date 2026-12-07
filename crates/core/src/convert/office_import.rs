@@ -5446,7 +5446,7 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
             }
         }
         "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "hexagon" | "octagon"
-        | "pentagon" | "star5" => {
+        | "pentagon" | "star4" | "star5" => {
             PptxGeom::AdjustablePolygon {
                 name: name.to_string(),
                 adj,
@@ -5587,6 +5587,7 @@ fn pptx_parse_sp_pr(
                         preset_adj = match preset_name.as_str() {
                             "parallelogram" | "trapezoid" | "hexagon" => 25_000.0,
                             "octagon" => 29_289.0,
+                            "star4" => 12_500.0,
                             "star5" => 19_098.0,
                             "homePlate" | "chevron" => 50_000.0,
                             _ => 16_667.0,
@@ -6084,6 +6085,24 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
                 (0.0, h - d),
             ]
         }
+        "star4" => {
+            let inner_rx = w / 2.0 * adj.clamp(0.0, 50_000.0) / 50_000.0;
+            let inner_ry = h / 2.0 * adj.clamp(0.0, 50_000.0) / 50_000.0;
+            let dx = inner_rx * 45.0_f64.to_radians().cos();
+            let dy = inner_ry * 45.0_f64.to_radians().sin();
+            let cx = w / 2.0;
+            let cy = h / 2.0;
+            vec![
+                (0.0, cy),
+                (cx - dx, cy - dy),
+                (cx, 0.0),
+                (cx + dx, cy - dy),
+                (w, cy),
+                (cx + dx, cy + dy),
+                (cx, h),
+                (cx - dx, cy + dy),
+            ]
+        }
         "star5" => {
             let outer_rx = w / 2.0 * 1.05146;
             let outer_ry = h / 2.0 * 1.10557;
@@ -6142,7 +6161,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// primitives that map cleanly onto the model's line/cubic path vocabulary:
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
 /// adjustments, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
-/// polygons, regular pentagon/hexagon/octagon and normalized five-point star
+/// polygons, regular pentagon/hexagon/octagon and normalized four/five-point star
 /// outlines, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
@@ -6165,6 +6184,7 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             pptx_adjustable_polygon_segments(prst, w, h, 25_000.0)
         }
         "octagon" => pptx_adjustable_polygon_segments(prst, w, h, 29_289.0),
+        "star4" => pptx_adjustable_polygon_segments(prst, w, h, 12_500.0),
         "star5" => pptx_adjustable_polygon_segments(prst, w, h, 19_098.0),
         "pentagon" => pptx_adjustable_polygon_segments(prst, w, h, 0.0),
         "homePlate" | "chevron" => pptx_adjustable_polygon_segments(prst, w, h, 50_000.0),
@@ -30193,6 +30213,41 @@ mod tests {
         };
         assert!((default_inner_bottom - 76.392_675_86).abs() < 1e-9);
         assert!((custom_inner_bottom - 66.3342).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pptx_model_four_point_star_preserves_default_and_literal_radius() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="star4"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="star4"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        for segments in &shapes {
+            assert_eq!(segments.len(), 9, "eight star vertices plus close");
+            assert_eq!(segments[0], PathSeg::Move(0.0, 50.0));
+            assert_eq!(segments[2], PathSeg::Line(50.0, 0.0));
+            assert_eq!(segments[4], PathSeg::Line(100.0, 50.0));
+            assert_eq!(segments[6], PathSeg::Line(50.0, 100.0));
+        }
+        let PathSeg::Line(default_inner_x, default_inner_y) = shapes[0][1] else {
+            panic!("expected upper-left inner vertex");
+        };
+        let PathSeg::Line(custom_inner_x, custom_inner_y) = shapes[1][1] else {
+            panic!("expected upper-left inner vertex");
+        };
+        assert!((default_inner_x - 41.161_165).abs() < 0.000_001);
+        assert!((default_inner_y - 41.161_165).abs() < 0.000_001);
+        assert!((custom_inner_x - 32.322_33).abs() < 0.000_001);
+        assert!((custom_inner_y - 32.322_33).abs() < 0.000_001);
     }
 
     #[test]
