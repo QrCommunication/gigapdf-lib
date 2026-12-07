@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.16] - 2026-12-07
+
+### Fixed
+
+- Preserve fills, strokes, gradients and dash patterns on ODP draw shapes that
+  contain text. Model imports keep the existing `TextBox` behavior and attach the
+  shape paint; direct ODP→PDF conversion draws the same geometry behind the text
+  instead of silently discarding its background and outline.
+
 ## [0.125.15] - 2026-12-07
 
 ### Fixed

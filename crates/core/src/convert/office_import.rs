@@ -17142,7 +17142,8 @@ fn odf_is_draw_shape(ln: &str) -> bool {
 /// `self_closing` = whether the open tag was `<…/>`, `off` = the enclosing group
 /// offset). A shape with text (`<text:p>`) keeps its text-box behaviour — emitted
 /// as a [`TextBox`] (a [`Placeholder`] when tagged `presentation:class`), exactly
-/// like a `draw:frame`. A text-less shape becomes a vector [`Shape`]: its geometry
+/// like a `draw:frame`. Its resolved fill, stroke and outline are retained in the
+/// text box's paint. A text-less shape becomes a vector [`Shape`]: its geometry
 /// from the element kind (rectangle / inscribed ellipse / explicit `draw:line`
 /// endpoints / `draw:points` polyline), its fill/stroke resolved from
 /// `draw:style-name` through `gstyles`. An empty, unstyled, unsized shape is
@@ -17223,6 +17224,12 @@ fn odp_shape_model(
     let top_y = fy + off.1;
     let rect = model::Rect::new(top_x, (geom.h - (top_y + fh)).max(0.0), fw, fh);
     let rotation = odp_transform_rotation(attrs);
+    let gs = attr(attrs, "style-name")
+        .and_then(|n| gstyles.get(n))
+        .cloned()
+        .unwrap_or_default();
+    let segments = odf_shape_segments(ln, attrs, fw, fh, endpoints, enhanced_type.as_deref());
+    let has_paint = gs.fill.is_some() || gs.stroke.is_some();
 
     if !blocks.is_empty() {
         // A shape carrying text → a text box (placeholder when tagged), matching
@@ -17232,7 +17239,15 @@ fn odp_shape_model(
             rotation,
             kind: BlockKind::TextBox(model::TextBox {
                 blocks,
-                paint: None,
+                paint: has_paint.then(|| model::Shape {
+                    segments: segments.clone(),
+                    fill: gs.fill,
+                    stroke: gs.stroke,
+                    stroke_width: gs.stroke_width,
+                    fill_gradient: gs.fill_gradient.clone(),
+                    dash: gs.dash.clone(),
+                    ..Default::default()
+                }),
             }),
             ..Block::default()
         };
@@ -17243,13 +17258,7 @@ fn odp_shape_model(
         return;
     }
 
-    // Text-less: a vector shape. Resolve fill/stroke from the graphic style.
-    let gs = attr(attrs, "style-name")
-        .and_then(|n| gstyles.get(n))
-        .cloned()
-        .unwrap_or_default();
-    let segments = odf_shape_segments(ln, attrs, fw, fh, endpoints, enhanced_type.as_deref());
-    let has_paint = gs.fill.is_some() || gs.stroke.is_some();
+    // Text-less: a vector shape using the same resolved paint.
     // Drop a shape that is neither filled, stroked, nor a real freeform outline.
     if !has_paint && matches!(ln, "rect" | "ellipse" | "circle" | "custom-shape") {
         return;
@@ -19886,10 +19895,10 @@ fn odp_frame(
 /// paragraphs are collected exactly like a frame body (the flat tokenizer also
 /// reaches `text:p` nested in `text:list` items); a shape positioned via
 /// `svg:x`/`svg:y` (or a `draw:transform` translate) becomes an
-/// absolutely-positioned `<div>` at its page box, an unpositioned one flows. A
-/// text-less shape uses the shared model geometry and is emitted as inline SVG
-/// with its resolved ODF graphic style. Consumes the subtree up to the matching
-/// close tag.
+/// absolutely-positioned `<div>` at its page box, an unpositioned one flows. The
+/// shape's resolved graphic style is emitted as inline SVG behind its text; a
+/// text-less shape uses the same shared model geometry and paint. Consumes the
+/// subtree up to the matching close tag.
 #[allow(clippy::too_many_arguments)]
 fn odp_shape(
     x: &mut Xml,
@@ -19958,14 +19967,41 @@ fn odp_shape(
         return;
     }
     match odp_frame_box_xf(attrs) {
-        Some((fx, fy, fw, fh)) => out.push_str(&format!(
-            "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt\">{}</div>",
-            fmt_pt(fx),
-            fmt_pt(fy),
-            fmt_pt(fw),
-            fmt_pt(fh),
-            body,
-        )),
+        Some((fx, fy, fw, fh)) => {
+            let gs = attr(attrs, "style-name")
+                .and_then(|name| gstyles.get(name))
+                .cloned()
+                .unwrap_or_default();
+            let shape = model::Shape {
+                segments: odf_shape_segments(
+                    close,
+                    attrs,
+                    fw,
+                    fh,
+                    odf_line_endpoints(close, attrs),
+                    enhanced_type.as_deref(),
+                ),
+                fill: gs.fill,
+                stroke: gs.stroke,
+                stroke_width: gs.stroke_width,
+                fill_gradient: gs.fill_gradient,
+                dash: gs.dash,
+                ..Default::default()
+            };
+            let mut svg = String::new();
+            super::web::html_shape(&shape, &mut svg);
+            out.push_str(&format!(
+                "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt\"><div style=\"position:absolute;left:0;top:0;width:{}pt;height:{}pt\">{}</div>{}</div>",
+                fmt_pt(fx),
+                fmt_pt(fy),
+                fmt_pt(fw),
+                fmt_pt(fh),
+                fmt_pt(fw),
+                fmt_pt(fh),
+                svg,
+                body,
+            ));
+        }
         None => out.push_str(&body),
     }
 }
@@ -27799,6 +27835,14 @@ mod tests {
             slide.shapes[0].kind
         );
         assert_eq!(block_text(&slide.shapes[0]), "Captioned");
+        let BlockKind::TextBox(textbox) = &slide.shapes[0].kind else {
+            unreachable!();
+        };
+        assert_eq!(
+            textbox.paint.as_ref().and_then(|paint| paint.fill),
+            Some([1.0, 0.0, 0.0]),
+            "the text-bearing shape keeps its red background"
+        );
     }
 
     #[test]
@@ -31162,16 +31206,22 @@ mod tests {
         // (NOT `draw:frame`/`draw:text-box`): the shape's `text:p` must surface,
         // absolutely positioned at the shape's `svg:x/y/width/height` box —
         // skipping it rendered such decks as blank pages.
-        let content = r#"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="t" xmlns:svg="s">
+        let content = r##"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="t" xmlns:svg="s" xmlns:style="st">
+  <office:automatic-styles>
+    <style:style style:name="caption" style:family="graphic">
+      <style:graphic-properties draw:fill="solid" draw:fill-color="#FF0000"
+        draw:stroke="solid" svg:stroke-color="#0000FF" svg:stroke-width="0.05cm"/>
+    </style:style>
+  </office:automatic-styles>
   <office:body><office:presentation>
     <draw:page draw:name="p1">
-      <draw:custom-shape svg:x="1cm" svg:y="2cm" svg:width="10cm" svg:height="2cm">
+      <draw:custom-shape draw:style-name="caption" svg:x="1cm" svg:y="2cm" svg:width="10cm" svg:height="2cm">
         <text:p>Custom Shape Text</text:p>
         <draw:enhanced-geometry draw:type="ooxml-rect"/>
       </draw:custom-shape>
     </draw:page>
   </office:presentation></office:body>
-</office:document-content>"#;
+</office:document-content>"##;
         let parts = odf_parts(b"application/vnd.oasis.opendocument.presentation", content);
         let (body, _) = odp_body_geom(&parts);
         let div = body
@@ -31181,8 +31231,21 @@ mod tests {
             body[div..].contains("Custom Shape Text"),
             "shape text inside the positioned div: {body}"
         );
+        let paint = body[div..].find("fill=\"#FF0000\"");
+        assert!(
+            paint.is_some(),
+            "text-bearing shape keeps its red fill: {body}"
+        );
+        let paint = paint.unwrap();
+        let text_at = body[div..].find("Custom Shape Text").unwrap();
+        assert!(paint < text_at, "shape paint stays behind the text: {body}");
+        assert!(
+            body[div..text_at + div].contains("stroke=\"#0000FF\""),
+            "text-bearing shape keeps its blue stroke: {body}"
+        );
 
-        let text = norm(&opens(&odp_to_pdf(&parts)).to_text());
+        let document = opens(&odp_to_pdf(&parts));
+        let text = norm(&document.to_text());
         assert!(text.contains("Custom Shape Text"), "text in PDF: {text}");
     }
 

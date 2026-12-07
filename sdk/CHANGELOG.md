@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.16] - 2026-12-07
+
+### Fixed
+
+- Keep ODP text-bearing draw shapes as editable text boxes while preserving their
+  fill, stroke, gradient and dash paint in both model reconstruction and direct
+  ODP→PDF conversion.
+
 ## [0.125.15] - 2026-12-07
 
 ### Fixed
