@@ -5446,10 +5446,11 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
             }
         }
         "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "hexagon" | "octagon"
-        | "pentagon" | "star4" | "star5" | "star6" | "mathPlus" | "mathMinus" => {
+        | "pentagon" | "star4" | "star5" | "star6" | "mathPlus" | "mathMinus"
+        | "mathMultiply" => {
             PptxGeom::AdjustablePolygon {
                 name: name.to_string(),
-                adj: if matches!(name, "mathPlus" | "mathMinus") {
+                adj: if matches!(name, "mathPlus" | "mathMinus" | "mathMultiply") {
                     adj1
                 } else {
                     adj
@@ -5588,7 +5589,7 @@ fn pptx_parse_sp_pr(
                         preset_name = p.to_string();
                         preset_adj1 = if matches!(
                             preset_name.as_str(),
-                            "mathPlus" | "mathMinus"
+                            "mathPlus" | "mathMinus" | "mathMultiply"
                         ) {
                             23_520.0
                         } else {
@@ -6097,6 +6098,48 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
                 (0.0, h - d),
             ]
         }
+        "mathMultiply" => {
+            if w <= 0.0 || h <= 0.0 {
+                return pptx_rect_segments(w, h);
+            }
+            let thickness = w.min(h) * adj.clamp(0.0, 51_965.0) / 100_000.0;
+            let angle = h.atan2(w);
+            let sin = angle.sin();
+            let cos = angle.cos();
+            let diagonal = w.hypot(h);
+            let middle_length = diagonal * (1.0 - 0.51965);
+            let xm = cos * middle_length / 2.0;
+            let ym = sin * middle_length / 2.0;
+            let dx = sin * thickness / 2.0;
+            let dy = cos * thickness / 2.0;
+            let xa = xm - dx;
+            let ya = ym + dy;
+            let xb = xm + dx;
+            let yb = ym - dy;
+            let yc = (w / 2.0 - xb) * angle.tan() + yb;
+            let xd = w - xb;
+            let xe = w - xa;
+            let side_dx = (h / 2.0 - ya) / angle.tan();
+            let xf = xe - side_dx;
+            let xl = xa + side_dx;
+            let yg = h - ya;
+            let yh = h - yb;
+            let yi = h - yc;
+            vec![
+                (xa, ya),
+                (xb, yb),
+                (w / 2.0, yc),
+                (xd, yb),
+                (xe, ya),
+                (xf, h / 2.0),
+                (xe, yg),
+                (xd, yh),
+                (w / 2.0, yi),
+                (xb, yh),
+                (xa, yg),
+                (xl, h / 2.0),
+            ]
+        }
         "mathMinus" => {
             let dx = w * 73_490.0 / 200_000.0;
             let dy = h * adj.clamp(0.0, 100_000.0) / 200_000.0;
@@ -6237,7 +6280,7 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// rectangles, fully/partially rounded or snipped rectangles with literal corner
 /// adjustments, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
 /// polygons, regular pentagon/hexagon/octagon, normalized four/five/six-point star
-/// and math-plus/math-minus outlines, straight lines/connectors
+/// and math-plus/math-minus/math-multiply outlines, straight lines/connectors
 /// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
 /// literal `a:avLst` adjustments. Every other preset (other `star*`, callout shapes,
@@ -6259,6 +6302,7 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             pptx_adjustable_polygon_segments(prst, w, h, 25_000.0)
         }
         "octagon" => pptx_adjustable_polygon_segments(prst, w, h, 29_289.0),
+        "mathMultiply" => pptx_adjustable_polygon_segments(prst, w, h, 23_520.0),
         "mathMinus" => pptx_adjustable_polygon_segments(prst, w, h, 23_520.0),
         "mathPlus" => pptx_adjustable_polygon_segments(prst, w, h, 23_520.0),
         "star4" => pptx_adjustable_polygon_segments(prst, w, h, 12_500.0),
@@ -30427,6 +30471,41 @@ mod tests {
         assert_point(&shapes[1][0], 13.255, 25.0);
         assert_point(&shapes[0][2], 86.745, 61.76);
         assert_point(&shapes[1][2], 86.745, 75.0);
+    }
+
+    #[test]
+    fn pptx_model_math_multiply_preserves_default_and_literal_thickness() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="mathMultiply"><a:avLst/></a:prstGeom>
+                <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1270000"/></a:xfrm>
+                <a:prstGeom prst="mathMultiply"><a:avLst><a:gd name="adj1" fmla="val 51965"/></a:avLst></a:prstGeom>
+                <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
+            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
+            &shape.segments
+        }).collect();
+        let assert_point = |segment: &PathSeg, expected_x: f64, expected_y: f64| {
+            let (x, y) = match *segment {
+                PathSeg::Move(x, y) | PathSeg::Line(x, y) => (x, y),
+                _ => panic!("expected point"),
+            };
+            assert!((x - expected_x).abs() < 1e-9);
+            assert!((y - expected_y).abs() < 1e-9);
+        };
+        for segments in &shapes {
+            assert_eq!(segments.len(), 13, "twelve multiply-sign vertices plus close");
+        }
+        assert_point(&shapes[0][0], 15.701_924_253_246_208, 32.333_075_746_753_8);
+        assert_point(&shapes[0][1], 32.333_075_746_753_806, 15.701_924_253_246_203);
+        assert_point(&shapes[0][2], 50.0, 33.368_848_506_492_39);
+        assert_point(&shapes[1][0], 5.645_098_057_820_533, 42.389_901_942_179_48);
+        assert_point(&shapes[1][1], 42.389_901_942_179_48, 5.645_098_057_820_53);
+        assert_point(&shapes[1][2], 50.0, 13.255_196_115_641_052);
     }
 
     #[test]

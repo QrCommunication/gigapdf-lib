@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.35] - 2026-12-07
+
+### Fixed
+
+- Import PPTX multiply signs with their exact ECMA outline, rectangle-angle
+  geometry and literal arm thickness rather than a bounding box.
+
 ## [0.125.34] - 2026-12-07
 
 ### Fixed
