@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.14] - 2026-12-07
+
+### Fixed
+
+- Preserve standalone `sh` paints through `toModel()`/`modelToPdf()` as cropped
+  RGBA resources with their exact clip, recovered alpha, and paint order instead
+  of dropping them from the reconstructed page.
+
 ## [0.125.13] - 2026-12-07
 
 ### Fixed

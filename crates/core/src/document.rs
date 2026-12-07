@@ -10176,6 +10176,103 @@ impl Document {
         Some((cw, ch, rgba, placed))
     }
 
+    fn render_standalone_shading(
+        &self,
+        page_no: u32,
+        op_index: usize,
+    ) -> Option<(u32, u32, Vec<u8>, content::Bounds, u32)> {
+        let content = self.page_content(page_no).ok()?;
+        let operations = content::parse_content(&content).ok()?;
+        if operations.get(op_index)?.operator != b"sh" {
+            return None;
+        }
+        let mut excluded = vec![true; operations.len()];
+        excluded[op_index] = false;
+
+        const SCALE: f64 = 2.0;
+        let media_box = self.read_media_box(self.page_dict(page_no).ok()?);
+        let [x0, y0, x1, y1] = media_box;
+        let (w_pts, h_pts) = ((x1 - x0).abs(), (y1 - y0).abs());
+        let width = ((w_pts * SCALE).ceil() as u32).max(1);
+        let height = ((h_pts * SCALE).ceil() as u32).max(1);
+        let base =
+            content::PageMatrix::new(SCALE, 0.0, 0.0, -SCALE, -x0 * SCALE, (y0 + h_pts) * SCALE);
+        let resources = self.page_resources(page_no);
+        let fonts = self.page_render_fonts(page_no);
+        let images = self.page_images(page_no);
+        let ctx = PageResourceCtx::new(self, resources, width, height, base);
+        let mut black = crate::raster::Canvas {
+            width,
+            height,
+            pixels: vec![0x00; (width as usize) * (height as usize) * 4],
+        };
+        let mut white = crate::raster::Canvas {
+            width,
+            height,
+            pixels: vec![0xFF; (width as usize) * (height as usize) * 4],
+        };
+        for canvas in [&mut black, &mut white] {
+            crate::raster::render_content_into_ctx(
+                canvas, &content, base, &fonts, &images, 1.0, &ctx, 0, None, false, &excluded,
+            );
+        }
+
+        let alpha_at = |x: u32, y: u32| {
+            let i = ((y as usize) * (width as usize) + x as usize) * 4;
+            (0..3)
+                .map(|c| {
+                    1.0 - (white.pixels[i + c] as f64 - black.pixels[i + c] as f64) / 255.0
+                })
+                .sum::<f64>()
+                / 3.0
+        };
+        let (mut min_x, mut min_y) = (width, height);
+        let (mut max_x, mut max_y) = (0, 0);
+        for y in 0..height {
+            for x in 0..width {
+                if alpha_at(x, y) > 1.0 / 255.0 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + 1);
+                    max_y = max_y.max(y + 1);
+                }
+            }
+        }
+        if min_x >= max_x || min_y >= max_y {
+            return None;
+        }
+        let (cw, ch) = (max_x - min_x, max_y - min_y);
+        let mut rgba = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        for row in 0..ch as usize {
+            for col in 0..cw as usize {
+                let x = min_x as usize + col;
+                let y = min_y as usize + row;
+                let si = (y * width as usize + x) * 4;
+                let di = (row * cw as usize + col) * 4;
+                let a = alpha_at(x as u32, y as u32);
+                for c in 0..3 {
+                    rgba[di + c] = (black.pixels[si + c] as f64 / a).round().clamp(0.0, 255.0) as u8;
+                }
+                rgba[di + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        let placed = content::Bounds {
+            x: x0 + min_x as f64 / SCALE,
+            y: y0 + h_pts - max_y as f64 / SCALE,
+            width: cw as f64 / SCALE,
+            height: ch as f64 / SCALE,
+        };
+        let paint_index = self
+            .page_elements(page_no)
+            .ok()?
+            .iter()
+            .filter(|element| element.op_start < op_index)
+            .map(|element| element.index)
+            .max()
+            .map_or(0, |index| index + 1) as u32;
+        Some((cw, ch, rgba, placed, paint_index))
+    }
+
     /// Per-page block-assembly worker shared by [`page_blocks`](Self::page_blocks)
     /// and [`reconstruct_model`](Self::reconstruct_model): extract the page's text
     /// runs, vector paths and placed images, then run the reconstruction pipeline
@@ -10263,6 +10360,40 @@ impl Document {
                         vpaths.remove(i);
                     }
                     None => i += 1,
+                }
+            }
+
+            if let Ok(content) = self.page_content(page_no) {
+                if let Ok(operations) = content::parse_content(&content) {
+                    for (op_index, operation) in operations.iter().enumerate() {
+                        if operation.operator != b"sh" {
+                            continue;
+                        }
+                        let Some((w, h, rgba, placed, paint_index)) =
+                            self.render_standalone_shading(page_no, op_index)
+                        else {
+                            continue;
+                        };
+                        let png = crate::raster::png::encode_png(w, h, &rgba);
+                        let resource = Self::fnv1a(&png);
+                        if let Some(res) = resources.as_deref_mut() {
+                            res.images.entry(resource).or_insert_with(|| {
+                                crate::model::ImageResource {
+                                    bytes: png,
+                                    format: "png".to_string(),
+                                }
+                            });
+                        }
+                        image_refs.push(PlacedImageRef {
+                            resource,
+                            x: placed.x,
+                            y: placed.y,
+                            w: placed.width,
+                            h: placed.height,
+                            paint_index: Some(paint_index),
+                            opaque: rgba.chunks_exact(4).all(|px| px[3] == 255),
+                        });
+                    }
                 }
             }
         }
@@ -42540,5 +42671,51 @@ mod tests {
         let rebuilt = Document::open(&pdf).expect("rebuilt stroking-alpha PDF parses");
         let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
         assert_eq!(px(&canvas, 50, 50), px(&original, 50, 50));
+    }
+
+    #[test]
+    fn standalone_shading_round_trips_inside_its_clip() {
+        let content = "q 10 10 80 80 re W n /Sh0 sh Q";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (
+                5,
+                b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                 /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [0 0 1] /N 1 >> \
+                 /Extend [true true] >>"
+                    .to_vec(),
+            ),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert!(px(&original, 80, 50)[2] > 200, "source shading is visible");
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "standalone shading becomes an RGBA resource inside its clip"
+        );
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt standalone-shading PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(20, 50), (50, 50), (80, 50)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            for channel in 0..3 {
+                assert!(
+                    (actual[channel] as i16 - expected[channel] as i16).abs() <= 3,
+                    "standalone shading pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
+                );
+            }
+        }
     }
 }

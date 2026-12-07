@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.14] - 2026-12-07
+
+### Fixed
+
+- Preserve standalone `sh` shading paints during model reconstruction. Each paint
+  is isolated with its exact graphics state and clip, rendered over black/white at
+  2× to recover alpha, automatically cropped to its painted bounds, and inserted
+  in paint order as an RGBA resource instead of disappearing.
+
 ## [0.125.13] - 2026-12-07
 
 ### Fixed

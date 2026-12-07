@@ -303,6 +303,12 @@ each painted dash and are omitted on closed paths.
 The editor's `setPathStyle` accepts optional `dashPhase` alongside `dash` and
 emits the same phase instead of forcing zero.
 
+**Standalone shading paints:** an `sh` operator has no path to carry a gradient,
+so reconstruction isolates it with its exact graphics state and clip, renders it
+over black and white at 2× to recover alpha, crops to the painted pixel bounds,
+and inserts the resulting RGBA resource in paint order. This covers axial/radial,
+function, and mesh shadings without dropping standalone backgrounds.
+
 **Stroke opacity:** ExtGState `/CA` is applied independently from `/ca` to flat
 and patterned vector strokes, so a translucent contour stays translucent through
 model reconstruction instead of becoming opaque.
