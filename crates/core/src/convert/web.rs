@@ -878,11 +878,6 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     max_y += pad_y;
     let width = max_x - min_x;
     let height = max_y - min_y;
-    let offset = if pad_x > 0.0 || pad_y > 0.0 {
-        format!("margin-left:{}pt;margin-top:{}pt", n(-pad_x), n(-pad_y))
-    } else {
-        String::new()
-    };
 
     let mut d = String::new();
     // (x, y) in PDF user space → (x - min_x, max_y - y) in SVG space.
@@ -928,6 +923,9 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
                 paint.push_str(&format!(" stroke-dashoffset=\"{}\"", n(phase)));
             }
         }
+        if let Some(cap) = &shape.line_cap {
+            paint.push_str(&format!(" stroke-linecap=\"{cap}\""));
+        }
         if let Some(alpha) = shape.stroke_alpha {
             paint.push_str(&format!(" stroke-opacity=\"{}\"", n(alpha.clamp(0.0, 1.0))));
         }
@@ -936,7 +934,7 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     out.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" \
 viewBox=\"0 0 {vw} {vh}\" width=\"{vw}pt\" height=\"{vh}pt\" \
-style=\"display:inline-block;{offset}\">{defs}<path d=\"{d}\"{paint}/></svg>",
+style=\"display:inline-block\">{defs}<path d=\"{d}\"{paint}/></svg>",
         vw = n(width.max(0.0)),
         vh = n(height.max(0.0)),
     ));
@@ -1227,7 +1225,18 @@ fn html_slide(slide: &Slide, doc: &Document, out: &mut String) {
 /// back to in-flow rendering so its content is never dropped.
 fn html_positioned_block(block: &Block, doc: &Document, out: &mut String) {
     match block.frame {
-        Some(f) => {
+        Some(mut f) => {
+            if let BlockKind::Shape(shape) = &block.kind {
+                let half = shape.stroke.map(|_| shape.stroke_width.max(0.0) * 0.5).unwrap_or(0.0);
+                if f.w.abs() < 1e-9 {
+                    f.x -= half;
+                    f.w += 2.0 * half;
+                }
+                if f.h.abs() < 1e-9 {
+                    f.y -= half;
+                    f.h += 2.0 * half;
+                }
+            }
             let nowrap = if matches!(&block.kind, BlockKind::Paragraph(_) | BlockKind::Heading(_)) {
                 ";white-space:nowrap"
             } else {

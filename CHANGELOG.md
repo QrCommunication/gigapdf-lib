@@ -29,11 +29,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 - Render PDF `/d` dash arrays with phase and continuity across each subpath
   instead of painting a solid line. Dashed strokes and their nonzero phase survive
   model JSON (`dash_phase`), HTML/SVG (`stroke-dashoffset`) and PDF reconstruction.
-  Horizontal and vertical strokes also receive a nonzero SVG viewport expanded by
-  their stroke width, with compensated origin.
+  Horizontal and vertical strokes also receive a nonzero SVG viewport and an
+  absolutely positioned frame expanded by their stroke width.
 - Accept optional `dashPhase` in `setPathStyle` and `PathStyle.dash_phase`, so an
   edited dash keeps the requested phase instead of being forced back to zero.
   Existing calls still emit phase zero.
+- Honour PDF `J` line caps in direct rendering and model reconstruction. Butt,
+  round (16-segment circles), and projecting-square caps survive `line_cap` in
+  model JSON, `GigaShape.line_cap`, SVG `stroke-linecap`, and PDF output. Dashed
+  strokes receive the selected cap on every painted dash; closed paths get none.
 
 ## [0.125.10] - 2026-12-06
 

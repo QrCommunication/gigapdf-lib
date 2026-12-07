@@ -14449,6 +14449,7 @@ impl Document {
                 setup.extend_from_slice(
                     format!("{} w\n", num((prim.stroke_w * stroke_scale).max(0.0))).as_bytes(),
                 );
+                setup.extend_from_slice(format!("{} J\n", prim.line_cap).as_bytes());
             }
             let has_stroke = prim.stroke.is_some();
             if !has_fill && !has_stroke {
@@ -28494,6 +28495,7 @@ mod tests {
                 fill: Some(Fill::Gradient(grad)),
                 stroke: None,
                 stroke_w: 0.0,
+                line_cap: 0,
                 fill_opacity: 1.0,
                 stroke_opacity: 1.0,
             }],
@@ -42418,6 +42420,39 @@ mod tests {
             let expected = px(&original, x, y);
             let actual = px(&canvas, x, y);
             assert_eq!(actual, expected, "dashed pixel ({x},{y})");
+        }
+    }
+
+    #[test]
+    fn round_and_square_caps_round_trip() {
+        let content = "1 0 0 RG 12 w 1 J 10 60 m 90 60 l S 2 J 10 30 m 90 30 l S";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&original, 6, 40), [255, 0, 0], "round cap extends the line");
+        assert_eq!(px(&original, 6, 70), [255, 0, 0], "square cap extends the line");
+        assert_eq!(px(&original, 3, 40), [255, 255, 255], "round cap stays bounded");
+        assert_eq!(px(&original, 3, 70), [255, 255, 255], "square cap stays bounded");
+        let model = doc.reconstruct_model();
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt capped-stroke PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        for (x, y) in [(3, 40), (6, 40), (9, 40), (3, 70), (6, 70), (9, 70)] {
+            let expected = px(&original, x, y);
+            let actual = px(&canvas, x, y);
+            assert_eq!(actual, expected, "cap pixel ({x},{y})");
         }
     }
 }

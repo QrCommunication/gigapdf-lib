@@ -1097,6 +1097,7 @@ pub fn reconstruct_page(
                 stroke_width: vp.stroke_width,
                 dash: vp.dash.clone(),
                 dash_phase: (vp.dash_phase != 0.0).then_some(vp.dash_phase),
+                line_cap: (vp.line_cap != "butt").then(|| vp.line_cap.clone()),
                 fill_alpha: (vp.fill_alpha != 1.0).then_some(vp.fill_alpha),
                 stroke_alpha: (vp.stroke_alpha != 1.0).then_some(vp.stroke_alpha),
                 ..Default::default()

@@ -29,6 +29,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   strokes no longer disappear into a zero-sized SVG.
 - Accept `dashPhase` in `setPathStyle` and emit it with `dash` instead of forcing
   `[…] 0 d`; omitting it keeps the previous zero-phase behaviour.
+- Honour `J` line caps in `renderPage()` and preserve them as optional
+  `GigaShape.line_cap` (`butt`/`round`/`square`) through model JSON and
+  `modelToPdf()`. SVG output emits `stroke-linecap`; every dash gets the selected
+  cap, and zero-sized lines get a stroke-expanded HTML frame.
 
 ## [0.125.10] - 2026-12-06
 

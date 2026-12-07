@@ -234,6 +234,8 @@ struct Paint {
     stroke_opacity: f64,
     /// `stroke-dasharray` (+ offset); `None` ⇔ solid strokes.
     dash: Option<DashSpec>,
+    /// `stroke-linecap`: 0 butt, 1 round, 2 projecting square.
+    line_cap: u8,
 }
 
 impl Paint {
@@ -246,6 +248,7 @@ impl Paint {
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             dash: None,
+            line_cap: 0,
         }
     }
 }
@@ -370,6 +373,7 @@ pub struct Prim {
     pub(crate) fill: Option<Fill>,
     pub(crate) stroke: Option<Rgb>,
     pub(crate) stroke_w: f64,
+    pub(crate) line_cap: u8,
     pub(crate) fill_opacity: f64,
     pub(crate) stroke_opacity: f64,
 }
@@ -960,6 +964,7 @@ fn emit_text(
                         fill: Some(Fill::Solid(rgb)),
                         stroke: None,
                         stroke_w: 0.0,
+                        line_cap: 0,
                         fill_opacity: paint.fill_opacity,
                         stroke_opacity: paint.stroke_opacity,
                     });
@@ -1208,6 +1213,7 @@ fn push_stroke(
     fill_opacity: f64,
     stroke_opacity: f64,
     dash: Option<DashSpec>,
+    line_cap: u8,
     scale: f64,
 ) {
     let final_segs = match dash {
@@ -1226,6 +1232,7 @@ fn push_stroke(
         fill: None,
         stroke: Some(stroke),
         stroke_w,
+        line_cap,
         fill_opacity,
         stroke_opacity,
     });
@@ -1274,6 +1281,7 @@ fn push(
                         paint.fill_opacity,
                         paint.stroke_opacity,
                         paint.dash,
+                        paint.line_cap,
                         ctm.scale_hint(),
                     );
                 }
@@ -1301,6 +1309,7 @@ fn push(
                 fill,
                 stroke: None,
                 stroke_w: 0.0,
+                line_cap: 0,
                 fill_opacity: paint.fill_opacity,
                 stroke_opacity: paint.stroke_opacity,
             });
@@ -1313,6 +1322,7 @@ fn push(
             paint.fill_opacity,
             paint.stroke_opacity,
             Some(dash),
+            paint.line_cap,
             ctm.scale_hint(),
         );
         return;
@@ -1322,6 +1332,7 @@ fn push(
         fill,
         stroke: paint.stroke,
         stroke_w: paint.stroke_w * ctm.scale_hint(),
+        line_cap: paint.line_cap,
         fill_opacity: paint.fill_opacity,
         stroke_opacity: paint.stroke_opacity,
     });
@@ -1482,6 +1493,14 @@ fn inherit_paint(e: &Element, mut p: Paint) -> Paint {
     if let Some(w) = e.attr("stroke-width").and_then(parse_len) {
         p.stroke_w = w;
     }
+    if let Some(v) = e.attr("stroke-linecap") {
+        p.line_cap = match v {
+            "round" => 1,
+            "square" => 2,
+            "butt" => 0,
+            _ => p.line_cap,
+        };
+    }
     if let Some(v) = e.attr("stroke-dasharray") {
         p.dash = parse_dasharray(v);
     }
@@ -1510,6 +1529,14 @@ fn inherit_paint(e: &Element, mut p: Paint) -> Paint {
                     if let Some(w) = parse_len(&v) {
                         p.stroke_w = w;
                     }
+                }
+                "stroke-linecap" => {
+                    p.line_cap = match v.as_str() {
+                        "round" => 1,
+                        "square" => 2,
+                        "butt" => 0,
+                        _ => p.line_cap,
+                    };
                 }
                 "stroke-dasharray" => p.dash = parse_dasharray(&v),
                 "stroke-dashoffset" => {
@@ -2122,6 +2149,7 @@ fn clip_prim_to_shape(
         fill: p.fill.clone(),
         stroke: p.stroke,
         stroke_w: p.stroke_w,
+        line_cap: p.line_cap,
         fill_opacity: p.fill_opacity,
         stroke_opacity: p.stroke_opacity,
     })

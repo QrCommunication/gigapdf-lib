@@ -1740,6 +1740,8 @@ export interface GigaShape {
   dash: number[];
   /** Phase into the dash pattern, in points. Omitted = zero. */
   dash_phase?: number;
+  /** Line cap style. Omitted = butt. */
+  line_cap?: 'butt' | 'round' | 'square';
   /** Non-opaque paint opacity (`0..=1`). Omitted = opaque. */
   fill_alpha?: number;
   stroke_alpha?: number;

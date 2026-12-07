@@ -296,7 +296,10 @@ stroke. Nonzero phase is stored as optional `Shape.dash_phase` and
 `GigaShape.dash_phase` metadata, then emitted as SVG `stroke-dashoffset`; omitted
 phase keeps the historical zero. Dashed strokes round-trip through model JSON,
 HTML/SVG and PDF. A horizontal or vertical stroke gets a nonzero SVG viewport
-expanded by its stroke width, with the origin compensated to preserve its position.
+and an absolutely positioned frame expanded by its stroke width. `J` line caps
+are preserved as optional `Shape.line_cap`/`GigaShape.line_cap` and SVG
+`stroke-linecap`: butt, 16-segment round, and projecting-square caps apply to
+each painted dash and are omitted on closed paths.
 The editor's `setPathStyle` accepts optional `dashPhase` alongside `dash` and
 emits the same phase instead of forcing zero.
 
