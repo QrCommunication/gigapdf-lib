@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.20] - 2026-12-07
+
+### Fixed
+
+- Keep PPTX frame positions top-down in `toModel()`, including nested groups,
+  inherited placeholders, pictures, tables, charts and SmartArt. Objects and
+  graphic canvases no longer move to mirrored vertical positions in
+  `modelToPdf()` or Office re-export.
+
 ## [0.125.19] - 2026-12-07
 
 ### Fixed

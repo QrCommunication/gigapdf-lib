@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.20] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `a:off` positions in the model's native top-down page coordinates
+  instead of mirroring every frame vertically. This covers shapes, pictures,
+  tables, inherited placeholder geometry, nested groups, charts and SmartArt.
+  Graphic canvases now align their top-left origin directly with the resolved
+  `graphicFrame`, preserving their internal layout through `modelToPdf` and
+  Office re-export.
+
 ## [0.125.19] - 2026-12-07
 
 ### Fixed

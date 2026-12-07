@@ -5169,8 +5169,8 @@ impl GroupXfrm {
 }
 
 /// Convert a shape's local `a:xfrm` box, mapped through the active group
-/// transform `g`, into the model's lower-left-origin [`Rect`] (slide height
-/// `slide_h`) plus a [`Rotation`](model::Rotation). `None` rect when the box is
+/// transform `g`, into the model's native top-down [`Rect`] plus a
+/// [`Rotation`](model::Rotation). `None` rect when the box is
 /// degenerate (no usable `a:off`+`a:ext`) → caller falls back to flow / inherited
 /// geometry. OOXML rotation is clockwise (60000ths of a degree); the model's
 /// [`Rotation::Deg`] is counter-clockwise, so the sign is negated and the exact
@@ -5183,7 +5183,7 @@ impl GroupXfrm {
 fn xfrm_to_frame(
     b: &XfrmBox,
     g: &GroupXfrm,
-    slide_h: f64,
+    _slide_h: f64,
 ) -> (Option<model::Rect>, crate::model::Rotation) {
     // flipH ^ flipV alone is an unrepresentable reflection (ignored); flipH & flipV
     // together equal a 180° turn, folded onto the OOXML rotation before mapping.
@@ -5198,8 +5198,8 @@ fn xfrm_to_frame(
     }
     let (x_top, y_top) = g.point(b.x, b.y);
     let (w, h) = g.extent(b.w, b.h);
-    // Top-left (OOXML) → lower-left (model): flip Y about the slide height.
-    let rect = model::Rect::new(x_top, slide_h - (y_top + h), w, h);
+    // OOXML and the model both use top-left-origin, top-down page coordinates.
+    let rect = model::Rect::new(x_top, y_top, w, h);
     (Some(rect), rotation)
 }
 
@@ -6541,17 +6541,9 @@ fn place_graphic_blocks(blocks: Vec<Block>, frame: Option<model::Rect>) -> Vec<B
     let Some(f) = frame else {
         return blocks;
     };
-    // The chart canvas's own height = the tallest framed block's bottom edge
-    // (frames are top-left / Y-down in the chart's canvas space). Derived from the
-    // blocks themselves so no chart-internal constant is needed.
-    let canvas_h = blocks
-        .iter()
-        .filter_map(|b| b.frame.map(|r| r.y + r.h))
-        .fold(0.0_f64, f64::max);
-    // The canvas's top edge aligns with the frame's top (model is lower-left, so
-    // that is `f.y + f.h`); the canvas height is anchored from there downward.
+    // Both the chart canvas and model frame are top-down: align their origins.
     let dx = f.x;
-    let dy = f.y + f.h - canvas_h;
+    let dy = f.y;
     blocks
         .into_iter()
         .map(|mut b| {
@@ -29039,7 +29031,7 @@ mod tests {
     fn pptx_model_shape_xfrm_becomes_frame_and_rotation() {
         // off x=914400 (72pt) y=457200 (36pt); ext cx=1828800 (144pt) cy=914400
         // (72pt); rot=5400000 (90° clockwise). A non-placeholder text box → a
-        // free shape carrying its lower-left-origin frame and CCW rotation.
+        // free shape carrying its top-down frame and CCW rotation.
         let slide = pptx_model_slide(
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
               <p:sp>
@@ -29053,8 +29045,8 @@ mod tests {
         let s = &slide.shapes[0];
         let f = s.frame.expect("frame set from a:xfrm");
         assert!((f.x - 72.0).abs() < 1e-6, "x: {}", f.x);
-        // top-left y=36, h=72 → lower-left y = 540 - (36+72) = 432.
-        assert!((f.y - 432.0).abs() < 1e-6, "y: {}", f.y);
+        // OOXML and the model share top-down coordinates: y remains 36.
+        assert!((f.y - 36.0).abs() < 1e-6, "y: {}", f.y);
         assert!((f.w - 144.0).abs() < 1e-6, "w: {}", f.w);
         assert!((f.h - 72.0).abs() < 1e-6, "h: {}", f.h);
         // 90° clockwise (OOXML) → 270° CCW (model).
@@ -29276,7 +29268,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Nested B"), "B: {texts:?}");
 
         // "Grouped A" at child (10pt,10pt) → group off (100,100) → (110,110)
-        // top-left; ext 50pt → lower-left y = 540 - (110 + 50) = 380.
+        // in the shared top-down slide coordinates.
         let a = slide
             .shapes
             .iter()
@@ -29284,10 +29276,10 @@ mod tests {
             .unwrap();
         let fa = a.frame.expect("grouped A has a frame");
         assert!((fa.x - 110.0).abs() < 1e-6, "A.x: {}", fa.x);
-        assert!((fa.y - 380.0).abs() < 1e-6, "A.y: {}", fa.y);
+        assert!((fa.y - 110.0).abs() < 1e-6, "A.y: {}", fa.y);
 
         // "Nested B": inner group at outer-child (0,0) → outer (100,100); inner is
-        // 1:1, B at (50pt,50pt) → (150,150) top-left; ext 50pt → y = 540-200 = 340.
+        // 1:1, B at (50pt,50pt) → (150,150) in top-down slide coordinates.
         let b = slide
             .shapes
             .iter()
@@ -29295,7 +29287,23 @@ mod tests {
             .unwrap();
         let fb = b.frame.expect("nested B has a frame");
         assert!((fb.x - 150.0).abs() < 1e-6, "B.x: {}", fb.x);
-        assert!((fb.y - 340.0).abs() < 1e-6, "B.y: {}", fb.y);
+        assert!((fb.y - 150.0).abs() < 1e-6, "B.y: {}", fb.y);
+    }
+
+    #[test]
+    fn pptx_model_graphic_blocks_anchor_to_top_down_frame() {
+        let blocks = vec![Block {
+            frame: Some(model::Rect::new(0.0, 0.0, 100.0, 100.0)),
+            kind: BlockKind::Shape(model::Shape::default()),
+            ..Block::default()
+        }];
+        let placed = place_graphic_blocks(
+            blocks,
+            Some(model::Rect::new(50.0, 60.0, 300.0, 200.0)),
+        );
+        let frame = placed[0].frame.expect("placed graphic block");
+        assert_eq!(frame.x, 50.0);
+        assert_eq!(frame.y, 60.0, "canvas top aligns with the frame top");
     }
 
     #[test]
@@ -29375,7 +29383,7 @@ mod tests {
             })
             .expect("expected a data Table block");
         // The framed blocks are anchored at the graphicFrame box: off (50pt,50pt),
-        // ext (300pt,200pt) → model lower-left rect (50, 540-250=290, 300, 200).
+        // ext (300pt,200pt), in the model's native top-down coordinates.
         // Every placed shape's frame sits within (a small slack for label boxes
         // that extend a hair past the canvas edge) that box's horizontal span.
         for b in &slide.shapes {
@@ -29462,9 +29470,9 @@ mod tests {
             .block
             .frame
             .expect("placeholder inherits a frame from the layout");
-        // layout off (50pt,200pt), ext (600pt,200pt) → lower-left y = 540-(200+200)=140.
+        // layout off (50pt,200pt), ext (600pt,200pt), retained top-down.
         assert!((f.x - 50.0).abs() < 1e-6, "x: {}", f.x);
-        assert!((f.y - 140.0).abs() < 1e-6, "y: {}", f.y);
+        assert!((f.y - 200.0).abs() < 1e-6, "y: {}", f.y);
         assert!((f.w - 600.0).abs() < 1e-6, "w: {}", f.w);
         assert!((f.h - 200.0).abs() < 1e-6, "h: {}", f.h);
         assert_eq!(block_text(&ph.block), "Inherited Body");
