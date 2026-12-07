@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.15] - 2026-12-07
+
+### Fixed
+
+- Resolve named ODF `<draw:stroke-dash>` definitions referenced by graphic styles
+  in ODP and ODG imports. `draw:dots1`/`dots2` counts, lengths, and distance are
+  converted to point-based on/off `Shape.dash` arrays for both model reconstruction
+  and the direct Office→PDF path instead of falling back to solid strokes.
+
 ## [0.125.14] - 2026-12-07
 
 ### Fixed

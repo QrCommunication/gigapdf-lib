@@ -16909,6 +16909,10 @@ struct OdfGraphicStyle {
     /// The resolved gradient (2 stops from the definition's start/end colours
     /// + the converted angle). See [`model::Gradient`].
     fill_gradient: Option<model::Gradient>,
+    /// Referenced `<draw:stroke-dash>` definition when `draw:stroke="dash"`.
+    dash_name: Option<String>,
+    /// Resolved on/off dash lengths in points.
+    dash: Vec<f64>,
 }
 
 /// Build a `graphic-style-name → resolved paint` map from an ODF part
@@ -16945,6 +16949,50 @@ fn odf_graphic_styles(xml: &str) -> BTreeMap<String, OdfGraphicStyle> {
             _ => {}
         }
     }
+    let dash_defs = odf_stroke_dash_defs(xml);
+    for style in map.values_mut() {
+        if let Some(name) = &style.dash_name {
+            style.dash = dash_defs.get(name).cloned().unwrap_or_default();
+        }
+    }
+    map
+}
+
+fn odf_stroke_dash_defs(xml: &str) -> BTreeMap<String, Vec<f64>> {
+    let mut map = BTreeMap::new();
+    let mut x = Xml::new(xml);
+    while let Some(tok) = x.next() {
+        let Tok::Open(name, attrs, _) = tok else {
+            continue;
+        };
+        if local(&name) != "stroke-dash" {
+            continue;
+        }
+        let Some(name) = attr(&attrs, "name").map(str::to_string) else {
+            continue;
+        };
+        let gap = attr(&attrs, "distance")
+            .and_then(parse_odf_pt)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mut pattern = Vec::new();
+        for (count_key, length_key) in [("dots1", "dots1-length"), ("dots2", "dots2-length")] {
+            let count = attr(&attrs, count_key)
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(64);
+            let Some(length) = attr(&attrs, length_key).and_then(parse_odf_pt) else {
+                continue;
+            };
+            for _ in 0..count {
+                pattern.push(length.max(0.0));
+                pattern.push(gap);
+            }
+        }
+        if !pattern.is_empty() {
+            map.insert(name, pattern);
+        }
+    }
     map
 }
 
@@ -16977,6 +17025,10 @@ fn odf_graphic_props(attrs: &[(String, String)]) -> OdfGraphicStyle {
         stroke_width,
         gradient_name,
         fill_gradient: None,
+        dash_name: (attr(attrs, "stroke") == Some("dash"))
+            .then(|| attr(attrs, "stroke-dash").map(str::to_string))
+            .flatten(),
+        dash: Vec::new(),
     }
 }
 
@@ -17211,6 +17263,7 @@ fn odp_shape_model(
             stroke: gs.stroke,
             stroke_width: gs.stroke_width,
             fill_gradient: gs.fill_gradient.clone(),
+            dash: gs.dash.clone(),
             ..Default::default()
         }),
         ..Block::default()
@@ -19889,6 +19942,7 @@ fn odp_shape(
             stroke: gs.stroke,
             stroke_width: gs.stroke_width,
             fill_gradient: gs.fill_gradient,
+            dash: gs.dash,
             ..Default::default()
         };
         let mut svg = String::new();
@@ -27626,6 +27680,26 @@ mod tests {
                 PathSeg::Close,
             ]
         );
+    }
+
+    #[test]
+    fn odp_model_resolves_named_stroke_dash() {
+        let slide = odp_model_slide_with_styles(
+            r##"<draw:stroke-dash draw:name="D1" draw:style="rect"
+                   draw:dots1="1" draw:dots1-length="0.2cm" draw:distance="0.1cm"/>
+               <style:style style:name="grDash" style:family="graphic">
+                 <style:graphic-properties draw:fill="none" draw:stroke="dash"
+                   draw:stroke-dash="D1" svg:stroke-color="#0000FF" svg:stroke-width="0.05cm"/>
+               </style:style>"##,
+            r#"<draw:line draw:style-name="grDash" svg:x1="1cm" svg:y1="1cm" svg:x2="8cm" svg:y2="1cm"/>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected a Shape");
+        };
+        let cm = 28.3464567;
+        assert_eq!(shape.dash.len(), 2);
+        assert!((shape.dash[0] - 0.2 * cm).abs() < 1e-3);
+        assert!((shape.dash[1] - 0.1 * cm).abs() < 1e-3);
     }
 
     #[test]

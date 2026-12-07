@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.15] - 2026-12-07
+
+### Fixed
+
+- Import named ODP/ODG `draw:stroke-dash` patterns into `GigaShape.dash`, including
+  dots1/dots2 counts, lengths, and distance, and preserve them in direct ODP→PDF.
+
 ## [0.125.14] - 2026-12-07
 
 ### Fixed
