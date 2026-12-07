@@ -9262,7 +9262,7 @@ impl Document {
     }
 
     /// Resolve an ExtGState (`/ExtGState` resource) named `name`: its `/ca`,
-    /// blend mode `/BM`, and `/SMask` rendered to a device-resolution alpha buffer
+    /// `/CA`, blend mode `/BM`, and `/SMask` rendered to a device-resolution alpha buffer
     /// over the page area (`width × height` at the page `base`). `None` when the
     /// ExtGState can't be found.
     fn ext_gstate_params(
@@ -9278,6 +9278,10 @@ impl Document {
         let gs = obj.as_dict()?;
         let fill_alpha = gs
             .get(b"ca")
+            .map(|o| self.resolve(o))
+            .and_then(|o| o.as_f64());
+        let stroke_alpha = gs
+            .get(b"CA")
             .map(|o| self.resolve(o))
             .and_then(|o| o.as_f64());
         let blend = gs
@@ -9301,6 +9305,7 @@ impl Document {
         };
         Some(crate::raster::render::ExtGStateParams {
             fill_alpha,
+            stroke_alpha,
             blend,
             soft_mask,
         })
@@ -42508,5 +42513,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stroking_alpha_round_trips() {
+        let content = "/Gs0 gs 1 0 0 RG 12 w 10 50 m 90 50 l S";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /ExtGState << /Gs0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", content.as_bytes())),
+            (5, b"<< /Type /ExtGState /CA 0.25 >>".to_vec()),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let original = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&original, 50, 50), [255, 191, 191], "25% red stroke over white");
+        let model = doc.reconstruct_model();
+        let json = model.to_json();
+        let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
+        let pdf = crate::convert::project::pdf_from_model_rich(&back);
+        let rebuilt = Document::open(&pdf).expect("rebuilt stroking-alpha PDF parses");
+        let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&canvas, 50, 50), px(&original, 50, 50));
     }
 }

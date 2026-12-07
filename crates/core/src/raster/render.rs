@@ -146,13 +146,15 @@ impl std::fmt::Debug for FormXObject<'_> {
     }
 }
 
-/// Parameters pulled from an ExtGState (`gs`) that affect compositing: a constant
-/// non-stroking alpha (`/ca`), a separable blend mode (`/BM`), and an optional
-/// soft mask resolved to a full-page device-resolution alpha buffer (`/SMask`).
+/// Parameters pulled from an ExtGState (`gs`) that affect compositing: constant
+/// non-stroking/stroking alphas (`/ca`, `/CA`), a separable blend mode (`/BM`),
+/// and an optional soft mask resolved to a full-page device-resolution alpha buffer.
 #[derive(Debug, Clone, Default)]
 pub struct ExtGStateParams {
     /// `/ca` non-stroking constant alpha, if present.
     pub fill_alpha: Option<f64>,
+    /// `/CA` stroking constant alpha, if present.
+    pub stroke_alpha: Option<f64>,
     /// `/BM` blend mode (defaults to Normal).
     pub blend: BlendMode,
     /// `/SMask` resolved to per-device-pixel alpha (`None` = `/None`, no mask).
@@ -426,6 +428,8 @@ struct GState {
     blend: BlendMode,
     /// Constant non-stroking alpha (`/ca`), `1.0` = opaque.
     fill_alpha: f64,
+    /// Constant stroking alpha (`/CA`), `1.0` = opaque.
+    stroke_alpha: f64,
     /// Active soft mask as a device-resolution alpha buffer (`/SMask`).
     soft_mask: Option<ClipMask>,
     /// Name of the fill colour's shading pattern, if the fill colour space is
@@ -457,6 +461,7 @@ impl GState {
             clip: None,
             blend: BlendMode::Normal,
             fill_alpha: 1.0,
+            stroke_alpha: 1.0,
             soft_mask: None,
             fill_pattern: None,
             stroke_pattern: None,
@@ -1102,6 +1107,9 @@ pub fn render_content_into_ctx(
                         if let Some(a) = params.fill_alpha {
                             state.fill_alpha = a.clamp(0.0, 1.0);
                         }
+                        if let Some(a) = params.stroke_alpha {
+                            state.stroke_alpha = a.clamp(0.0, 1.0);
+                        }
                         // `/SMask /None` clears the mask; a mask replaces it.
                         state.soft_mask = params.soft_mask;
                     }
@@ -1196,7 +1204,7 @@ pub fn render_content_into_ctx(
                                 &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
                                 state.stroke,
                                 false,
-                                global_alpha,
+                                global_alpha * state.stroke_alpha,
                                 clip.as_ref(),
                                 state.blend,
                             );
@@ -1229,7 +1237,7 @@ pub fn render_content_into_ctx(
                             &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
                             state.stroke,
                             false,
-                            global_alpha,
+                            global_alpha * state.stroke_alpha,
                             clip.as_ref(),
                             state.blend,
                         );
@@ -2217,7 +2225,7 @@ fn paint_pattern_fill(
     };
 
     let alpha = if stroke {
-        global_alpha
+        global_alpha * state.stroke_alpha
     } else {
         global_alpha * state.fill_alpha
     };

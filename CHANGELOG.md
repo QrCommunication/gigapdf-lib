@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.13] - 2026-12-07
+
+### Fixed
+
+- Honour the ExtGState stroking alpha `/CA` independently from `/ca` in direct
+  rendering. Flat and patterned vector strokes use their own opacity and retain
+  it through model reconstruction instead of painting opaque.
+
 ## [0.125.12] - 2026-12-07
 
 ### Added

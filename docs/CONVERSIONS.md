@@ -303,6 +303,10 @@ each painted dash and are omitted on closed paths.
 The editor's `setPathStyle` accepts optional `dashPhase` alongside `dash` and
 emits the same phase instead of forcing zero.
 
+**Stroke opacity:** ExtGState `/CA` is applied independently from `/ca` to flat
+and patterned vector strokes, so a translucent contour stays translucent through
+model reconstruction instead of becoming opaque.
+
 **Join and orientation fidelity:** `j` line joins and `M` miter limits survive as
 optional `Shape.line_join`/`miter_limit` and matching `GigaShape` metadata. Round,
 bevel, and miter joins are constructed from the segment normals; a miter whose
