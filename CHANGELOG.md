@@ -7,6 +7,13 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.33] - 2026-12-07
+
+### Fixed
+
+- Preserve PPTX `mathPlus` outlines with all twelve ECMA vertices, their reduced
+  bounding extent and the literal `adj1` arm thickness.
+
 ## [0.125.32] - 2026-12-07
 
 ### Fixed
