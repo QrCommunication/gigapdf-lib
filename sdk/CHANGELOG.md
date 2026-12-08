@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.71] - 2026-12-08
+
+### Added
+
+- Render canonical Excel Volume-HLC/OHLC `barChart` + `stockChart` combinations
+  as aligned volume and price panes with independent scales, shared categories,
+  candles/doji/lines, labels and accessible data. Invalid shapes and values keep
+  explicit fallbacks. Public SDK API unchanged.
+
 ## [0.125.70] - 2026-12-08
 
 ### Added

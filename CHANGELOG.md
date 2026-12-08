@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.71] - 2026-12-08
+
+### Added
+
+- Render Excel Volume-HLC and Volume-OHLC charts from their canonical sibling
+  `barChart` + `stockChart` groups, detected structurally rather than by series
+  names. Draw volume columns and HLC/OHLC prices in two aligned panes with
+  independent value scales, shared categories/gap width and accessible data.
+- Preserve candles, doji, high-low/drop lines, labels and original legend order;
+  volume never widens the price range. Invalid arities, unequal lengths,
+  non-finite values and negative volumes retain explicit fallbacks. A bare
+  five-series `stockChart` remains schema-invalid. Public SDK API unchanged.
+
 ## [0.125.70] - 2026-12-08
 
 ### Added

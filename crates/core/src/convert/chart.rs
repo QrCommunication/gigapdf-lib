@@ -109,6 +109,10 @@ pub(crate) enum ChartKind {
     OfPie,
     /// `c:stockChart` — HLC / OHLC candlesticks (rendered by `chart_stock`).
     Stock,
+    /// Excel's Volume-HLC / Volume-OHLC: a single-series `c:barChart` (the
+    /// volume columns) combined with a 3/4-series `c:stockChart` in the same
+    /// plotArea — rendered by `chart_stock` as two panes (price over volume).
+    StockVolume,
     /// `c:bar3DChart` — 3D bars (rendered by `chart_3d`). Both directions
     /// (`barDir=col` and `barDir=bar`) render natively, in every `c:shape`.
     Bar3D,
@@ -885,8 +889,7 @@ fn apply_resolved_cells(ser: &mut Series, field: Field, cells: &[crate::model::C
 }
 
 /// The [`ChartKind`] for a `*Chart` plot element's local name, or `None` for
-/// elements this engine does not know (`ofPieChart`, `stockChart`, 3D
-/// variants, future types).
+/// elements this engine does not know (`sunburstChart`, future types).
 fn known_plot_kind(ln: &str) -> Option<ChartKind> {
     Some(match ln {
         "barChart" => ChartKind::Column,
@@ -1449,20 +1452,34 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
         }
     }
     // Final combination decision from the series' plot groups: Column+Line
-    // is the one pair this engine renders natively (see
-    // [`render_combo_column_line`]); every other mix of DISTINCT plot-group
-    // kinds falls back explicitly. An unknown plot element anywhere already
-    // marked the chart Unsupported and dominates.
+    // (see [`render_combo_column_line`]) and the Volume-* stock combo (one
+    // Column series + 3/4 Stock series — see [`stock_volume_split`]) are the
+    // mixes this engine renders natively; every other mix of DISTINCT
+    // plot-group kinds falls back explicitly. An unknown plot element
+    // anywhere already marked the chart Unsupported and dominates.
     if chart.kind != ChartKind::Unsupported {
         let kinds = combo_plot_kinds(&chart);
         if kinds.len() > 1 && !is_column_line_combo(&kinds) {
-            chart.kind = ChartKind::Combination;
+            match stock_volume_split(&chart) {
+                Some((vol, stock)) if stock_volume_values_valid(&chart, vol, &stock) => {
+                    chart.kind = ChartKind::StockVolume;
+                }
+                // Structurally a Volume-* combo but with corrupt values
+                // (non-finite price/volume, negative volume): never invent
+                // NaN geometry — the named fallback preserves the data.
+                Some(_) => {
+                    chart.kind = ChartKind::Unsupported;
+                    chart.unsupported_tag =
+                        Some("stockChart (invalid volume/price values)".to_string());
+                }
+                None => chart.kind = ChartKind::Combination,
+            }
         }
     }
     // Of-pie and stock charts only render natively in their canonical forms
     // (one series for of-pie; 3/4 equal-length series for stock — the Volume-*
-    // variants would need a second plot). Anything else keeps the honest
-    // named fallback instead of invented geometry.
+    // variants are sibling combos, detected above as [`ChartKind::StockVolume`]).
+    // Anything else keeps the honest named fallback instead of invented geometry.
     match chart.kind {
         ChartKind::OfPie if chart.series.len() != 1 => {
             chart.kind = ChartKind::Unsupported;
@@ -1500,6 +1517,50 @@ fn combo_plot_kinds(chart: &Chart) -> Vec<ChartKind> {
 /// **Column** bars + **Line** polylines over shared axes.
 fn is_column_line_combo(kinds: &[ChartKind]) -> bool {
     kinds.len() == 2 && kinds.contains(&ChartKind::Column) && kinds.contains(&ChartKind::Line)
+}
+
+/// Split a Volume-HLC / Volume-OHLC combination into `(volume_idx, stock_idx)`:
+/// **structurally**, from the series' plot groups — exactly ONE Column series
+/// (the volume) and 3 or 4 Stock series (the prices), ALL of equal non-zero
+/// length, in either document order. Series names are never consulted (the
+/// volume role comes from the `c:barChart` group, not from a "Volume" label).
+/// Any other shape (2+ column series, a horizontal `barDir=bar` group, 2 or
+/// 5+ stock series, unequal lengths) returns `None` → the caller keeps the
+/// explicit fallback.
+pub(crate) fn stock_volume_split(chart: &Chart) -> Option<(usize, Vec<usize>)> {
+    let mut vol = None;
+    let mut stock = Vec::new();
+    for (i, s) in chart.series.iter().enumerate() {
+        match s.combo_kind {
+            Some(ChartKind::Column) if vol.is_none() => vol = Some(i),
+            Some(ChartKind::Stock) => stock.push(i),
+            _ => return None,
+        }
+    }
+    let vol = vol?;
+    if !matches!(stock.len(), 3 | 4) {
+        return None;
+    }
+    let n = chart.series[vol].values.len();
+    if n == 0 || !stock.iter().all(|&i| chart.series[i].values.len() == n) {
+        return None;
+    }
+    Some((vol, stock))
+}
+
+/// Value sanity for a Volume-* combo: every price and volume value must be
+/// finite and the volumes non-negative (zero stays valid — it simply draws
+/// no column). Anything else must fall back explicitly rather than emit NaN
+/// geometry or a negative-height rectangle.
+fn stock_volume_values_valid(chart: &Chart, vol: usize, stock: &[usize]) -> bool {
+    let vol_ok = chart.series[vol]
+        .values
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0);
+    let price_ok = stock
+        .iter()
+        .all(|&i| chart.series[i].values.iter().all(|v| v.is_finite()));
+    vol_ok && price_ok
 }
 
 // ─────────────────────────────── value scaling ────────────────────────────────
@@ -2212,7 +2273,7 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         }
         ChartKind::Pie => render_pie(chart, out),
         ChartKind::OfPie => super::chart_ofpie::render_of_pie(chart, out),
-        ChartKind::Stock => super::chart_stock::render_stock(chart, out),
+        ChartKind::Stock | ChartKind::StockVolume => super::chart_stock::render_stock(chart, out),
         ChartKind::Bar3D => super::chart_3d::render_bar3d(chart, out),
         ChartKind::Line3D => super::chart_3d::render_line3d(chart, out),
         ChartKind::Area3D => super::chart_3d::render_area3d(chart, out),
@@ -2278,39 +2339,77 @@ pub(crate) fn map_value_y(v: f64, lo: f64, hi: f64, y0: f64, h: f64) -> f64 {
     y0 + (v - lo) / span * h
 }
 
+/// Which side of its pane a value axis' tick labels go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AxisLabelSide {
+    /// Left of the pane, in the margin (the classic single-plot layout);
+    /// the primary axis — it also carries the value-axis title, if any.
+    Left,
+    /// Inside the pane's right edge: a secondary axis (e.g. the volume pane
+    /// of a Volume-* stock chart) whose ticks would otherwise collide with
+    /// the primary axis' labels. Never repeats the value-axis title.
+    Right,
+}
+
 /// Draw the value-axis grid lines + tick labels and the two axis lines, for a
 /// vertically-scaled plot (column/line/area). Returns the baseline Y (where
 /// `value == 0`, clamped into the plot) in canvas Y-up coordinates.
 pub(crate) fn draw_value_axis(chart: &Chart, out: &mut Vec<Block>, lo: f64, hi: f64) -> f64 {
-    let (x0, y0, w, h) = plot_rect();
+    draw_value_axis_in(chart, out, lo, hi, plot_rect(), AxisLabelSide::Left, false)
+}
+
+/// Rect-scoped [`draw_value_axis`]: grid lines, tick labels and axis lines
+/// are confined to `rect` — `(x0, y0, w, h)` in canvas Y-up points — so a
+/// multi-pane plot (Volume-* stock charts) gets one independent axis per
+/// pane and no grid line crosses the gutter between panes. With
+/// `bound_ticks`, ticks (and their labels, under the same condition) are
+/// restricted to `lo <= t <= hi` so none ever maps outside its own pane;
+/// without it the classic half-step tick margin applies (unchanged global
+/// behaviour for every other chart).
+pub(crate) fn draw_value_axis_in(
+    chart: &Chart,
+    out: &mut Vec<Block>,
+    lo: f64,
+    hi: f64,
+    rect: (f64, f64, f64, f64),
+    side: AxisLabelSide,
+    bound_ticks: bool,
+) -> f64 {
+    let (x0, y0, w, h) = rect;
     let step = nice_step(hi - lo, 5);
     // First tick at or below `lo`, last at or above `hi`.
     let start = (lo / step).floor() * step;
     let mut t = start;
     while t <= hi + step * 0.5 {
-        if t >= lo - step * 0.5 {
+        let draw = if bound_ticks {
+            t >= lo - f64::EPSILON && t <= hi + f64::EPSILON
+        } else {
+            t >= lo - step * 0.5
+        };
+        if draw {
             let y = map_value_y(t, lo, hi, y0, h);
-            // Grid line across the plot.
+            // Grid line across the pane.
             out.push(line_shape(x0, y, x0 + w, y, GRID_RGB, 0.5));
-            // Tick label to the left (Y-down top from the Y-up tick).
+            // Tick label (Y-down top from the Y-up tick).
             let y_top = CHART_H - y - 5.0;
-            out.push(label_block(
-                &fmt_num(t),
-                2.0,
-                y_top,
-                MARGIN_LEFT - 6.0,
-                8.0,
-                Align::Right,
-            ));
+            let (lx, lw) = match side {
+                AxisLabelSide::Left => (2.0, MARGIN_LEFT - 6.0),
+                AxisLabelSide::Right => (x0 + w - 44.0, 40.0),
+            };
+            out.push(label_block(&fmt_num(t), lx, y_top, lw, 8.0, Align::Right));
         }
         t += step;
     }
-    // Axis lines: left (value) and bottom (category).
+    // Axis lines: left (value) and bottom (category); a right-side axis also
+    // closes the pane on the right.
     out.push(line_shape(x0, y0, x0, y0 + h, AXIS_RGB, 1.0));
+    if side == AxisLabelSide::Right {
+        out.push(line_shape(x0 + w, y0, x0 + w, y0 + h, AXIS_RGB, 1.0));
+    }
     out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
-    // Value-axis title: a text path rotated −90° (reading bottom-to-top) along
-    // the left margin, vertically centred against the plot height.
-    if !chart.val_axis_title.is_empty() {
+    // Value-axis title (primary axis only): a text path rotated −90° (reading
+    // bottom-to-top) along the left margin, centred against the pane height.
+    if side == AxisLabelSide::Left && !chart.val_axis_title.is_empty() {
         let size = 8.0;
         // The rotated baseline runs upward; centre the title over the plot by
         // starting it half its drawn width below the plot midpoint.
