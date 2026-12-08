@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.46] - 2026-12-08
+
+### Added
+
+- Import standalone BIFF chart sheets instead of materialising them as empty
+  worksheets. Resolve their source ranges against the workbook's real data sheets,
+  including internal EXTERNSHEET references, while preserving ordinary worksheets,
+  embedded charts and drawing records. Chart-sheet names become visible page
+  headings; unavailable external-workbook series are omitted explicitly.
+
 ## [0.125.45] - 2026-12-08
 
 ### Fixed

@@ -49,6 +49,8 @@ const REC_MULBLANK: u16 = 0x00BE;
 const REC_COLINFO: u16 = 0x007D;
 const REC_PALETTE: u16 = 0x0092;
 const REC_BOUNDSHEET: u16 = 0x0085;
+const REC_SUPBOOK: u16 = 0x01AE;
+const REC_EXTERNSHEET: u16 = 0x0017;
 const REC_MERGEDCELLS: u16 = 0x00E5;
 const REC_FORMAT: u16 = 0x041E;
 const REC_XF: u16 = 0x00E0;
@@ -384,6 +386,14 @@ struct Globals {
     /// Custom palette colours (`RRGGBB` as `[f64;3]`), indexed from palette
     /// index 8 upward per the BIFF convention. Empty ⇒ use the default palette.
     palette: Vec<[f64; 3]>,
+    /// One flag per SUPBOOK record: `true` when it is the internal
+    /// (self-referential) kind, so EXTERNSHEET tab indexes address this
+    /// workbook's own bound sheets.
+    supbooks_internal: Vec<bool>,
+    /// EXTERNSHEET, one entry per `ixti`: the referenced bound-sheet index when
+    /// it points inside this workbook, `None` for external workbooks or
+    /// deleted references. Chart 3D formula tokens resolve through this.
+    extern_sheets: Vec<Option<usize>>,
 }
 
 /// Parse a FONT record body into a [`FontRec`].
@@ -474,6 +484,30 @@ fn parse_boundsheet(d: &[u8]) -> Option<BoundSheet> {
     let wide = u8_at(d, 7)? & 0x01 != 0;
     let name = read_short_string(d.get(8..)?, nchars, wide);
     Some(BoundSheet { bof_offset, name })
+}
+
+/// A SUPBOOK record: `true` when it is the internal (self-referential) kind —
+/// `ctab` followed by the `0x0401` marker — so EXTERNSHEET entries referencing
+/// it index this workbook's own bound sheets.
+fn parse_supbook(d: &[u8]) -> bool {
+    u16_at(d, 2) == Some(0x0401)
+}
+
+/// An EXTERNSHEET record: one entry per `ixti`, resolved to a bound-sheet
+/// index (`iTabFirst`) when the referenced SUPBOOK is internal; `None` for
+/// external workbooks or deleted references (`0xFFFF`).
+fn parse_externsheet(d: &[u8], supbooks_internal: &[bool]) -> Vec<Option<usize>> {
+    let count = u16_at(d, 0).unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(count.min(1 << 14));
+    for i in 0..count {
+        let base = 2 + i * 6;
+        let (Some(sup), Some(tab)) = (u16_at(d, base), u16_at(d, base + 2)) else {
+            break;
+        };
+        let internal = supbooks_internal.get(sup as usize).copied().unwrap_or(false);
+        out.push((internal && tab != 0xFFFF).then_some(tab as usize));
+    }
+    out
 }
 
 /// Parse a PALETTE record into custom colours (each entry `RRGGBBxx`).
@@ -590,14 +624,46 @@ pub fn xls_to_model(bytes: &[u8]) -> Option<Document> {
         return None;
     }
 
+    // Classify each bound sheet by the BOF its offset points at: worksheets go
+    // to the SheetBlock, standalone chart sheets get their own named page.
     let mut sheets = Vec::with_capacity(globals.bound_sheets.len());
+    let mut chart_sheets: Vec<&BoundSheet> = Vec::new();
+    let mut chart_sheet_offsets = std::collections::BTreeSet::new();
+    // Bound-sheet index → data-sheet index (chart sheets map to `None`).
+    let mut bound_to_data: Vec<Option<usize>> = Vec::new();
     for bs in &globals.bound_sheets {
-        sheets.push(parse_worksheet(&stream, bs, &globals));
+        if bound_sheet_substream(&stream, bs) == Some(BOF_CHART) {
+            bound_to_data.push(None);
+            chart_sheet_offsets.insert(bs.bof_offset);
+            chart_sheets.push(bs);
+        } else {
+            bound_to_data.push(Some(sheets.len()));
+            sheets.push(parse_worksheet(&stream, bs, &globals));
+        }
     }
-    let (mut images, resources) = legacy_drawing_images(&stream, &sheets);
-    images.extend(legacy_chart_blocks(&stream, &sheets));
 
-    Some(build_document(sheets, images, resources))
+    // Compose EXTERNSHEET (ixti → bound sheet) with the classification into
+    // ixti → data-sheet index, for chart formula resolution.
+    let extern_data: Vec<Option<usize>> = globals
+        .extern_sheets
+        .iter()
+        .map(|bound| bound.and_then(|b| bound_to_data.get(b).copied().flatten()))
+        .collect();
+
+    let (mut images, resources) = legacy_drawing_images(&stream, &sheets);
+    images.extend(legacy_chart_blocks(
+        &stream,
+        &sheets,
+        &extern_data,
+        &chart_sheet_offsets,
+    ));
+
+    let chart_pages: Vec<Vec<Block>> = chart_sheets
+        .into_iter()
+        .map(|bs| parse_chart_sheet(&stream, bs, &sheets, &extern_data))
+        .collect();
+
+    Some(build_document(sheets, images, resources, chart_pages))
 }
 
 fn legacy_drawing_images(
@@ -686,26 +752,48 @@ struct LegacyChartSeries {
     values: Vec<f64>,
 }
 
+/// Which sheet a chart formula range points at.
+#[derive(Clone, Copy)]
+enum ChartSheetRef {
+    /// A 2D (sheet-less) token: the chart's implicit sheet, resolved to the
+    /// workbook's first data worksheet (the pre-3D behaviour).
+    Implicit,
+    /// A 3D token (`tRef3d`/`tArea3d`) resolved through EXTERNSHEET: `Some(i)`
+    /// is a data-sheet index; `None` means an external link or an
+    /// unresolvable reference — no cells, never a silent fallback.
+    Explicit(Option<usize>),
+}
+
 #[derive(Clone, Copy)]
 struct ChartCellRange {
+    sheet: ChartSheetRef,
     row_first: usize,
     row_last: usize,
     col_first: usize,
     col_last: usize,
 }
 
-fn chart_cell_range(data: &[u8]) -> Option<ChartCellRange> {
+/// Parse a chart `AI` formula's first token into a cell range. `extern_data`
+/// maps an `ixti` (3D-token sheet reference) to a data-sheet index.
+fn chart_cell_range(data: &[u8], extern_data: &[Option<usize>]) -> Option<ChartCellRange> {
     let formula_len = u16_at(data, 6)? as usize;
     let formula = data.get(8..8usize.checked_add(formula_len)?)?;
     let token = *formula.first()?;
-    let (row_first, row_last, col_first, col_last) = match token {
+    let explicit = |ixti: u16| {
+        ChartSheetRef::Explicit(
+            extern_data.get(ixti as usize).copied().flatten(),
+        )
+    };
+    let (sheet, row_first, row_last, col_first, col_last) = match token {
         0x25 => (
+            ChartSheetRef::Implicit,
             u16_at(formula, 1)?,
             u16_at(formula, 3)?,
             u16_at(formula, 5)? & 0x3FFF,
             u16_at(formula, 7)? & 0x3FFF,
         ),
         0x3B => (
+            explicit(u16_at(formula, 1)?),
             u16_at(formula, 3)?,
             u16_at(formula, 5)?,
             u16_at(formula, 7)? & 0x3FFF,
@@ -714,12 +802,12 @@ fn chart_cell_range(data: &[u8]) -> Option<ChartCellRange> {
         0x24 => {
             let row = u16_at(formula, 1)?;
             let col = u16_at(formula, 3)? & 0x3FFF;
-            (row, row, col, col)
+            (ChartSheetRef::Implicit, row, row, col, col)
         }
         0x3A => {
             let row = u16_at(formula, 3)?;
             let col = u16_at(formula, 5)? & 0x3FFF;
-            (row, row, col, col)
+            (explicit(u16_at(formula, 1)?), row, row, col, col)
         }
         _ => return None,
     };
@@ -729,6 +817,7 @@ fn chart_cell_range(data: &[u8]) -> Option<ChartCellRange> {
         return None;
     }
     Some(ChartCellRange {
+        sheet,
         row_first: row_first as usize,
         row_last: row_last as usize,
         col_first: col_first as usize,
@@ -759,6 +848,22 @@ fn chart_range_cells(sheet: &Sheet, range: ChartCellRange) -> Vec<Option<&SheetC
         }
     }
     cells
+}
+
+/// Resolve a range's target sheet and fetch its cells: the implicit (first
+/// data) sheet for 2D tokens, the EXTERNSHEET-pointed sheet for 3D tokens.
+/// An unresolvable 3D reference (external workbook, deleted or out-of-range
+/// sheet) yields no cells — the series is then dropped downstream rather than
+/// silently read from the wrong sheet.
+fn chart_cells_for<'s>(sheets: &'s [Sheet], range: &ChartCellRange) -> Vec<Option<&'s SheetCell>> {
+    let sheet = match range.sheet {
+        ChartSheetRef::Implicit => sheets.first(),
+        ChartSheetRef::Explicit(index) => index.and_then(|i| sheets.get(i)),
+    };
+    match sheet {
+        Some(sheet) => chart_range_cells(sheet, *range),
+        None => Vec::new(),
+    }
 }
 
 fn chart_text(data: &[u8]) -> Option<String> {
@@ -796,55 +901,43 @@ fn finish_legacy_chart(texts: &[String], series: Vec<LegacyChartSeries>) -> Vec<
     )
 }
 
-fn legacy_chart_blocks(stream: &[u8], sheets: &[Sheet]) -> Vec<Block> {
-    let mut out = Vec::new();
-    let mut records = RecordReader::new(stream);
-    let mut in_chart = false;
+/// One chart series' cell references before they are resolved against the
+/// parsed data sheets: a chart stores *ranges*, not values.
+#[derive(Default)]
+struct RawChartSeries {
+    name: Option<ChartCellRange>,
+    values: Option<ChartCellRange>,
+    categories: Option<ChartCellRange>,
+}
+
+/// Read one chart substream (the records after its `BOF` — already consumed —
+/// up to its `EOF`) into text items and raw series references. A stray `BOF`
+/// (corrupt nesting) ends the substream too. `extern_data` maps an `ixti`
+/// (3D-token sheet reference) to a data-sheet index.
+fn read_chart_substream(
+    rr: &mut RecordReader,
+    extern_data: &[Option<usize>],
+) -> (Vec<String>, Vec<RawChartSeries>) {
     let mut texts = Vec::new();
-    let mut series: Vec<LegacyChartSeries> = Vec::new();
-    let mut current: Option<LegacyChartSeries> = None;
-    while let Some(record) = records.next() {
-        if record.typ == REC_BOF {
-            in_chart = bof_substream(&record.data) == Some(BOF_CHART);
-            continue;
-        }
-        if !in_chart {
-            continue;
-        }
+    let mut series: Vec<RawChartSeries> = Vec::new();
+    let mut current: Option<RawChartSeries> = None;
+    while let Some(record) = rr.next() {
         match record.typ {
+            REC_EOF | REC_BOF => break,
             REC_CHART_SERIES => {
                 if let Some(current) = current.take() {
                     series.push(current);
                 }
             }
             REC_CHART_AI => {
-                let current = current.get_or_insert_with(LegacyChartSeries::default);
-                let Some(range) = chart_cell_range(&record.data) else {
+                let current = current.get_or_insert_with(RawChartSeries::default);
+                let Some(range) = chart_cell_range(&record.data, extern_data) else {
                     continue;
                 };
-                let cells = chart_range_cells(&sheets[0], range);
                 match record.data.first().copied() {
-                    Some(0) => {
-                        current.name = cells
-                            .first()
-                            .and_then(|cell| cell.map(chart_cell_text))
-                            .unwrap_or_default();
-                    }
-                    Some(1) => {
-                        current.values = cells
-                            .into_iter()
-                            .map(|cell| match cell.map(|cell| &cell.value) {
-                                Some(CellValue::Number(number)) => *number,
-                                _ => 0.0,
-                            })
-                            .collect();
-                    }
-                    Some(2) => {
-                        current.categories = cells
-                            .into_iter()
-                            .map(|cell| cell.map(chart_cell_text).unwrap_or_default())
-                            .collect();
-                    }
+                    Some(0) => current.name = Some(range),
+                    Some(1) => current.values = Some(range),
+                    Some(2) => current.categories = Some(range),
                     _ => {}
                 }
             }
@@ -853,18 +946,118 @@ fn legacy_chart_blocks(stream: &[u8], sheets: &[Sheet]) -> Vec<Block> {
                     texts.push(text);
                 }
             }
-            REC_EOF => {
-                if let Some(current) = current.take() {
-                    series.push(current);
-                }
-                out.extend(finish_legacy_chart(&texts, std::mem::take(&mut series)));
-                in_chart = false;
-                texts.clear();
-            }
             _ => {}
         }
     }
+    if let Some(current) = current.take() {
+        series.push(current);
+    }
+    (texts, series)
+}
+
+/// Resolve raw series references against the parsed data sheets. A series
+/// whose values reference is unresolvable keeps no values and is dropped by
+/// [`finish_legacy_chart`] — better an absent series than invented numbers.
+fn resolve_chart_series(raw: Vec<RawChartSeries>, sheets: &[Sheet]) -> Vec<LegacyChartSeries> {
+    raw.into_iter()
+        .map(|raw| {
+            let mut series = LegacyChartSeries::default();
+            if let Some(range) = raw.name {
+                series.name = chart_cells_for(sheets, &range)
+                    .first()
+                    .and_then(|cell| cell.map(chart_cell_text))
+                    .unwrap_or_default();
+            }
+            if let Some(range) = raw.values {
+                series.values = chart_cells_for(sheets, &range)
+                    .into_iter()
+                    .map(|cell| match cell.map(|cell| &cell.value) {
+                        Some(CellValue::Number(number)) => *number,
+                        _ => 0.0,
+                    })
+                    .collect();
+            }
+            if let Some(range) = raw.categories {
+                series.categories = chart_cells_for(sheets, &range)
+                    .into_iter()
+                    .map(|cell| cell.map(chart_cell_text).unwrap_or_default())
+                    .collect();
+            }
+            series
+        })
+        .collect()
+}
+
+/// Emit the chart blocks of every chart substream embedded in a worksheet
+/// (i.e. not declared as a standalone chart sheet — those are parsed by
+/// [`parse_chart_sheet`] and skipped here via `skip_offsets`, so no chart is
+/// emitted twice).
+fn legacy_chart_blocks(
+    stream: &[u8],
+    sheets: &[Sheet],
+    extern_data: &[Option<usize>],
+    skip_offsets: &std::collections::BTreeSet<usize>,
+) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut records = RecordReader::new(stream);
+    loop {
+        let start = records.pos;
+        let Some(record) = records.next() else { break };
+        if record.typ == REC_BOF
+            && bof_substream(&record.data) == Some(BOF_CHART)
+            && !skip_offsets.contains(&start)
+        {
+            let (texts, raw) = read_chart_substream(&mut records, extern_data);
+            out.extend(finish_legacy_chart(&texts, resolve_chart_series(raw, sheets)));
+        }
+    }
     out
+}
+
+/// The bold, centred paragraph carrying a chart sheet's name at the top of its
+/// page (the model's `Page` has no name field, so the name is a visible block).
+fn chart_sheet_heading(name: &str) -> Block {
+    Block {
+        kind: BlockKind::Paragraph(crate::model::Paragraph {
+            style: crate::model::ParagraphStyle {
+                align: Align::Center,
+                ..crate::model::ParagraphStyle::default()
+            },
+            style_ref: None,
+            runs: vec![crate::model::Inline::Run(crate::model::InlineRun {
+                text: name.to_string(),
+                style: CharStyle {
+                    bold: true,
+                    ..CharStyle::default()
+                },
+                source_index: None,
+                width_pt: None,
+            })],
+        }),
+        ..Block::default()
+    }
+}
+
+/// Parse a standalone chart sheet: the chart substream at the BOUNDSHEET's
+/// offset becomes the blocks of its own page — a heading carrying the sheet's
+/// name, then the rendered chart (empty when the substream is unreadable).
+fn parse_chart_sheet(
+    stream: &[u8],
+    bs: &BoundSheet,
+    sheets: &[Sheet],
+    extern_data: &[Option<usize>],
+) -> Vec<Block> {
+    let mut blocks = vec![chart_sheet_heading(&bs.name)];
+    let mut rr = RecordReader::new(stream);
+    rr.pos = bs.bof_offset;
+    match rr.next() {
+        // Classification already established this is a chart sheet; re-verify.
+        Some(r) if r.typ == REC_BOF && bof_substream(&r.data) == Some(BOF_CHART) => {}
+        _ => return blocks,
+    }
+    let (texts, raw) = read_chart_substream(&mut rr, extern_data);
+    blocks.extend(finish_legacy_chart(&texts, resolve_chart_series(raw, sheets)));
+    blocks
 }
 
 /// The `dt` (substream type) field of a `BOF` record body — at offset 2 in
@@ -872,6 +1065,19 @@ fn legacy_chart_blocks(stream: &[u8], sheets: &[Sheet]) -> Vec<Block> {
 /// `None` when the record is too short to carry one.
 fn bof_substream(d: &[u8]) -> Option<u16> {
     u16_at(d, 2)
+}
+
+/// The substream kind a BOUNDSHEET's offset actually points at (the `dt` of the
+/// `BOF` record found there), so a chart sheet (`BOF_CHART`) is recognised
+/// instead of being parsed as an empty worksheet. `None` when the offset does
+/// not land on a `BOF` record (invalid/truncated — the caller falls back to
+/// the lenient worksheet path, which yields a named empty sheet).
+fn bound_sheet_substream(stream: &[u8], bs: &BoundSheet) -> Option<u16> {
+    let mut rr = RecordReader::new(stream);
+    rr.pos = bs.bof_offset;
+    let record = rr.next()?;
+    (record.typ == REC_BOF).then_some(())?;
+    bof_substream(&record.data)
 }
 
 /// Read the first (globals) substream and collect the workbook-level tables.
@@ -912,6 +1118,10 @@ fn parse_globals(stream: &[u8]) -> Option<Globals> {
                 }
             }
             REC_PALETTE => g.palette = parse_palette(&rec.data),
+            REC_SUPBOOK => g.supbooks_internal.push(parse_supbook(&rec.data)),
+            REC_EXTERNSHEET => {
+                g.extern_sheets = parse_externsheet(&rec.data, &g.supbooks_internal)
+            }
             _ => {} // charts, drawings, defined names, etc.: skipped
         }
     }
@@ -1451,11 +1661,13 @@ fn finalize_col_widths(col_w: &std::collections::BTreeMap<usize, f64>) -> Vec<f6
 
 /// Wrap the parsed sheets in a single-page, single-block [`Document`], using the
 /// same A4-landscape "tabular" geometry as the XLSX importer (`flow_document` +
-/// `page_geometry(PageGeom::tabular_default())`).
+/// `page_geometry(PageGeom::tabular_default())`). Each standalone chart sheet
+/// follows on its own page, in bound-sheet order.
 fn build_document(
     sheets: Vec<Sheet>,
     images: Vec<Block>,
     resources: std::collections::BTreeMap<u64, crate::model::ImageResource>,
+    chart_pages: Vec<Vec<Block>>,
 ) -> Document {
     // A4 landscape, 0.5in (36 pt) uniform margins — the XLSX/ODS tabular default.
     const A4_W: f64 = 595.276;
@@ -1478,13 +1690,18 @@ fn build_document(
     };
     let mut blocks = vec![block];
     blocks.extend(images);
+    let mut pages = vec![Page {
+        blocks,
+        absolute: false,
+    }];
+    pages.extend(chart_pages.into_iter().map(|blocks| Page {
+        blocks,
+        absolute: false,
+    }));
     Document {
         sections: vec![Section {
             geometry,
-            pages: vec![Page {
-                blocks,
-                absolute: false,
-            }],
+            pages,
             ..Default::default()
         }],
         resources: crate::model::ResourceTable {
@@ -2020,6 +2237,308 @@ mod tests {
             json.contains("10") && json.contains("20"),
             "chart values recovered"
         );
+    }
+
+    type XlsPart<'a> = (&'a str, &'a dyn Fn(&mut Biff));
+
+    /// Build a workbook from ordered substreams: `globals` writes the global
+    /// records (SUPBOOK, EXTERNSHEET, SST…), then each `(name, body)` part gets
+    /// a BOUNDSHEET whose offset is patched to its substream automatically.
+    fn build_xls_parts(globals: impl FnOnce(&mut Biff), parts: &[XlsPart<'_>]) -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        globals(&mut b);
+        let mut patches = Vec::with_capacity(parts.len());
+        for (name, _) in parts {
+            patches.push(b.rec(REC_BOUNDSHEET, &boundsheet(0, name)));
+        }
+        b.eof();
+        for (patch, (_, body)) in patches.into_iter().zip(parts.iter()) {
+            b.patch_boundsheet_bof(patch);
+            body(&mut b);
+        }
+        build_cfb("Workbook", &b.buf)
+    }
+
+    /// A NUMBER cell record body at (row, col) with the default XF.
+    fn number_cell(row: u16, col: u16, value: f64) -> Vec<u8> {
+        let mut num = cell_header(row, col, 0);
+        num.extend_from_slice(&value.to_le_bytes());
+        num
+    }
+
+    /// An internal (self-referential) SUPBOOK record body for `ctab` sheets.
+    fn supbook_internal(ctab: u16) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&ctab.to_le_bytes());
+        d.extend_from_slice(&0x0401u16.to_le_bytes());
+        d
+    }
+
+    /// An EXTERNSHEET record body: one XTI per entry of `tabs`, each pointing
+    /// at SUPBOOK 0 with iTabFirst = iTabLast = the given bound-sheet index.
+    fn externsheet_to_tabs(tabs: &[u16]) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&(tabs.len() as u16).to_le_bytes());
+        for tab in tabs {
+            d.extend_from_slice(&0u16.to_le_bytes()); // iSupBook
+            d.extend_from_slice(&tab.to_le_bytes()); // iTabFirst
+            d.extend_from_slice(&tab.to_le_bytes()); // iTabLast
+        }
+        d
+    }
+
+    /// A chart AI record body linking `kind` (0 name, 1 values, 2 categories)
+    /// to a `tArea3d` (0x3B) range over rows r0..=r1 of a single column `col`,
+    /// on the sheet that EXTERNSHEET entry `ixti` resolves to.
+    fn chart_ai_area3d(kind: u8, ixti: u16, r0: u16, r1: u16, col: u16) -> Vec<u8> {
+        let mut ai = vec![kind, 2, 0, 0, 0, 0];
+        ai.extend_from_slice(&11u16.to_le_bytes()); // formula byte length
+        ai.push(0x3B); // tArea3d
+        ai.extend_from_slice(&ixti.to_le_bytes());
+        for v in [r0, r1, col, col] {
+            ai.extend_from_slice(&v.to_le_bytes());
+        }
+        ai
+    }
+
+    /// A chart TEXT record body holding `text` (UTF-16LE).
+    fn chart_text_record(text: &str) -> Vec<u8> {
+        let mut d = vec![0, 0, text.len() as u8, 1];
+        for unit in text.encode_utf16() {
+            d.extend_from_slice(&unit.to_le_bytes());
+        }
+        d
+    }
+
+    /// The names of every sheet in the first page's SheetBlock, in order.
+    fn sheet_names(doc: &Document) -> Vec<String> {
+        match &doc.sections[0].pages[0].blocks[0].kind {
+            BlockKind::Sheet(s) => s.sheets.iter().map(|sheet| sheet.name.clone()).collect(),
+            other => panic!("expected sheet block, got {other:?}"),
+        }
+    }
+
+    /// Collect the text of a paragraph's runs.
+    fn paragraph_text(p: &crate::model::Paragraph) -> String {
+        p.runs
+            .iter()
+            .filter_map(|r| match r {
+                crate::model::Inline::Run(run) => Some(run.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Flatten every paragraph-run text inside a model Table (e.g. a chart's
+    /// data table), cells separated by spaces.
+    fn table_text(table: &crate::model::Table) -> String {
+        let mut out = String::new();
+        for row in &table.rows {
+            for cell in &row.cells {
+                for block in &cell.blocks {
+                    if let BlockKind::Paragraph(p) = &block.kind {
+                        out.push_str(&paragraph_text(p));
+                        out.push(' ');
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn standalone_chart_sheet_gets_a_named_page() {
+        // "Data" worksheet + "Graph1" standalone chart sheet whose series are
+        // 3D-referenced (tArea3d through EXTERNSHEET) to the Data sheet.
+        let data_sheet = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value));
+            }
+            for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 3.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 1, value));
+            }
+            b.eof();
+        };
+        let chart_sheet = |b: &mut Biff| {
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 0, 0, 2, 0)); // values: Data!A1:A3
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 2, 1)); // categories: Data!B1:B3
+            b.rec(REC_CHART_TEXT, &chart_text_record("Ventes"));
+            b.eof();
+        };
+        let xls = build_xls_parts(
+            |b| {
+                b.rec(REC_SUPBOOK, &supbook_internal(2));
+                b.rec(REC_EXTERNSHEET, &externsheet_to_tabs(&[0]));
+            },
+            &[("Data", &data_sheet), ("Graph1", &chart_sheet)],
+        );
+        let doc = xls_to_model(&xls).expect("chart-sheet workbook");
+        // The chart sheet must NOT appear as an empty worksheet…
+        assert_eq!(sheet_names(&doc), vec!["Data".to_string()]);
+        // …but as its own page, named and carrying the chart (exactly once).
+        assert_eq!(
+            doc.sections[0].pages.len(),
+            2,
+            "chart sheet on its own page"
+        );
+        let json = doc.to_json();
+        assert!(json.contains("Graph1"), "chart sheet name visible: {json}");
+        assert_eq!(
+            json.matches("Ventes").count(),
+            1,
+            "chart emitted exactly once: {json}"
+        );
+    }
+
+    #[test]
+    fn chart_sheet_3d_reference_reads_the_pointed_sheet() {
+        // Two data sheets; the chart's ixti 0 resolves (EXTERNSHEET) to the
+        // SECOND sheet. The chart's data table must carry S2's value, not S1's.
+        let s1 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            b.rec(REC_NUMBER, &number_cell(0, 0, 111.0));
+            b.rec(REC_NUMBER, &number_cell(0, 1, 1.0));
+            b.eof();
+        };
+        let s2 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            b.rec(REC_NUMBER, &number_cell(0, 0, 222.0));
+            b.rec(REC_NUMBER, &number_cell(0, 1, 1.0));
+            b.eof();
+        };
+        let chart = |b: &mut Biff| {
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 0, 0, 0, 0)); // values S2!A1
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 0, 1)); // categories S2!B1
+            b.eof();
+        };
+        let xls = build_xls_parts(
+            |b| {
+                b.rec(REC_SUPBOOK, &supbook_internal(3));
+                b.rec(REC_EXTERNSHEET, &externsheet_to_tabs(&[1]));
+            },
+            &[("S1", &s1), ("S2", &s2), ("C", &chart)],
+        );
+        let doc = xls_to_model(&xls).expect("multi-sheet chart workbook");
+        assert_eq!(
+            sheet_names(&doc),
+            vec!["S1".to_string(), "S2".to_string()]
+        );
+        assert_eq!(doc.sections[0].pages.len(), 2);
+        let chart_page = &doc.sections[0].pages[1];
+        let table = chart_page
+            .blocks
+            .iter()
+            .find_map(|blk| match &blk.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("chart data table");
+        let text = table_text(table);
+        assert!(text.contains("222"), "values come from S2: {text}");
+        assert!(!text.contains("111"), "S1 values must not leak in: {text}");
+    }
+
+    #[test]
+    fn chart_sheet_with_unresolvable_reference_is_safe_and_empty() {
+        // ixti 7 has no EXTERNSHEET entry: the series resolves to nothing (no
+        // silent fallback to the first sheet) and the page keeps just its name.
+        let data = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            b.rec(REC_NUMBER, &number_cell(0, 0, 42.0));
+            b.eof();
+        };
+        let chart = |b: &mut Biff| {
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 7, 0, 0, 0));
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 7, 0, 0, 1));
+            b.eof();
+        };
+        let xls = build_xls_parts(
+            |b| {
+                b.rec(REC_SUPBOOK, &supbook_internal(2));
+                b.rec(REC_EXTERNSHEET, &externsheet_to_tabs(&[0]));
+            },
+            &[("Data", &data), ("C", &chart)],
+        );
+        let doc = xls_to_model(&xls).expect("safe parse");
+        assert_eq!(doc.sections[0].pages.len(), 2);
+        let chart_page = &doc.sections[0].pages[1];
+        let heading = chart_page.blocks.first().expect("heading block");
+        let BlockKind::Paragraph(p) = &heading.kind else {
+            panic!("first block is the name heading");
+        };
+        assert_eq!(paragraph_text(p), "C");
+        assert!(
+            chart_page
+                .blocks
+                .iter()
+                .all(|blk| !matches!(blk.kind, BlockKind::Table(_))),
+            "no data table without resolvable data"
+        );
+    }
+
+    #[test]
+    fn invalid_bound_sheet_offsets_are_safe() {
+        // A BOUNDSHEET offset past the stream end, one pointing at the globals
+        // BOF, and a valid one: every entry degrades to a named empty sheet and
+        // the valid one parses — never a panic.
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        b.rec(REC_BOUNDSHEET, &boundsheet(0xFFFF_FF00, "Loin"));
+        b.rec(REC_BOUNDSHEET, &boundsheet(0, "Zero"));
+        let ok = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+        b.eof();
+        b.patch_boundsheet_bof(ok);
+        b.bof(BOF_WORKSHEET);
+        b.rec(REC_NUMBER, &number_cell(0, 0, 1.0));
+        b.eof();
+        let doc = xls_to_model(&build_cfb("Workbook", &b.buf)).expect("safe parse");
+        let BlockKind::Sheet(block) = &doc.sections[0].pages[0].blocks[0].kind else {
+            panic!("expected sheet block");
+        };
+        let names: Vec<String> = block.sheets.iter().map(|s| s.name.clone()).collect();
+        assert_eq!(
+            names,
+            vec!["Loin".to_string(), "Zero".to_string(), "Data".to_string()]
+        );
+        assert!(block.sheets[0].rows.is_empty(), "past-the-end ⇒ empty");
+        assert!(block.sheets[1].rows.is_empty(), "globals BOF ⇒ empty");
+        assert_eq!(
+            block.sheets[2].rows[0].cells[0].value,
+            CellValue::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn plain_worksheets_are_unchanged_by_chart_sheet_support() {
+        // Two ordinary worksheets, no chart: same model as before (one page,
+        // two named sheets, values in place).
+        let s1 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            b.rec(REC_NUMBER, &number_cell(0, 0, 11.0));
+            b.eof();
+        };
+        let s2 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            b.rec(REC_NUMBER, &number_cell(0, 0, 22.0));
+            b.eof();
+        };
+        let xls = build_xls_parts(|_| {}, &[("S1", &s1), ("S2", &s2)]);
+        let doc = xls_to_model(&xls).expect("two worksheets");
+        assert_eq!(
+            sheet_names(&doc),
+            vec!["S1".to_string(), "S2".to_string()]
+        );
+        assert_eq!(doc.sections[0].pages.len(), 1, "no chart page");
+        let BlockKind::Sheet(block) = &doc.sections[0].pages[0].blocks[0].kind else {
+            panic!("expected sheet block");
+        };
+        assert_eq!(block.sheets[0].rows[0].cells[0].value, CellValue::Number(11.0));
+        assert_eq!(block.sheets[1].rows[0].cells[0].value, CellValue::Number(22.0));
     }
 
     #[test]

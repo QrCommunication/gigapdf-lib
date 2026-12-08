@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.46] - 2026-12-08
+
+### Added
+
+- Preserve standalone XLS chart sheets and resolve their source ranges against
+  workbook data sheets through internal EXTERNSHEET references. Names become
+  visible page headings; unavailable external-workbook series are omitted.
+
 ## [0.125.45] - 2026-12-08
 
 ### Fixed
