@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.62] - 2026-12-08
+
+### Fixed
+
+- Detect every OOXML plot container generically. Unknown chart types (ofPie,
+  stock, 3D variants and future types) now preserve an explicit type label,
+  chart title and accessible data table instead of inheriting the default Line
+  renderer. Mixed recognized plot types are identified as Combination and are no
+  longer fused into the first type's geometry.
+- Repeated groups of the same recognized type retain their existing rendering;
+  all simple chart types and XLSX/PPTX reference resolvers remain unchanged.
+  BIFF combinations keep their equivalent explicit fallback. Native rendering of
+  these unsupported and mixed types remains future work. Public SDK API unchanged.
+
 ## [0.125.61] - 2026-12-08
 
 ### Added

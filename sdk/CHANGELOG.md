@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.62] - 2026-12-08
+
+### Fixed
+
+- Keep unknown OOXML chart types and mixed-type combinations explicit with their
+  type, title and data table rather than false Line/first-type geometry. Repeated
+  same-type groups and all supported simple charts retain existing rendering;
+  BIFF combinations keep their equivalent fallback. Native rendering of these
+  types remains future work. Public SDK API unchanged.
+
 ## [0.125.61] - 2026-12-08
 
 ### Added

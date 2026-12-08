@@ -118,6 +118,14 @@ pub(crate) enum ChartKind {
     /// visible fallback names the type (title and data table preserved),
     /// never a fake 2D line chart.
     Surface,
+    /// A plot element this engine does not know (`ofPieChart`, `stockChart`,
+    /// 3D variants, future types): never silently rendered as another type —
+    /// the visible fallback names the element ([`Chart::unsupported_tag`]).
+    Unsupported,
+    /// Several DIFFERENT recognized plot groups in one chart (a combination
+    /// chart): never fused into the first type — the visible fallback says
+    /// so. (BIFF combinations are handled separately in `ole_xls`.)
+    Combination,
     /// `c:bubbleChart` — a scatter layout with per-point size values.
     Bubble,
 }
@@ -222,6 +230,10 @@ struct Chart {
     /// `c:bubbleScale` percentage (`None` = the default 100) — a diameter
     /// factor applied to every bubble, clamped to the spec range 0–300.
     bubble_scale_pct: Option<f64>,
+    /// The local name of an unrecognized `*Chart` plot element
+    /// (`ofPieChart`, `bar3DChart`, …), carried into the fallback signal when
+    /// `kind` is [`ChartKind::Unsupported`].
+    unsupported_tag: Option<String>,
 }
 
 impl Chart {
@@ -744,6 +756,23 @@ fn apply_resolved_cells(ser: &mut Series, field: Field, cells: &[crate::model::C
     }
 }
 
+/// The [`ChartKind`] for a `*Chart` plot element's local name, or `None` for
+/// elements this engine does not know (`ofPieChart`, `stockChart`, 3D
+/// variants, future types).
+fn known_plot_kind(ln: &str) -> Option<ChartKind> {
+    Some(match ln {
+        "barChart" => ChartKind::Column,
+        "lineChart" => ChartKind::Line,
+        "pieChart" | "doughnutChart" => ChartKind::Pie,
+        "areaChart" => ChartKind::Area,
+        "scatterChart" => ChartKind::Scatter,
+        "bubbleChart" => ChartKind::Bubble,
+        "radarChart" => ChartKind::Radar,
+        "surfaceChart" | "surface3DChart" => ChartKind::Surface,
+        _ => return None,
+    })
+}
+
 fn parse_chart_xml(xml: &str) -> Chart {
     parse_chart_xml_inner(xml, None)
 }
@@ -752,8 +781,10 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
     let mut chart = Chart::default();
     let mut x = Xml::new(xml);
 
-    // Streaming context. `kind` is set the first time a plot element is seen.
-    let mut kind_set = false;
+    // Streaming context. `first_plot` is the first *recognized* plot-type
+    // element seen; a second, different recognized type makes the chart a
+    // Combination, and an unrecognized `*Chart` element makes it Unsupported.
+    let mut first_plot: Option<ChartKind> = None;
 
     // Title accumulation (`c:title` … `a:t` text). We only keep the chart title,
     // and axis titles, distinguished by which container we are inside.
@@ -800,36 +831,36 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
             Tok::Open(name, attrs, sc) => {
                 let ln = local(&name);
                 match ln {
-                    // Plot type — set once.
-                    "barChart" if !kind_set => {
-                        // Default to Column; a later `c:barDir` may flip to Bar.
-                        chart.kind = ChartKind::Column;
-                        kind_set = true;
-                    }
-                    "lineChart" if !kind_set => {
-                        chart.kind = ChartKind::Line;
-                        kind_set = true;
-                    }
-                    "pieChart" if !kind_set => {
-                        chart.kind = ChartKind::Pie;
-                        kind_set = true;
-                    }
-                    "doughnutChart" if !kind_set => {
-                        chart.kind = ChartKind::Pie;
-                        chart.inner_fraction = 0.5;
-                        kind_set = true;
-                    }
-                    "areaChart" if !kind_set => {
-                        chart.kind = ChartKind::Area;
-                        kind_set = true;
-                    }
-                    "scatterChart" if !kind_set => {
-                        chart.kind = ChartKind::Scatter;
-                        kind_set = true;
-                    }
-                    "bubbleChart" if !kind_set => {
-                        chart.kind = ChartKind::Bubble;
-                        kind_set = true;
+                    // Plot type — any `*Chart` element, decided by position:
+                    // first recognized type wins; a second DIFFERENT one makes
+                    // a Combination; an unknown one makes it Unsupported.
+                    _ if ln.ends_with("Chart") => {
+                        if let Some(kind) = known_plot_kind(ln) {
+                            match first_plot {
+                                None => {
+                                    if chart.kind != ChartKind::Unsupported {
+                                        first_plot = Some(kind);
+                                        chart.kind = kind;
+                                        if ln == "doughnutChart" {
+                                            chart.inner_fraction = 0.5;
+                                        }
+                                    }
+                                }
+                                Some(prev)
+                                    if prev != kind && chart.kind != ChartKind::Unsupported =>
+                                {
+                                    chart.kind = ChartKind::Combination;
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            // An unknown plot element anywhere: the chart is
+                            // not understood well enough to render any of it.
+                            chart.kind = ChartKind::Unsupported;
+                            if chart.unsupported_tag.is_none() {
+                                chart.unsupported_tag = Some(ln.to_string());
+                            }
+                        }
                     }
                     // `c:bubble3D` is accepted and ignored: the engine renders
                     // every chart 2D (its universal convention — positions and
@@ -843,10 +874,6 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         chart.bubble_scale_pct =
                             attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
                     }
-                    "radarChart" if !kind_set => {
-                        chart.kind = ChartKind::Radar;
-                        kind_set = true;
-                    }
                     // `c:radarStyle val="filled"` upgrades the radar to a
                     // filled RadarArea; "standard"/"marker" keep plain Radar.
                     "radarStyle" => {
@@ -855,10 +882,6 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         {
                             chart.kind = ChartKind::RadarArea;
                         }
-                    }
-                    "surfaceChart" | "surface3DChart" if !kind_set => {
-                        chart.kind = ChartKind::Surface;
-                        kind_set = true;
                     }
                     "barDir" => {
                         if let Some(v) = attr(&attrs, "val") {
@@ -1795,6 +1818,9 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         ChartKind::Radar => render_radar(chart, out, false),
         ChartKind::RadarArea => render_radar(chart, out, true),
         ChartKind::Surface => render_surface_fallback(chart, out),
+        ChartKind::Unsupported | ChartKind::Combination => {
+            render_unsupported_fallback(chart, out)
+        }
         ChartKind::Pie => render_pie(chart, out),
     }
 }
@@ -1807,6 +1833,31 @@ fn render_surface_fallback(chart: &Chart, out: &mut Vec<Block>) {
     let _ = chart;
     out.push(label_block(
         "Surface chart (3D): not rendered by this engine — the series data is preserved as a table.",
+        MARGIN_LEFT,
+        CHART_H / 2.0,
+        CHART_W - MARGIN_LEFT - MARGIN_RIGHT,
+        8.0,
+        Align::Center,
+    ));
+}
+
+/// Honest stand-in for plot types this engine does not render at all: an
+/// unknown `*Chart` element (named) or a combination of different recognized
+/// types. A visible signal says exactly what the chart is; the title (drawn
+/// by [`render_chart`]) and the accessible data table carry the data — never
+/// a fake line/column geometry.
+fn render_unsupported_fallback(chart: &Chart, out: &mut Vec<Block>) {
+    let what = match chart.kind {
+        ChartKind::Unsupported => chart
+            .unsupported_tag
+            .as_deref()
+            .unwrap_or("unknown chart type")
+            .to_string(),
+        ChartKind::Combination => "combination chart".to_string(),
+        _ => return,
+    };
+    out.push(label_block(
+        &format!("{what}: not rendered by this engine — the series data is preserved as a table."),
         MARGIN_LEFT,
         CHART_H / 2.0,
         CHART_W - MARGIN_LEFT - MARGIN_RIGHT,
@@ -3889,6 +3940,109 @@ mod tests {
             let cells = table_cell_texts(&blocks);
             assert!(cells.iter().any(|c| c == "95"), "data preserved: {cells:?}");
         }
+    }
+
+    /// A chartSpace with a title and ONE series (cat A/B, val 50/95) inside
+    /// a caller-provided plot element (`<c:xxxChart>…</c:xxxChart>`).
+    fn chart_xml_with_plot(plot: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:title><c:tx><c:rich><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Titre</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea>
+    {plot}
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    /// One series block (cat A/B, val 50/95).
+    fn one_series() -> String {
+        r#"<c:ser>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>50</c:v></c:pt><c:pt idx="1"><c:v>95</c:v></c:pt>
+        </c:numCache></c:numRef></c:val>
+      </c:ser>"#
+            .to_string()
+    }
+
+    #[test]
+    fn unknown_chart_types_are_named_and_never_faked() {
+        // Plot elements this engine does NOT know (ofPie, stock, the 3D
+        // variants, future types) must NOT fall back to a fake line/column
+        // chart: a visible signal names the element; title and data survive.
+        for tag in [
+            "ofPieChart",
+            "stockChart",
+            "bar3DChart",
+            "line3DChart",
+            "area3DChart",
+            "pie3DChart",
+            "sunburstChart",
+        ] {
+            let blocks = parse_chart(&chart_xml_with_plot(&format!(
+                "<c:{tag}>{}</c:{tag}>",
+                one_series()
+            )));
+            assert!(
+                shapes(&blocks).is_empty(),
+                "no invented geometry for {tag}: {:?}",
+                shapes(&blocks).len()
+            );
+            let texts = label_texts(&blocks);
+            assert!(
+                texts.iter().any(|t| t.contains(tag)),
+                "signal names {tag}: {texts:?}"
+            );
+            assert!(texts.iter().any(|t| t == "Titre"), "title preserved");
+            let cells = table_cell_texts(&blocks);
+            assert!(cells.iter().any(|c| c == "95"), "data preserved: {cells:?}");
+        }
+    }
+
+    #[test]
+    fn combination_of_two_recognized_types_is_explicit_not_fused() {
+        // barChart + lineChart in one plotArea: a combination chart. Never
+        // fused into the first type — explicit signal, no fake bars/line.
+        let blocks = parse_chart(&chart_xml_with_plot(&format!(
+            "<c:barChart>{}</c:barChart><c:lineChart>{}</c:lineChart>",
+            one_series(),
+            one_series()
+        )));
+        assert!(
+            !shapes(&blocks).iter().any(|s| s.fill.is_some()),
+            "no fake bars: {:?}",
+            shapes(&blocks).len()
+        );
+        assert!(
+            !shapes(&blocks)
+                .iter()
+                .any(|s| s.fill.is_none() && s.stroke.is_some() && s.segments.len() >= 3),
+            "no fake polyline"
+        );
+        let texts = label_texts(&blocks);
+        assert!(
+            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            "signal names the combination: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Titre"), "title preserved");
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "95"), "data preserved: {cells:?}");
+    }
+
+    #[test]
+    fn two_groups_of_the_same_type_are_not_a_combination() {
+        // Two barChart groups: same type — NOT a combination; bars render.
+        let blocks = parse_chart(&chart_xml_with_plot(&format!(
+            "<c:barChart>{}</c:barChart><c:barChart>{}</c:barChart>",
+            one_series(),
+            one_series()
+        )));
+        assert!(
+            shapes(&blocks).iter().any(|s| s.fill.is_some()),
+            "bars still render for same-type groups"
+        );
     }
 
     const BAR_CHART: &str = r#"<?xml version="1.0"?>
