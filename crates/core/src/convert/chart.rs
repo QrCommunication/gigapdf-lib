@@ -127,9 +127,9 @@ pub(crate) enum ChartKind {
     /// `c:radarChart` with `c:radarStyle val="filled"` (BIFF `RadarArea`):
     /// same radar scaffold, but the series polygons are filled.
     RadarArea,
-    /// `c:surfaceChart` / `c:surface3DChart` — no 3D renderer here; the
-    /// visible fallback names the type (title and data table preserved),
-    /// never a fake 2D line chart.
+    /// `c:surfaceChart` (wireframe default) / `c:surface3DChart` (filled) —
+    /// rendered by `chart_surface` as a projected Z-mesh; an empty or
+    /// single-point matrix keeps the named fallback.
     Surface,
     /// A plot element this engine does not know (`sunburstChart`, 3D
     /// variants, future types): never silently rendered as another type —
@@ -278,6 +278,9 @@ pub(crate) struct Chart {
     pub(crate) overlap_pct: Option<f64>,
     /// `c:firstSliceAng` of a `c:pie3DChart`, in degrees (`None` = 0).
     pub(crate) first_slice_ang: Option<f64>,
+    /// Filled vs wireframe surface: `true` for `c:surface3DChart`, `false`
+    /// for `c:surfaceChart`; `c:wireframe` overrides (`val="1"` ⇒ wireframe).
+    pub(crate) surface_filled: bool,
     /// The local name of an unrecognized `*Chart` plot element
     /// (`ofPieChart`, `bar3DChart`, …), carried into the fallback signal when
     /// `kind` is [`ChartKind::Unsupported`].
@@ -442,6 +445,37 @@ pub(crate) struct CellSeries {
     pub values: Vec<f64>,
     pub x_values: Vec<f64>,
     pub sizes: Vec<f64>,
+}
+
+/// Construct and render a **surface** chart from plain cell data — the BIFF
+/// counterpart of the OOXML surface path: each series is one depth row of
+/// the Z mesh, `filled` is the SURF record's `fFillSurface`, `view` the
+/// camera from the `3D` record (absent ⇒ the OOXML defaults). The accessible
+/// data table is emitted as usual.
+pub(crate) fn surface_chart_from_cells(
+    title: String,
+    categories: Vec<String>,
+    series: Vec<(String, Vec<f64>)>,
+    filled: bool,
+    view: Option<super::chart_3d::View3D>,
+) -> Vec<Block> {
+    let chart = Chart {
+        kind: ChartKind::Surface,
+        title,
+        surface_filled: filled,
+        view3d: view,
+        series: series
+            .into_iter()
+            .map(|(name, values)| Series {
+                name,
+                categories: categories.clone(),
+                values,
+                ..Series::default()
+            })
+            .collect(),
+        ..Chart::default()
+    };
+    chart_blocks(chart)
 }
 
 /// [`chart_from_cells_xy`] with per-series bubble sizes (used by bubble
@@ -903,6 +937,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                                 if ln == "doughnutChart" {
                                     chart.inner_fraction = 0.5;
                                 }
+                                if ln == "surface3DChart" {
+                                    chart.surface_filled = true;
+                                }
                             }
                         } else {
                             // An unknown plot element anywhere: the chart is
@@ -1076,6 +1113,14 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         if current_plot == Some(ChartKind::Pie3D) {
                             chart.first_slice_ang =
                                 attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    // `c:wireframe val="1"` forces a wireframe surface;
+                    // `val="0"` forces the filled form (it overrides the
+                    // surfaceChart/surface3DChart default).
+                    "wireframe" => {
+                        if current_plot == Some(ChartKind::Surface) {
+                            chart.surface_filled = !xml_bool(attr(&attrs, "val"));
                         }
                     }
                     // `c:view3D` is a chart-level element (sibling of the plot
@@ -2123,6 +2168,9 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         ChartKind::Bubble => render_bubble(chart, out),
         ChartKind::Radar => render_radar(chart, out, false),
         ChartKind::RadarArea => render_radar(chart, out, true),
+        ChartKind::Surface if super::chart_surface::is_renderable(chart) => {
+            super::chart_surface::render_surface(chart, out)
+        }
         ChartKind::Surface => render_surface_fallback(chart, out),
         ChartKind::Unsupported | ChartKind::Combination => {
             render_unsupported_fallback(chart, out)

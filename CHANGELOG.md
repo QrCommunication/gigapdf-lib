@@ -7,6 +7,21 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.66] - 2026-12-08
+
+### Added
+
+- Render OOXML and BIFF Surface charts as projected category × series × value
+  meshes with stable painter ordering, filled bands or wireframe, signed non-zero
+  Z scales, projected axes, series labels, a five-swatch Z legend and accessible
+  data. Share the 3D projection with other chart types; BIFF reads SURF fill flags
+  and the optional `3D` view record.
+- Omit incomplete cells rather than inventing zeroes and downsample dense meshes
+  uniformly to at most 2,500 quads. Empty or single-row matrices retain explicit
+  fallbacks. Theme/bandFmt colours, lighting, textures and wall styles are not
+  reproduced: a documented fixed blue ramp, flat walls and approximate BIFF
+  perspective mapping are used instead. Public SDK API unchanged.
+
 ## [0.125.65] - 2026-12-08
 
 ### Added

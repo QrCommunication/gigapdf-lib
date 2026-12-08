@@ -17,6 +17,7 @@ pub mod chart;
 pub(crate) mod chart_3d;
 pub(crate) mod chart_ofpie;
 pub(crate) mod chart_stock;
+pub(crate) mod chart_surface;
 pub mod csv_import;
 mod escher;
 pub mod export_model;

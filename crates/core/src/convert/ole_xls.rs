@@ -56,6 +56,9 @@ const REC_CHART_AREA: u16 = 0x101A;
 const REC_CHART_SCATTER: u16 = 0x101B;
 const REC_CHART_RADAR: u16 = 0x1036;
 const REC_CHART_SURF: u16 = 0x1037;
+/// The BIFF `3D` record (0x103A): the 3D view of a chart (rotation, elevation,
+/// perspective distance, height/depth percents, `fRightAngAxes`).
+const REC_CHART_3D: u16 = 0x103A;
 const REC_CHART_RADARAREA: u16 = 0x1038;
 const REC_CHART_AI: u16 = 0x1051;
 const REC_MULRK: u16 = 0x00BD;
@@ -1103,10 +1106,13 @@ enum LegacyPlotKind {
     Radar,
     /// Filled radar (0x1038, the BIFF `RadarArea` record).
     RadarArea,
-    /// A declared plot type the engine cannot render from cells: surface,
-    /// radar-area, a combination of plot groups, or an unreadable (truncated)
-    /// plot-type record. The `&'static str` is the lowercase type label used
-    /// in the explicit signal paragraph.
+    /// Surface chart (0x1037, the BIFF `Surf` record): `filled` is the
+    /// record's `fFillSurface` bit (filled surface vs wireframe).
+    Surface { filled: bool },
+    /// A declared plot type the engine cannot render from cells: a
+    /// combination of plot groups, or an unreadable (truncated) plot-type
+    /// record. The `&'static str` is the lowercase type label used in the
+    /// explicit signal paragraph.
     Unsupported(&'static str),
 }
 
@@ -1133,7 +1139,12 @@ fn plot_kind_from_record(typ: u16, data: &[u8]) -> Option<LegacyPlotKind> {
         REC_CHART_AREA => LegacyPlotKind::Area,
         REC_CHART_SCATTER => LegacyPlotKind::Scatter,
         REC_CHART_RADAR => LegacyPlotKind::Radar,
-        REC_CHART_SURF => LegacyPlotKind::Unsupported("surface"),
+        REC_CHART_SURF => {
+            // Surf record `grbit` (u16@0): bit 0 = `fFillSurface` (1 = filled
+            // surface, 0 = wireframe). A truncated record reads as wireframe.
+            let filled = u16_at(data, 0).is_some_and(|grbit| grbit & 0x0001 != 0);
+            LegacyPlotKind::Surface { filled }
+        }
         REC_CHART_RADARAREA => LegacyPlotKind::RadarArea,
         _ => return None,
     })
@@ -1291,6 +1302,7 @@ fn finish_legacy_chart(
     texts: &[String],
     series: Vec<LegacyChartSeries>,
     kind: LegacyPlotKind,
+    view3d: Option<crate::convert::chart_3d::View3D>,
 ) -> Vec<Block> {
     let categories = series
         .iter()
@@ -1298,6 +1310,22 @@ fn finish_legacy_chart(
         .max_by_key(Vec::len)
         .unwrap_or_default();
     let title = texts.last().cloned().unwrap_or_default();
+    // A surface group (BIFF `Surf` record): each series is one depth row of
+    // the Z mesh; `fFillSurface` and the `3D` record's camera map onto the
+    // shared OOXML surface renderer.
+    if let LegacyPlotKind::Surface { filled } = kind {
+        return crate::convert::chart::surface_chart_from_cells(
+            title,
+            categories,
+            series
+                .into_iter()
+                .filter(|series| !series.values.is_empty())
+                .map(|series| (series.name, series.values))
+                .collect(),
+            filled,
+            view3d,
+        );
+    }
     // A scatter group whose series carry a bubble-size link (BRAI id = 3) is a
     // bubble chart — BIFF has no dedicated Bubble record. It renders natively
     // when at least one size resolves; with every size unreadable, drawing a
@@ -1373,8 +1401,9 @@ fn finish_legacy_chart(
 }
 
 /// Map a renderable BIFF plot kind to the shared engine's kind; `None` for the
-/// kinds that stay on the explicit fallback (surface, radar-area, combination,
-/// truncated).
+/// kinds that stay on the explicit fallback (combination, truncated). Surface
+/// never reaches this map: it carries extra state (`fFillSurface`) and is
+/// handled before the generic match in [`finish_legacy_chart`].
 fn chart_kind_of(kind: LegacyPlotKind) -> Option<crate::convert::chart::ChartKind> {
     use crate::convert::chart::ChartKind as K;
     Some(match kind {
@@ -1386,7 +1415,7 @@ fn chart_kind_of(kind: LegacyPlotKind) -> Option<crate::convert::chart::ChartKin
         LegacyPlotKind::Scatter => K::Scatter,
         LegacyPlotKind::Radar => K::Radar,
         LegacyPlotKind::RadarArea => K::RadarArea,
-        LegacyPlotKind::Unsupported(_) => return None,
+        LegacyPlotKind::Surface { .. } | LegacyPlotKind::Unsupported(_) => return None,
     })
 }
 
@@ -1511,14 +1540,43 @@ struct RawChartSeries {
 /// `extern_data` maps an `ixti` (3D-token sheet reference) to a data-sheet
 /// index. Two different plot-type records make a combination chart, reported
 /// as such rather than guessed.
+/// Parse the BIFF `3D` record (0x103A) into the shared 3D camera: anRot
+/// (u16@0, degrees 0..360) → `rot_y`, anElev (i16@2, −90..90) → `rot_x`,
+/// pcDist (u16@4) → `perspective` (same 0..100 percent convention — an
+/// approximation, documented: the two formats store related but not identical
+/// values), pcHeight/pcDepth (u16@6/8) → `h_percent`/`depth_percent` when
+/// non-zero, and grbit (u16@12) bit 0 = `fRightAngAxes` → `r_ang_ax`.
+fn parse_3d_record(data: &[u8]) -> Option<crate::convert::chart_3d::View3D> {
+    let rot = u16_at(data, 0)?;
+    let elev = u16_at(data, 2)? as i16;
+    let dist = u16_at(data, 4)?;
+    let height = u16_at(data, 6).unwrap_or(0);
+    let depth = u16_at(data, 8).unwrap_or(0);
+    let grbit = u16_at(data, 12).unwrap_or(0);
+    Some(crate::convert::chart_3d::View3D {
+        rot_x: f64::from(elev),
+        rot_y: f64::from(rot),
+        h_percent: if height > 0 { f64::from(height) } else { 100.0 },
+        depth_percent: if depth > 0 { f64::from(depth) } else { 100.0 },
+        r_ang_ax: grbit & 0x0001 != 0,
+        perspective: f64::from(dist),
+    })
+}
+
 fn read_chart_substream(
     rr: &mut RecordReader,
     extern_data: &[Option<usize>],
-) -> (Vec<String>, Vec<RawChartSeries>, LegacyPlotKind) {
+) -> (
+    Vec<String>,
+    Vec<RawChartSeries>,
+    LegacyPlotKind,
+    Option<crate::convert::chart_3d::View3D>,
+) {
     let mut texts = Vec::new();
     let mut series: Vec<RawChartSeries> = Vec::new();
     let mut current: Option<RawChartSeries> = None;
     let mut plot: Option<LegacyPlotKind> = None;
+    let mut view3d = None;
     while let Some(record) = rr.next() {
         match record.typ {
             REC_EOF | REC_BOF => break,
@@ -1526,6 +1584,9 @@ fn read_chart_substream(
                 if let Some(current) = current.take() {
                     series.push(current);
                 }
+            }
+            REC_CHART_3D => {
+                view3d = parse_3d_record(&record.data);
             }
             REC_CHART_AI => {
                 let current = current.get_or_insert_with(RawChartSeries::default);
@@ -1557,7 +1618,7 @@ fn read_chart_substream(
     if let Some(current) = current.take() {
         series.push(current);
     }
-    (texts, series, plot.unwrap_or(LegacyPlotKind::Column))
+    (texts, series, plot.unwrap_or(LegacyPlotKind::Column), view3d)
 }
 
 /// Resolve raw series references against the parsed data sheets, assigning
@@ -1634,11 +1695,12 @@ fn legacy_chart_blocks(
             && bof_substream(&record.data) == Some(BOF_CHART)
             && !skip_offsets.contains(&start)
         {
-            let (texts, raw, plot) = read_chart_substream(&mut records, extern_data);
+            let (texts, raw, plot, view3d) = read_chart_substream(&mut records, extern_data);
             out.extend(finish_legacy_chart(
                 &texts,
                 resolve_chart_series(raw, sheets, plot),
                 plot,
+                view3d,
             ));
         }
     }
@@ -1686,11 +1748,12 @@ fn parse_chart_sheet(
         Some(r) if r.typ == REC_BOF && bof_substream(&r.data) == Some(BOF_CHART) => {}
         _ => return blocks,
     }
-    let (texts, raw, plot) = read_chart_substream(&mut rr, extern_data);
+    let (texts, raw, plot, view3d) = read_chart_substream(&mut rr, extern_data);
     blocks.extend(finish_legacy_chart(
         &texts,
         resolve_chart_series(raw, sheets, plot),
         plot,
+        view3d,
     ));
     blocks
 }
@@ -3031,6 +3094,41 @@ mod tests {
         build_cfb("Workbook", &b.buf)
     }
 
+    /// A chart workbook with TWO series (values A1:A3 = 10/20/30 and B1:B3 =
+    /// 40/50/60, shared categories C1:C3 = 1/2/3) — the minimum real surface
+    /// mesh (2 depth rows × 3 columns).
+    fn embedded_surface_workbook(chart_records: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+        b.eof();
+        b.patch_boundsheet_bof(bs);
+        b.bof(BOF_WORKSHEET);
+        for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 0, value));
+        }
+        for (row, value) in [(0u16, 40.0f64), (1, 50.0), (2, 60.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value));
+        }
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 3.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 2, value));
+        }
+        b.eof();
+        b.bof(BOF_CHART);
+        for (typ, data) in chart_records {
+            b.rec(*typ, data);
+        }
+        b.rec(REC_CHART_SERIES, &[]);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 0)); // s1 values A1:A3
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 2)); // s1 cats C1:C3
+        b.rec(REC_CHART_SERIES, &[]);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 1)); // s2 values B1:B3
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 2)); // s2 cats C1:C3
+        b.rec(REC_CHART_TEXT, &chart_text_record("T"));
+        b.eof();
+        build_cfb("Workbook", &b.buf)
+    }
+
     /// Concatenate every paragraph's text in `blocks` (the explicit chart
     /// signal, when present, is found here).
     fn blocks_paragraph_text(blocks: &[Block]) -> String {
@@ -3110,7 +3208,12 @@ mod tests {
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_SURF, &[]),
-            Some(LegacyPlotKind::Unsupported("surface"))
+            Some(LegacyPlotKind::Surface { filled: false })
+        );
+        assert_eq!(
+            plot_kind_from_record(REC_CHART_SURF, &[1, 0]),
+            Some(LegacyPlotKind::Surface { filled: true }),
+            "fFillSurface = bit 0 of the Surf grbit"
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_RADARAREA, &[]),
@@ -3427,8 +3530,9 @@ mod tests {
 
     #[test]
     fn surface_chart_keeps_explicit_fallback() {
-        // Surface (0x1037): not representable from cells — the explicit
-        // fallback (signal + data table) remains, never a fake rendering.
+        // Surface (0x1037) with a SINGLE series: a 1×n matrix has no mesh —
+        // the explicit fallback (signal + data table) remains, never a fake
+        // rendering. (A real ≥2×2 mesh renders natively, see below.)
         let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_SURF, Vec::new())]))
             .expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
@@ -3442,6 +3546,93 @@ mod tests {
         assert!(
             blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
             "data preserved as a table"
+        );
+    }
+
+    /// Large filled shapes (mesh quads — not legend/scale swatches, not the
+    /// flat grey walls: the Z-band ramp colours are blue).
+    fn filled_quads_of(blocks: &[Block]) -> Vec<&crate::model::Shape> {
+        shapes_of(blocks)
+            .into_iter()
+            .filter(|s| {
+                s.fill.is_some_and(|f| (f[2] - f[0]).abs() > 0.05)
+                    && shape_extent(s).is_some_and(|(w, h)| w > 12.0 && h > 12.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn surface_native_filled_from_surf_record() {
+        // A real 2×3 mesh with fFillSurface = 1 ⇒ native filled quads.
+        let doc = xls_to_model(&embedded_surface_workbook(&[(REC_CHART_SURF, vec![1, 0])]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let text = blocks_paragraph_text(blocks);
+        assert!(!text.contains("not rendered"), "rendered natively: {text}");
+        // (2−1)·(3−1) = 2 mesh cells.
+        assert_eq!(filled_quads_of(blocks).len(), 2, "two mesh quads");
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "data table preserved"
+        );
+    }
+
+    #[test]
+    fn surface_wireframe_when_fill_bit_clear() {
+        // fFillSurface = 0 ⇒ wireframe: mesh strokes, no filled quads.
+        let doc = xls_to_model(&embedded_surface_workbook(&[(REC_CHART_SURF, vec![0, 0])]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(filled_quads_of(blocks).is_empty(), "wireframe: no fills");
+        let wires = shapes_of(blocks)
+            .iter()
+            .filter(|s| s.fill.is_none() && s.stroke.is_some() && s.segments.len() == 5)
+            .count();
+        assert_eq!(wires, 2, "two wireframe cells");
+    }
+
+    #[test]
+    fn record_3d_maps_to_view3d() {
+        // MS-XLS `3D` record layout: anRot, anElev, pcDist, pcHeight, pcDepth,
+        // pcGap, grbit(fRightAngAxes = bit 0).
+        let mut d = Vec::new();
+        d.extend(90u16.to_le_bytes()); // anRot
+        d.extend((-10i16).to_le_bytes()); // anElev
+        d.extend(50u16.to_le_bytes()); // pcDist
+        d.extend(0u16.to_le_bytes()); // pcHeight (absent ⇒ default)
+        d.extend(0u16.to_le_bytes()); // pcDepth
+        d.extend(0u16.to_le_bytes()); // pcGap
+        d.extend(1u16.to_le_bytes()); // grbit: fRightAngAxes
+        let v = parse_3d_record(&d).expect("3D record parses");
+        assert_eq!(v.rot_y, 90.0);
+        assert_eq!(v.rot_x, -10.0);
+        assert_eq!(v.perspective, 50.0);
+        assert!(v.r_ang_ax);
+        assert_eq!(v.h_percent, 100.0, "pcHeight 0 ⇒ default");
+        assert_eq!(v.depth_percent, 100.0, "pcDepth 0 ⇒ default");
+        assert!(parse_3d_record(&d[..4]).is_none(), "truncated ⇒ no view");
+    }
+
+    #[test]
+    fn surface_3d_record_drives_the_view() {
+        // A workbook with the `3D` record (top view, anElev = 90) still
+        // renders natively — the camera is honoured, nothing panics.
+        let mut d3 = Vec::new();
+        d3.extend(0u16.to_le_bytes()); // anRot
+        d3.extend(90i16.to_le_bytes()); // anElev = top view
+        d3.extend(0u16.to_le_bytes()); // pcDist
+        d3.extend([0; 8]); // pcHeight/pcDepth/pcGap/grbit
+        let doc = xls_to_model(&embedded_surface_workbook(&[
+            (REC_CHART_SURF, vec![1, 0]),
+            (REC_CHART_3D, d3),
+        ]))
+        .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let text = blocks_paragraph_text(blocks);
+        assert!(!text.contains("not rendered"), "rendered natively: {text}");
+        assert!(
+            !shapes_of(blocks).is_empty(),
+            "mesh geometry present under the declared view"
         );
     }
 

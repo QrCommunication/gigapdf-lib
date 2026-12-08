@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.66] - 2026-12-08
+
+### Added
+
+- Render OOXML/BIFF Surface meshes with projected filled or wireframe quads,
+  stable depth order, signed Z scales, axes, legends and accessible data. Dense
+  meshes downsample to 2,500 quads and incomplete cells are omitted safely. Empty
+  matrices keep fallbacks. Fixed colour ramp, flat walls and approximate BIFF
+  perspective are documented; theme colours, lighting and textures are not
+  reproduced. Public SDK API unchanged.
+
 ## [0.125.65] - 2026-12-08
 
 ### Added

@@ -112,11 +112,11 @@ pub(crate) fn unsupported_shape_name(shape: Bar3DShape) -> Option<&'static str> 
 /// [0,zd]` (series depth), origin front-left-bottom, canvas Y-up.
 pub(crate) struct Projection {
     /// Plot box width (local units = canvas points before fitting).
-    w: f64,
+    pub(crate) w: f64,
     /// Plot box height after `hPercent` scaling.
-    hh: f64,
+    pub(crate) hh: f64,
     /// Physical plot depth (`depthPercent`-scaled).
-    zd: f64,
+    pub(crate) zd: f64,
     sin_x: f64,
     cos_x: f64,
     sin_y: f64,
@@ -136,7 +136,7 @@ pub(crate) struct Projection {
 impl Projection {
     /// Build the projection for a view and a target plot rectangle
     /// `(x0, y0, w, h)` (canvas Y-up).
-    fn new(view: &View3D, plot: (f64, f64, f64, f64)) -> Self {
+    pub(crate) fn new(view: &View3D, plot: (f64, f64, f64, f64)) -> Self {
         let (x0, y0, w, h) = plot;
         // Schema ranges clamped (specified bounds).
         let rot_x = view.rot_x.clamp(-90.0, 90.0);
@@ -203,7 +203,7 @@ impl Projection {
 
     /// Project a local point, before the fit-to-plot transform (box-centred
     /// coordinates — the unit tests assert on this raw form).
-    fn project_raw(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+    pub(crate) fn project_raw(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
         let px = x - self.w / 2.0;
         let py = y - self.hh / 2.0;
         let pz = z - self.zd / 2.0;
@@ -224,7 +224,7 @@ impl Projection {
     }
 
     /// The painter-sort key of a local point (larger = nearer to the camera).
-    fn raw_depth(&self, x: f64, y: f64, z: f64) -> f64 {
+    pub(crate) fn raw_depth(&self, x: f64, y: f64, z: f64) -> f64 {
         if self.oblique {
             return z;
         }
@@ -236,7 +236,7 @@ impl Projection {
     }
 
     /// Project a local point to canvas Y-up coordinates (raw + fit transform).
-    fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+    pub(crate) fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
         let (sx, sy) = self.project_raw(x, y, z);
         (self.ox + self.scale * sx, self.oy + self.scale * sy)
     }
@@ -358,8 +358,15 @@ fn ellipse_axes_arc(
 /// Draw the 3D scaffolding: floor / back wall / side wall (flat light greys —
 /// wall `spPr` textures are ignored in v1), the value grid projected on the
 /// back wall, the axis edges, and the undeformed 2D tick labels (as Excel
-/// draws them). Category labels sit on the floor's front edge.
-fn draw_walls_and_axes(chart: &Chart, proj: &Projection, lo: f64, hi: f64, out: &mut Vec<Block>) {
+/// draws them). Category labels sit on the floor's front edge. Shared by the
+/// bar/line/area 3D renderers and the surface renderer.
+pub(crate) fn draw_walls_and_axes(
+    chart: &Chart,
+    proj: &Projection,
+    lo: f64,
+    hi: f64,
+    out: &mut Vec<Block>,
+) {
     let (w, hh, zd) = (proj.w, proj.hh, proj.zd);
     let p = |x: f64, y: f64, z: f64| proj.project(x, y, z);
     let quad = |pts: [(f64, f64, f64); 4], fill: [f64; 3], out: &mut Vec<Block>| {
