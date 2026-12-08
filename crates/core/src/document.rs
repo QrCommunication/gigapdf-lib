@@ -36496,6 +36496,12 @@ mod tests {
             (0.0, 0.0),
             "content outside the transformed form BBox is not visible"
         );
+        let blocks = format!("{:?}", doc.page_blocks(1));
+        assert!(blocks.contains("\"IN\""), "visible form text is reconstructed");
+        assert!(
+            !blocks.contains("\"OUT\""),
+            "fully clipped form text must not reappear in the editable model"
+        );
     }
 
     /// A page whose `/Font /F1` is Helvetica (regular) but whose form XObject

@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.43] - 2026-12-08
+
+### Fixed
+
+- Keep fully clipped Form XObject text out of `toModel()` and converted content
+  while retaining its addressable deep-element representation.
+
 ## [0.125.42] - 2026-12-08
 
 ### Fixed

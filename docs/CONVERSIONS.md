@@ -284,7 +284,9 @@ XObject entered through `Do` inherits the parent's active clip, so out-of-clip
 nested content stays suppressed. The form's own `/BBox` is also transformed
 through its `/Matrix` and the active CTM, then intersected with the inherited
 clip, so editable reconstruction and rasterization suppress the same out-of-box
-content.
+content. Fully clipped zero-area text stays addressable in the deep-element view
+but is omitted from reconstructed blocks and converted content instead of
+reappearing as visible text.
 
 **Pattern and shading fidelity:** axial (type 2) and supported radial (type 3)
 shadings stay vector gradients, including both radial radii and `/Extend`.

@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.43] - 2026-12-08
+
+### Fixed
+
+- Omit fully clipped zero-area text from reconstructed blocks and converted
+  content instead of resurrecting invisible Form XObject text. The deep element
+  view retains the addressable clipped element and its clip metadata; visible
+  degenerate rules without a clip remain eligible for reconstruction.
+
 ## [0.125.42] - 2026-12-08
 
 ### Fixed

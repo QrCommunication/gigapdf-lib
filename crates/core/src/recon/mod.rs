@@ -214,6 +214,13 @@ pub fn runs_from_elements(
             Some(idx)
         };
         let Some(b) = e.bounds else { continue };
+        // A zero-area element with an explicit clip is fully invisible. Keep
+        // it addressable in page_elements_deep, but never resurrect its text in
+        // converted/reflowed content. Zero-width/height visible rules without a
+        // clip remain eligible for reconstruction.
+        if e.clip_bounds.is_some() && b.width == 0.0 && b.height == 0.0 {
+            continue;
+        }
         if e.label.trim().is_empty() {
             continue;
         }
