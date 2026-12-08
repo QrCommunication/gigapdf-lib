@@ -90,9 +90,10 @@ fn series_color(i: usize) -> [f64; 3] {
 
 // ───────────────────────────── parsed chart model ─────────────────────────────
 
-/// The kind of plot detected in a `c:plotArea`.
+/// The kind of plot detected in a `c:plotArea`, or chosen by a from-cells
+/// importer (e.g. the legacy BIFF reader) via [`chart_from_cells`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ChartKind {
+pub(crate) enum ChartKind {
     /// `c:barChart` with `c:barDir` = `col` (vertical columns).
     Column,
     /// `c:barChart` with `c:barDir` = `bar` (horizontal bars).
@@ -281,8 +282,22 @@ pub(crate) fn column_chart_from_cells(
     categories: Vec<String>,
     series: Vec<(String, Vec<f64>)>,
 ) -> Vec<Block> {
+    chart_from_cells(ChartKind::Column, title, categories, series)
+}
+
+/// Construct and render a chart of any supported `kind` from plain cell data —
+/// categories plus named series of values — the from-cells counterpart of
+/// [`parse_chart`], used by legacy (BIFF) importers that read cell ranges
+/// rather than DrawingML. Scatter series fall back to index X positions (this
+/// input carries no `xVal`); pies render their first series, as usual.
+pub(crate) fn chart_from_cells(
+    kind: ChartKind,
+    title: String,
+    categories: Vec<String>,
+    series: Vec<(String, Vec<f64>)>,
+) -> Vec<Block> {
     let chart = Chart {
-        kind: ChartKind::Column,
+        kind,
         title,
         series: series
             .into_iter()

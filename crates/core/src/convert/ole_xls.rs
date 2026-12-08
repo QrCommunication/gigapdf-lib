@@ -12,10 +12,11 @@
 //! shared strings, per-cell font styling and number format, merge ranges and
 //! per-column widths — not a rasterised page. BIFF chart substreams resolve their
 //! `AI` cell ranges into the shared vector chart renderer and an accessible data
-//! table; only column charts render today, so any other declared plot type is
-//! signalled explicitly with its data preserved, never silently drawn as
-//! columns. Pivot caches are not editable objects; their computed result cells
-//! are imported like other worksheet values.
+//! table; column, bar, line, area, scatter, radar and pie charts render, while
+//! any other declared plot type (surface, radar-area, combinations, truncated
+//! records) is signalled explicitly with its data preserved, never silently
+//! drawn as columns. Pivot caches are not editable objects; their computed
+//! result cells are imported like other worksheet values.
 //!
 //! Every read is length-bounded: a truncated or garbage stream yields whatever
 //! parsed so far (or `None` when nothing did), never a panic or an infinite
@@ -756,19 +757,30 @@ fn legacy_drawing_images(
 }
 
 /// The plot type a chart substream declares through its plot-type record
-/// (Bar/Line/Pie/Area/Scatter/Radar…). Only [`LegacyPlotKind::Column`] maps to
-/// a rendering the shared chart engine can produce from cells today; every
-/// other declared type is carried explicitly so it is never *silently* drawn
-/// as a column chart.
+/// (Bar/Line/Pie/Area/Scatter/Radar…). The renderable kinds map one-to-one to
+/// the shared chart engine's [`crate::convert::chart::ChartKind`]; every other
+/// declared type is carried explicitly so it is never *silently* drawn as a
+/// column chart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacyPlotKind {
     /// Vertical columns: a `Bar` record with `fTranspose = 0`, or no plot-type
     /// record at all (the de-facto default of the minimal fixtures and of the
     /// pre-detection behaviour, kept for compatibility).
     Column,
-    /// A declared plot type the engine cannot render from cells (needs
-    /// `chart.rs` support): horizontal bars, line, pie, area, scatter, radar,
-    /// surface, a combination of plot groups, or an unreadable (truncated)
+    /// Horizontal bars: a `Bar` record with `fTranspose = 1`.
+    Bar,
+    /// Line chart (0x1018).
+    Line,
+    /// Pie chart (0x1019).
+    Pie,
+    /// Area chart (0x101A).
+    Area,
+    /// Scatter chart (0x101B).
+    Scatter,
+    /// Radar chart (0x1036).
+    Radar,
+    /// A declared plot type the engine cannot render from cells: surface,
+    /// radar-area, a combination of plot groups, or an unreadable (truncated)
     /// plot-type record. The `&'static str` is the lowercase type label used
     /// in the explicit signal paragraph.
     Unsupported(&'static str),
@@ -787,16 +799,16 @@ fn plot_kind_from_record(typ: u16, data: &[u8]) -> Option<LegacyPlotKind> {
                 return Some(LegacyPlotKind::Unsupported("unknown"));
             };
             if flags & 0x0001 != 0 {
-                LegacyPlotKind::Unsupported("bar")
+                LegacyPlotKind::Bar
             } else {
                 LegacyPlotKind::Column
             }
         }
-        REC_CHART_LINE => LegacyPlotKind::Unsupported("line"),
-        REC_CHART_PIE => LegacyPlotKind::Unsupported("pie"),
-        REC_CHART_AREA => LegacyPlotKind::Unsupported("area"),
-        REC_CHART_SCATTER => LegacyPlotKind::Unsupported("scatter"),
-        REC_CHART_RADAR => LegacyPlotKind::Unsupported("radar"),
+        REC_CHART_LINE => LegacyPlotKind::Line,
+        REC_CHART_PIE => LegacyPlotKind::Pie,
+        REC_CHART_AREA => LegacyPlotKind::Area,
+        REC_CHART_SCATTER => LegacyPlotKind::Scatter,
+        REC_CHART_RADAR => LegacyPlotKind::Radar,
         REC_CHART_SURF => LegacyPlotKind::Unsupported("surface"),
         REC_CHART_RADARAREA => LegacyPlotKind::Unsupported("radar area"),
         _ => return None,
@@ -957,14 +969,38 @@ fn finish_legacy_chart(
         .map(|series| (series.name, series.values))
         .collect();
     let title = texts.last().cloned().unwrap_or_default();
-    match kind {
-        LegacyPlotKind::Column => {
+    match chart_kind_of(kind) {
+        // Columns keep their historical constructor and rendering path exactly.
+        Some(crate::convert::chart::ChartKind::Column) => {
             crate::convert::chart::column_chart_from_cells(title, categories, series)
         }
-        LegacyPlotKind::Unsupported(label) => {
+        Some(engine_kind) => {
+            crate::convert::chart::chart_from_cells(engine_kind, title, categories, series)
+        }
+        None => {
+            let LegacyPlotKind::Unsupported(label) = kind else {
+                unreachable!("only Unsupported kinds map to None")
+            };
             explicit_chart_fallback(label, title, categories, series)
         }
     }
+}
+
+/// Map a renderable BIFF plot kind to the shared engine's kind; `None` for the
+/// kinds that stay on the explicit fallback (surface, radar-area, combination,
+/// truncated).
+fn chart_kind_of(kind: LegacyPlotKind) -> Option<crate::convert::chart::ChartKind> {
+    use crate::convert::chart::ChartKind as K;
+    Some(match kind {
+        LegacyPlotKind::Column => K::Column,
+        LegacyPlotKind::Bar => K::Bar,
+        LegacyPlotKind::Line => K::Line,
+        LegacyPlotKind::Pie => K::Pie,
+        LegacyPlotKind::Area => K::Area,
+        LegacyPlotKind::Scatter => K::Scatter,
+        LegacyPlotKind::Radar => K::Radar,
+        LegacyPlotKind::Unsupported(_) => return None,
+    })
 }
 
 /// A single-run paragraph block (fallback title/signal text).
@@ -2522,9 +2558,9 @@ mod tests {
         d
     }
 
-    /// Workbook with one "Data" worksheet (A1:A2 = 10/20, B1:B2 = 1/2) and an
-    /// embedded (undeclared) chart substream holding `chart_records` followed
-    /// by values/categories AI records and a title.
+    /// Workbook with one "Data" worksheet (A1:A3 = 10/20/30, B1:B3 = 1/2/3)
+    /// and an embedded (undeclared) chart substream holding `chart_records`
+    /// followed by values/categories AI records and a title.
     fn embedded_chart_workbook(chart_records: &[(u16, Vec<u8>)]) -> Vec<u8> {
         let mut b = Biff::new();
         b.bof(BOF_GLOBALS);
@@ -2532,17 +2568,19 @@ mod tests {
         b.eof();
         b.patch_boundsheet_bof(bs);
         b.bof(BOF_WORKSHEET);
-        b.rec(REC_NUMBER, &number_cell(0, 0, 10.0));
-        b.rec(REC_NUMBER, &number_cell(1, 0, 20.0));
-        b.rec(REC_NUMBER, &number_cell(0, 1, 1.0));
-        b.rec(REC_NUMBER, &number_cell(1, 1, 2.0));
+        for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 0, value));
+        }
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 3.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value));
+        }
         b.eof();
         b.bof(BOF_CHART);
         for (typ, data) in chart_records {
             b.rec(*typ, data);
         }
-        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 1, 0)); // values: A1:A2
-        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 1, 1)); // categories: B1:B2
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 0)); // values: A1:A3
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 1)); // categories: B1:B3
         b.rec(REC_CHART_TEXT, &chart_text_record("T"));
         b.eof();
         build_cfb("Workbook", &b.buf)
@@ -2561,43 +2599,69 @@ mod tests {
         out
     }
 
+    /// Every `Shape` in `blocks` (the vector chart rendering).
+    fn shapes_of(blocks: &[Block]) -> Vec<&crate::model::Shape> {
+        blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Shape(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The (width, height) span of a shape's segment endpoints (canvas Y-up).
+    fn shape_extent(s: &crate::model::Shape) -> Option<(f64, f64)> {
+        use crate::content::vector::PathSeg;
+        let (mut xmin, mut ymin) = (f64::INFINITY, f64::INFINITY);
+        let (mut xmax, mut ymax) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for seg in &s.segments {
+            let (x, y) = match seg {
+                PathSeg::Move(x, y) | PathSeg::Line(x, y) => (*x, *y),
+                PathSeg::Cubic(_, _, _, _, x, y) => (*x, *y),
+                PathSeg::Close => continue,
+            };
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+        }
+        (xmax >= xmin).then_some((xmax - xmin, ymax - ymin))
+    }
+
     #[test]
     fn plot_kind_mapping_covers_biff_plot_records() {
-        // Bar with fTranspose=0 is the column chart the engine renders;
-        // fTranspose=1 and every other declared plot type are named
-        // explicitly (never silently drawn as columns); a truncated record
-        // maps to "unknown"; non-plot records yield None.
+        // Bar with fTranspose=0 ⇒ columns; fTranspose=1 ⇒ horizontal bars;
+        // Line/Pie/Area/Scatter/Radar map to their renderable kinds; Surface,
+        // RadarArea and a truncated record stay explicitly unsupported;
+        // non-plot records yield None.
         assert_eq!(
             plot_kind_from_record(REC_CHART_BAR, &bar_record(0)),
             Some(LegacyPlotKind::Column)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_BAR, &bar_record(1)),
-            Some(LegacyPlotKind::Unsupported("bar"))
-        );
-        assert_eq!(
-            plot_kind_from_record(REC_CHART_BAR, &[0, 0]),
-            Some(LegacyPlotKind::Unsupported("unknown"))
+            Some(LegacyPlotKind::Bar)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_LINE, &[]),
-            Some(LegacyPlotKind::Unsupported("line"))
+            Some(LegacyPlotKind::Line)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_PIE, &[]),
-            Some(LegacyPlotKind::Unsupported("pie"))
+            Some(LegacyPlotKind::Pie)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_AREA, &[]),
-            Some(LegacyPlotKind::Unsupported("area"))
+            Some(LegacyPlotKind::Area)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_SCATTER, &[]),
-            Some(LegacyPlotKind::Unsupported("scatter"))
+            Some(LegacyPlotKind::Scatter)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_RADAR, &[]),
-            Some(LegacyPlotKind::Unsupported("radar"))
+            Some(LegacyPlotKind::Radar)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_SURF, &[]),
@@ -2606,6 +2670,10 @@ mod tests {
         assert_eq!(
             plot_kind_from_record(REC_CHART_RADARAREA, &[]),
             Some(LegacyPlotKind::Unsupported("radar area"))
+        );
+        assert_eq!(
+            plot_kind_from_record(REC_CHART_BAR, &[0, 0]),
+            Some(LegacyPlotKind::Unsupported("unknown"))
         );
         assert_eq!(plot_kind_from_record(REC_CHART_AI, &[]), None);
     }
@@ -2642,38 +2710,51 @@ mod tests {
     }
 
     #[test]
-    fn bar_chart_ftranspose_is_not_faked_as_columns() {
-        // Bar record, fTranspose=1 ⇒ horizontal bars: the engine cannot render
-        // it from cells — an explicit signal replaces the fake column chart,
-        // and the data survives as a table.
-        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_BAR, bar_record(1))]))
-            .expect("chart workbook");
+    fn column_geometry_is_vertical_bars() {
+        // The default/column rendering: filled rectangles taller than wide.
+        let doc = xls_to_model(&embedded_chart_workbook(&[])).expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
-        assert!(
-            !blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))),
-            "no fake column rendering"
-        );
-        let text = blocks_paragraph_text(blocks);
-        assert!(text.contains("Bar chart"), "signal names the type: {text}");
-        assert!(text.contains("not rendered"), "explicit signal: {text}");
-        let table = blocks
+        let bars: Vec<(f64, f64)> = shapes_of(blocks)
             .iter()
-            .find_map(|b| match &b.kind {
-                BlockKind::Table(t) => Some(t),
-                _ => None,
-            })
-            .expect("data preserved as a table");
-        let data = table_text(table);
+            .filter(|s| s.fill.is_some())
+            .filter_map(|s| shape_extent(s))
+            .collect();
         assert!(
-            data.contains("10") && data.contains("20"),
-            "values preserved: {data}"
+            bars.iter().any(|(w, h)| h > w),
+            "vertical bars are taller than wide: {bars:?}"
         );
     }
 
     #[test]
-    fn line_chart_sheet_keeps_data_with_explicit_signal() {
-        // Chart sheet "C" declaring a Line plot, 3D-referencing S2: the type
-        // signal must not lose the multi-sheet resolution.
+    fn bar_chart_ftranspose_renders_horizontal_bars() {
+        // Bar record, fTranspose=1 ⇒ genuine horizontal-bar rendering (wide
+        // rectangles), not the fallback and not vertical columns.
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_BAR, bar_record(1))]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(
+            !blocks_paragraph_text(blocks).contains("not rendered"),
+            "rendered, no fallback signal"
+        );
+        let bars: Vec<(f64, f64)> = shapes_of(blocks)
+            .iter()
+            .filter(|s| s.fill.is_some())
+            .filter_map(|s| shape_extent(s))
+            .collect();
+        assert!(
+            bars.iter().any(|(w, h)| *w > 2.0 * *h),
+            "horizontal bars are wider than tall: {bars:?}"
+        );
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "data table still present"
+        );
+    }
+
+    #[test]
+    fn line_chart_sheet_renders_polyline() {
+        // Chart sheet "C" declaring a Line plot, 3D-referencing S2: a real
+        // polyline + point markers, with the multi-sheet resolution intact.
         let s1 = |b: &mut Biff| {
             b.bof(BOF_WORKSHEET);
             b.rec(REC_NUMBER, &number_cell(0, 0, 111.0));
@@ -2703,15 +2784,19 @@ mod tests {
         let doc = xls_to_model(&xls).expect("line chart sheet");
         let chart_page = &doc.sections[0].pages[1];
         assert!(
-            !chart_page
-                .blocks
-                .iter()
-                .any(|b| matches!(b.kind, BlockKind::Shape(_))),
-            "no fake column rendering"
+            !blocks_paragraph_text(&chart_page.blocks).contains("not rendered"),
+            "rendered, no fallback signal"
         );
-        let text = blocks_paragraph_text(&chart_page.blocks);
-        assert!(text.contains("Line chart"), "signal names the type: {text}");
-        assert!(text.contains("not rendered"), "explicit signal: {text}");
+        let shapes = shapes_of(&chart_page.blocks);
+        // The polyline: unfilled, stroked, Move + Line segments (≥ 3 points is
+        // not required here — a single point value still draws the marker).
+        assert!(
+            shapes
+                .iter()
+                .any(|s| s.fill.is_none() && s.stroke.is_some() && !s.segments.is_empty()),
+            "a stroked polyline: {} shapes",
+            shapes.len()
+        );
         let table = chart_page
             .blocks
             .iter()
@@ -2719,23 +2804,137 @@ mod tests {
                 BlockKind::Table(t) => Some(t),
                 _ => None,
             })
-            .expect("data preserved as a table");
+            .expect("data table");
         let data = table_text(table);
         assert!(data.contains("222"), "values come from S2: {data}");
         assert!(!data.contains("111"), "S1 values must not leak in: {data}");
     }
 
     #[test]
-    fn pie_chart_keeps_data_with_explicit_signal() {
+    fn area_chart_renders_filled_region() {
+        // Area: a filled, closed region (Move + 4 Lines + Close for 3 points)
+        // under the polyline — distinct from a bar rectangle (5 segments).
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_AREA, Vec::new())]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let shapes = shapes_of(blocks);
+        assert!(
+            shapes.iter().any(|s| {
+                s.fill.is_some()
+                    && s.stroke.is_some()
+                    && s.segments.len() == 6
+                    && matches!(
+                        s.segments.last(),
+                        Some(crate::content::vector::PathSeg::Close)
+                    )
+            }),
+            "filled closed area region: {} shapes",
+            shapes.len()
+        );
+    }
+
+    #[test]
+    fn scatter_chart_renders_point_markers() {
+        // Scatter: one 5×5 marker square per data point, no bars, no polyline.
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_SCATTER, Vec::new())]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let shapes = shapes_of(blocks);
+        let markers = shapes
+            .iter()
+            .filter(|s| {
+                s.fill.is_some()
+                    && shape_extent(s)
+                        .is_some_and(|(w, h)| (w - 5.0).abs() < 0.01 && (h - 5.0).abs() < 0.01)
+            })
+            .count();
+        assert_eq!(markers, 3, "one marker per data point");
+        assert!(
+            !shapes
+                .iter()
+                .any(|s| s.fill.is_none() && s.segments.len() >= 3),
+            "no polyline in a scatter chart"
+        );
+    }
+
+    #[test]
+    fn radar_chart_renders_spokes_and_polygon() {
+        // Radar: spokes radiating from one common centre point (3 categories),
+        // plus the series' filled closed polygon.
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_RADAR, Vec::new())]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let shapes = shapes_of(blocks);
+        // Count how many 2-segment line shapes share their Move origin.
+        let mut origins: Vec<(f64, f64)> = Vec::new();
+        for s in &shapes {
+            if s.segments.len() == 2 {
+                if let crate::content::vector::PathSeg::Move(x, y) = s.segments[0] {
+                    origins.push((x, y));
+                }
+            }
+        }
+        let spokes = origins.iter().any(|origin| {
+            origins
+                .iter()
+                .filter(|o| (o.0 - origin.0).abs() < 0.01 && (o.1 - origin.1).abs() < 0.01)
+                .count()
+                >= 3
+        });
+        assert!(spokes, "≥3 spokes from a common centre: {origins:?}");
+        assert!(
+            shapes.iter().any(|s| {
+                s.fill.is_some()
+                    && s.segments.len() == 4
+                    && matches!(
+                        s.segments.last(),
+                        Some(crate::content::vector::PathSeg::Close)
+                    )
+            }),
+            "filled closed series polygon"
+        );
+    }
+
+    #[test]
+    fn pie_chart_renders_arc_wedges() {
+        // Pie: one filled wedge per value; wedges are drawn with cubic-Bézier
+        // arc segments — unique among the renderers.
         let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_PIE, Vec::new())]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let wedges = shapes_of(blocks)
+            .iter()
+            .filter(|s| {
+                s.fill.is_some()
+                    && s.segments
+                        .iter()
+                        .any(|seg| matches!(seg, crate::content::vector::PathSeg::Cubic(..)))
+            })
+            .count();
+        assert_eq!(wedges, 3, "one arc wedge per value");
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "data table still present"
+        );
+    }
+
+    #[test]
+    fn surface_chart_keeps_explicit_fallback() {
+        // Surface (0x1037): not representable from cells — the explicit
+        // fallback (signal + data table) remains, never a fake rendering.
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_SURF, Vec::new())]))
             .expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
         assert!(
             !blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))),
-            "no fake column rendering"
+            "no fake rendering"
         );
         let text = blocks_paragraph_text(blocks);
-        assert!(text.contains("Pie chart"), "signal names the type: {text}");
+        assert!(text.contains("Surface chart"), "signal names the type: {text}");
         assert!(text.contains("not rendered"), "explicit signal: {text}");
         assert!(
             blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
@@ -2744,16 +2943,36 @@ mod tests {
     }
 
     #[test]
-    fn scatter_chart_keeps_data_with_explicit_signal() {
-        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_SCATTER, Vec::new())]))
+    fn radar_area_chart_keeps_explicit_fallback() {
+        // RadarArea (0x1038) stays on the explicit fallback.
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_RADARAREA, Vec::new())]))
             .expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
-        assert!(
-            !blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))),
-            "no fake column rendering"
-        );
+        assert!(!blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))));
         let text = blocks_paragraph_text(blocks);
-        assert!(text.contains("Scatter chart"), "signal names the type: {text}");
+        assert!(
+            text.contains("Radar area chart"),
+            "signal names the type: {text}"
+        );
+        assert!(text.contains("not rendered"), "explicit signal: {text}");
+    }
+
+    #[test]
+    fn combination_chart_keeps_explicit_fallback() {
+        // Bar + Line plot groups in one chart: a combination chart — reported
+        // as such, never guessed into one type.
+        let doc = xls_to_model(&embedded_chart_workbook(&[
+            (REC_CHART_BAR, bar_record(0)),
+            (REC_CHART_LINE, Vec::new()),
+        ]))
+        .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))));
+        let text = blocks_paragraph_text(blocks);
+        assert!(
+            text.contains("Combination chart"),
+            "signal names the type: {text}"
+        );
         assert!(text.contains("not rendered"), "explicit signal: {text}");
     }
 

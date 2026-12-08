@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.48] - 2026-12-08
+
+### Added
+
+- Render BIFF horizontal bars, lines, pies, areas, scatter plots and radar charts
+  through a generic internal chart-from-cells constructor, for both embedded and
+  standalone chart sheets. Preserve titles, categories, series and cross-sheet
+  references; Surface, RadarArea, combinations and malformed records keep the
+  explicit title/type/data-table fallback. No public SDK API changes.
+
 ## [0.125.47] - 2026-12-08
 
 ### Fixed
