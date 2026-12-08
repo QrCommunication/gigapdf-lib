@@ -1515,6 +1515,7 @@ mod tests {
                 fns: FontDecoders::new(),
                 styles: crate::content::FontStyles::new(),
                 matrix: crate::content::PageMatrix::IDENTITY,
+                bbox: None,
                 ref_id,
             },
         );

@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.42] - 2026-12-08
+
+### Fixed
+
+- Apply each Form XObject's own `/BBox` as an implicit clip during editable
+  reconstruction. Transform its corners through the form `/Matrix` and active CTM,
+  intersect the result with the inherited parent clip, and collapse out-of-box
+  nested text bounds just like the rasterized page.
+
 ## [0.125.41] - 2026-12-08
 
 ### Security

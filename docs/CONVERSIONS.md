@@ -281,8 +281,10 @@ font/decoder and font size, leading, character/word spacing, horizontal scaling
 and text rise. Every clipping level is restored, a path ended by `n` emits no
 phantom editable shape, and `Ts` affects reconstructed text geometry. A Form
 XObject entered through `Do` inherits the parent's active clip, so out-of-clip
-nested content stays suppressed. The form's own `/BBox` is not yet an additional
-implicit reconstruction clip when the parent has no explicit clip.
+nested content stays suppressed. The form's own `/BBox` is also transformed
+through its `/Matrix` and the active CTM, then intersected with the inherited
+clip, so editable reconstruction and rasterization suppress the same out-of-box
+content.
 
 **Pattern and shading fidelity:** axial (type 2) and supported radial (type 3)
 shadings stay vector gradients, including both radial radii and `/Extend`.

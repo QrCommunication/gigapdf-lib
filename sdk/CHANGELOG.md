@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.42] - 2026-12-08
+
+### Fixed
+
+- Honor Form XObject `/BBox` clipping during editable reconstruction, composed
+  with `/Matrix`, the active CTM and the parent clip.
+
 ## [0.125.41] - 2026-12-08
 
 ### Security

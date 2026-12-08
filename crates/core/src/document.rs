@@ -4899,6 +4899,7 @@ impl Document {
             let fns = self.form_font_decoders(own_res, page_res);
             let styles = self.form_font_styles(own_res, page_res);
             let matrix = self.form_matrix(&stream.dict);
+            let bbox = self.read_bbox(&stream.dict);
             // Insert-if-absent: an outer scope's definition of `name` wins.
             forms
                 .entry(name.clone())
@@ -4907,6 +4908,7 @@ impl Document {
                     fns,
                     styles,
                     matrix,
+                    bbox: Some(bbox),
                     ref_id: oid,
                 });
             // Descend into this form's resources for nested forms, guarding the
@@ -36440,6 +36442,59 @@ mod tests {
         assert!(
             doc.clone().replace_text_run(1, form.index, "x").is_err(),
             "editing a form-XObject run is a safe no-op error, not a wrong-run edit"
+        );
+    }
+
+    #[test]
+    fn form_xobject_bbox_clips_deep_elements_in_page_space() {
+        let page_stream = "q 1 0 0 1 30 40 cm /Fm0 Do Q";
+        let form_stream =
+            "BT /F1 12 Tf 50 50 Td (IN) Tj ET BT /F1 12 Tf 300 300 Td (OUT) Tj ET";
+        let bytes = raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 500] \
+                 /Resources << /Font << /F1 6 0 R >> /XObject << /Fm0 5 0 R >> >> \
+                 /Contents 4 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >> stream\n{page_stream}\nendstream",
+                    page_stream.len()
+                ),
+            ),
+            (
+                5,
+                format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                     /Matrix [1 0 0 1 10 20] /Resources << /Font << /F1 6 0 R >> >> \
+                     /Length {} >> stream\n{form_stream}\nendstream",
+                    form_stream.len()
+                ),
+            ),
+            (
+                6,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            ),
+        ]);
+        let doc = Document::open(&bytes).unwrap();
+        let els = doc.page_elements_deep(1).unwrap();
+        let inside = els.iter().find(|e| e.label == "IN").expect("inside text");
+        let outside = els.iter().find(|e| e.label == "OUT").expect("outside text");
+        let expected_clip = Some([40.0, 60.0, 140.0, 160.0]);
+        assert_eq!(inside.clip_bounds, expected_clip);
+        assert_eq!(outside.clip_bounds, expected_clip);
+        let inside_bounds = inside.bounds.unwrap();
+        assert!(inside_bounds.width > 0.0 && inside_bounds.height > 0.0);
+        let outside_bounds = outside.bounds.unwrap();
+        assert_eq!(
+            (outside_bounds.width, outside_bounds.height),
+            (0.0, 0.0),
+            "content outside the transformed form BBox is not visible"
         );
     }
 

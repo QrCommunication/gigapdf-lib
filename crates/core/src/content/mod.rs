@@ -1028,6 +1028,9 @@ pub struct FormXObject {
     pub styles: FontStyles,
     /// The form's `/Matrix` (default identity).
     pub matrix: Matrix,
+    /// The form's `/BBox` in form space, when supplied by the document resolver.
+    /// It is an implicit clip, transformed through `matrix` and the active CTM.
+    pub bbox: Option<[f64; 4]>,
     /// The form XObject's object id `(number, generation)`, when it is an
     /// indirect object. Threaded into a per-path visited set so a form that
     /// references itself (directly or transitively) is expanded at most once on
@@ -2793,11 +2796,29 @@ fn elements_from_ops_resolved(
                         continue;
                     }
                     let child_ctm = form.matrix.then(&ctm);
-                    // The form inherits the clip in effect at its `Do` — the
-                    // rasterizer intersects the form's content with the current
-                    // clipping path, so nested elements must report the same
-                    // collapsed bounds/`clip_bounds` as top-level content.
+                    // The form's own /BBox is an implicit clip. Map all four
+                    // corners through its /Matrix and the active CTM, then use
+                    // their page-space bounding rectangle, as the rasterizer does.
+                    let form_clip = form.bbox.map(|[x0, y0, x1, y1]| {
+                        let points = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                            .map(|(x, y)| child_ctm.apply(x, y));
+                        let min_x = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                        let min_y = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                        let max_x = points
+                            .iter()
+                            .map(|p| p.0)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        let max_y = points
+                            .iter()
+                            .map(|p| p.1)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        [min_x, min_y, max_x, max_y]
+                    });
+                    // The form inherits the clip in effect at its `Do`, intersected
+                    // with its own /BBox. Nested elements report the same collapsed
+                    // bounds/`clip_bounds` as top-level content.
                     let inherited_clip = active_clip_bounds(&clip_stack);
+                    let child_clip = active_clip_bounds(&[inherited_clip, form_clip]);
                     let pushed = form.ref_id.map(|id| visited.insert(id)).unwrap_or(false);
                     let mut child = elements_from_ops_resolved(
                         &parse_content(&form.content).unwrap_or_default(),
@@ -2807,7 +2828,7 @@ fn elements_from_ops_resolved(
                         gstate_blend,
                         color_resolver,
                         child_ctm,
-                        inherited_clip,
+                        child_clip,
                         resolve_form,
                         depth + 1,
                         visited,
@@ -5890,6 +5911,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
                     fns: FontDecoders::new(),
                     styles: FontStyles::new(),
                     matrix: Matrix::IDENTITY,
+                    bbox: None,
                     ref_id: None,
                 })
             } else {
