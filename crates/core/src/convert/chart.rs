@@ -290,6 +290,25 @@ pub fn parse_chart(chart_xml: &str) -> Vec<Block> {
     chart_blocks(parse_chart_xml(chart_xml))
 }
 
+/// The chart-reference resolver signature (see [`parse_chart_with_resolver`]):
+/// a `c:f` formula in, the referenced typed cells (row-major) out, or `None`.
+type ChartRefResolver<'a> = dyn FnMut(&str) -> Option<Vec<crate::model::CellValue>> + 'a;
+
+/// [`parse_chart`] plus a bounded reference resolver: each series field's
+/// `c:f` formula is captured while parsing, and when the field's cache is
+/// absent or empty at the field's close, the formula is handed to `resolver`,
+/// which returns the referenced typed cells in row-major order (or `None` —
+/// external links, invalid formulas, non-numeric content: nothing is
+/// invented). Caches keep absolute priority: the resolver only fires for
+/// fields with no cached values. Used by the XLSX importer; the plain
+/// [`parse_chart`] path (PPTX) is unchanged.
+pub(crate) fn parse_chart_with_resolver(
+    chart_xml: &str,
+    resolver: &mut ChartRefResolver,
+) -> Vec<Block> {
+    chart_blocks(parse_chart_xml_inner(chart_xml, Some(resolver)))
+}
+
 pub(crate) fn column_chart_from_cells(
     title: String,
     categories: Vec<String>,
@@ -649,7 +668,80 @@ fn unescape(s: &str) -> String {
 
 /// Walk a `c:chartSpace` and build the [`Chart`]. Tolerant: unknown elements are
 /// ignored, and a partial document yields a partial chart.
+/// Which field of a series the current reference/cache feeds.
+#[derive(PartialEq, Clone, Copy)]
+enum Field {
+    None,
+    SerTx,
+    Cat,
+    Val,
+    YVal,
+    XVal,
+    Size,
+}
+
+/// Typed cells as chart field text (categories, series name).
+fn resolved_text(cells: &[crate::model::CellValue]) -> Vec<String> {
+    cells
+        .iter()
+        .map(|c| match c {
+            crate::model::CellValue::Text(t) => t.clone(),
+            crate::model::CellValue::Number(n) => fmt_num(*n),
+            crate::model::CellValue::Bool(b) => b.to_string(),
+            crate::model::CellValue::Empty => String::new(),
+        })
+        .collect()
+}
+
+/// Typed cells as chart numbers: only real `Number` cells convert (an empty
+/// cell reads as 0, Excel's gap convention); any non-numeric content fails
+/// the whole field — nothing is invented from text or errors.
+fn resolved_numbers(cells: &[crate::model::CellValue]) -> Option<Vec<f64>> {
+    let mut out = Vec::with_capacity(cells.len());
+    for c in cells {
+        match c {
+            crate::model::CellValue::Number(n) => out.push(*n),
+            crate::model::CellValue::Empty => out.push(0.0),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Apply resolver-returned cells to the matching series field.
+fn apply_resolved_cells(ser: &mut Series, field: Field, cells: &[crate::model::CellValue]) {
+    match field {
+        Field::SerTx => {
+            ser.name = resolved_text(cells)
+                .into_iter()
+                .find(|t| !t.is_empty())
+                .unwrap_or_default();
+        }
+        Field::Cat => ser.categories = resolved_text(cells),
+        Field::Val | Field::YVal => {
+            if let Some(v) = resolved_numbers(cells) {
+                ser.values = v;
+            }
+        }
+        Field::XVal => {
+            if let Some(v) = resolved_numbers(cells) {
+                ser.x_values = v;
+            }
+        }
+        Field::Size => {
+            if let Some(v) = resolved_numbers(cells) {
+                ser.sizes = v;
+            }
+        }
+        Field::None => {}
+    }
+}
+
 fn parse_chart_xml(xml: &str) -> Chart {
+    parse_chart_xml_inner(xml, None)
+}
+
+fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>) -> Chart {
     let mut chart = Chart::default();
     let mut x = Xml::new(xml);
 
@@ -675,22 +767,16 @@ fn parse_chart_xml(xml: &str) -> Chart {
     // Series accumulation.
     let mut in_ser = false;
     let mut ser = Series::default();
-    // Which numeric field of the series the current cache feeds.
-    #[derive(PartialEq, Clone, Copy)]
-    enum Field {
-        None,
-        SerTx,
-        Cat,
-        Val,
-        XVal,
-        YVal,
-        Size,
-    }
     let mut field = Field::None;
     // `c:tx` may wrap a `c:strRef/c:v` (series name) — track to avoid treating its
     // inner `c:v` as a value.
     let mut depth_in_v = false;
     let mut v_buf = String::new();
+    // The current field's `c:f` formula text, captured for the resolver path:
+    // used only when the field ends with no cached values.
+    let mut in_formula = false;
+    let mut formula_buf = String::new();
+    let mut field_formula = String::new();
     // Number of strRef/numRef nesting for the current field (so a stray `c:v`
     // outside cat/val isn't captured).
 
@@ -795,12 +881,34 @@ fn parse_chart_xml(xml: &str) -> Chart {
                     }
                     // A `c:dLbl/c:tx` holds custom rich label text, not the
                     // series name — keep the SerTx capture out of `c:dLbls`.
-                    "tx" if in_ser && !in_dlbls => field = Field::SerTx,
-                    "cat" if in_ser => field = Field::Cat,
-                    "val" if in_ser => field = Field::Val,
-                    "xVal" if in_ser => field = Field::XVal,
-                    "yVal" if in_ser => field = Field::YVal,
-                    "bubbleSize" if in_ser => field = Field::Size,
+                    "tx" if in_ser && !in_dlbls => {
+                        field = Field::SerTx;
+                        field_formula.clear();
+                    }
+                    "cat" if in_ser => {
+                        field = Field::Cat;
+                        field_formula.clear();
+                    }
+                    "val" if in_ser => {
+                        field = Field::Val;
+                        field_formula.clear();
+                    }
+                    "xVal" if in_ser => {
+                        field = Field::XVal;
+                        field_formula.clear();
+                    }
+                    "yVal" if in_ser => {
+                        field = Field::YVal;
+                        field_formula.clear();
+                    }
+                    "bubbleSize" if in_ser => {
+                        field = Field::Size;
+                        field_formula.clear();
+                    }
+                    "f" if !sc => {
+                        in_formula = true;
+                        formula_buf.clear();
+                    }
                     "v" if !sc => {
                         depth_in_v = true;
                         v_buf.clear();
@@ -856,7 +964,9 @@ fn parse_chart_xml(xml: &str) -> Chart {
                 }
             }
             Tok::Text(t) => {
-                if depth_in_v {
+                if in_formula {
+                    formula_buf.push_str(&t);
+                } else if depth_in_v {
                     v_buf.push_str(&t);
                 } else if in_title {
                     title_buf.push_str(&t);
@@ -885,8 +995,32 @@ fn parse_chart_xml(xml: &str) -> Chart {
                             }
                         }
                     }
+                    "f" => {
+                        in_formula = false;
+                        field_formula = formula_buf.trim().to_string();
+                    }
                     "tx" | "cat" | "val" | "xVal" | "yVal" | "bubbleSize" => {
-                        field = Field::None
+                        // The field closes: when it carried no cached values at
+                        // all, give its `c:f` formula to the resolver (caches
+                        // keep absolute priority — the resolver never
+                        // overwrites parsed values).
+                        let uncached = match field {
+                            Field::SerTx => ser.name.is_empty(),
+                            Field::Cat => ser.categories.is_empty(),
+                            Field::Val | Field::YVal => ser.values.is_empty(),
+                            Field::XVal => ser.x_values.is_empty(),
+                            Field::Size => ser.sizes.is_empty(),
+                            Field::None => true,
+                        };
+                        if uncached && !field_formula.is_empty() {
+                            if let Some(resolver) = resolver.as_deref_mut() {
+                                if let Some(cells) = resolver(&field_formula) {
+                                    apply_resolved_cells(&mut ser, field, &cells);
+                                }
+                            }
+                        }
+                        field = Field::None;
+                        field_formula.clear();
                     }
                     "dLbl" if in_dlbl => {
                         in_dlbl = false;

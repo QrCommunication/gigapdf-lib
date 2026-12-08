@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.54] - 2026-12-08
+
+### Added
+
+- Resolve uncached XLSX chart `c:f` references against typed workbook cells in
+  both the editable model and direct HTML. Cover series names, categories,
+  values, X/Y and Bubble sizes, bounded single A1 ranges, quoted sheet names and
+  cross-sheet references in row-major order. Existing caches keep absolute
+  priority; each referenced worksheet is parsed lazily once per chart.
+- Reject external-workbook links, invalid references and non-numeric numeric
+  fields without inventing data. Ranges are capped at 100,000 cells. PPTX remains
+  cache-only; unions, defined names and whole-row/column ranges remain unresolved.
+  Public SDK API unchanged.
+
 ## [0.125.53] - 2026-12-08
 
 ### Fixed

@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.54] - 2026-12-08
+
+### Added
+
+- Resolve uncached XLSX chart formulas against workbook cells in model and direct
+  HTML, including series/category/value/X/Y/size fields and quoted cross-sheet A1
+  ranges. Caches retain priority, worksheet parsing is lazy and memoized, and
+  ranges are bounded to 100,000 cells. Invalid/external/non-numeric data is never
+  invented. PPTX remains cache-only; unions, defined names and whole-row/column
+  ranges remain unresolved. Public SDK API unchanged.
+
 ## [0.125.53] - 2026-12-08
 
 ### Fixed

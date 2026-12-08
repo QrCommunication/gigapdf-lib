@@ -3588,7 +3588,7 @@ pub fn xlsx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
             true,
         ));
         images.extend(
-            xlsx_drawing_parts(zip, *n, xml, &mut resources)
+            xlsx_drawing_parts(zip, *n, xml, &shared, &styles, &mut resources)
                 .into_iter()
                 .flat_map(|drawing| match drawing {
                     XlsxDrawing::Image(drawing) => vec![Block {
@@ -3677,14 +3677,154 @@ struct XlsxAnchorMarker {
     row_off: f64,
 }
 
+/// Parse a chart reference formula (`Sheet1!$A$1:$A$3`, `'O''Brien'!B2`,
+/// optional leading `=`) into `(sheet_name, r0, c0, r1, c1)` — 0-based,
+/// inclusive, normalized so first ≤ last. `None` for external workbook
+/// references (`[1]…`), unions, whole-row/column ranges, or garbage; ranges
+/// spanning more than 100_000 cells are refused (budget).
+fn parse_chart_ref(formula: &str) -> Option<(String, usize, usize, usize, usize)> {
+    let f = formula.trim();
+    let f = f.strip_prefix('=').unwrap_or(f);
+    // External workbook link (`[1]Sheet1!A1`) — never resolvable here.
+    if f.contains('[') {
+        return None;
+    }
+    let (sheet, range) = f.split_once('!')?;
+    let sheet = unquote_sheet_name(sheet)?;
+    let (a, b) = range.split_once(':').unwrap_or((range, range));
+    let (c0, r0) = parse_a1_endpoint(a)?;
+    let (c1, r1) = parse_a1_endpoint(b)?;
+    let (r0, r1, c0, c1) = (r0?, r1?, c0?, c1?);
+    let (ra, rb) = (r0.min(r1), r0.max(r1));
+    let (ca, cb) = (c0.min(c1), c0.max(c1));
+    let count = (rb - ra + 1).saturating_mul(cb - ca + 1);
+    if count > 100_000 {
+        return None;
+    }
+    Some((sheet, ra, ca, rb, cb))
+}
+
+/// Unquote a sheet name as it appears before `!` in a formula: `'O''Brien'`
+/// → `O'Brien`, `Sheet1` → `Sheet1`. `None` for malformed quoting.
+fn unquote_sheet_name(s: &str) -> Option<String> {
+    let s = s.trim();
+    if let Some(rest) = s.strip_prefix('\'') {
+        let inner = rest.strip_suffix('\'')?;
+        Some(inner.replace("''", "'"))
+    } else if !s.is_empty() && !s.contains(['\'', '[', ']']) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// The typed cells of one worksheet, keyed by 0-based (row, col).
+type SheetCellMap = BTreeMap<(usize, usize), model::CellValue>;
+
+/// Lazily resolve chart `c:f` formulas against the workbook's worksheets for
+/// [`chart::parse_chart_with_resolver`](crate::convert::chart::parse_chart_with_resolver).
+/// Each referenced sheet is parsed once (memoized) through `xlsx_sheet_model`
+/// with the shared strings and styles already loaded by the caller; unknown
+/// sheets, external links and invalid formulas resolve to nothing — never
+/// invented data. Bounded: one parse per sheet, 100_000 cells per range.
+struct XlsxChartRefResolver<'a> {
+    shared: &'a [String],
+    styles: &'a XlsxStyles,
+    /// Workbook sheet names, index-aligned with `sheet_parts` (same mapping
+    /// as `xlsx_to_model`).
+    names: Vec<String>,
+    sheet_parts: Vec<(usize, String)>,
+    cells: std::collections::HashMap<String, Option<SheetCellMap>>,
+}
+
+impl<'a> XlsxChartRefResolver<'a> {
+    fn new(zip: &BTreeMap<String, Vec<u8>>, shared: &'a [String], styles: &'a XlsxStyles) -> Self {
+        let names = zip
+            .get("xl/workbook.xml")
+            .map(|b| parse_sheet_names(&String::from_utf8_lossy(b)))
+            .unwrap_or_default();
+        let mut sheet_parts: Vec<(usize, String)> = zip
+            .iter()
+            .filter(|(k, _)| k.starts_with("xl/worksheets/sheet") && k.ends_with(".xml"))
+            .filter_map(|(k, v)| {
+                let n: usize = k["xl/worksheets/sheet".len()..k.len() - 4].parse().ok()?;
+                Some((n, String::from_utf8_lossy(v).into_owned()))
+            })
+            .collect();
+        sheet_parts.sort_by_key(|(n, _)| *n);
+        XlsxChartRefResolver {
+            shared,
+            styles,
+            names,
+            sheet_parts,
+            cells: std::collections::HashMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
+        let (sheet, r0, c0, r1, c1) = parse_chart_ref(formula)?;
+        let cells = self.sheet_cells(&sheet)?;
+        let mut out = Vec::with_capacity((r1 - r0 + 1) * (c1 - c0 + 1));
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                out.push(
+                    cells
+                        .get(&(r, c))
+                        .cloned()
+                        .unwrap_or(model::CellValue::Empty),
+                );
+            }
+        }
+        Some(out)
+    }
+
+    /// The typed cells of one sheet (memoized parse), `None` when the name is
+    /// unknown to the workbook.
+    fn sheet_cells(&mut self, name: &str) -> Option<&SheetCellMap> {
+        if !self.cells.contains_key(name) {
+            let parsed = (|| {
+                let (idx, _) = self
+                    .names
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.eq_ignore_ascii_case(name))?;
+                let (_, xml) = self.sheet_parts.get(idx)?;
+                let sheet = xlsx_sheet_model(
+                    String::new(),
+                    xml,
+                    self.shared,
+                    self.styles,
+                    &BTreeMap::new(),
+                    None,
+                    false,
+                );
+                let mut map = BTreeMap::new();
+                for (r, row) in sheet.rows.iter().enumerate() {
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        if !matches!(cell.value, model::CellValue::Empty) {
+                            map.insert((r, c), cell.value.clone());
+                        }
+                    }
+                }
+                Some(map)
+            })();
+            self.cells.insert(name.to_string(), parsed);
+        }
+        self.cells.get(name)?.as_ref()
+    }
+}
+
 /// Collect the drawings anchored in a worksheet — images and charts — by
 /// resolving worksheet → drawing part → drawing rels. Charts (`graphicFrame`
 /// with a `c:chart` reference) are lowered to model blocks via
-/// [`chart::parse_chart`](crate::convert::chart::parse_chart).
+/// [`chart::parse_chart_with_resolver`](crate::convert::chart::parse_chart_with_resolver),
+/// with uncached `c:f` references resolved against the workbook's worksheets.
 fn xlsx_drawing_parts(
     zip: &BTreeMap<String, Vec<u8>>,
     sheet_n: usize,
     sheet_xml: &str,
+    shared: &[String],
+    styles: &XlsxStyles,
     resources: &mut BTreeMap<u64, model::ImageResource>,
 ) -> Vec<XlsxDrawing> {
     let mut sheet = Xml::new(sheet_xml);
@@ -3739,6 +3879,8 @@ fn xlsx_drawing_parts(
             sheet_xml,
             drawing_dir,
             &drawing_rels,
+            shared,
+            styles,
             resources,
         ) {
             out.push(drawing);
@@ -3747,6 +3889,7 @@ fn xlsx_drawing_parts(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn xlsx_drawing_anchor(
     xml: &mut Xml,
     anchor: &str,
@@ -3754,6 +3897,8 @@ fn xlsx_drawing_anchor(
     sheet_xml: &str,
     drawing_dir: &str,
     rels: &BTreeMap<String, String>,
+    shared: &[String],
+    styles: &XlsxStyles,
     resources: &mut BTreeMap<u64, model::ImageResource>,
 ) -> Option<XlsxDrawing> {
     let mut from = XlsxAnchorMarker::default();
@@ -3853,7 +3998,11 @@ fn xlsx_drawing_anchor(
         let target = rels.get(&chart_rid)?;
         let key = resolve_rel_part(drawing_dir, target);
         let bytes = zip.get(&key)?;
-        let blocks = crate::convert::chart::parse_chart(&String::from_utf8_lossy(bytes));
+        let chart_xml = String::from_utf8_lossy(bytes);
+        let mut resolver = XlsxChartRefResolver::new(zip, shared, styles);
+        let blocks = crate::convert::chart::parse_chart_with_resolver(&chart_xml, &mut |formula| {
+            resolver.resolve(formula)
+        });
         if blocks.is_empty() {
             return None;
         }
@@ -14839,7 +14988,7 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
             .cloned()
             .unwrap_or_else(|| format!("Sheet {n}"));
         body.push_str(&format!("<h2>{}</h2>", escaped(&title)));
-        let drawings = xlsx_drawing_parts(zip, *n, xml, &mut resources);
+        let drawings = xlsx_drawing_parts(zip, *n, xml, &shared, &styles, &mut resources);
         body.push_str(&xlsx_sheet_table_with_images(
             xml, &shared, &styles, &drawings, &resources,
         ));
@@ -35320,6 +35469,315 @@ mod tests {
             html.contains("font-size:4pt"),
             "label fonts really halved: {html}"
         );
+    }
+
+    /// Build a worksheet part: rows of `(row, col, value)` numeric cells plus
+    /// optional inline-string cells, then the `<drawing>` hook.
+    fn worksheet_with_cells(cells: &str) -> String {
+        format!(
+            r#"<worksheet xmlns:r="r"><sheetData>{cells}</sheetData><drawing r:id="rIdDrawing"/></worksheet>"#
+        )
+    }
+
+    /// One numeric cell (`A1` style ref).
+    fn num_cell(ref_: &str, v: f64) -> String {
+        format!("<c r=\"{ref_}\"><v>{v}</v></c>")
+    }
+
+    /// A complete XLSX: sheet "Data" holding the real cells (A1:A3 = X 1/2/3,
+    /// B1:B3 = Y 10/20/30, C1:C3 = sizes 5/50/95, D1 = "Bubbles") and a bubble
+    /// chart whose series use bare `c:f` references WITHOUT any caches.
+    fn xlsx_chart_ref_fixture() -> BTreeMap<String, Vec<u8>> {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            br#"<workbook><sheets><sheet name="Data"/></sheets></workbook>"#.to_vec(),
+        );
+        let rows = [
+            format!(
+                "<row r=\"1\">{}</row>",
+                [
+                    num_cell("A1", 1.0),
+                    num_cell("B1", 10.0),
+                    num_cell("C1", 5.0),
+                    r#"<c r="D1" t="inlineStr"><is><t>Bubbles</t></is></c>"#.to_string(),
+                ]
+                .concat()
+            ),
+            format!(
+                "<row r=\"2\">{}</row>",
+                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 50.0)].concat()
+            ),
+            format!(
+                "<row r=\"3\">{}</row>",
+                [num_cell("A3", 3.0), num_cell("B3", 30.0), num_cell("C3", 95.0)].concat()
+            ),
+        ]
+        .concat();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&rows).into_bytes(),
+        );
+        parts.insert(
+            "xl/worksheets/_rels/sheet1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdDrawing" Target="../drawings/drawing1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            r#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="r"><xdr:oneCellAnchor>
+              <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+              <xdr:ext cx="3048000" cy="1905000"/>
+              <xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart"/></a:graphicData></a:graphic></xdr:graphicFrame>
+            </xdr:oneCellAnchor></xdr:wsDr>"#.as_bytes().to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/_rels/drawing1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdChart" Target="../charts/chart1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:tx><c:strRef><c:f>Data!$D$1</c:f></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:f>Data!$A$1:$A$3</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>Data!$B$1:$B$3</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>Data!$C$1:$C$3</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#.as_bytes().to_vec(),
+        );
+        parts
+    }
+
+    #[test]
+    fn xlsx_model_resolves_chart_references_without_caches() {
+        // No numCache/strCache anywhere: X/Y/sizes and the series name all come
+        // from resolving the `c:f` A1 references against the worksheets.
+        let doc = xlsx_to_model(&xlsx_chart_ref_fixture());
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        let json = doc.to_json();
+        assert!(json.contains("Bubbles"), "series name from Data!D1: {json}");
+        assert!(json.contains("95"), "resolved sizes preserved: {json}");
+    }
+
+    #[test]
+    fn xlsx_html_resolves_chart_references_without_caches() {
+        let html = xlsx_body_html(&xlsx_chart_ref_fixture());
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "at least the three filled bubbles: {html}"
+        );
+        assert!(html.contains("Bubbles"), "series name in legend: {html}");
+    }
+
+    #[test]
+    fn xlsx_model_resolves_quoted_cross_sheet_references() {
+        // Chart on "Graphs", data on a sheet named O'Brien — quoted sheet name
+        // with the '' escape, cross-sheet, through EXTERNSHEET-free A1 refs.
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            br#"<workbook><sheets><sheet name="Graphs"/><sheet name="O'Brien"/></sheets></workbook>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells("<row r=\"1\"></row>").into_bytes(),
+        );
+        let data = [
+            num_cell("A1", 1.0), num_cell("A2", 2.0),
+            num_cell("B1", 10.0), num_cell("B2", 20.0),
+            num_cell("C1", 50.0), num_cell("C2", 95.0),
+        ]
+        .concat();
+        parts.insert(
+            "xl/worksheets/sheet2.xml".into(),
+            format!("<worksheet><sheetData><row r=\"1\">{}</row><row r=\"2\">{}</row></sheetData></worksheet>",
+                [num_cell("A1", 1.0), num_cell("B1", 10.0), num_cell("C1", 50.0)].concat(),
+                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 95.0)].concat(),
+            ).into_bytes(),
+        );
+        parts.insert(
+            "xl/worksheets/_rels/sheet1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdDrawing" Target="../drawings/drawing1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            r#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="r"><xdr:oneCellAnchor>
+              <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+              <xdr:ext cx="3048000" cy="1905000"/>
+              <xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart"/></a:graphicData></a:graphic></xdr:graphicFrame>
+            </xdr:oneCellAnchor></xdr:wsDr>"#.as_bytes().to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/_rels/drawing1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdChart" Target="../charts/chart1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>'O''Brien'!$A$1:$A$2</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>'O''Brien'!$B$1:$B$2</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>'O''Brien'!$C$1:$C$2</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#.as_bytes().to_vec(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 2, "one bubble per point: {circles:?}");
+        let ratio = circles[0].2 / circles[1].2;
+        assert!(
+            (ratio - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "cross-sheet sizes resolve: {circles:?}"
+        );
+        let _ = data;
+    }
+
+    #[test]
+    fn xlsx_chart_cache_wins_over_formula() {
+        // Same fixture but the yVal ALSO carries a numCache (10/20/30): the
+        // cache keeps absolute priority — the referenced cells (99) must NOT
+        // leak in.
+        let mut parts = xlsx_chart_ref_fixture();
+        // Fill B1:B3 with 99 to tempt a wrong resolver.
+        let rows = (1..=3)
+            .map(|r| {
+                format!(
+                    "<row r=\"{r}\">{}</row>",
+                    [
+                        num_cell(&format!("A{r}"), r as f64),
+                        num_cell(&format!("B{r}"), 99.0),
+                        num_cell(&format!("C{r}"), [5.0, 50.0, 95.0][r - 1]),
+                    ]
+                    .concat()
+                )
+            })
+            .collect::<String>();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&rows).into_bytes(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>Data!$A$1:$A$3</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>Data!$B$1:$B$3</c:f><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>30</c:v></c:pt>
+        </c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>Data!$C$1:$C$3</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#.as_bytes().to_vec(),
+        );
+        let doc = xlsx_to_model(&parts);
+        // The chart's own data table (Series/X/Y/Size header) carries the
+        // cached 10/20/30 — never the referenced cells' 99.
+        let chart_table_text: String = doc.sections[0].pages[0]
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| t.rows.iter())
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(chart_table_text.contains("Size"), "chart table: {chart_table_text}");
+        assert!(
+            chart_table_text.contains("30"),
+            "cache values win: {chart_table_text}"
+        );
+        assert!(
+            !chart_table_text.contains("99"),
+            "no resolver leak over cache: {chart_table_text}"
+        );
+    }
+
+    #[test]
+    fn xlsx_chart_invalid_reference_invents_nothing() {
+        // yVal points at TEXT cells, xVal at an external workbook: nothing
+        // resolves — no values, no bubbles, no fabricated numbers.
+        let mut parts = xlsx_chart_ref_fixture();
+        let rows = [
+            format!(
+                "<row r=\"1\">{}</row>",
+                [
+                    r#"<c r="A1" t="inlineStr"><is><t>a</t></is></c>"#.to_string(),
+                    num_cell("C1", 5.0),
+                ]
+                .concat()
+            ),
+            format!(
+                "<row r=\"2\">{}</row>",
+                [
+                    r#"<c r="A2" t="inlineStr"><is><t>b</t></is></c>"#.to_string(),
+                    num_cell("C2", 50.0),
+                ]
+                .concat()
+            ),
+            format!("<row r=\"3\">{}</row>", num_cell("C3", 95.0)),
+        ]
+        .concat();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&rows).into_bytes(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>[1]Data!$A$1:$A$2</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>Data!$A$1:$A$2</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>Data!$C$1:$C$3</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#.as_bytes().to_vec(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(
+            blocks_bubble_circles(blocks).is_empty(),
+            "no bubbles from unresolvable references"
+        );
+        assert!(
+            !blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "no chart table with invented numbers"
+        );
+        let json = doc.to_json();
+        assert!(!json.contains("95.0"), "sizes not plotted either: {json}");
     }
 
     fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {
