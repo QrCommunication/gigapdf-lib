@@ -7,6 +7,30 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.63] - 2026-12-08
+
+### Added
+
+- Render OOXML Column+Line combinations natively with per-series plot kinds,
+  grouped columns, overlaid value lines/markers, one value axis, one category set,
+  one legend and the accessible data table. Other mixed types retain the explicit
+  Combination fallback; BIFF combinations remain unchanged.
+- Reconstruct strict rectangular PowerPoint 97–2003 Escher cell groups as native
+  editable tables, including master-table inheritance, geometric cell placement,
+  text spans, widths/heights, fills, per-cell borders and vertical alignment.
+  Conservative detection requires at least four complete non-overlapping span-1
+  cells; merged, tiny and decorative groups retain the historical shape fallback.
+- Import Word 97–2003 lists through FIB `PlfLst`/`PlfLfo`, LVL/LFOLVL and PAPX
+  `sprmPIlfo`/`sprmPIlvl`: ordered/bullet markers, levels, single-placeholder
+  affixes, starts and start overrides. Missing FIB pairs safely mean absent
+  structures; formatting overrides, multi-level text templates and table-cell list
+  grouping remain limited.
+- Expand BIFF number formats across locale-independent built-in number, percent,
+  scientific, fraction, date/time, text, negative and accounting families. Honor
+  XF `fAtrNum` parent-style inheritance with cycle guards and decode custom FORMAT
+  strings across CONTINUE and BIFF5. Locale-dependent built-ins remain General
+  rather than inventing locale-specific codes. Public SDK API unchanged.
+
 ## [0.125.62] - 2026-12-08
 
 ### Fixed

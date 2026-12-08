@@ -4,6 +4,21 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.63] - 2026-12-08
+
+### Added
+
+- Render OOXML Column+Line combinations with shared axes/categories/legend and
+  accessible data; other mixed types keep their explicit fallback.
+- Convert strict rectangular legacy PPT Escher tables into editable model tables
+  with text, dimensions and cell styling, while merged/tiny/decorative groups keep
+  conservative fallbacks.
+- Import legacy DOC lists from LST/LFO/LVL and PAPX records with markers, levels,
+  affixes and starts, plus safe absent-FIB handling.
+- Cover locale-independent BIFF number formats, XF parent-format inheritance and
+  FORMAT/CONTINUE/BIFF5 decoding; locale-dependent codes remain General. Public
+  SDK API unchanged.
+
 ## [0.125.62] - 2026-12-08
 
 ### Fixed

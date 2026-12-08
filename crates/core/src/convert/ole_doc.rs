@@ -32,7 +32,17 @@
 //! - **Formatting**: `CHPX` → [`CharStyle`] per run (bold `sprmCFBold 0x0835`,
 //!   italic `0x0836`, underline `sprmCKul 0x2A3E`, size `sprmCHps 0x4A43`
 //!   half-points, colour `sprmCCv 0x6870` / `sprmCIco 0x2A42`); `PAPX` →
-//!   paragraph alignment and table properties.
+//!   paragraph alignment, table properties, and list membership.
+//! - **Lists** (Word 97+ `LFO`/`LST` machinery): a paragraph's `sprmPIlfo`
+//!   (`0x460B`) / `sprmPIlvl` (`0x260A`) mark it as a member of list `ilfo`
+//!   at level `ilvl`. The `PlfLfo` (FibRgFcLcb97 pair 74) maps `ilfo` → `lsid`
+//!   (and may override a level's start-at via `LFOLVL.fStartAt`); the `PlfLst`
+//!   (pair 73) + its appended `LVL` array give each level's number format
+//!   (`nfc`), number-text template (`xst`), and start-at. Ordered levels
+//!   (arabic/roman/alpha) and bullet levels (`nfc 0x17`) become model
+//!   [`List`](model::List) blocks; consecutive paragraphs sharing an `ilfo`
+//!   fold into one list, each item keeping its `ilvl`. A paragraph without
+//!   `sprmPIlfo` is never list-ified.
 //!
 //! ## Scope notes
 //!
@@ -44,6 +54,15 @@
 //! - **Style sheet** (`fcStshf`) base styles — only the **direct** `sprm`s on
 //!   each run/paragraph are applied; a paragraph that relies solely on its named
 //!   style's defaults keeps the model defaults.
+//! - **List subset** (the spec-proven path, no visual heuristics):
+//!   static-text levels (`nfc 0xFF`, e.g. a literal "Example:" prefix) stay
+//!   ordinary paragraphs; multi-placeholder number templates (`"1-a)"`) resolve
+//!   the level's *own* number format only (no inherited-number text is
+//!   generated); prefix/suffix are read from single-placeholder templates
+//!   (`"%1."`, `"(%1)"`); exotic `nfc` schemes (ordinal, ideodigital, …)
+//!   approximate to `Decimal`; `LFOLVL.fFormatting` full-level overrides and
+//!   the pre-Word-97 `sprmPN` list format are not applied; a picture or a table
+//!   interrupts a list; paragraphs inside table cells are not list-grouped.
 //!
 //! **Robustness.** This is untrusted input. Every offset/length read is
 //! bounds-checked, every table walk is bounded, and any malformed/truncated
@@ -135,9 +154,18 @@ pub fn doc_to_model(bytes: &[u8]) -> Option<Document> {
     let chp_runs = parse_chpx_runs(&word, &table, &fib, &base_style);
     // Paragraph formatting: PlcfBtePapx → FKP pages → PAPX keyed by FC range.
     let pap_runs = parse_papx_runs(&word, &table, &fib);
+    // List machinery: PlfLst (definitions) + PlfLfo (indirection/overrides).
+    let list_tables = ListTables::parse(&table, &fib);
 
     let (images, resources) = legacy_doc_images(&cfb);
-    let blocks = build_blocks(&doc_text, &chp_runs, &pap_runs, &base_style, &images);
+    let blocks = build_blocks(
+        &doc_text,
+        &chp_runs,
+        &pap_runs,
+        &base_style,
+        &images,
+        &list_tables,
+    );
     let mut document = document_from_blocks(blocks, fib.n_fib);
     document.resources.images = resources;
     Some(document)
@@ -207,6 +235,12 @@ struct Fib {
     /// a deferred bonus, see the module docs).
     fc_stshf: u32,
     lcb_stshf: u32,
+    /// `(fcPlfLst, lcb)` — the list definitions (`LSTF`s + appended `LVL`s).
+    fc_plf_lst: u32,
+    lcb_plf_lst: u32,
+    /// `(fcPlfLfo, lcb)` — the list format overrides (`LFO`s + `LFOData`).
+    fc_plf_lfo: u32,
+    lcb_plf_lfo: u32,
 }
 
 impl Fib {
@@ -239,21 +273,36 @@ impl Fib {
         off = fib_rg_lw_start.checked_add(cslw.checked_mul(4)?)?; // past fibRgLw
 
         // `cbRgFcLcb` (count of 8-byte fc/lcb pairs) then the blob itself.
-        let _cb_rg_fc_lcb = read_u16(w, off)?;
+        let cb_rg_fc_lcb = read_u16(w, off)? as usize;
         let blob = off.checked_add(2)?; // start of fibRgFcLcbBlob
 
         // FibRgFcLcb97 field offsets (each an 8-byte fc/lcb pair) from the blob
         // start (MS-DOC §2.5.5). Indices below are the pair ordinals × 8.
         // fcStshf is pair 1, fcPlcfBteChpx pair 12, fcPlcfBtePapx pair 13,
-        // fcClx pair 33.
+        // fcClx pair 33, fcPlfLst pair 73, fcPlfLfo pair 74.
+        //
+        // A pair beyond `cbRgFcLcb` (older writers, or a minimal FIB header
+        // whose count-prefixed arrays are all zero) does not exist — and a
+        // pair whose bytes run past the stream is unreadable. Both mean the
+        // same thing as a written `(0, 0)` pair: the structure is absent
+        // (`lcb == 0` is every downstream parser's "not present" case). So a
+        // missing pair degrades to `(0, 0)` rather than failing the FIB: a
+        // valid FIB header alone still yields the empty one-page document, and
+        // nothing ever reads text bytes as bogus offsets.
         let pair = |idx: usize| -> Option<(u32, u32)> {
+            if idx >= cb_rg_fc_lcb {
+                return None;
+            }
             let base = blob.checked_add(idx.checked_mul(8)?)?;
             Some((read_u32(w, base)?, read_u32(w, base.checked_add(4)?)?))
         };
-        let (fc_stshf, lcb_stshf) = pair(1)?;
-        let (fc_plcf_bte_chpx, lcb_plcf_bte_chpx) = pair(12)?;
-        let (fc_plcf_bte_papx, lcb_plcf_bte_papx) = pair(13)?;
-        let (fc_clx, lcb_clx) = pair(33)?;
+        let (fc_stshf, lcb_stshf) = pair(1).unwrap_or((0, 0));
+        let (fc_plcf_bte_chpx, lcb_plcf_bte_chpx) = pair(12).unwrap_or((0, 0));
+        let (fc_plcf_bte_papx, lcb_plcf_bte_papx) = pair(13).unwrap_or((0, 0));
+        let (fc_clx, lcb_clx) = pair(33).unwrap_or((0, 0));
+        // List tables are optional (Word 97+): absent ⇒ zeros ⇒ "no lists".
+        let (fc_plf_lst, lcb_plf_lst) = pair(73).unwrap_or((0, 0));
+        let (fc_plf_lfo, lcb_plf_lfo) = pair(74).unwrap_or((0, 0));
 
         Some(Fib {
             n_fib,
@@ -267,6 +316,10 @@ impl Fib {
             lcb_plcf_bte_papx,
             fc_stshf,
             lcb_stshf,
+            fc_plf_lst,
+            lcb_plf_lst,
+            fc_plf_lfo,
+            lcb_plf_lfo,
         })
     }
 }
@@ -448,6 +501,10 @@ struct PapRun {
     table_row_end: bool,
     col_widths: Vec<f64>,
     cell_shading: Vec<Option<[f64; 3]>>,
+    /// `sprmPIlfo`: 1-based index into the `PlfLfo` (0 ⇒ not a list member).
+    ilfo: u16,
+    /// `sprmPIlvl`: the list level (0–8) within the resolved list.
+    ilvl: u8,
 }
 
 /// Read a `PlcfBteChpx`/`PlcfBtePapx` bin table: it is a `PLC` of `u32` FC keys
@@ -686,11 +743,14 @@ fn parse_papx_fkp(word: &[u8], pn: u32, out: &mut Vec<PapRun>) {
         let mut table_row_end = false;
         let mut col_widths = Vec::new();
         let mut cell_shading = Vec::new();
+        let mut ilfo = 0u16;
+        let mut ilvl = 0u8;
         if let Some(&w_offset) = page.get(bx_off) {
             if w_offset != 0 {
                 if let Some(grpprl) = papx_grpprl_at(page, w_offset as usize * 2) {
                     apply_papx(grpprl, &mut align, &mut table_row_end);
                     table_layout(grpprl, &mut col_widths, &mut cell_shading);
+                    apply_papx_list(grpprl, &mut ilfo, &mut ilvl);
                 }
             }
         }
@@ -701,6 +761,8 @@ fn parse_papx_fkp(word: &[u8], pn: u32, out: &mut Vec<PapRun>) {
             table_row_end,
             col_widths,
             cell_shading,
+            ilfo,
+            ilvl,
         });
     }
 }
@@ -888,6 +950,25 @@ fn apply_papx(grpprl: &[u8], align: &mut model::Align, table_row_end: &mut bool)
     });
 }
 
+/// Apply the list-membership `sprm`s of a PAPX `grpprl`: `sprmPIlfo` (`0x460B`,
+/// a 1-based index into the `PlfLfo`, 0 ⇒ not a list) and `sprmPIlvl`
+/// (`0x260A`, the level within the list, 0–8). Any other `sprm` is ignored.
+fn apply_papx_list(grpprl: &[u8], ilfo: &mut u16, ilvl: &mut u8) {
+    for_each_sprm(grpprl, |opcode, operand| match opcode {
+        0x460B => {
+            if let Some(v) = read_u16(operand, 0) {
+                *ilfo = v;
+            }
+        }
+        0x260A => {
+            if let Some(&v) = operand.first() {
+                *ilvl = v;
+            }
+        }
+        _ => {}
+    });
+}
+
 /// Resolve a toggle `sprm`'s operand against the current value: `0` ⇒ false,
 /// `1` ⇒ true, `0x80` ⇒ keep (use style default = current), `0x81` ⇒ negate.
 fn toggle_bool(operand: &[u8], current: bool) -> bool {
@@ -942,6 +1023,329 @@ fn ico_color(ico: u8) -> Option<[f64; 3]> {
         rgb255[1] as f64 / 255.0,
         rgb255[2] as f64 / 255.0,
     ])
+}
+
+// ===========================================================================
+// List tables — PlfLst/LVL (definitions) + PlfLfo/LFOLVL (overrides)
+// (MS-DOC §2.9.169–2.9.179, "Determining List Formatting of a Paragraph")
+// ===========================================================================
+
+/// One parsed `LVL`: the level's start-at, number format (`nfc`), and raw
+/// number-text template (`xst`). In `text`, the chars `\u{0}..=\u{8}` are the
+/// level-number placeholders (char value = the referenced level).
+#[derive(Debug, Clone, Default)]
+struct LvlDef {
+    start_at: u32,
+    nfc: u8,
+    text: Vec<char>,
+}
+
+/// One list definition: the `LSTF`'s `lsid` plus its `LVL`s (one for a simple
+/// list, nine for a multi-level one — fewer when the LVL array is truncated).
+#[derive(Debug, Clone, Default)]
+struct LstDef {
+    lsid: i32,
+    levels: Vec<LvlDef>,
+}
+
+/// One `LFO`: links paragraphs (via their `ilfo`) to an `LSTF` (via `lsid`),
+/// with optional per-level start-at overrides from its `LFOLVL` records.
+#[derive(Debug, Clone, Default)]
+struct LfoDef {
+    lsid: i32,
+    /// `(level, start_at)` pairs from `LFOLVL` records with `fStartAt` set.
+    start_overrides: Vec<(u8, u32)>,
+}
+
+impl LfoDef {
+    /// The start-at override for `level`, if the `LFOData` carries one.
+    fn start_override(&self, level: usize) -> Option<u32> {
+        self.start_overrides
+            .iter()
+            .find(|&&(lvl, _)| usize::from(lvl) == level)
+            .map(|&(_, start)| start)
+    }
+}
+
+/// The document's list tables: the `PlfLst` definitions and the `PlfLfo`
+/// indirection/overrides.
+#[derive(Debug, Default)]
+struct ListTables {
+    lsts: Vec<LstDef>,
+    lfos: Vec<LfoDef>,
+}
+
+impl ListTables {
+    fn parse(table: &[u8], fib: &Fib) -> ListTables {
+        ListTables {
+            lsts: parse_plf_lst(table, fib.fc_plf_lst, fib.lcb_plf_lst),
+            lfos: parse_plf_lfo(table, fib.fc_plf_lfo, fib.lcb_plf_lfo),
+        }
+    }
+
+    /// Resolve a paragraph's `ilfo` (1-based) to its `(LFO, LST)` pair.
+    fn resolve(&self, ilfo: u16) -> Option<(&LfoDef, &LstDef)> {
+        if ilfo == 0 {
+            return None;
+        }
+        let lfo = self.lfos.get(usize::from(ilfo) - 1)?;
+        let lst = self.lsts.iter().find(|lst| lst.lsid == lfo.lsid)?;
+        Some((lfo, lst))
+    }
+}
+
+/// Parse the `PlfLst` at `fc`: a `cLst` (u16) count, then that many 28-byte
+/// `LSTF`s (`lsid`, `tplc`, `rgistdPara`, flags, `grfhic`). The `LVL` array is
+/// appended right after the PlfLst (at `fc + lcb`), in LSTF order — one LVL
+/// per simple list (`fSimpleList` = flags bit 0), nine per multi-level list.
+/// A truncated LVL ends its list's level array (never panics).
+fn parse_plf_lst(table: &[u8], fc: u32, lcb: u32) -> Vec<LstDef> {
+    let mut defs = Vec::new();
+    if lcb < 2 {
+        return defs;
+    }
+    let start = fc as usize;
+    let Some(end) = start.checked_add(lcb as usize) else {
+        return defs;
+    };
+    let Some(plf) = table.get(start..end.min(table.len())) else {
+        return defs;
+    };
+    let Some(c_lst) = read_u16(plf, 0) else {
+        return defs;
+    };
+    let mut heads: Vec<(i32, bool)> = Vec::new();
+    for i in 0..c_lst as usize {
+        let Some(base) = 2usize.checked_add(i.saturating_mul(28)) else {
+            break;
+        };
+        let Some(lsid) = read_u32(plf, base) else {
+            break;
+        };
+        let f_simple = plf.get(base + 26).is_some_and(|flags| flags & 0x01 != 0);
+        heads.push((lsid as i32, f_simple));
+    }
+    let mut off = end;
+    for (lsid, f_simple) in heads {
+        let count = if f_simple { 1 } else { 9 };
+        let mut levels = Vec::with_capacity(count);
+        for _ in 0..count {
+            match parse_lvl(table, off) {
+                Some((lvl, len)) => {
+                    levels.push(lvl);
+                    off += len;
+                }
+                None => break,
+            }
+        }
+        defs.push(LstDef { lsid, levels });
+    }
+    defs
+}
+
+/// Parse one `LVL` at `off`, returning the level and its total byte length.
+/// Layout: 28-byte `LVLF` (`iStartAt`, `nfc`, flags, `rgbxchNums`,
+/// `ixchFollow`, `dxaIndentSav`, `unused2`, `cbGrpprlChpx`, `cbGrpprlPapx`,
+/// `ilvlRestartLim`, `grfhic`), then `grpprlPapx`, then `grpprlChpx`, then the
+/// `Xst` number text (`cch` u16 + `cch` UTF-16 units).
+fn parse_lvl(buf: &[u8], off: usize) -> Option<(LvlDef, usize)> {
+    let len = lvl_len(buf, off)?;
+    let start_at = read_u32(buf, off)?;
+    let nfc = *buf.get(off.checked_add(4)?)?;
+    let cb_chpx = usize::from(*buf.get(off.checked_add(24)?)?);
+    let cb_papx = usize::from(*buf.get(off.checked_add(25)?)?);
+    let text_start = off.checked_add(28 + cb_papx + cb_chpx + 2)?;
+    let text = buf.get(text_start..off.checked_add(len)?)?;
+    let text: Vec<char> = text
+        .chunks_exact(2)
+        .map(|pair| {
+            let unit = u16::from_le_bytes([pair[0], pair[1]]);
+            char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')
+        })
+        .collect();
+    Some((LvlDef { start_at, nfc, text }, len))
+}
+
+/// The byte length of the `LVL` at `off`, or `None` if any length field runs
+/// past `buf` (truncated/corrupt record).
+fn lvl_len(buf: &[u8], off: usize) -> Option<usize> {
+    let cb_chpx = usize::from(*buf.get(off.checked_add(24)?)?);
+    let cb_papx = usize::from(*buf.get(off.checked_add(25)?)?);
+    let body = off
+        .checked_add(28)?
+        .checked_add(cb_papx)?
+        .checked_add(cb_chpx)?;
+    let cch = usize::from(read_u16(buf, body)?);
+    let text_bytes = cch.checked_mul(2)?;
+    let end = body.checked_add(2)?.checked_add(text_bytes)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some(end - off)
+}
+
+/// Parse the `PlfLfo` at `fc`: `lfoMac` (u32), then that many 16-byte `LFO`s
+/// (`lsid`, unused, unused, `clfolvl`, …), then the `LFOData` array — each a
+/// `cp` (ignored) followed by `clfolvl` `LFOLVL` records. An `LFOLVL` is an
+/// 8-byte fixed part (`iStartAt`, then a flags byte whose low nibble is `iLvl`,
+/// bit 4 `fStartAt`, bit 5 `fFormatting`, then `grfhic` + unused) plus, when
+/// `fFormatting` is set, a full `LVL` (skipped here — only the start-at
+/// overrides are applied; see the module scope notes). Truncation stops the
+/// walk and keeps whatever was parsed.
+fn parse_plf_lfo(table: &[u8], fc: u32, lcb: u32) -> Vec<LfoDef> {
+    let mut lfos: Vec<LfoDef> = Vec::new();
+    if lcb < 4 {
+        return lfos;
+    }
+    let start = fc as usize;
+    let Some(end) = start.checked_add(lcb as usize) else {
+        return lfos;
+    };
+    let Some(plf) = table.get(start..end.min(table.len())) else {
+        return lfos;
+    };
+    let Some(lfo_mac) = read_u32(plf, 0) else {
+        return lfos;
+    };
+    let mut clfolvls: Vec<usize> = Vec::new();
+    for i in 0..lfo_mac as usize {
+        let Some(base) = 4usize.checked_add(i.saturating_mul(16)) else {
+            break;
+        };
+        let (Some(lsid), Some(&clfolvl)) = (read_u32(plf, base), plf.get(base + 12)) else {
+            break;
+        };
+        lfos.push(LfoDef {
+            lsid: lsid as i32,
+            start_overrides: Vec::new(),
+        });
+        clfolvls.push(usize::from(clfolvl));
+    }
+    let Some(mut off) = 4usize.checked_add((lfo_mac as usize).saturating_mul(16)) else {
+        return lfos;
+    };
+    for (lfo, &clfolvl) in lfos.iter_mut().zip(&clfolvls) {
+        let Some(past_cp) = off.checked_add(4) else {
+            break;
+        };
+        off = past_cp;
+        for _ in 0..clfolvl {
+            let Some(flags_off) = off.checked_add(4) else {
+                break;
+            };
+            let Some(flags) = plf.get(flags_off).copied() else {
+                break;
+            };
+            let ilvl = flags & 0x0F;
+            let f_start_at = flags & 0x10 != 0;
+            let f_formatting = flags & 0x20 != 0;
+            let mut advance = 8usize;
+            if f_start_at && !f_formatting {
+                // A start-at override (undefined when fFormatting is also set).
+                if let Some(start_at) = read_u32(plf, off) {
+                    if start_at <= 0x7FFF {
+                        lfo.start_overrides.push((ilvl, start_at));
+                    }
+                }
+            }
+            if f_formatting {
+                match lvl_len(plf, off + 8) {
+                    Some(len) => advance += len,
+                    None => break,
+                }
+            }
+            match off.checked_add(advance) {
+                Some(next) if next <= plf.len() => off = next,
+                _ => break,
+            }
+        }
+    }
+    lfos
+}
+
+/// The marker shape of one level: ordered-ness, [`model::ListMarker`], the
+/// single-template affixes, and the effective start-at (LFO override over the
+/// `LVL`'s `iStartAt`). `None` for a static-text level (`nfc 0xFF`) — outside
+/// the ordered/bullet subset.
+#[derive(Debug, Clone, PartialEq)]
+struct LevelMarker {
+    ordered: bool,
+    marker: model::ListMarker,
+    suffix: Option<char>,
+    prefix: Option<String>,
+    start: u32,
+}
+
+fn level_marker(lfo: &LfoDef, lst: &LstDef, level: usize) -> Option<LevelMarker> {
+    let lvl = lst.levels.get(level)?;
+    match lvl.nfc {
+        0xFF => None,
+        0x17 => Some(LevelMarker {
+            ordered: false,
+            marker: model::ListMarker::Bullet(bullet_char(&lvl.text)),
+            suffix: None,
+            prefix: None,
+            start: 1,
+        }),
+        nfc => {
+            let (prefix, suffix) = marker_affixes(&lvl.text);
+            Some(LevelMarker {
+                ordered: true,
+                marker: ordered_marker(nfc),
+                suffix,
+                prefix,
+                start: lfo.start_override(level).unwrap_or(lvl.start_at),
+            })
+        }
+    }
+}
+
+/// Map an ordered `MSONFC` to the model marker: arabic ⇒ decimal, roman/alpha
+/// to their variants; every textual/exotic scheme approximates to decimal (the
+/// model has no representation for them).
+fn ordered_marker(nfc: u8) -> model::ListMarker {
+    match nfc {
+        0x01 => model::ListMarker::UpperRoman,
+        0x02 => model::ListMarker::LowerRoman,
+        0x03 => model::ListMarker::UpperAlpha,
+        0x04 => model::ListMarker::LowerAlpha,
+        _ => model::ListMarker::Decimal,
+    }
+}
+
+/// The bullet character of a bullet level's number text: its first char, with
+/// the font nibble masked away (`xchBullet & 0xF000` nonzero ⇒ `& 0x0FFF`,
+/// e.g. Symbol-font `0xF0B7` ⇒ `·`) per MS-DOC "Determining List Formatting".
+/// Empty text falls back to the conventional `•`.
+fn bullet_char(text: &[char]) -> char {
+    let Some(&c) = text.first() else {
+        return '•';
+    };
+    let v = c as u32;
+    let masked = if v & 0xF000 != 0 { v & 0x0FFF } else { v };
+    char::from_u32(masked).filter(|&c| c != '\0').unwrap_or('•')
+}
+
+/// Read the marker prefix/suffix from a number-text template, but only for the
+/// unambiguous single-placeholder case (`"%1."` ⇒ `.` suffix, `"(%1)"` ⇒ `(`
+/// prefix + `)` suffix). Multi-placeholder templates (inherited level numbers,
+/// `"1-a)"`) yield no affixes — generating those is outside the subset.
+fn marker_affixes(text: &[char]) -> (Option<String>, Option<char>) {
+    let placeholders: Vec<usize> = text
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &c)| ((c as u32) <= 8).then_some(i))
+        .collect();
+    if placeholders.len() != 1 {
+        return (None, None);
+    }
+    let p = placeholders[0];
+    let prefix: String = text[..p].iter().collect();
+    let suffix = text.get(p + 1).copied();
+    (
+        (!prefix.is_empty()).then_some(prefix),
+        suffix.filter(|&c| (c as u32) > 8),
+    )
 }
 
 // ===========================================================================
@@ -1062,8 +1466,93 @@ fn is_table_row_end(paragraph: &RawPara, pap: &[PapRun]) -> bool {
     })
 }
 
+/// The list currently being accumulated in [`build_blocks`]: the resolved
+/// `ilfo` it groups, the level of its first item (seeds the list-wide marker),
+/// and the items so far.
+struct OpenList {
+    ilfo: u16,
+    first_level: usize,
+    items: Vec<model::ListItem>,
+}
+
+/// Whether a paragraph is a list member, per the spec algorithm ("Determining
+/// List Formatting of a Paragraph", part 1): its PAPX carries a nonzero
+/// `sprmPIlfo` that resolves through the `PlfLfo` to an `LSTF`, and the level
+/// (`sprmPIlvl`) exists in that list and is ordered or bulleted (`nfc 0xFF`
+/// static-text levels stay ordinary paragraphs). Returns `(ilfo, level)`.
+fn list_membership(tables: &ListTables, pap: &[PapRun], rp: &RawPara) -> Option<(u16, usize)> {
+    if tables.lfos.is_empty() || tables.lsts.is_empty() {
+        return None;
+    }
+    let fc = rp.fc.first().copied().or(rp.terminator_fc)?;
+    let run = pap.iter().find(|r| fc >= r.fc_start && fc < r.fc_end)?;
+    if run.ilfo == 0 {
+        return None;
+    }
+    let (_, lst) = tables.resolve(run.ilfo)?;
+    let level = usize::from(run.ilvl);
+    let lvl = lst.levels.get(level)?;
+    if lvl.nfc == 0xFF {
+        return None;
+    }
+    Some((run.ilfo, level))
+}
+
+/// Flush the in-progress list into a [`model::List`] block: the list-wide
+/// `ordered`/`marker`/affixes/`start` come from the first item's level (as in
+/// the PPTX importer), and `levels` carries the whole per-depth table so a
+/// nested list keeps its `1. / a) / i.` scheme. On any resolution failure the
+/// items degrade back to their paragraph blocks rather than being dropped.
+fn flush_list(blocks: &mut Vec<Block>, tables: &ListTables, open: &mut Option<OpenList>) {
+    let Some(ol) = open.take() else {
+        return;
+    };
+    if ol.items.is_empty() {
+        return;
+    }
+    let degrade = |blocks: &mut Vec<Block>, items: Vec<model::ListItem>| {
+        for item in items {
+            blocks.extend(item.blocks);
+        }
+    };
+    let Some((lfo, lst)) = tables.resolve(ol.ilfo) else {
+        degrade(blocks, ol.items);
+        return;
+    };
+    let Some(first) = level_marker(lfo, lst, ol.first_level) else {
+        degrade(blocks, ol.items);
+        return;
+    };
+    let levels = (0..lst.levels.len())
+        .map(|i| match level_marker(lfo, lst, i) {
+            Some(m) => model::ListLevelStyle {
+                marker: m.marker,
+                suffix: m.suffix,
+                start: m.start,
+            },
+            // Static-text depth (nfc 0xFF): no real marker exists; the model
+            // default is a placeholder, never indexed by an item (those
+            // paragraphs stay plain, see `list_membership`).
+            None => model::ListLevelStyle::default(),
+        })
+        .collect();
+    blocks.push(Block {
+        kind: BlockKind::List(model::List {
+            ordered: first.ordered,
+            marker: first.marker,
+            items: ol.items,
+            start: if first.ordered { first.start } else { 1 },
+            marker_suffix: first.suffix,
+            levels,
+            marker_prefix: first.prefix,
+        }),
+        ..Block::default()
+    });
+}
+
 /// Build the model blocks: consecutive cell-terminated paragraphs are grouped into
-/// table rows (and runs of rows into a [`Table`]); every other paragraph becomes a
+/// table rows (and runs of rows into a [`Table`]); consecutive list paragraphs
+/// sharing an `ilfo` fold into a [`model::List`]; every other paragraph becomes a
 /// [`Paragraph`] block. Character runs within a paragraph are split where the CHPX
 /// formatting changes; paragraph alignment comes from the PAPX covering its text.
 fn build_blocks(
@@ -1072,6 +1561,7 @@ fn build_blocks(
     pap: &[PapRun],
     base: &CharStyle,
     images: &[Block],
+    tables: &ListTables,
 ) -> Vec<Block> {
     let paras = split_paragraphs(doc);
     let mut blocks: Vec<Block> = Vec::new();
@@ -1081,11 +1571,15 @@ fn build_blocks(
     let mut pending_widths: Vec<f64> = Vec::new();
     // Cells of the row currently being built.
     let mut cur_cells: Vec<Cell> = Vec::new();
+    // The list currently being accumulated (same-`ilfo` consecutive paragraphs).
+    let mut open_list: Option<OpenList> = None;
 
     for (para_index, rp) in paras.iter().enumerate() {
         let row_end = is_table_row_end(rp, pap);
         let next_is_cell = paras.get(para_index + 1).is_some_and(|next| next.ends_cell);
         if rp.ends_cell {
+            // A table interrupts any open list.
+            flush_list(&mut blocks, tables, &mut open_list);
             // This paragraph is a table cell. Build the cell's paragraph block
             // and push it as a cell; picture placeholders inside the cell keep
             // their images in the same cell, in blip order, so the pairing of
@@ -1130,7 +1624,8 @@ fn build_blocks(
         }
 
         // Outside a table, every picture placeholder emits its image block in
-        // blip order; the first emission closes any open table.
+        // blip order; the first emission closes any open table and any open
+        // list (a picture interrupts the list, like in the DOCX/PPTX paths).
         if rp.pictures > 0 {
             let mut emitted = false;
             for _ in 0..rp.pictures {
@@ -1150,6 +1645,7 @@ fn build_blocks(
                             std::mem::take(&mut pending_widths),
                         ));
                     }
+                    flush_list(&mut blocks, tables, &mut open_list);
                     emitted = true;
                 }
                 blocks.push(image.clone());
@@ -1174,15 +1670,39 @@ fn build_blocks(
             ));
         }
         if row_end && rp.chars.is_empty() {
+            flush_list(&mut blocks, tables, &mut open_list);
             continue;
         }
 
-        // Skip an empty paragraph that is purely a structural artifact (e.g. the
-        // row-end paragraph between a table and following content is often empty),
-        // but keep genuinely empty paragraphs the user typed only when they carry
-        // text; an entirely empty paragraph contributes a blank Paragraph so blank
-        // lines survive.
-        blocks.push(build_paragraph_block(rp, chp, pap, base));
+        // A paragraph the list machinery claims (a nonzero `sprmPIlfo` that
+        // resolves to a real level) joins the open list — or opens a new one
+        // when the `ilfo` changes; anything else flushes the list and stays an
+        // ordinary paragraph (never list-ified by indentation or looks).
+        match list_membership(tables, pap, rp) {
+            Some((ilfo, level)) => {
+                let para_block = build_paragraph_block(rp, chp, pap, base);
+                let item = model::ListItem {
+                    blocks: vec![para_block],
+                    level: level as u8,
+                    label: None,
+                };
+                match &mut open_list {
+                    Some(ol) if ol.ilfo == ilfo => ol.items.push(item),
+                    _ => {
+                        flush_list(&mut blocks, tables, &mut open_list);
+                        open_list = Some(OpenList {
+                            ilfo,
+                            first_level: level,
+                            items: vec![item],
+                        });
+                    }
+                }
+            }
+            None => {
+                flush_list(&mut blocks, tables, &mut open_list);
+                blocks.push(build_paragraph_block(rp, chp, pap, base));
+            }
+        }
     }
 
     // Flush a table left open at the end of the document.
@@ -1195,6 +1715,7 @@ fn build_blocks(
     if !pending_rows.is_empty() {
         blocks.push(table_block(pending_rows, pending_widths));
     }
+    flush_list(&mut blocks, tables, &mut open_list);
     blocks
 }
 
@@ -1618,6 +2139,70 @@ mod tests {
         /// records), padded to the mini-stream cutoff at build time.
         fn data_stream(&mut self, payload: &[u8]) {
             self.data = payload.to_vec();
+        }
+
+        /// Point the FIB at the list tables: `fcPlfLst`/`lcbPlfLst`
+        /// (FibRgFcLcb97 pair 73) and `fcPlfLfo`/`lcbPlfLfo` (pair 74). Must be
+        /// called after [`DocBuilder::fib`] — it patches the pair slots in the
+        /// already-written blob.
+        fn fib_list_tables(&mut self, fc_lst: u32, lcb_lst: u32, fc_lfo: u32, lcb_lfo: u32) {
+            let w = &mut self.word;
+            let blob = 54usize; // matches fib()'s count-prefixed layout
+            let mut pair = |idx: usize, fc: u32, lcb: u32| {
+                let base = blob + idx * 8;
+                DocBuilder::put_u32(w, base, fc);
+                DocBuilder::put_u32(w, base + 4, lcb);
+            };
+            pair(73, fc_lst, lcb_lst);
+            pair(74, fc_lfo, lcb_lfo);
+        }
+
+        /// Write a `PlfLst` holding a single `LSTF` at `off` in `1Table`, with
+        /// the `LVL` array appended right after it (per MS-DOC the LVLs live at
+        /// `fcPlfLst + lcbPlfLst`, in LSTF order — one LVL for a simple list,
+        /// nine for a multi-level one). Returns the `lcbPlfLst` value (the
+        /// appended LVLs are *not* part of it).
+        fn plf_lst(&mut self, off: usize, lsid: i32, simple: bool, levels: &[Vec<u8>]) -> u32 {
+            let mut plf = Vec::new();
+            plf.extend_from_slice(&1u16.to_le_bytes()); // cLst = 1
+            plf.extend_from_slice(&lsid.to_le_bytes()); // LSTF.lsid
+            plf.extend_from_slice(&0u32.to_le_bytes()); // tplc
+            for _ in 0..9 {
+                plf.extend_from_slice(&0x0FFFu16.to_le_bytes()); // rgistdPara: no linked style
+            }
+            plf.push(u8::from(simple)); // flags: fSimpleList is bit 0
+            plf.push(0); // grfhic
+            let lcb = plf.len() as u32;
+            self.table_bytes(off, &plf);
+            let mut pos = off + plf.len();
+            for lvl in levels {
+                self.table_bytes(pos, lvl);
+                pos += lvl.len();
+            }
+            lcb
+        }
+
+        /// Write a `PlfLfo` holding a single `LFO` (→ `lsid`) plus its
+        /// `LFOData`, which carries `overrides` as `LFOLVL` records
+        /// `(ilvl, iStartAt)` with `fStartAt` set. Returns the byte length.
+        fn plf_lfo(&mut self, off: usize, lsid: i32, overrides: &[(u8, u32)]) -> u32 {
+            let mut plf = Vec::new();
+            plf.extend_from_slice(&1u32.to_le_bytes()); // lfoMac = 1
+            // LFO (16 bytes): lsid, unused1, unused2, clfolvl, ibstFltAutoNum,
+            // grfhic, unused3.
+            plf.extend_from_slice(&lsid.to_le_bytes());
+            plf.extend_from_slice(&[0; 8]);
+            plf.push(overrides.len() as u8); // clfolvl
+            plf.extend_from_slice(&[0; 3]);
+            // LFOData: cp (ignored) then the LFOLVLs.
+            plf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            for &(ilvl, start_at) in overrides {
+                plf.extend_from_slice(&start_at.to_le_bytes());
+                plf.push(ilvl | 0x10); // iLvl (low nibble) + fStartAt (bit 4)
+                plf.extend_from_slice(&[0; 3]); // grfhic + unused
+            }
+            self.table_bytes(off, &plf);
+            plf.len() as u32
         }
 
         /// Finalise: wire a CFB around the two streams and return the file bytes.
@@ -2354,5 +2939,483 @@ mod tests {
         assert_eq!(sprm_operand_len(0xC000), None, "spra=6 ⇒ variable");
         // spra=7 (bits 13..15 = 7 ⇒ 0xE000 base) ⇒ 3 bytes.
         assert_eq!(sprm_operand_len(0xE000), Some(3), "spra=7 ⇒ 3 bytes");
+    }
+
+    // ------------------------------------------------------------------
+    // Lists (PlfLst/LVL + PlfLfo/LFOLVL + sprmPIlfo/sprmPIlvl)
+    // ------------------------------------------------------------------
+
+    /// Build one `LVL` record: the 28-byte `LVLF` (with empty grpprls) then the
+    /// `Xst` number text. Placeholders in `text` are the raw level chars
+    /// `\u{0}..=\u{8}`; `rgbxchNums` is filled with their 1-based positions,
+    /// zero-terminated (mirroring what Word writes).
+    fn lvl_bytes(start_at: u32, nfc: u8, text: &str) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&start_at.to_le_bytes()); // iStartAt
+        v.push(nfc); // nfc (MSONFC)
+        v.push(0); // jc + flag bits
+        let mut nums = [0u8; 9];
+        let mut k = 0;
+        for (i, ch) in text.chars().enumerate() {
+            if (ch as u32) <= 8 && k < 9 {
+                nums[k] = (i + 1) as u8;
+                k += 1;
+            }
+        }
+        v.extend_from_slice(&nums); // rgbxchNums
+        v.push(0); // ixchFollow: a tab follows the number text
+        v.extend_from_slice(&[0; 8]); // dxaIndentSav + unused2
+        v.push(0); // cbGrpprlChpx
+        v.push(0); // cbGrpprlPapx
+        v.push(0); // ilvlRestartLim
+        v.push(0); // grfhic
+        // Xst: cch (u16) + cch UTF-16 units, no terminator.
+        let cch = text.chars().count() as u16;
+        v.extend_from_slice(&cch.to_le_bytes());
+        for unit in text.encode_utf16() {
+            v.extend_from_slice(&unit.to_le_bytes());
+        }
+        v
+    }
+
+    /// A PAPX grpprl carrying `sprmPIlfo` (0x460B, ilfo u16) then `sprmPIlvl`
+    /// (0x260A, ilvl u8).
+    fn list_grpprl(ilfo: u16, ilvl: u8) -> Vec<u8> {
+        let mut v = vec![0x0B, 0x46];
+        v.extend_from_slice(&ilfo.to_le_bytes());
+        v.extend_from_slice(&[0x0A, 0x26, ilvl]);
+        v
+    }
+
+    /// Build a one-page PAPX bin table whose FKP maps several runs, each
+    /// `(fc_start, fc_end, grpprl)`, to distinct PapxInFkp bodies. Returns the
+    /// bin-table byte length.
+    fn papx_fkp_multi(b: &mut DocBuilder, off: usize, pn: u32, runs: &[(u32, u32, Vec<u8>)]) -> u32 {
+        let mut fkp = [0u8; 512];
+        let crun = runs.len();
+        for (i, (s, e, _)) in runs.iter().enumerate() {
+            DocBuilder::put_u32(&mut fkp, i * 4, *s);
+            DocBuilder::put_u32(&mut fkp, (i + 1) * 4, *e);
+        }
+        let fc_area = (crun + 1) * 4;
+        // PapxInFkp bodies from byte 448 up (even, so the word offset is exact);
+        // each body occupies 1 + (2*cb - 1) = 2*cb bytes, keeping the parity.
+        let mut body_off = 448usize;
+        for (i, (_, _, grpprl)) in runs.iter().enumerate() {
+            let body_size = 2 + grpprl.len(); // istd + grpprl
+            let cb = body_size.div_ceil(2);
+            fkp[body_off] = cb as u8;
+            DocBuilder::put_u16(&mut fkp, body_off + 1, 0); // istd
+            fkp[body_off + 3..body_off + 3 + grpprl.len()].copy_from_slice(grpprl);
+            fkp[fc_area + i * 13] = (body_off / 2) as u8; // BX wOffset
+            body_off += 2 * cb;
+        }
+        fkp[511] = crun as u8;
+        b.word_bytes(pn as usize * 512, &fkp);
+
+        let mut plc = vec![0u8; 4 * (crun + 1) + 4 * crun];
+        for (i, (s, e, _)) in runs.iter().enumerate() {
+            DocBuilder::put_u32(&mut plc, i * 4, *s);
+            DocBuilder::put_u32(&mut plc, (i + 1) * 4, *e);
+        }
+        for i in 0..crun {
+            DocBuilder::put_u32(&mut plc, 4 * (crun + 1) + i * 4, pn);
+        }
+        b.table_bytes(off, &plc);
+        plc.len() as u32
+    }
+
+    /// The concatenated text of a list item's first paragraph.
+    fn item_text(item: &model::ListItem) -> String {
+        item.blocks.first().map(para_text).unwrap_or_default()
+    }
+
+    /// Extract the single `List` block of a one-block page.
+    fn only_list(doc: &Document) -> &model::List {
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert_eq!(blocks.len(), 1, "expected exactly one block");
+        match &blocks[0].kind {
+            BlockKind::List(list) => list,
+            other => panic!("expected a List block, got {other:?}"),
+        }
+    }
+
+    /// Wire a standard list document: `text` at `fc`, one PAPX run per
+    /// `(fc_start, fc_end, grpprl)`, one LST (lsid 42) with `levels`, one LFO
+    /// (ilfo 1) with `overrides`. Table stream layout: PlfLst at 0x200 (LVLs
+    /// appended), PlfLfo at 0x400.
+    #[allow(clippy::too_many_arguments)]
+    fn list_doc(
+        text: &str,
+        runs: &[(u32, u32, Vec<u8>)],
+        simple: bool,
+        levels: &[Vec<u8>],
+        overrides: &[(u8, u32)],
+    ) -> Vec<u8> {
+        let fc = 0x400u32;
+        let cp_end = text.encode_utf16().count() as u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let lcb_papx = papx_fkp_multi(&mut b, 0x80, 9, runs);
+        let lcb_lst = b.plf_lst(0x200, 42, simple, levels);
+        let lcb_lfo = b.plf_lfo(0x400, 42, overrides);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        b.fib_list_tables(0x200, lcb_lst, 0x400, lcb_lfo);
+        b.build()
+    }
+
+    /// Nine LVLs whose first two entries are `l0`/`l1`, the rest decimal "%1.".
+    fn nine_levels(l0: Vec<u8>, l1: Vec<u8>) -> Vec<Vec<u8>> {
+        let mut levels = vec![l0, l1];
+        for _ in 2..9 {
+            levels.push(lvl_bytes(1, 0x00, "\u{0}."));
+        }
+        levels
+    }
+
+    #[test]
+    fn ordered_list_from_lfo_and_lvl_tables() {
+        // "One\rTwo\r" — both paragraphs ilfo 1 / ilvl 0; the LST is a
+        // multi-level list with a decimal level 0 ("%1.") and a lower-alpha
+        // level 1 ("%1)"). Expect one ordered List block of two items.
+        let fc = 0x400u32;
+        let end = fc + 8 * 2;
+        let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x04, "\u{0})"));
+        let bytes = list_doc("One\rTwo\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        let list = only_list(&doc);
+        assert!(list.ordered, "decimal level ⇒ ordered");
+        assert_eq!(list.marker, model::ListMarker::Decimal);
+        assert_eq!(list.marker_suffix, Some('.'));
+        assert_eq!(list.start, 1, "iStartAt 1");
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(item_text(&list.items[0]), "One");
+        assert_eq!(item_text(&list.items[1]), "Two");
+        assert_eq!(list.items.iter().map(|i| i.level).collect::<Vec<_>>(), vec![0, 0]);
+        // The per-depth table survives: level 1 is lower-alpha with a ')' suffix.
+        assert_eq!(list.levels.len(), 9);
+        assert_eq!(list.levels[1].marker, model::ListMarker::LowerAlpha);
+        assert_eq!(list.levels[1].suffix, Some(')'));
+    }
+
+    #[test]
+    fn bullet_list_keeps_the_lvl_bullet_char() {
+        // A simple bullet list: nfc 0x17, number text is the font-tagged bullet
+        // char 0xF0B7 (Symbol-font '•') — the high nibble carries the font and
+        // masks away to 0x00B7 '·' per MS-DOC "Determining List Formatting".
+        let fc = 0x400u32;
+        let end = fc + 4 * 2;
+        let levels = vec![lvl_bytes(1, 0x17, "\u{F0B7}")];
+        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 0))], true, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        let list = only_list(&doc);
+        assert!(!list.ordered, "bullet ⇒ unordered");
+        assert_eq!(list.marker, model::ListMarker::Bullet('·'));
+        assert_eq!(list.start, 1);
+        assert_eq!(list.items.len(), 2);
+        assert_eq!(item_text(&list.items[0]), "A");
+        assert_eq!(item_text(&list.items[1]), "B");
+    }
+
+    #[test]
+    fn nested_levels_keep_ilvl_and_per_level_markers() {
+        // "A\rB\rC\r": A ilvl 0 (decimal "%1."), B ilvl 1 (lower-alpha "%1)"),
+        // C back to ilvl 0 — one list whose items keep their own depth.
+        let fc = 0x400u32;
+        let para = 2 * 2; // "X\r" = 2 chars = 4 bytes
+        let runs = vec![
+            (fc, fc + para, list_grpprl(1, 0)),
+            (fc + para, fc + 2 * para, list_grpprl(1, 1)),
+            (fc + 2 * para, fc + 3 * para, list_grpprl(1, 0)),
+        ];
+        let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x04, "\u{0})"));
+        let bytes = list_doc("A\rB\rC\r", &runs, false, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        let list = only_list(&doc);
+        assert_eq!(list.items.len(), 3, "same ilfo ⇒ one list");
+        assert_eq!(
+            list.items.iter().map(|i| i.level).collect::<Vec<_>>(),
+            vec![0, 1, 0],
+            "ilvl survives per item"
+        );
+        assert_eq!(item_text(&list.items[1]), "B");
+    }
+
+    #[test]
+    fn lvl_i_start_at_is_the_list_start() {
+        let fc = 0x400u32;
+        let end = fc + 4 * 2;
+        let levels = nine_levels(lvl_bytes(3, 0x00, "\u{0}."), lvl_bytes(1, 0x00, "\u{0}."));
+        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        let list = only_list(&doc);
+        assert_eq!(list.start, 3, "the LVL's iStartAt seeds the list");
+        assert_eq!(list.levels[0].start, 3);
+    }
+
+    #[test]
+    fn lfolvl_start_at_override_wins() {
+        // LVL says iStartAt 1, but the LFOData's LFOLVL overrides level 0 to 7.
+        let fc = 0x400u32;
+        let end = fc + 4 * 2;
+        let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x00, "\u{0}."));
+        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[(0, 7)]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        let list = only_list(&doc);
+        assert_eq!(list.start, 7, "LFOLVL.fStartAt overrides lvlf.iStartAt");
+        assert_eq!(list.levels[0].start, 7);
+        assert_eq!(list.levels[1].start, 1, "other levels keep the LVL start");
+    }
+
+    #[test]
+    fn roman_and_alpha_nfc_map_to_model_markers() {
+        assert_eq!(ordered_marker(0x00), model::ListMarker::Decimal);
+        assert_eq!(ordered_marker(0x01), model::ListMarker::UpperRoman);
+        assert_eq!(ordered_marker(0x02), model::ListMarker::LowerRoman);
+        assert_eq!(ordered_marker(0x03), model::ListMarker::UpperAlpha);
+        assert_eq!(ordered_marker(0x04), model::ListMarker::LowerAlpha);
+        // Exotic schemes (ordinal, ideodigital, …) approximate to decimal.
+        assert_eq!(ordered_marker(0x05), model::ListMarker::Decimal);
+    }
+
+    #[test]
+    fn marker_affixes_come_from_single_placeholder_text() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        assert_eq!(
+            marker_affixes(&chars("\u{0}.")),
+            (None, Some('.')),
+            "plain numbered level"
+        );
+        assert_eq!(
+            marker_affixes(&chars("(\u{0})")),
+            (Some("(".to_string()), Some(')')),
+            "parenthesized level"
+        );
+        // Multi-placeholder templates ("1-a)") are outside the subset: no
+        // prefix/suffix is guessed.
+        assert_eq!(marker_affixes(&chars("\u{0}-\u{1})")), (None, None));
+        assert_eq!(marker_affixes(&chars("\u{0}")), (None, None));
+    }
+
+    #[test]
+    fn bullet_char_masks_the_font_nibble() {
+        assert_eq!(bullet_char(&['\u{F0B7}']), '·', "0xF0B7 ⇒ 0x00B7");
+        assert_eq!(bullet_char(&['o']), 'o', "a plain char is kept");
+        assert_eq!(bullet_char(&[]), '•', "empty text falls back to the default bullet");
+    }
+
+    #[test]
+    fn paragraphs_without_list_tables_stay_plain() {
+        // PAPX claims ilfo 1 but the FIB names no list tables: the paragraphs
+        // must degrade to ordinary paragraphs (never panic, never invent a list).
+        let text = "A\rB\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let lcb_papx = papx_one_run(&mut b, 0x80, 9, fc, fc + cp_end * 2, &list_grpprl(1, 0));
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "B".to_string()],
+            "no list tables ⇒ plain paragraphs"
+        );
+    }
+
+    #[test]
+    fn mixed_list_and_plain_paragraphs_split_blocks() {
+        // "A\rB\r": only A is in the list (ilfo 1); B has no list sprms. Expect
+        // a one-item List followed by a plain Paragraph.
+        let fc = 0x400u32;
+        let para = 2 * 2;
+        let runs = vec![
+            (fc, fc + para, list_grpprl(1, 0)),
+            (fc + para, fc + 2 * para, vec![0x03, 0x24, 0x01]), // sprmPJc only
+        ];
+        let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x00, "\u{0}."));
+        let bytes = list_doc("A\rB\r", &runs, false, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert_eq!(blocks.len(), 2, "list, then plain paragraph");
+        assert!(matches!(blocks[0].kind, BlockKind::List(_)));
+        let BlockKind::List(list) = &blocks[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(item_text(&list.items[0]), "A");
+        assert_eq!(para_text(&blocks[1]), "B");
+    }
+
+    #[test]
+    fn nfc_none_static_text_level_stays_a_paragraph() {
+        // nfc 0xFF ("no number", e.g. the spec example's "Example:" level) is
+        // neither ordered nor a bullet: outside the subset ⇒ plain paragraph.
+        let fc = 0x400u32;
+        let end = fc + 8 * 2;
+        let levels = nine_levels(lvl_bytes(1, 0xFF, "Example:"), lvl_bytes(1, 0x00, "\u{0}."));
+        let bytes = list_doc("One\rTwo\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["One".to_string(), "Two".to_string()],
+            "nfc 0xFF stays prose"
+        );
+    }
+
+    #[test]
+    fn unknown_ilfo_or_level_degrades_to_plain_paragraphs() {
+        let levels = vec![lvl_bytes(1, 0x00, "\u{0}.")];
+        // (a) ilfo 5 with a single LFO.
+        let fc = 0x400u32;
+        let end = fc + 4 * 2;
+        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(5, 0))], true, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "B".to_string()],
+            "ilfo out of range ⇒ plain"
+        );
+        // (b) ilvl 3 on a one-level simple list.
+        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 3))], true, &levels, &[]);
+        let doc = doc_to_model(&bytes).expect("valid .doc must parse");
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "B".to_string()],
+            "ilvl out of range ⇒ plain"
+        );
+    }
+
+    #[test]
+    fn truncated_list_tables_are_safe() {
+        let fc = 0x400u32;
+        let cp_end = 4u32; // "A\rB\r"
+        // (a) lcbPlfLst = 2: only cLst, no LSTF.
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le("A\rB\r"));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let lcb_papx = papx_one_run(&mut b, 0x80, 9, fc, fc + cp_end * 2, &list_grpprl(1, 0));
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        b.fib_list_tables(0x200, 2, 0x400, 0);
+        let doc = doc_to_model(&b.build()).expect("truncated PlfLst still parses");
+        assert_eq!(page_paragraphs(&doc), vec!["A".to_string(), "B".to_string()]);
+
+        // (b) A LVL claiming a 200-byte grpprlPapx, placed so the declared
+        // length runs past the end of the table stream (PlfLst at 0xF00 ⇒ the
+        // LVL lands at 0xF1E; 0xF1E + 28 + 200 > 4096): the level is skipped,
+        // the LST ends up with no levels ⇒ plain paragraphs.
+        let mut bad_lvl = Vec::new();
+        bad_lvl.extend_from_slice(&1u32.to_le_bytes()); // iStartAt
+        bad_lvl.push(0x00); // nfc
+        bad_lvl.extend_from_slice(&[0; 19]); // flags + rgbxchNums + ixchFollow + dxa/unused
+        bad_lvl.push(0); // cbGrpprlChpx (offset 24)
+        bad_lvl.push(200); // cbGrpprlPapx (offset 25) — absurd
+        bad_lvl.extend_from_slice(&[0; 2]); // ilvlRestartLim + grfhic
+        bad_lvl.extend_from_slice(&1u16.to_le_bytes()); // xst cch 1
+        bad_lvl.extend_from_slice(&[0x2E, 0x00]); // "."
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le("A\rB\r"));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let lcb_papx = papx_one_run(&mut b, 0x80, 9, fc, fc + cp_end * 2, &list_grpprl(1, 0));
+        let lcb_lst = b.plf_lst(0xF00, 42, true, &[bad_lvl]);
+        let lcb_lfo = b.plf_lfo(0x400, 42, &[]);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        b.fib_list_tables(0xF00, lcb_lst, 0x400, lcb_lfo);
+        let doc = doc_to_model(&b.build()).expect("corrupt LVL still parses");
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "B".to_string()],
+            "corrupt LVL ⇒ graceful plain paragraphs"
+        );
+
+        // (c) lcbPlfLfo too small for the declared lfoMac: LFO walk stops early;
+        // no resolution ⇒ plain paragraphs, no panic.
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le("A\rB\r"));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let lcb_papx = papx_one_run(&mut b, 0x80, 9, fc, fc + cp_end * 2, &list_grpprl(1, 0));
+        b.plf_lfo(0x400, 42, &[]);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        b.fib_list_tables(0x200, 0, 0x400, 5); // says lfoMac exists but is cut off
+        let doc = doc_to_model(&b.build()).expect("truncated PlfLfo still parses");
+        assert_eq!(page_paragraphs(&doc), vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn fib_header_only_yields_an_empty_document() {
+        // Regression: a `WordDocument` stream that is just a FIB header
+        // (`wIdent` + `nFib`) followed by NULs — every count-prefixed array is
+        // zero, so `cbRgFcLcb == 0` and *all* fc/lcb pairs are absent. Absent
+        // means `(0, 0)`, not a parse failure: the reader must still yield the
+        // well-formed empty one-page document (the OLE2 routing test relies on
+        // this).
+        let mut b = DocBuilder::new();
+        b.word.iter_mut().for_each(|byte| *byte = 0);
+        DocBuilder::put_u16(&mut b.word, 0, WIDENT);
+        DocBuilder::put_u16(&mut b.word, 2, 0x00C1);
+        let doc = doc_to_model(&b.build()).expect("FIB header alone must parse");
+        assert_eq!(doc.sections.len(), 1);
+        assert_eq!(doc.sections[0].pages.len(), 1, "one empty page");
+        assert!(doc.sections[0].pages[0].blocks.is_empty());
+    }
+
+    #[test]
+    fn short_fib_rg_fc_lcb_hides_the_list_pairs() {
+        // A FIB whose cbRgFcLcb stops before pairs 73/74 (older writers): the
+        // list pairs must read as absent, not as garbage from the text area.
+        let text = "A\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        DocBuilder::put_u16(&mut b.word, 52, 34); // cbRgFcLcb stops at pair 33
+        let doc = doc_to_model(&b.build()).expect("short FIB blob still parses");
+        assert_eq!(page_paragraphs(&doc), vec!["A".to_string()]);
+    }
+
+    #[test]
+    fn list_text_fields_and_pictures_are_untouched() {
+        // A list item holding a field (cached result kept) and a picture
+        // placeholder must keep both behaviours: the field result text stays in
+        // the item, the blip still surfaces as an image block.
+        let text = "\u{13}X\u{14}Shown\u{15}\u{1}\rPlain\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let end = fc + cp_end * 2;
+        let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x00, "\u{0}."));
+        let runs = vec![(fc, end, list_grpprl(1, 0))];
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        let lcb_papx = papx_fkp_multi(&mut b, 0x80, 9, &runs);
+        let lcb_lst = b.plf_lst(0x200, 42, false, &levels);
+        let lcb_lfo = b.plf_lfo(0x400, 42, &[]);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
+        b.fib_list_tables(0x200, lcb_lst, 0x400, lcb_lfo);
+        b.data_stream(&two_blip_data_stream());
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        // As for plain paragraphs, the picture is lifted out as a top-level
+        // image ahead of its paragraph's block: Image, then one List grouping
+        // the field paragraph ("Shown") and "Plain" (same ilfo).
+        assert!(
+            matches!(blocks[0].kind, BlockKind::Image(_)),
+            "the blip is lifted out ahead of the paragraph"
+        );
+        assert_eq!(
+            top_level_image_sizes(&doc),
+            vec![Some((1.5, 0.75))],
+            "the blip is still emitted in order"
+        );
+        let BlockKind::List(list) = &blocks[1].kind else {
+            panic!("the two list paragraphs fold into one list");
+        };
+        assert_eq!(list.items.len(), 2, "same ilfo ⇒ one list");
+        assert_eq!(item_text(&list.items[0]), "Shown", "cached field result survives");
+        assert_eq!(item_text(&list.items[1]), "Plain");
     }
 }

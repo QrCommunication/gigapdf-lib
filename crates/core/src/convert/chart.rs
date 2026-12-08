@@ -203,6 +203,11 @@ struct Series {
     sizes: Vec<f64>,
     /// The series' own `c:dLbls` data-label settings, if present.
     labels: Option<DataLabels>,
+    /// The plot group this series belongs to in a combination chart
+    /// (`c:barChart` → [`ChartKind::Column`]/[`ChartKind::Bar`],
+    /// `c:lineChart` → [`ChartKind::Line`]); `None` for single-type charts
+    /// and for from-cells construction (the chart-level `kind` applies).
+    combo_kind: Option<ChartKind>,
 }
 
 /// The fully-parsed chart.
@@ -782,9 +787,11 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
     let mut x = Xml::new(xml);
 
     // Streaming context. `first_plot` is the first *recognized* plot-type
-    // element seen; a second, different recognized type makes the chart a
-    // Combination, and an unrecognized `*Chart` element makes it Unsupported.
+    // element seen; `current_plot` is the plot group currently open (its
+    // kind is recorded onto every series closed inside it, for combination
+    // charts). An unrecognized `*Chart` element marks the chart Unsupported.
     let mut first_plot: Option<ChartKind> = None;
+    let mut current_plot: Option<ChartKind> = None;
 
     // Title accumulation (`c:title` … `a:t` text). We only keep the chart title,
     // and axis titles, distinguished by which container we are inside.
@@ -831,27 +838,19 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
             Tok::Open(name, attrs, sc) => {
                 let ln = local(&name);
                 match ln {
-                    // Plot type — any `*Chart` element, decided by position:
-                    // first recognized type wins; a second DIFFERENT one makes
-                    // a Combination; an unknown one makes it Unsupported.
+                    // Plot type — any `*Chart` element: the first recognized
+                    // type sets the chart-level kind; each group also records
+                    // its own kind onto its series (combination charts). An
+                    // unknown element marks the whole chart Unsupported.
                     _ if ln.ends_with("Chart") => {
                         if let Some(kind) = known_plot_kind(ln) {
-                            match first_plot {
-                                None => {
-                                    if chart.kind != ChartKind::Unsupported {
-                                        first_plot = Some(kind);
-                                        chart.kind = kind;
-                                        if ln == "doughnutChart" {
-                                            chart.inner_fraction = 0.5;
-                                        }
-                                    }
+                            current_plot = Some(kind);
+                            if first_plot.is_none() && chart.kind != ChartKind::Unsupported {
+                                first_plot = Some(kind);
+                                chart.kind = kind;
+                                if ln == "doughnutChart" {
+                                    chart.inner_fraction = 0.5;
                                 }
-                                Some(prev)
-                                    if prev != kind && chart.kind != ChartKind::Unsupported =>
-                                {
-                                    chart.kind = ChartKind::Combination;
-                                }
-                                _ => {}
                             }
                         } else {
                             // An unknown plot element anywhere: the chart is
@@ -885,11 +884,17 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "barDir" => {
                         if let Some(v) = attr(&attrs, "val") {
-                            chart.kind = if v.eq_ignore_ascii_case("bar") {
+                            let bar_kind = if v.eq_ignore_ascii_case("bar") {
                                 ChartKind::Bar
                             } else {
                                 ChartKind::Column
                             };
+                            chart.kind = bar_kind;
+                            // The current group is a barChart: its series
+                            // inherit the direction too.
+                            if matches!(current_plot, Some(ChartKind::Column | ChartKind::Bar)) {
+                                current_plot = Some(bar_kind);
+                            }
                         }
                     }
                     "grouping" => {
@@ -1089,7 +1094,13 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         // the next series.
                         in_dlbls = false;
                         in_dlbl = false;
+                        // The series belongs to the plot group it was read in.
+                        ser.combo_kind = current_plot;
                         chart.series.push(std::mem::take(&mut ser));
+                    }
+                    // A plot group closes: the next series belongs to another.
+                    _ if ln.ends_with("Chart") => {
+                        current_plot = None;
                     }
                     "catAx" => axis_scope = TitleScope::None,
                     "valAx" => axis_scope = TitleScope::None,
@@ -1124,7 +1135,37 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
             }
         }
     }
+    // Final combination decision from the series' plot groups: Column+Line
+    // is the one pair this engine renders natively (see
+    // [`render_combo_column_line`]); every other mix of DISTINCT plot-group
+    // kinds falls back explicitly. An unknown plot element anywhere already
+    // marked the chart Unsupported and dominates.
+    if chart.kind != ChartKind::Unsupported {
+        let kinds = combo_plot_kinds(&chart);
+        if kinds.len() > 1 && !is_column_line_combo(&kinds) {
+            chart.kind = ChartKind::Combination;
+        }
+    }
     chart
+}
+
+/// The distinct plot-group kinds the series belong to, in first-appearance
+/// order (a series without a group kind counts as the chart-level kind).
+fn combo_plot_kinds(chart: &Chart) -> Vec<ChartKind> {
+    let mut kinds: Vec<ChartKind> = Vec::new();
+    for s in &chart.series {
+        let k = s.combo_kind.unwrap_or(chart.kind);
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    kinds
+}
+
+/// `true` for the one combination this engine renders natively: vertical
+/// **Column** bars + **Line** polylines over shared axes.
+fn is_column_line_combo(kinds: &[ChartKind]) -> bool {
+    kinds.len() == 2 && kinds.contains(&ChartKind::Column) && kinds.contains(&ChartKind::Line)
 }
 
 // ─────────────────────────────── value scaling ────────────────────────────────
@@ -1808,6 +1849,13 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         ));
     }
 
+    // The one natively rendered combination: Column + Line over shared axes.
+    let kinds = combo_plot_kinds(chart);
+    if is_column_line_combo(&kinds) {
+        render_combo_column_line(chart, out);
+        return;
+    }
+
     match chart.kind {
         ChartKind::Column => render_bars(chart, out, false),
         ChartKind::Bar => render_bars(chart, out, true),
@@ -2215,6 +2263,78 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
 fn map_value_x(v: f64, lo: f64, hi: f64, x0: f64, w: f64) -> f64 {
     let span = (hi - lo).max(f64::MIN_POSITIVE);
     x0 + (v - lo) / span * w
+}
+
+/// Native Column+Line combination renderer: ONE value axis, ONE category
+/// axis, ONE legend. The column series' bars are grouped per category (the
+/// vertical-bar layout, colours by global series index), then each line
+/// series' polyline and point markers are drawn on top with their real
+/// values and colours — never fused into a single plot type.
+fn render_combo_column_line(chart: &Chart, out: &mut Vec<Block>) {
+    let cats = chart.categories();
+    let (lo, hi) = value_range(chart);
+    let (x0, y0, w, h) = plot_rect();
+    let baseline = draw_value_axis(chart, out, lo, hi);
+    draw_category_labels(&cats, out);
+    draw_cat_axis_title(chart, out, false);
+
+    let n_cat = chart.cat_count().max(1);
+    let slot = w / n_cat as f64;
+    let column_indices: Vec<usize> = chart
+        .series
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.combo_kind == Some(ChartKind::Column))
+        .map(|(i, _)| i)
+        .collect();
+    let n_col = column_indices.len().max(1);
+    let group_w = slot * 0.8;
+    let bar_w = group_w / n_col as f64;
+    for c in 0..n_cat {
+        let cx = x0 + slot * c as f64;
+        for (gi, si) in column_indices.iter().enumerate() {
+            let s = &chart.series[*si];
+            let v = s.values.get(c).copied().unwrap_or(0.0);
+            let y_to = map_value_y(v, lo, hi, y0, h);
+            let by = baseline.min(y_to);
+            let bh = (y_to - baseline).abs();
+            let bx = cx + (slot - group_w) / 2.0 + bar_w * gi as f64;
+            out.push(rect_shape(
+                bx,
+                by,
+                bar_w * 0.9,
+                bh,
+                Some(series_color(*si)),
+                None,
+                0.0,
+            ));
+        }
+    }
+    // Line series on top: polyline + markers at slot centres.
+    for (gi, s) in chart.series.iter().enumerate() {
+        if s.combo_kind != Some(ChartKind::Line) {
+            continue;
+        }
+        let color = series_color(gi);
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for (i, &v) in s.values.iter().enumerate() {
+            pts.push((x0 + slot * (i as f64 + 0.5), map_value_y(v, lo, hi, y0, h)));
+        }
+        if pts.is_empty() {
+            continue;
+        }
+        let mut segs = Vec::with_capacity(pts.len());
+        segs.push(PathSeg::Move(pts[0].0, pts[0].1));
+        for &(x, y) in &pts[1..] {
+            segs.push(PathSeg::Line(x, y));
+        }
+        out.push(shape_block(segs, None, Some(color), 1.5));
+        for &(x, y) in &pts {
+            out.push(marker_shape(x, y, 2.0, color));
+        }
+    }
+
+    draw_legend(chart, out, &cats);
 }
 
 /// Line / area renderer. `area` fills under each series' polyline. Categories are
@@ -4003,10 +4123,11 @@ mod tests {
 
     #[test]
     fn combination_of_two_recognized_types_is_explicit_not_fused() {
-        // barChart + lineChart in one plotArea: a combination chart. Never
-        // fused into the first type — explicit signal, no fake bars/line.
+        // barChart + scatterChart in one plotArea: a combination chart
+        // (Column+Line has its own native renderer; this pair does not).
+        // Never fused into the first type — explicit signal, no fake bars.
         let blocks = parse_chart(&chart_xml_with_plot(&format!(
-            "<c:barChart>{}</c:barChart><c:lineChart>{}</c:lineChart>",
+            "<c:barChart>{}</c:barChart><c:scatterChart>{}</c:scatterChart>",
             one_series(),
             one_series()
         )));
@@ -4042,6 +4163,188 @@ mod tests {
         assert!(
             shapes(&blocks).iter().any(|s| s.fill.is_some()),
             "bars still render for same-type groups"
+        );
+    }
+
+    /// A Column+Line combination chart: one `c:barChart` group (barDir as
+    /// given, series "Cols" = 10/30) and one `c:lineChart` group (series
+    /// "Tendance" = 50/95), categories A/B, title "Mixte".
+    fn combo_column_line_xml(bar_dir: Option<&str>) -> String {
+        let dir = bar_dir
+            .map(|d| format!(r#"<c:barDir val="{d}"/>"#))
+            .unwrap_or_default();
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:title><c:tx><c:rich><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Mixte</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea>
+    <c:barChart>
+      {dir}
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>Cols</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>30</c:v></c:pt>
+        </c:numCache></c:numRef></c:val>
+      </c:ser>
+    </c:barChart>
+    <c:lineChart>
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>Tendance</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>50</c:v></c:pt><c:pt idx="1"><c:v>95</c:v></c:pt>
+        </c:numCache></c:numRef></c:val>
+      </c:ser>
+    </c:lineChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    /// Filled bar rectangles (fill Some, 5 segments, closed, wider than a
+    /// 4-pt point marker or an 8-pt legend swatch).
+    fn filled_bars(blocks: &[Block]) -> Vec<Shape> {
+        shapes(blocks)
+            .into_iter()
+            .filter(|s| {
+                if !(s.fill.is_some()
+                    && s.segments.len() == 5
+                    && matches!(s.segments.last(), Some(PathSeg::Close)))
+                {
+                    return false;
+                }
+                let xs: Vec<f64> = s
+                    .segments
+                    .iter()
+                    .filter_map(|seg| match seg {
+                        PathSeg::Move(x, _) | PathSeg::Line(x, _) => Some(*x),
+                        _ => None,
+                    })
+                    .collect();
+                let span = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                    - xs.iter().copied().fold(f64::INFINITY, f64::min);
+                span > 10.0
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn combo_column_line_renders_bars_under_polyline() {
+        let blocks = parse_chart(&combo_column_line_xml(None));
+        // NO combination fallback: real geometry.
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            "no fallback signal: {texts:?}"
+        );
+        // The column series ("Cols", PALETTE[0]) draws bars at the grouped
+        // slots: cat A bx = 46 + (211 − 168.8)/2 = 67.1, height 10/95·218.
+        let bars = filled_bars(&blocks);
+        assert_eq!(bars.len(), 2, "one bar per category: {bars:?}");
+        let (x0, w) = (46.0, 422.0);
+        let slot = w / 2.0;
+        let group_w = slot * 0.8;
+        let bx0 = x0 + (slot - group_w) / 2.0;
+        let y_of = |v: f64| 54.0 + (v - 0.0) / 95.0 * 218.0;
+        let bar_a = &bars[0];
+        assert_eq!(bar_a.fill, Some(PALETTE[0]), "column series colour");
+        let PathSeg::Move(bx, _) = bar_a.segments[0] else {
+            panic!("bar segments");
+        };
+        assert!((bx - bx0).abs() < 0.6, "bar x at grouped slot: {bars:?}");
+        let bar_h = bar_a
+            .segments
+            .iter()
+            .map(|seg| match seg {
+                PathSeg::Move(_, y) | PathSeg::Line(_, y) => *y,
+                _ => f64::NAN,
+            })
+            .fold(0.0_f64, f64::max)
+            - bar_a
+                .segments
+                .iter()
+                .map(|seg| match seg {
+                    PathSeg::Move(_, y) | PathSeg::Line(_, y) => *y,
+                    _ => f64::NAN,
+                })
+                .fold(f64::INFINITY, f64::min);
+        assert!(
+            (bar_h - (y_of(10.0) - 54.0)).abs() < 0.6,
+            "bar height ∝ value 10/95: {bars:?}"
+        );
+        // The line series ("Tendance", PALETTE[1]) draws a polyline ON TOP at
+        // slot centres with its real values: (151.5, 168.74) → (362.5, 272).
+        let polyline = shapes(&blocks).into_iter().find(|s| {
+            s.fill.is_none()
+                && s.stroke == Some(PALETTE[1])
+                && s.segments.len() == 2
+                && matches!(s.segments[0], PathSeg::Move(..))
+        });
+        let Some(polyline) = polyline else {
+            panic!("line-series polyline (PALETTE[1]) missing");
+        };
+        let PathSeg::Move(mx, my) = polyline.segments[0] else {
+            panic!()
+        };
+        let PathSeg::Line(lx, ly) = polyline.segments[1] else {
+            panic!()
+        };
+        assert!((mx - 151.5).abs() < 0.6, "polyline starts at slot A centre");
+        assert!((my - y_of(50.0)).abs() < 0.6, "polyline Y for value 50");
+        assert!((lx - 362.5).abs() < 0.6, "polyline ends at slot B centre");
+        assert!((ly - y_of(95.0)).abs() < 0.6, "polyline Y for value 95");
+        // One axis (6 nice-step grid lines), one legend entry per series.
+        let grid_lines = shapes(&blocks)
+            .iter()
+            .filter(|s| s.stroke == Some(GRID_RGB) && s.segments.len() == 2)
+            .count();
+        assert_eq!(grid_lines, 6, "one shared value axis (nice-step grid lines)");
+        for name in ["Cols", "Tendance"] {
+            assert_eq!(
+                texts.iter().filter(|t| *t == name).count(),
+                1,
+                "one legend entry for {name}: {texts:?}"
+            );
+        }
+        assert!(texts.iter().any(|t| t == "Mixte"), "title preserved");
+        let cells = table_cell_texts(&blocks);
+        for want in ["Cols", "Tendance", "30", "95"] {
+            assert!(cells.iter().any(|c| c == want), "table cell {want}: {cells:?}");
+        }
+    }
+
+    #[test]
+    fn combo_with_horizontal_bar_or_scatter_stays_explicit_fallback() {
+        // barDir="bar" (horizontal bars) + lineChart, and scatterChart +
+        // lineChart: not the native Column+Line path — Combination fallback.
+        let blocks = parse_chart(&combo_column_line_xml(Some("bar")));
+        assert!(
+            !shapes(&blocks).iter().any(|s| s.fill.is_some()),
+            "no bars for horizontal-bar combo"
+        );
+        let texts = label_texts(&blocks);
+        assert!(
+            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            "combination signal for bar-combo: {texts:?}"
+        );
+        // lineChart + scatterChart.
+        let blocks = parse_chart(&chart_xml_with_plot(&format!(
+            "<c:lineChart>{}</c:lineChart><c:scatterChart>{}</c:scatterChart>",
+            one_series(),
+            one_series()
+        )));
+        let texts = label_texts(&blocks);
+        assert!(
+            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            "combination signal for scatter-combo: {texts:?}"
+        );
+        assert!(
+            shapes(&blocks).is_empty(),
+            "no geometry for scatter-combo"
         );
     }
 

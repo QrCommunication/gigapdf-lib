@@ -29,7 +29,19 @@
 //! Optional run/paragraph formatting (`StyleTextPropAtom`) is lowered onto the
 //! resulting [`CharStyle`]/[`Align`] as far as the structure allows. Non-
 //! placeholder master content is inherited by each slide, and OLE chart previews
-//! survive as rasterised metafile images. Tables and animations are out of scope.
+//! survive as rasterised metafile images.
+//!
+//! **Tables.** MS-PPT has no table record: a PowerPoint 2002/2003 table is an
+//! Escher group shape whose children are the cell rectangles (see the
+//! `binary tables (group-of-cells)` section near [`slide_table_blocks`]). A
+//! group whose anchored children tile a strict rectangular grid (≥ 4 span-1
+//! cells, shared edges, complete coverage) is reconstructed into a native
+//! [`Table`] block — column widths, row heights, frame, per-cell styled text,
+//! fill shading, per-cell borders and vertical anchoring — and its cells no
+//! longer leak into the slide's shapes or text placeholders. Merged cells,
+//! decorative (non-tiling) groups, and groups of fewer than four cells keep
+//! the historical shapes + placeholders fallback. Animations remain out of
+//! scope.
 //!
 //! **Robustness.** The bytes are untrusted. Every record walk is bounded (capped
 //! by the stream length and an explicit iteration limit), the `UserEditAtom`
@@ -43,9 +55,9 @@ use crate::content::vector::PathSeg;
 use crate::convert::cfb::Cfb;
 use crate::convert::escher;
 use crate::model::{
-    Align, Block, BlockKind, CharStyle, Document, ImageRef, Inline, InlineRun, Page, PageGeometry,
-    Paragraph, ParagraphStyle, Placeholder, PlaceholderRole, Rect, Section, Shape, Slide,
-    SlideBlock, TextBox,
+    Align, Block, BlockKind, BorderStyle, Cell, CellVAlign, CharStyle, Document, ImageRef, Inline,
+    InlineRun, Page, PageGeometry, ParaBorder, Paragraph, ParagraphStyle, Placeholder,
+    PlaceholderRole, Rect, Row, Section, Shape, Slide, SlideBlock, Table, TextBox,
 };
 use std::collections::BTreeMap;
 
@@ -485,7 +497,8 @@ fn inherited_master_content(
     let Some(master) = master else {
         return (Vec::new(), Vec::new());
     };
-    let mut shapes = slide_shape_blocks(stream, &master, scheme);
+    let mut shapes = slide_table_blocks(stream, &master, scheme);
+    shapes.extend(slide_shape_blocks(stream, &master, scheme));
     shapes.extend(slide_picture_blocks(stream, &master, pictures, resources));
     let mut placeholders = Vec::new();
     collect_drawing_text(stream, &master, scheme, &mut |tr| {
@@ -573,6 +586,7 @@ fn build_slides(
         let master = master_for_slide(stream, &h, &masters, persist);
         let (mut shapes, inherited) =
             inherited_master_content(stream, master, pictures, resources, scheme.as_ref());
+        shapes.extend(slide_table_blocks(stream, &h, scheme.as_ref()));
         shapes.extend(slide_shape_blocks(stream, &h, scheme.as_ref()));
         shapes.extend(slide_picture_blocks(stream, &h, pictures, resources));
         let mut placeholders: Vec<Placeholder> = Vec::new();
@@ -852,11 +866,16 @@ fn slide_shape_blocks(
     let Some(dg) = find_child(stream, ppd.data_start, ppd.data_end, RT_DG_CONTAINER) else {
         return Vec::new();
     };
+    // The cell rectangles of detected table groups belong to the native
+    // `Table` block, not to the free-floating shape list: filter them out of
+    // the flattened escher walk by their (deterministic) anchors.
+    let cell_anchors = table_cell_anchors(stream, &dg);
     let Some(data) = dg.data(stream) else {
         return Vec::new();
     };
     escher::shape_references(data)
         .into_iter()
+        .filter(|reference| !cell_anchors.contains(&reference.anchor))
         .filter_map(|reference| {
             let frame = child_anchor_frame(reference.anchor);
             if frame.w < 0.0 || frame.h < 0.0 || (frame.w == 0.0 && frame.h == 0.0) {
@@ -892,6 +911,360 @@ fn slide_shape_blocks(
             })
         })
         .collect()
+}
+
+/// Iterate the simple `(propertyId, value)` pairs of an OfficeArtFOPT data
+/// slice (6 bytes each: opid `u16`, value `u32`; the opid's low 14 bits are the
+/// property id). Complex-property payloads, when any, are ignored.
+fn fopt_properties(data: &[u8]) -> impl Iterator<Item = (u16, u32)> + '_ {
+    data.chunks_exact(6).map(|p| {
+        (
+            u16::from_le_bytes([p[0], p[1]]) & 0x3FFF,
+            u32::from_le_bytes([p[2], p[3], p[4], p[5]]),
+        )
+    })
+}
+
+// ───────────────────── binary tables (group-of-cells) ────────────────────────
+//
+// MS-PPT has **no table record**: a PowerPoint 2002/2003 table is an
+// `OfficeArtSpgrContainer` whose first `OfficeArtSpContainer` is the group
+// header and whose remaining SpContainers are the cells — rectangles carrying
+// their own fill/line FOPT properties, a `ChildAnchor`, and an
+// `OfficeArtClientTextbox` with the cell text. The row/column structure is
+// recoverable only from the cell geometry: the cells tile a rectangular grid
+// with shared edges. We reconstruct that grid into a native [`Table`] when —
+// and only when — the tiling is strict:
+//
+// * at least [`MIN_TABLE_CELLS`] anchored cell shapes (the group's own header
+//   shape is never counted);
+// * every cell spans exactly one column band and one row band (merged or
+//   over-wide cells abort the detection);
+// * the bands are completely covered, with no overlap — one cell per slot.
+//
+// Anything looser keeps the historical fallback (positioned shapes + text
+// placeholders), so a merely decorative group can never be misread as a table.
+
+/// Two candidate edge coordinates closer than this (in master units, i.e.
+/// 1/576 inch) snap to the same grid line. PowerPoint writes table cells with
+/// exactly shared edges; 16 units = 2pt of slack.
+const TABLE_EDGE_TOL: i32 = 16;
+
+/// Below this cell count a tiling group is too ambiguous to call a table.
+const MIN_TABLE_CELLS: usize = 4;
+
+/// The geometry and paint of one candidate table-cell shape inside a group.
+#[derive(Debug, Clone, Copy)]
+struct GroupCell {
+    /// The cell's `OfficeArtSpContainer` header (for text decoding).
+    sp: RecHeader,
+    anchor: escher::ChildAnchor,
+    fill: Option<u32>,
+    stroke: Option<u32>,
+    stroke_width_emu: Option<u32>,
+    anchor_text: Option<u32>,
+}
+
+/// Collect the anchored child shapes of a group container, skipping the
+/// group's own header shape (the first SpContainer, by MS-ODRAW construction).
+/// Bounded by the record walker; children without an anchor are not cells.
+fn collect_group_cells(stream: &[u8], spgr: &RecHeader) -> Vec<GroupCell> {
+    let mut cells = Vec::new();
+    let mut header_skipped = false;
+    for_each_child(stream, spgr.data_start, spgr.data_end, |h| {
+        if h.rec_type != RT_SP_CONTAINER {
+            return;
+        }
+        if !header_skipped {
+            header_skipped = true;
+            return;
+        }
+        let Some(anchor) = h.data(stream).and_then(escher::slide_anchor) else {
+            return;
+        };
+        let mut cell = GroupCell {
+            sp: *h,
+            anchor,
+            fill: None,
+            stroke: None,
+            stroke_width_emu: None,
+            anchor_text: None,
+        };
+        for_each_child(stream, h.data_start, h.data_end, |r| {
+            if r.rec_type != RT_FOPT {
+                return;
+            }
+            let Some(d) = r.data(stream) else {
+                return;
+            };
+            for (id, value) in fopt_properties(d) {
+                match id {
+                    0x0181 => cell.fill = Some(value), // fillColor
+                    0x01C0 => cell.stroke = Some(value), // lineColor
+                    0x01CB => cell.stroke_width_emu = Some(value), // lineWidth (EMU)
+                    0x0087 => cell.anchor_text = Some(value), // anchorText (v-align)
+                    _ => {}
+                }
+            }
+        });
+        cells.push(cell);
+    });
+    cells
+}
+
+/// A recovered grid: column/row edge positions (master units) plus each cell's
+/// `(row, col)` slot, in the cells' original order.
+struct TableGrid {
+    col_edges: Vec<i32>,
+    row_edges: Vec<i32>,
+    placement: Vec<(usize, usize)>,
+}
+
+/// Cluster sorted candidate coordinates into grid edges, snapping values
+/// within [`TABLE_EDGE_TOL`] of the running edge.
+fn cluster_edges(mut values: Vec<i32>) -> Vec<i32> {
+    values.sort_unstable();
+    let mut edges: Vec<i32> = Vec::new();
+    for v in values {
+        match edges.last() {
+            Some(&e) if v - e <= TABLE_EDGE_TOL => {}
+            _ => edges.push(v),
+        }
+    }
+    edges
+}
+
+/// The index of the edge `v` snaps to, if any.
+fn edge_index(edges: &[i32], v: i32) -> Option<usize> {
+    edges.iter().position(|&e| (v - e).abs() <= TABLE_EDGE_TOL)
+}
+
+/// Try to read `cells` as a strict rectangular grid (see the section comment
+/// above). `None` — with no side effects — when the geometry is not a table.
+fn grid_layout(cells: &[GroupCell]) -> Option<TableGrid> {
+    if cells.len() < MIN_TABLE_CELLS {
+        return None;
+    }
+    let mut xs = Vec::with_capacity(cells.len() * 2);
+    let mut ys = Vec::with_capacity(cells.len() * 2);
+    for c in cells {
+        let a = &c.anchor;
+        if a.right <= a.x || a.bottom <= a.y {
+            return None;
+        }
+        xs.push(a.x);
+        xs.push(a.right);
+        ys.push(a.y);
+        ys.push(a.bottom);
+    }
+    let col_edges = cluster_edges(xs);
+    let row_edges = cluster_edges(ys);
+    let cols = col_edges.len().checked_sub(1)?;
+    let rows = row_edges.len().checked_sub(1)?;
+    if cols == 0 || rows == 0 || rows.checked_mul(cols)? != cells.len() {
+        return None;
+    }
+    let mut placement = Vec::with_capacity(cells.len());
+    let mut seen = vec![false; cells.len()];
+    for c in cells {
+        let c0 = edge_index(&col_edges, c.anchor.x)?;
+        let c1 = edge_index(&col_edges, c.anchor.right)?;
+        let r0 = edge_index(&row_edges, c.anchor.y)?;
+        let r1 = edge_index(&row_edges, c.anchor.bottom)?;
+        // Span-1 cells only: a merged/over-wide cell breaks the strict grid.
+        if c1 != c0 + 1 || r1 != r0 + 1 {
+            return None;
+        }
+        let slot = r0 * cols + c0;
+        if seen[slot] {
+            return None; // two cells claim one slot ⇒ overlap, not a table
+        }
+        seen[slot] = true;
+        placement.push((r0, c0));
+    }
+    Some(TableGrid {
+        col_edges,
+        row_edges,
+        placement,
+    })
+}
+
+/// Whether `spgr` is a table group (strict grid of anchored cell shapes).
+fn is_table_group(stream: &[u8], spgr: &RecHeader) -> bool {
+    grid_layout(&collect_group_cells(stream, spgr)).is_some()
+}
+
+/// Build the native [`Table`] block for a detected table group: column widths,
+/// row heights and frame from the grid edges (master units → points), cell
+/// text (with run styling) from each cell's client textbox, cell shading from
+/// the cell fill, per-cell borders from the cell line colour/width, and the
+/// vertical anchor from the cell's `anchorText` property.
+fn build_table_block(
+    stream: &[u8],
+    spgr: &RecHeader,
+    scheme: Option<&ColorScheme>,
+) -> Option<Block> {
+    let cells = collect_group_cells(stream, spgr);
+    let grid = grid_layout(&cells)?;
+    let cols = grid.col_edges.len().checked_sub(1)?;
+    let rows_n = grid.row_edges.len().checked_sub(1)?;
+
+    let col_widths: Vec<f64> = grid
+        .col_edges
+        .windows(2)
+        .map(|w| (w[1] - w[0]) as f64 / 8.0)
+        .collect();
+    let mut rows: Vec<Row> = (0..rows_n)
+        .map(|r| Row {
+            cells: vec![Cell::default(); cols],
+            height: Some((grid.row_edges[r + 1] - grid.row_edges[r]) as f64 / 8.0),
+            is_header: false,
+        })
+        .collect();
+
+    for (cell, &(r, c)) in cells.iter().zip(&grid.placement) {
+        let blocks = find_child(
+            stream,
+            cell.sp.data_start,
+            cell.sp.data_end,
+            RT_CLIENT_TEXTBOX,
+        )
+        .and_then(|tb| decode_client_textbox(stream, &tb, scheme))
+        .map(|tr| paras_to_blocks(&tr.paragraphs))
+        .unwrap_or_default();
+        let shading = cell.fill.and_then(|f| colorref_to_rgb(f, scheme));
+        let border = cell
+            .stroke
+            .and_then(|s| colorref_to_rgb(s, scheme))
+            .map(|color| ParaBorder {
+                width_pt: cell
+                    .stroke_width_emu
+                    .map(|w| w as f64 / 12700.0)
+                    .unwrap_or(1.0),
+                style: "solid".to_string(),
+                color,
+            });
+        let borders = match border {
+            Some(b) => [Some(b.clone()), Some(b.clone()), Some(b.clone()), Some(b)],
+            None => [None, None, None, None],
+        };
+        // anchorText (MS-ODRAW): 0..=2 = top/middle/bottom, 3..=5 the same
+        // with horizontal centring — the vertical third is `value % 3`.
+        let vertical_align = cell.anchor_text.map(|v| match v % 3 {
+            1 => CellVAlign::Middle,
+            2 => CellVAlign::Bottom,
+            _ => CellVAlign::Top,
+        });
+        rows[r].cells[c] = Cell {
+            blocks,
+            shading,
+            vertical_align,
+            borders,
+            ..Cell::default()
+        };
+    }
+
+    let min_x = *grid.col_edges.first()?;
+    let min_y = *grid.row_edges.first()?;
+    let frame = Rect::new(
+        min_x as f64 / 8.0,
+        min_y as f64 / 8.0,
+        (*grid.col_edges.last()? - min_x) as f64 / 8.0,
+        (*grid.row_edges.last()? - min_y) as f64 / 8.0,
+    );
+    Some(Block {
+        frame: Some(frame),
+        kind: BlockKind::Table(Table {
+            rows,
+            col_widths,
+            border: BorderStyle::default(),
+        }),
+        ..Block::default()
+    })
+}
+
+/// Collect every table group in a slide/master drawing as native [`Table`]
+/// blocks. Groups that fail the strict detection are descended into (a nested
+/// group may still be a table).
+fn slide_table_blocks(
+    stream: &[u8],
+    container: &RecHeader,
+    scheme: Option<&ColorScheme>,
+) -> Vec<Block> {
+    let Some(ppd) = find_child(
+        stream,
+        container.data_start,
+        container.data_end,
+        RT_PPDRAWING,
+    ) else {
+        return Vec::new();
+    };
+    let Some(dg) = find_child(stream, ppd.data_start, ppd.data_end, RT_DG_CONTAINER) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    collect_table_blocks(stream, dg.data_start, dg.data_end, 0, scheme, &mut out);
+    out
+}
+
+fn collect_table_blocks(
+    stream: &[u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    scheme: Option<&ColorScheme>,
+    out: &mut Vec<Block>,
+) {
+    if depth > 64 {
+        return;
+    }
+    for_each_child(stream, start, end, |h| match h.rec_type {
+        RT_SPGR_CONTAINER => {
+            if let Some(block) = build_table_block(stream, h, scheme) {
+                out.push(block);
+            } else {
+                collect_table_blocks(stream, h.data_start, h.data_end, depth + 1, scheme, out);
+            }
+        }
+        RT_DG_CONTAINER => {
+            collect_table_blocks(stream, h.data_start, h.data_end, depth + 1, scheme, out);
+        }
+        _ => {}
+    });
+}
+
+/// The anchors of every cell of every detected table group in the drawing —
+/// used to keep cell rectangles out of the free-floating shape list.
+fn table_cell_anchors(stream: &[u8], dg: &RecHeader) -> Vec<escher::ChildAnchor> {
+    let mut out = Vec::new();
+    collect_cell_anchors(stream, dg.data_start, dg.data_end, 0, &mut out);
+    out
+}
+
+fn collect_cell_anchors(
+    stream: &[u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    out: &mut Vec<escher::ChildAnchor>,
+) {
+    if depth > 64 {
+        return;
+    }
+    for_each_child(stream, start, end, |h| match h.rec_type {
+        RT_SPGR_CONTAINER => {
+            let cells = collect_group_cells(stream, h);
+            if grid_layout(&cells).is_some() {
+                out.extend(cells.iter().map(|c| c.anchor));
+            } else {
+                collect_cell_anchors(stream, h.data_start, h.data_end, depth + 1, out);
+            }
+        }
+        RT_DG_CONTAINER => {
+            collect_cell_anchors(stream, h.data_start, h.data_end, depth + 1, out);
+        }
+        _ => {}
+    });
 }
 
 fn rectangle_segments(w: f64, h: f64) -> Vec<PathSeg> {
@@ -955,7 +1328,15 @@ fn walk_escher<F: FnMut(TextRun)>(
         return;
     }
     for_each_child(stream, start, end, |h| match h.rec_type {
-        RT_SPGR_CONTAINER | RT_DG_CONTAINER => {
+        RT_SPGR_CONTAINER => {
+            // A detected table group is imported as a native `Table` block by
+            // `slide_table_blocks`; its cell textboxes must not also leak into
+            // the slide's placeholders.
+            if !is_table_group(stream, h) {
+                walk_escher(stream, h.data_start, h.data_end, depth + 1, scheme, f);
+            }
+        }
+        RT_DG_CONTAINER => {
             walk_escher(stream, h.data_start, h.data_end, depth + 1, scheme, f);
         }
         RT_SP_CONTAINER => {
@@ -2603,5 +2984,307 @@ mod tests {
             run.style.color, None,
             "no ColorSchemeAtom ⇒ scheme index left unresolved"
         );
+    }
+
+    // ── binary table (Escher group of cell rectangles) fixtures ──
+    //
+    // MS-PPT has no table record: a PowerPoint 2002/2003 table is an
+    // `OfficeArtSpgrContainer` whose first `OfficeArtSpContainer` is the group
+    // header and whose remaining SpContainers are the cells — rectangles with
+    // their own fill/line FOPT properties, a ChildAnchor, and an
+    // OfficeArtClientTextbox holding the cell text. Row/column structure is
+    // recoverable only from the cell geometry.
+
+    /// An OfficeArtFsp record for a shape of `shape_type` (1 = rectangle).
+    fn fsp(shape_type: u16) -> Vec<u8> {
+        let mut r = Vec::new();
+        rec_header(&mut r, 2, shape_type, 0xF00A, 8);
+        r.extend_from_slice(&[0; 8]); // spid(4) + flags(4)
+        r
+    }
+
+    /// An OfficeArtFOPT carrying the given simple `(propertyId, value)` pairs.
+    fn fopt(props: &[(u16, u32)]) -> Vec<u8> {
+        let mut r = Vec::new();
+        rec_header(&mut r, 0, props.len() as u16, 0xF00B, (props.len() * 6) as u32);
+        for (id, value) in props {
+            r.extend_from_slice(&id.to_le_bytes());
+            r.extend_from_slice(&value.to_le_bytes());
+        }
+        r
+    }
+
+    /// An OfficeArtChildAnchor (0xF00F): x, y, right, bottom in master units.
+    fn child_anchor(x: i32, y: i32, right: i32, bottom: i32) -> Vec<u8> {
+        let mut r = Vec::new();
+        rec_header(&mut r, 0, 0, 0xF00F, 16);
+        for v in [x, y, right, bottom] {
+            r.extend_from_slice(&v.to_le_bytes());
+        }
+        r
+    }
+
+    /// A table-cell shape: rectangle + FOPT paint + anchor + optional text.
+    fn table_cell(
+        x: i32,
+        y: i32,
+        right: i32,
+        bottom: i32,
+        textbox: Option<Vec<u8>>,
+        props: &[(u16, u32)],
+    ) -> Vec<u8> {
+        let mut inner = fsp(1);
+        inner.extend_from_slice(&fopt(props));
+        inner.extend_from_slice(&child_anchor(x, y, right, bottom));
+        if let Some(tb) = textbox {
+            inner.extend_from_slice(&tb);
+        }
+        container(RT_SP_CONTAINER, 0, inner)
+    }
+
+    /// A cell textbox with plain text (TextHeaderAtom kind 4 = Other).
+    fn cell_textbox(text: &str) -> Vec<u8> {
+        client_textbox(4, text_chars_atom(text))
+    }
+
+    /// The group header SpContainer (OfficeArtSpgr bounds + group Fsp).
+    fn group_header_sp() -> Vec<u8> {
+        let mut inner = Vec::new();
+        rec_header(&mut inner, 1, 0, 0xF009, 16); // OfficeArtSpgr
+        inner.extend_from_slice(&[0; 16]); // rcgBounds
+        inner.extend_from_slice(&fsp(0)); // the group shape itself
+        container(RT_SP_CONTAINER, 0, inner)
+    }
+
+    /// Wrap cell shapes in an OfficeArtSpgrContainer (a shape group).
+    fn shape_group(cells: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut inner = group_header_sp();
+        for c in cells {
+            inner.extend_from_slice(&c);
+        }
+        container(RT_SPGR_CONTAINER, 0, inner)
+    }
+
+    /// The fill COLORREF used across the table fixtures (literal, r=EE g=FF b=C0).
+    const CELL_FILL: (u16, u32) = (0x0181, 0x00C0_FFEE);
+
+    /// A 2x2 table group; column edges x = 800/2000/3200, row edges
+    /// y = 400/1120/1840 (master units; /8 = points). `order` scrambles the
+    /// file order of the cells to prove placement is geometric.
+    fn table_group_2x2(scramble: bool) -> Vec<u8> {
+        let mut cells = vec![
+            table_cell(800, 400, 2000, 1120, Some(cell_textbox("A1")), &[CELL_FILL]),
+            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("B1")), &[CELL_FILL]),
+            table_cell(800, 1120, 2000, 1840, Some(cell_textbox("A2")), &[CELL_FILL]),
+            table_cell(2000, 1120, 3200, 1840, Some(cell_textbox("B2")), &[CELL_FILL]),
+        ];
+        if scramble {
+            cells.swap(0, 3);
+            cells.swap(1, 2);
+        }
+        shape_group(cells)
+    }
+
+    /// Find the first native table in a slide's shape blocks.
+    fn slide_table(slide: &Slide) -> Option<&crate::model::Table> {
+        slide.shapes.iter().find_map(|b| match &b.kind {
+            BlockKind::Table(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn table_group_is_reconstructed_as_native_table() {
+        let bytes = build_ppt(&[(2, 256, table_group_2x2(false))], &[]);
+        let doc = ppt_to_model(&bytes).expect("table slide must parse");
+        let slides = collect_slides(&doc);
+        assert_eq!(slides.len(), 1);
+        let block = slides[0]
+            .shapes
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Table(_)))
+            .expect("a native table block");
+        assert_eq!(
+            block.frame,
+            Some(Rect::new(100.0, 50.0, 300.0, 180.0)),
+            "table frame = union of the cell anchors, in points"
+        );
+        let BlockKind::Table(table) = &block.kind else {
+            unreachable!()
+        };
+        assert_eq!(table.col_widths, vec![150.0, 150.0], "two 150pt columns");
+        assert_eq!(table.rows.len(), 2, "two rows");
+        assert_eq!(table.rows[0].height, Some(90.0));
+        assert_eq!(table.rows[1].height, Some(90.0));
+        assert_eq!(table.rows[0].cells.len(), 2);
+        assert_eq!(table.rows[1].cells.len(), 2);
+        assert!(blocks_text(&table.rows[0].cells[0].blocks).contains("A1"));
+        assert!(blocks_text(&table.rows[0].cells[1].blocks).contains("B1"));
+        assert!(blocks_text(&table.rows[1].cells[0].blocks).contains("A2"));
+        assert!(blocks_text(&table.rows[1].cells[1].blocks).contains("B2"));
+        // The cell fill becomes the cell shading.
+        let expect_fill = colorref_to_rgb(CELL_FILL.1, None);
+        assert_eq!(table.rows[0].cells[0].shading, expect_fill);
+        assert_eq!(table.rows[1].cells[1].shading, expect_fill);
+    }
+
+    #[test]
+    fn table_cells_are_placed_by_geometry_not_file_order() {
+        let bytes = build_ppt(&[(2, 256, table_group_2x2(true))], &[]);
+        let doc = ppt_to_model(&bytes).expect("table slide must parse");
+        let slides = collect_slides(&doc);
+        let table = slide_table(&slides[0]).expect("a native table");
+        assert!(blocks_text(&table.rows[0].cells[0].blocks).contains("A1"));
+        assert!(blocks_text(&table.rows[0].cells[1].blocks).contains("B1"));
+        assert!(blocks_text(&table.rows[1].cells[0].blocks).contains("A2"));
+        assert!(blocks_text(&table.rows[1].cells[1].blocks).contains("B2"));
+    }
+
+    #[test]
+    fn table_cells_leave_no_shape_or_placeholder_duplicates() {
+        let bytes = build_ppt(&[(2, 256, table_group_2x2(false))], &[]);
+        let doc = ppt_to_model(&bytes).expect("table slide must parse");
+        let slides = collect_slides(&doc);
+        let slide = &slides[0];
+        assert_eq!(
+            slide.shapes.len(),
+            1,
+            "only the table block remains — the four cell rectangles are gone"
+        );
+        assert!(matches!(slide.shapes[0].kind, BlockKind::Table(_)));
+        let text = slide_text(slide);
+        for cell in ["A1", "B1", "A2", "B2"] {
+            assert!(
+                !text.contains(cell),
+                "cell text {cell} must not leak into placeholders: {text}"
+            );
+        }
+    }
+
+    /// A `StyleTextPropAtom` marking the whole text bold (single runs).
+    fn style_atom_bold(text_len: usize) -> Vec<u8> {
+        let count = (text_len + 1) as u32; // runs cover the trailing ¶ mark
+        let mut body = Vec::new();
+        body.extend_from_slice(&count.to_le_bytes()); // paragraph run count
+        body.extend_from_slice(&0u32.to_le_bytes()); // PFMasks: none
+        body.extend_from_slice(&count.to_le_bytes()); // character run count
+        body.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // CFMasks.styleFlags
+        body.extend_from_slice(&0x0001u16.to_le_bytes()); // bold
+        let mut r = Vec::new();
+        rec_header(&mut r, 0, 0, RT_STYLE_TEXT_PROP_ATOM, body.len() as u32);
+        r.extend_from_slice(&body);
+        r
+    }
+
+    #[test]
+    fn table_cell_styles_and_borders_survive() {
+        let stroke = (0x01C0, 0x0000_8000u32); // literal green-ish line colour
+        let width = (0x01CB, 25_400u32); // 2pt in EMU
+        let styled = styled_client_textbox(4, text_chars_atom("A1"), style_atom_bold(2));
+        let group = shape_group(vec![
+            table_cell(800, 400, 2000, 1120, Some(styled), &[CELL_FILL, stroke, width]),
+            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("B1")), &[CELL_FILL]),
+            table_cell(800, 1120, 2000, 1840, Some(cell_textbox("A2")), &[CELL_FILL]),
+            table_cell(2000, 1120, 3200, 1840, Some(cell_textbox("B2")), &[CELL_FILL]),
+        ]);
+        let bytes = build_ppt(&[(2, 256, group)], &[]);
+        let doc = ppt_to_model(&bytes).expect("table slide must parse");
+        let slides = collect_slides(&doc);
+        let table = slide_table(&slides[0]).expect("a native table");
+        let cell = &table.rows[0].cells[0];
+        // Character style (bold) survives inside the cell's paragraph runs.
+        let BlockKind::Paragraph(p) = &cell.blocks[0].kind else {
+            panic!("cell content must stay paragraphs");
+        };
+        let Some(Inline::Run(run)) = p.runs.first() else {
+            panic!("a styled run");
+        };
+        assert!(run.style.bold, "bold from StyleTextPropAtom");
+        // The cell's line colour/width becomes per-cell borders on all sides.
+        let stroke_rgb = colorref_to_rgb(stroke.1, None).expect("literal colour");
+        for side in &cell.borders {
+            let border = side.as_ref().expect("every side bordered");
+            assert_eq!(border.width_pt, 2.0);
+            assert_eq!(border.color, stroke_rgb);
+        }
+        // An unstroked cell declares no border regime of its own.
+        assert!(!table.rows[0].cells[1].has_borders());
+    }
+
+    #[test]
+    fn non_tiling_group_falls_back_to_shapes_and_text() {
+        // Four rectangles, but the last is shifted: the cells no longer tile a
+        // complete grid, so the group must NOT become a table — the historical
+        // shapes + text-placeholders behaviour applies instead.
+        let group = shape_group(vec![
+            table_cell(800, 400, 2000, 1120, Some(cell_textbox("A1")), &[CELL_FILL]),
+            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("B1")), &[CELL_FILL]),
+            table_cell(800, 1120, 2000, 1840, Some(cell_textbox("A2")), &[CELL_FILL]),
+            table_cell(2040, 1120, 3240, 1840, Some(cell_textbox("B2")), &[CELL_FILL]),
+        ]);
+        let bytes = build_ppt(&[(2, 256, group)], &[]);
+        let doc = ppt_to_model(&bytes).expect("slide must parse");
+        let slides = collect_slides(&doc);
+        assert!(slide_table(&slides[0]).is_none(), "no native table");
+        let text = slide_text(&slides[0]);
+        for cell in ["A1", "B1", "A2", "B2"] {
+            assert!(text.contains(cell), "cell text kept as placeholder: {cell}");
+        }
+    }
+
+    #[test]
+    fn undersized_group_is_not_a_table() {
+        // Only two aligned cells: below the 4-cell minimum, stays shapes+text.
+        let group = shape_group(vec![
+            table_cell(800, 400, 2000, 1120, Some(cell_textbox("L")), &[CELL_FILL]),
+            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("R")), &[CELL_FILL]),
+        ]);
+        let bytes = build_ppt(&[(2, 256, group)], &[]);
+        let doc = ppt_to_model(&bytes).expect("slide must parse");
+        let slides = collect_slides(&doc);
+        assert!(slide_table(&slides[0]).is_none(), "2 cells ⇒ no table");
+        assert!(slide_text(&slides[0]).contains("L"));
+    }
+
+    #[test]
+    fn table_coexists_with_title_notes_and_master_text() {
+        let mut sp = sp_with_text(0, text_bytes_atom("Deck Title"));
+        sp.extend_from_slice(&table_group_2x2(false));
+        let notes_sp = sp_with_text(2, text_bytes_atom("note body"));
+        let master = sp_with_text(8, text_chars_atom("MASQUE"));
+        let doc_stream = build_doc_stream_with_master(
+            &[(4, 256, sp)],
+            &[(5, 256, notes_sp)],
+            Some((2, master)),
+        );
+        let bytes = build_ppt_cfb(
+            &current_user_stream(doc_stream.offset_user_edit),
+            &doc_stream.bytes,
+        );
+        let doc = ppt_to_model(&bytes).expect("deck must parse");
+        let slides = collect_slides(&doc);
+        assert_eq!(slides.len(), 1);
+        // The table is there, positioned, and the rest of the deck survived.
+        assert!(slide_table(&slides[0]).is_some(), "table present");
+        let text = slide_text(&slides[0]);
+        assert!(text.contains("Deck Title"), "title kept");
+        assert!(text.contains("MASQUE"), "master text kept");
+        let notes = slides[0].notes.as_ref().expect("notes kept");
+        assert!(blocks_text(notes).contains("note body"));
+    }
+
+    #[test]
+    fn truncated_table_input_never_panics() {
+        let bytes = build_ppt(&[(2, 256, table_group_2x2(false))], &[]);
+        for cut in [
+            16,
+            600,
+            bytes.len() / 4,
+            bytes.len() / 2,
+            bytes.len().saturating_sub(16),
+        ] {
+            let cut = cut.min(bytes.len());
+            let _ = ppt_to_model(&bytes[..cut]);
+        }
     }
 }

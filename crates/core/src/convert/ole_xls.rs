@@ -369,6 +369,16 @@ struct XfRec {
     font_idx: u16,
     /// Index into the FORMAT table (or a built-in id).
     fmt_idx: u16,
+    /// `true` for a *style* XF (vs a cell XF) — bit 2 of the type/protection
+    /// word at offset 4. Style XFs always own their attributes.
+    is_style: bool,
+    /// Parent style-XF index (bits 4–15 of the word at offset 4); `0xFFF`
+    /// means "no parent" (the value style XFs carry).
+    parent_xf: u16,
+    /// `fAtrNum`: for a cell XF, whether its own `fmt_idx` applies (set) or the
+    /// parent style's number format is inherited instead (clear) — the BIFF
+    /// equivalent of OOXML's `applyNumberFormat`.
+    fmt_used: bool,
     /// Horizontal alignment code (low 3 bits of the alignment byte).
     halign: u8,
     /// Vertical alignment code (bits 4–6 of the alignment byte).
@@ -392,6 +402,10 @@ struct BoundSheet {
 /// each worksheet.
 #[derive(Default)]
 struct Globals {
+    /// `true` when the globals BOF declares version ≥ 0x0600 (BIFF8) — selects
+    /// the FORMAT/XF record layouts. Set by [`parse_globals`]; the `Default`
+    /// (`false`) is only a placeholder before it runs.
+    biff8: bool,
     sst: Vec<String>,
     fonts: Vec<FontRec>,
     xfs: Vec<XfRec>,
@@ -439,8 +453,10 @@ fn parse_font(d: &[u8]) -> FontRec {
     f
 }
 
-/// Decode a short (1-byte-count) BIFF8 string body of `nchars` code units that
-/// does **not** span a CONTINUE (font/format names always fit one record).
+/// Decode a short (1-byte-count) string body of `nchars` code units that
+/// needs no per-segment grbit handling: BIFF8 font/sheet names (they always
+/// fit one record) and BIFF≤7 byte strings (a CONTINUE there carries plain
+/// bytes, no fresh flag).
 fn read_short_string(d: &[u8], nchars: usize, wide: bool) -> String {
     let mut units = Vec::with_capacity(nchars.min(1 << 16));
     let mut o = 0usize;
@@ -462,11 +478,30 @@ fn read_short_string(d: &[u8], nchars: usize, wide: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Parse an XF record body into an [`XfRec`].
-fn parse_xf(d: &[u8]) -> XfRec {
+/// XF type/protection word (offset 4): the XF is a *style* XF when bit 2 is
+/// set; the parent style-XF index lives in bits 4–15 (`0xFFF` = none).
+const XF_TYPE_STYLE: u16 = 0x0004;
+/// "No parent" marker in the XF parent field.
+const XF_PARENT_NONE: u16 = 0x0FFF;
+/// Used-attributes flag "number format applies" (`fAtrNum`): bit 2 of the
+/// used-attributes byte — at offset 9 in a BIFF8 XF, and bit 10 of the
+/// alignment word at offset 6 in a BIFF5 XF (the same mask on a `u16` read
+/// one byte earlier).
+const XF_USED_NUMFMT: u16 = 0x0400;
+
+/// Parse an XF record body into an [`XfRec`]. `biff8` selects the BIFF8
+/// (20-byte) or BIFF5 (16-byte) field layout.
+fn parse_xf(d: &[u8], biff8: bool) -> XfRec {
+    let type_prot = u16_at(d, 4).unwrap_or(0);
+    // Used-attributes flags: byte 9 in BIFF8 (read here as the high byte of
+    // the u16 at 8), bits 10–15 of the alignment word at 6 in BIFF5.
+    let used = u16_at(d, if biff8 { 8 } else { 6 }).unwrap_or(0);
     let mut xf = XfRec {
         font_idx: u16_at(d, 0).unwrap_or(0),
         fmt_idx: u16_at(d, 2).unwrap_or(0),
+        is_style: type_prot & XF_TYPE_STYLE != 0,
+        parent_xf: (type_prot >> 4) & XF_PARENT_NONE,
+        fmt_used: used & XF_USED_NUMFMT != 0,
         ..XfRec::default()
     };
     // Alignment byte at offset 6: bits 0–2 halign, bit 3 wrap, bits 4–6 valign.
@@ -487,12 +522,22 @@ fn parse_xf(d: &[u8]) -> XfRec {
     xf
 }
 
-/// Parse a FORMAT record (format id + format string) into `(id, code)`.
-fn parse_format(d: &[u8]) -> Option<(u16, String)> {
+/// Parse a FORMAT record (format id + format string) into `(id, code)`. The
+/// BIFF8 body is a `u16`-counted unicode string that may straddle `CONTINUE`
+/// records (`breaks` — a fresh grbit opens each new segment, exactly like an
+/// SST string); the BIFF≤7 body is a byte string with a 1-byte count and no
+/// compression flag. Truncated bodies reject (id only) or degrade to a
+/// partial code, never panic.
+fn parse_format(d: &[u8], breaks: &[usize], biff8: bool) -> Option<(u16, String)> {
     let id = u16_at(d, 0)?;
-    let nchars = u16_at(d, 2)? as usize;
-    let wide = u8_at(d, 4)? & 0x01 != 0;
-    let code = read_short_string(d.get(5..)?, nchars, wide);
+    let code = if biff8 {
+        let mut cur = SstCursor::new(d, breaks);
+        cur.pos = 2; // past the ifmt word
+        cur.read_string()?
+    } else {
+        let nchars = u8_at(d, 2)? as usize;
+        read_short_string(d.get(3..)?, nchars, false)
+    };
     Some((id, code))
 }
 
@@ -796,7 +841,14 @@ const DEFAULT_PALETTE: &[[f64; 3]] = &[
 ];
 
 /// Built-in number-format code for a format id when no FORMAT record overrode
-/// it. Covers the common built-ins (ISO 29500 / BIFF8); unknown ids ⇒ `None`.
+/// it. Covers every **locale-independent** BIFF8 built-in (MS-XLS `FORMAT`
+/// built-in table / ECMA-376 §18.8.30): plain and grouped numbers, red-negative
+/// variants, percentages, scientific, fractions, dates, times, the
+/// currency-free accounting layouts, and the text placeholder. Ids whose
+/// built-in code depends on the user's locale — 23–36 (system date/time),
+/// 42/44 (accounting with the locale currency symbol) and 50–58 (East-Asian
+/// variants) — stay unmapped, as do unknown ids: a guessed code would be
+/// wrong, so `None` ("General") is the honest answer.
 fn builtin_format(id: u16) -> Option<&'static str> {
     Some(match id {
         0 => return None, // "General" ⇒ no explicit code (matches XLSX default)
@@ -822,8 +874,12 @@ fn builtin_format(id: u16) -> Option<&'static str> {
         20 => "h:mm",
         21 => "h:mm:ss",
         22 => "m/d/yyyy h:mm",
-        37 | 38 => "#,##0",
-        39 | 40 => "#,##0.00",
+        37 => "#,##0_);(#,##0)",
+        38 => "#,##0_);[Red](#,##0)",
+        39 => "#,##0.00_);(#,##0.00)",
+        40 => "#,##0.00_);[Red](#,##0.00)",
+        41 => "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)",
+        43 => "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)",
         45 => "mm:ss",
         46 => "[h]:mm:ss",
         47 => "mmss.0",
@@ -1671,7 +1727,12 @@ fn parse_globals(stream: &[u8]) -> Option<Globals> {
     if first.typ != REC_BOF || bof_substream(&first.data).is_some_and(|dt| dt != BOF_GLOBALS) {
         return None;
     }
-    let mut g = Globals::default();
+    // BIFF8 writes version 0x0600 in the globals BOF (BIFF5/7: 0x0500); a
+    // missing version keeps the BIFF8 assumption the rest of this reader makes.
+    let mut g = Globals {
+        biff8: u16_at(&first.data, 0).is_none_or(|vers| vers >= 0x0600),
+        ..Globals::default()
+    };
     while let Some(rec) = rr.next() {
         match rec.typ {
             REC_EOF => break,
@@ -1685,9 +1746,9 @@ fn parse_globals(stream: &[u8]) -> Option<Globals> {
                     g.fonts.push(dup);
                 }
             }
-            REC_XF => g.xfs.push(parse_xf(&rec.data)),
+            REC_XF => g.xfs.push(parse_xf(&rec.data, g.biff8)),
             REC_FORMAT => {
-                if let Some((id, code)) = parse_format(&rec.data) {
+                if let Some((id, code)) = parse_format(&rec.data, &seg_breaks(&rec), g.biff8) {
                     g.formats.insert(id, code);
                 }
             }
@@ -2143,7 +2204,7 @@ fn materialize_cell(pc: &ParsedCell, g: &Globals) -> SheetCell {
         cell.style = char_style_from_font(font, &g.palette);
     }
 
-    cell.number_format = resolve_format(xf.fmt_idx, g);
+    cell.number_format = effective_fmt_idx(g, pc.xf).and_then(|idx| resolve_format(idx, g));
     cell.align = halign_to_model(xf.halign);
     cell.vertical_align = valign_to_model(xf.valign);
     cell.wrap = xf.wrap;
@@ -2187,6 +2248,30 @@ fn char_style_from_font(font: &FontRec, palette: &[[f64; 3]]) -> CharStyle {
         vertical_align: crate::model::VAlign::Baseline,
         ..Default::default()
     }
+}
+
+/// The format id that actually applies to a cell styled by XF `xf_idx`: the
+/// XF's own `ifmt` when it is a style XF or its `fAtrNum` used-flag is set;
+/// otherwise (MS-XLS XF inheritance) the `ifmt` of the nearest ancestor that
+/// owns its format. The parent walk is cycle-guarded; when no ancestor owns a
+/// format — broken producers that zero the used-attributes byte entirely —
+/// the cell XF's own `ifmt` is used rather than dropping the format.
+fn effective_fmt_idx(g: &Globals, xf_idx: u16) -> Option<u16> {
+    let mut idx = xf_idx as usize;
+    let mut hops = 0usize;
+    loop {
+        let xf = g.xfs.get(idx)?;
+        if xf.is_style || xf.fmt_used {
+            return Some(xf.fmt_idx);
+        }
+        let parent = xf.parent_xf as usize;
+        if parent == idx || parent == XF_PARENT_NONE as usize || hops >= g.xfs.len() {
+            break;
+        }
+        idx = parent;
+        hops += 1;
+    }
+    g.xfs.get(xf_idx as usize).map(|xf| xf.fmt_idx)
 }
 
 /// Resolve a format id to its code string: a FORMAT-record override first, then
@@ -4002,6 +4087,393 @@ mod tests {
                 Some("#,##0.00".to_string()),
                 Some("#,##0.00;[Red]-#,##0.00".to_string()),
             ]
+        );
+    }
+
+    // ── Number formats: full built-in table, custom FORMAT, XF fAtrNum ──
+
+    /// Encode a 20-byte BIFF8 XF record body: font/format indexes at 0/2, the
+    /// type+parent word at 4 (bit 2 = style XF, bits 4–15 = parent index) and
+    /// the used-attributes byte at 9 (bit 2 = the number format applies).
+    fn xf_record(font_idx: u16, fmt_idx: u16, type_parent: u16, used_attrs: u8) -> Vec<u8> {
+        let mut xf = vec![0u8; 20];
+        put_u16(&mut xf, 0, font_idx);
+        put_u16(&mut xf, 2, fmt_idx);
+        put_u16(&mut xf, 4, type_parent);
+        xf[9] = used_attrs;
+        xf
+    }
+
+    /// Encode a BIFF8 FORMAT record body (`ifmt` + unicode format string).
+    /// `wide` selects the UTF-16 (uncompressed) form.
+    fn format_record(id: u16, code: &str, wide: bool) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&id.to_le_bytes());
+        d.extend_from_slice(&(code.chars().count() as u16).to_le_bytes());
+        if wide {
+            d.push(0x01);
+            for u in code.encode_utf16() {
+                d.extend_from_slice(&u.to_le_bytes());
+            }
+        } else {
+            d.push(0x00);
+            // BIFF8 "compressed" unicode = the low byte of each UTF-16 unit.
+            for u in code.encode_utf16() {
+                assert!(u <= 0xFF, "compressed fixture chars must fit one byte");
+                d.push(u as u8);
+            }
+        }
+        d
+    }
+
+    /// Build a one-sheet workbook whose globals carry `xfs` (XF record bodies,
+    /// in order) plus whatever `extra_globals` adds, and whose sheet has one
+    /// NUMBER cell per XF (cell at column i uses XF i, value 1.0).
+    fn xls_with_xfs(xfs: &[Vec<u8>], extra_globals: impl FnOnce(&mut Biff)) -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        for xf in xfs {
+            b.rec(REC_XF, xf);
+        }
+        extra_globals(&mut b);
+        let bs_off = b.rec(REC_BOUNDSHEET, &boundsheet(0, "S"));
+        b.eof();
+        b.patch_boundsheet_bof(bs_off);
+        b.bof(BOF_WORKSHEET);
+        for col in 0..xfs.len() as u16 {
+            let mut num = cell_header(0, col, col); // cell at column `col` uses XF `col`
+            num.extend_from_slice(&1.0f64.to_le_bytes());
+            b.rec(REC_NUMBER, &num);
+        }
+        b.eof();
+        build_cfb("Workbook", &b.buf)
+    }
+
+    /// The `number_format` of every cell of the first row, in order.
+    fn cell_codes(doc: &Document) -> Vec<Option<String>> {
+        first_sheet(doc).rows[0]
+            .cells
+            .iter()
+            .map(|c| c.number_format.clone())
+            .collect()
+    }
+
+    #[test]
+    fn builtin_format_table_covers_all_locale_independent_ids() {
+        // The complete locale-independent BIFF8 built-in table (MS-XLS FORMAT
+        // built-ins / ECMA-376 §18.8.30), family by family.
+        let table: &[(u16, &str)] = &[
+            // Plain numbers.
+            (1, "0"),
+            (2, "0.00"),
+            (3, "#,##0"),
+            (4, "#,##0.00"),
+            // Thousands separators with a (red) negative section.
+            (5, "#,##0"),
+            (6, "#,##0;[Red]-#,##0"),
+            (7, "#,##0.00"),
+            (8, "#,##0.00;[Red]-#,##0.00"),
+            // Percentages.
+            (9, "0%"),
+            (10, "0.00%"),
+            // Scientific.
+            (11, "0.00E+00"),
+            (48, "##0.0E+0"),
+            // Fractions.
+            (12, "# ?/?"),
+            (13, "# ??/??"),
+            // Dates.
+            (14, "m/d/yyyy"),
+            (15, "d-mmm-yy"),
+            (16, "d-mmm"),
+            (17, "mmm-yy"),
+            (22, "m/d/yyyy h:mm"),
+            // Times.
+            (18, "h:mm AM/PM"),
+            (19, "h:mm:ss AM/PM"),
+            (20, "h:mm"),
+            (21, "h:mm:ss"),
+            (45, "mm:ss"),
+            (46, "[h]:mm:ss"),
+            (47, "mmss.0"),
+            // Text placeholder.
+            (49, "@"),
+            // Parenthesised-negative and accounting layouts (no currency
+            // symbol — those would be locale-dependent).
+            (37, "#,##0_);(#,##0)"),
+            (38, "#,##0_);[Red](#,##0)"),
+            (39, "#,##0.00_);(#,##0.00)"),
+            (40, "#,##0.00_);[Red](#,##0.00)"),
+            (41, "_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)"),
+            (43, "_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)"),
+        ];
+        for (id, code) in table {
+            assert_eq!(builtin_format(*id), Some(*code), "id {id}");
+        }
+    }
+
+    #[test]
+    fn builtin_format_skips_locale_dependent_and_unknown_ids() {
+        // 0 = General (no code), 23–36 / 50–58 = locale-dependent (system
+        // date/time and East-Asian variants), 42/44 = accounting with the
+        // locale currency symbol, 164+ = custom ids needing a FORMAT record:
+        // none of these may be invented.
+        for id in [0u16, 42, 44, 164, 0xFFFF] {
+            assert_eq!(builtin_format(id), None, "id {id}");
+        }
+        for id in 23u16..=36 {
+            assert_eq!(builtin_format(id), None, "locale id {id}");
+        }
+        for id in 50u16..=58 {
+            assert_eq!(builtin_format(id), None, "east-asian id {id}");
+        }
+    }
+
+    #[test]
+    fn builtin_format_ids_of_every_family_reach_the_cells() {
+        // One XF per format family (used-attributes byte 0xFC: every group
+        // applies, like real Excel cell XFs); the codes must land on the cells.
+        let fmts = [1u16, 9, 11, 12, 14, 18, 45, 48, 49, 41, 43];
+        let xfs: Vec<Vec<u8>> = fmts.iter().map(|&f| xf_record(0, f, 0, 0xFC)).collect();
+        let doc = xls_to_model(&xls_with_xfs(&xfs, |_| {})).expect("xls → model");
+        let owned = cell_codes(&doc);
+        let codes: Vec<Option<&str>> = owned.iter().map(|c| c.as_deref()).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some("0"),
+                Some("0%"),
+                Some("0.00E+00"),
+                Some("# ?/?"),
+                Some("m/d/yyyy"),
+                Some("h:mm AM/PM"),
+                Some("mm:ss"),
+                Some("##0.0E+0"),
+                Some("@"),
+                Some("_(* #,##0_);_(* (#,##0);_(* \"-\"_);_(@_)"),
+                Some("_(* #,##0.00_);_(* (#,##0.00);_(* \"-\"??_);_(@_)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_format_record_round_trips_the_exact_string() {
+        // A FORMAT record for custom id 164: the cell must carry the code
+        // byte-for-byte (escapes, literals and all) so a re-export round-trips.
+        let code = "#,##0.00\" £\";[Red]\\-#,##0.00\" £\"";
+        let xfs = vec![xf_record(0, 164, 0, 0xFC)];
+        let xls = xls_with_xfs(&xfs, |b| {
+            b.rec(REC_FORMAT, &format_record(164, code, false));
+        });
+        let doc = xls_to_model(&xls).expect("xls → model");
+        assert_eq!(cell_codes(&doc), vec![Some(code.to_string())]);
+    }
+
+    #[test]
+    fn custom_format_record_overrides_a_builtin_id() {
+        // A FORMAT record for built-in id 5 wins over the built-in code.
+        let xfs = vec![xf_record(0, 5, 0, 0xFC)];
+        let xls = xls_with_xfs(&xfs, |b| {
+            b.rec(REC_FORMAT, &format_record(5, "0.000", false));
+        });
+        let doc = xls_to_model(&xls).expect("xls → model");
+        assert_eq!(cell_codes(&doc), vec![Some("0.000".to_string())]);
+    }
+
+    #[test]
+    fn wide_format_record_decodes_utf16_exactly() {
+        // grbit 0x01 ⇒ 16-bit characters; a non-ASCII literal must survive.
+        let xfs = vec![xf_record(0, 165, 0, 0xFC)];
+        let xls = xls_with_xfs(&xfs, |b| {
+            b.rec(REC_FORMAT, &format_record(165, "0.0\" €\"", true));
+        });
+        let doc = xls_to_model(&xls).expect("xls → model");
+        assert_eq!(cell_codes(&doc), vec![Some("0.0\" €\"".to_string())]);
+    }
+
+    #[test]
+    fn format_record_split_across_continue_reassembles_with_fresh_grbit() {
+        // The string's character data straddles a CONTINUE boundary: the first
+        // segment holds the compressed head, the CONTINUE opens with a fresh
+        // grbit (0x01) and the wide tail. The reassembled code must be exact.
+        let head = "0.00";
+        let tail = "€".repeat(10);
+        let mut first = Vec::new();
+        first.extend_from_slice(&164u16.to_le_bytes()); // ifmt
+        let total_chars = head.chars().count() + tail.chars().count();
+        first.extend_from_slice(&(total_chars as u16).to_le_bytes());
+        first.push(0x00); // compressed head
+        first.extend_from_slice(head.as_bytes());
+        let mut cont = vec![0x01u8]; // fresh grbit: wide tail
+        for u in tail.encode_utf16() {
+            cont.extend_from_slice(&u.to_le_bytes());
+        }
+
+        let xfs = vec![xf_record(0, 164, 0, 0xFC)];
+        let xls = xls_with_xfs(&xfs, |b| {
+            b.rec(REC_FORMAT, &first);
+            b.rec(REC_CONTINUE, &cont);
+        });
+        let doc = xls_to_model(&xls).expect("xls → model");
+        let expected = format!("{head}{tail}");
+        assert_eq!(cell_codes(&doc), vec![Some(expected)]);
+    }
+
+    #[test]
+    fn xf_fatnum_flag_clear_inherits_the_parent_style_format() {
+        // XF0: a style XF (bit 2 set, parent 0xFFF) carrying date format 14.
+        // XF1: a cell XF with fAtrNum CLEAR (byte 9 = 0x00) and ifmt 0 →
+        // inherits the parent style's format. XF2: fAtrNum SET (0x04) with
+        // ifmt 9 → its own format wins over the parent's.
+        let xfs = vec![
+            xf_record(0, 14, 0x0004 | (0x0FFF << 4), 0x00),
+            xf_record(0, 0, 0, 0x00),
+            xf_record(0, 9, 0, 0x04),
+        ];
+        let doc = xls_to_model(&xls_with_xfs(&xfs, |_| {})).expect("xls → model");
+        assert_eq!(
+            cell_codes(&doc),
+            vec![
+                Some("m/d/yyyy".to_string()),
+                Some("m/d/yyyy".to_string()),
+                Some("0%".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn xf_fatnum_clear_with_parent_general_resolves_to_general() {
+        // A cell XF with fAtrNum clear whose parent style has no format
+        // resolves to General (None) even when its own ifmt is set — the flag
+        // says the ifmt is not the cell's.
+        let xfs = vec![
+            xf_record(0, 0, 0x0004 | (0x0FFF << 4), 0x00), // style, General
+            xf_record(0, 14, 0, 0x00),                     // cell, fAtrNum clear
+        ];
+        let doc = xls_to_model(&xls_with_xfs(&xfs, |_| {})).expect("xls → model");
+        assert_eq!(cell_codes(&doc), vec![None, None]);
+    }
+
+    #[test]
+    fn xf_fatnum_clear_without_owning_parent_keeps_own_format() {
+        // Defensive: producers that zero the used-attributes byte entirely
+        // (parent chain owns nothing — XF0 is itself a plain cell XF). The
+        // cell's own ifmt is used rather than dropping the format.
+        let xfs = vec![
+            xf_record(0, 0, 0, 0x00), // plain cell XF, no flags at all
+            xf_record(0, 9, 0, 0x00), // parent 0, fAtrNum clear, ifmt 9
+        ];
+        let doc = xls_to_model(&xls_with_xfs(&xfs, |_| {})).expect("xls → model");
+        assert_eq!(
+            cell_codes(&doc),
+            vec![None, Some("0%".to_string())]
+        );
+    }
+
+    #[test]
+    fn xf_parent_cycle_is_safe() {
+        // Two cell XFs parenting each other, both with fAtrNum clear: the walk
+        // must terminate (no hang) and fall back to each XF's own ifmt.
+        let xfs = vec![
+            xf_record(0, 9, 1 << 4, 0x00),  // parent = XF1
+            xf_record(0, 11, 0 << 4, 0x00), // parent = XF0
+        ];
+        let doc = xls_to_model(&xls_with_xfs(&xfs, |_| {})).expect("xls → model");
+        assert_eq!(
+            cell_codes(&doc),
+            vec![Some("0%".to_string()), Some("0.00E+00".to_string())]
+        );
+    }
+
+    #[test]
+    fn biff5_format_record_and_xf_flag_parse() {
+        // A BIFF5 ("Book") workbook: the FORMAT record body is a byte string
+        // (1-byte count, no grbit) and the XF's fAtrNum lives in bit 10 of the
+        // alignment word at offset 6. XF0 = style XF (fmt 9); XF1 = cell XF,
+        // flag clear → inherits "0%"; XF2 = cell XF, flag set → its own
+        // custom format.
+        let mut b = Biff::new();
+        // Globals BOF with version 0x0500 (BIFF5/7).
+        let mut bof = vec![0u8; 16];
+        put_u16(&mut bof, 0, 0x0500);
+        put_u16(&mut bof, 2, BOF_GLOBALS);
+        b.rec(REC_BOF, &bof);
+        // XF0: style XF, fmt 9 (16-byte BIFF5 body; offsets 0/2/4/6 matter).
+        let mut xf0 = vec![0u8; 16];
+        put_u16(&mut xf0, 2, 9);
+        put_u16(&mut xf0, 4, 0x0004 | (0x0FFF << 4));
+        b.rec(REC_XF, &xf0);
+        // XF1: cell XF, parent 0, fAtrNum clear (bits 10–15 of u16@6 = 0).
+        let xf1 = vec![0u8; 16];
+        b.rec(REC_XF, &xf1);
+        // XF2: cell XF, parent 0, fAtrNum set (bit 10), fmt 164.
+        let mut xf2 = vec![0u8; 16];
+        put_u16(&mut xf2, 2, 164);
+        put_u16(&mut xf2, 6, 0x0400);
+        b.rec(REC_XF, &xf2);
+        // FORMAT, BIFF5 byte-string layout: ifmt, 1-byte count, bytes.
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&164u16.to_le_bytes());
+        fmt.push(7u8);
+        fmt.extend_from_slice(b"#,##0.0");
+        b.rec(REC_FORMAT, &fmt);
+        let bs_off = b.rec(REC_BOUNDSHEET, &boundsheet(0, "S"));
+        b.eof();
+        b.patch_boundsheet_bof(bs_off);
+        b.bof(BOF_WORKSHEET);
+        for col in 0u16..3 {
+            let mut num = cell_header(0, col, col);
+            num.extend_from_slice(&1.0f64.to_le_bytes());
+            b.rec(REC_NUMBER, &num);
+        }
+        b.eof();
+
+        let doc = xls_to_model(&build_cfb("Book", &b.buf)).expect("biff5 → model");
+        assert_eq!(
+            cell_codes(&doc),
+            vec![
+                Some("0%".to_string()),
+                Some("0%".to_string()),
+                Some("#,##0.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_format_and_xf_records_are_safe() {
+        // A FORMAT record with only the id (no string at all) is skipped; a
+        // FORMAT with an absurd char count degrades to a partial code; a
+        // 3-byte XF yields a plain cell. No panic anywhere.
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        // Id-only FORMAT (2 bytes): unparseable → ignored.
+        b.rec(REC_FORMAT, &164u16.to_le_bytes());
+        // FORMAT with cch 1000 but 3 bytes of data.
+        let mut greedy = Vec::new();
+        greedy.extend_from_slice(&165u16.to_le_bytes());
+        greedy.extend_from_slice(&1000u16.to_le_bytes());
+        greedy.push(0x00);
+        greedy.extend_from_slice(b"0.0");
+        b.rec(REC_FORMAT, &greedy);
+        // XF0: truncated to 3 bytes (font idx + half the fmt idx) ⇒ General.
+        b.rec(REC_XF, &[0u8, 0, 9]);
+        // XF1: plain cell XF, fmt 165 (the greedy FORMAT).
+        b.rec(REC_XF, &xf_record(0, 165, 0, 0xFC));
+        let bs_off = b.rec(REC_BOUNDSHEET, &boundsheet(0, "S"));
+        b.eof();
+        b.patch_boundsheet_bof(bs_off);
+        b.bof(BOF_WORKSHEET);
+        for col in 0u16..2 {
+            let mut num = cell_header(0, col, col);
+            num.extend_from_slice(&1.0f64.to_le_bytes());
+            b.rec(REC_NUMBER, &num);
+        }
+        b.eof();
+        let doc = xls_to_model(&build_cfb("Workbook", &b.buf)).expect("safe parse");
+        assert_eq!(
+            cell_codes(&doc),
+            vec![None, Some("0.0".to_string())],
+            "truncated XF ⇒ General, partial FORMAT code kept"
         );
     }
 
