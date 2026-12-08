@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.70] - 2026-12-08
+
+### Added
+
+- Route legacy XLS Bar/Column groups carrying a BIFF `Chart3d` record through
+  the native 3D renderer instead of flattening them to 2D. Read the group-level
+  `Chart3DBarShape` (`0x105F`) riser/taper bytes into all six box, cylinder,
+  cone and pyramid shapes, including both `ToMax` variants and horizontal bars.
+- Transpose `fTranspose`, `fStacked`, `f100`, `pcGap` and `pcOverlap`; `f100`
+  only applies with `fStacked`, and shape records without `Chart3d` or on other
+  plot groups are ignored as MS-XLS requires. Invalid shapes use the box default.
+  Other 3D plot routing, `Chart3d` gap-depth and overlap application remain
+  documented limits. Public SDK API unchanged.
+
 ## [0.125.69] - 2026-12-08
 
 ### Added

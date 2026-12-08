@@ -480,6 +480,50 @@ pub(crate) fn surface_chart_from_cells(
     chart_blocks(chart)
 }
 
+/// Construct and render a **3D bar** chart from plain cell data — the BIFF
+/// counterpart of the OOXML `c:bar3DChart` path: a Bar/Column group whose
+/// substream carries a `3D` record. `view` is the camera from that record
+/// (`None` ⇒ the OOXML defaults), `shape` the group shape from the first
+/// `Chart3DBarShape` record (`box` when absent or invalid), `direction`
+/// the Bar record's `fTranspose`, and `grouping`/`gap_width_pct`/
+/// `overlap_pct` the Bar record's `fStacked`/`f100`/`pcGap`/`pcOverlap`
+/// transposed onto their OOXML counterparts. The accessible data table is
+/// emitted as usual.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bar3d_chart_from_cells(
+    title: String,
+    categories: Vec<String>,
+    series: Vec<(String, Vec<f64>)>,
+    view: Option<super::chart_3d::View3D>,
+    shape: super::chart_3d::Bar3DShape,
+    direction: super::chart_3d::Bar3DDir,
+    grouping: Grouping,
+    gap_width_pct: Option<f64>,
+    overlap_pct: Option<f64>,
+) -> Vec<Block> {
+    let chart = Chart {
+        kind: ChartKind::Bar3D,
+        title,
+        view3d: view,
+        bar3d_shape: Some(shape),
+        bar3d_dir: Some(direction),
+        grouping,
+        gap_width_pct,
+        overlap_pct,
+        series: series
+            .into_iter()
+            .map(|(name, values)| Series {
+                name,
+                categories: categories.clone(),
+                values,
+                ..Series::default()
+            })
+            .collect(),
+        ..Chart::default()
+    };
+    chart_blocks(chart)
+}
+
 /// [`chart_from_cells_xy`] with per-series bubble sizes (used by bubble
 /// charts), as [`CellSeries`] records.
 pub(crate) fn chart_from_cells_xyz(

@@ -14,10 +14,13 @@
 //! `AI` cell ranges into the shared vector chart renderer and an accessible data
 //! table; column, bar, line, area, scatter, radar, radar-area (filled),
 //! pie and bubble charts render (a bubble is a scatter group whose series
-//! carry a size link), while any other declared plot type (surface,
-//! combinations, truncated records, bubbles without a single readable size)
-//! is signalled explicitly with its data preserved, never silently drawn as
-//! columns. Pivot caches are not editable objects; their computed result
+//! carry a size link), and a Bar/Column group whose substream carries a `3D`
+//! record renders natively as a 3D bar chart (direction, grouping, gap and
+//! overlap from the Bar record; the group shape from the first
+//! `Chart3DBarShape` record, `box` by default). Surface groups use the native
+//! filled/wireframe mesh path. Combinations, truncated records and bubbles
+//! without a single readable size are signalled explicitly with their data
+//! preserved, never silently drawn as columns. Pivot caches are not editable objects; their computed result
 //! cells are imported like other
 //! worksheet values.
 //!
@@ -61,6 +64,12 @@ const REC_CHART_SURF: u16 = 0x1037;
 const REC_CHART_3D: u16 = 0x103A;
 const REC_CHART_RADARAREA: u16 = 0x1038;
 const REC_CHART_AI: u16 = 0x1051;
+/// The BIFF `Chart3DBarShape` record (0x105F): the shape (riser/taper) of a
+/// 3D Bar/Column chart GROUP — it is a chart-group record (in the DAT
+/// sequence), not a per-series override. Several occurrences mean several
+/// chart groups or a pathological file, so honouring the first is safe (see
+/// [`bar3d_shape_from_record`]).
+const REC_CHART_3DBARSHAPE: u16 = 0x105F;
 const REC_MULRK: u16 = 0x00BD;
 const REC_MULBLANK: u16 = 0x00BE;
 const REC_COLINFO: u16 = 0x007D;
@@ -1125,10 +1134,10 @@ fn plot_kind_from_record(typ: u16, data: &[u8]) -> Option<LegacyPlotKind> {
             // `fTranspose` (0 = vertical columns, 1 = horizontal bars). A
             // record too short to carry the flags is corrupt: report it as
             // unknown rather than guessing columns.
-            let Some(flags) = u16_at(data, 4) else {
+            let Some(options) = bar_options_from_record(data) else {
                 return Some(LegacyPlotKind::Unsupported("unknown"));
             };
-            if flags & 0x0001 != 0 {
+            if options.transpose {
                 LegacyPlotKind::Bar
             } else {
                 LegacyPlotKind::Column
@@ -1303,6 +1312,8 @@ fn finish_legacy_chart(
     series: Vec<LegacyChartSeries>,
     kind: LegacyPlotKind,
     view3d: Option<crate::convert::chart_3d::View3D>,
+    bar: Option<LegacyBarOptions>,
+    bar3d_shape: Option<crate::convert::chart_3d::Bar3DShape>,
 ) -> Vec<Block> {
     let categories = series
         .iter()
@@ -1310,6 +1321,38 @@ fn finish_legacy_chart(
         .max_by_key(Vec::len)
         .unwrap_or_default();
     let title = texts.last().cloned().unwrap_or_default();
+    // A Bar/Column group whose substream carries a `3D` record is a 3D bar
+    // chart: the group's shape comes from the FIRST `Chart3DBarShape`
+    // record (`box` when absent or invalid), the direction from the Bar
+    // record's `fTranspose`, and its `fStacked`/`f100`/`pcGap`/`pcOverlap`
+    // transpose onto the OOXML grouping/gap/overlap. Without a `3D` record
+    // the historical 2D path below is untouched (the shape record is only
+    // meaningful in 3D).
+    if matches!(kind, LegacyPlotKind::Column | LegacyPlotKind::Bar) {
+        if let Some(view) = view3d {
+            let options = bar.unwrap_or_default();
+            let grouping = legacy_bar3d_grouping(options);
+            return crate::convert::chart::bar3d_chart_from_cells(
+                title,
+                categories,
+                series
+                    .into_iter()
+                    .filter(|series| !series.values.is_empty())
+                    .map(|series| (series.name, series.values))
+                    .collect(),
+                Some(view),
+                bar3d_shape.unwrap_or_default(),
+                if matches!(kind, LegacyPlotKind::Bar) {
+                    crate::convert::chart_3d::Bar3DDir::Bar
+                } else {
+                    crate::convert::chart_3d::Bar3DDir::Col
+                },
+                grouping,
+                options.gap_width_pct,
+                options.overlap_pct,
+            );
+        }
+    }
     // A surface group (BIFF `Surf` record): each series is one depth row of
     // the Z mesh; `fFillSurface` and the `3D` record's camera map onto the
     // shared OOXML surface renderer.
@@ -1534,12 +1577,80 @@ struct RawChartSeries {
     links: Vec<(u8, ChartCellRange)>,
 }
 
-/// Read one chart substream (the records after its `BOF` — already consumed —
-/// up to its `EOF`) into text items, raw series references, and the declared
-/// plot type. A stray `BOF` (corrupt nesting) ends the substream too.
-/// `extern_data` maps an `ixti` (3D-token sheet reference) to a data-sheet
-/// index. Two different plot-type records make a combination chart, reported
-/// as such rather than guessed.
+/// The group options carried by a `Bar` record (0x1017) beyond the plot
+/// direction: pcOverlap (i16@0), pcGap (u16@2), flags (u16@4) — bit 0
+/// `fTranspose`, bit 1 `fStacked`, bit 2 `f100`. Only read for the 3D path;
+/// the 2D rendering keeps its historical behaviour exactly.
+#[derive(Debug, Clone, Copy, Default)]
+struct LegacyBarOptions {
+    /// `pcGap` → the engine's `gap_width_pct`.
+    gap_width_pct: Option<f64>,
+    /// `pcOverlap` → the engine's `overlap_pct` (transposed even though the
+    /// 3D renderer does not apply it yet).
+    overlap_pct: Option<f64>,
+    /// `fTranspose` (bit 0): horizontal bars.
+    transpose: bool,
+    /// `fStacked` (bit 1) → `Grouping::Stacked`.
+    stacked: bool,
+    /// `f100` (bit 2) → `Grouping::PercentStacked`, SUBORDINATED to
+    /// `fStacked` (MS-XLS): alone it does not stack — see
+    /// [`legacy_bar3d_grouping`].
+    percent: bool,
+}
+
+/// Parse a `Bar` record body into its group options; `None` when the record
+/// is too short to carry the flags (corrupt — see [`plot_kind_from_record`]).
+fn bar_options_from_record(data: &[u8]) -> Option<LegacyBarOptions> {
+    let flags = u16_at(data, 4)?;
+    Some(LegacyBarOptions {
+        gap_width_pct: u16_at(data, 2).map(f64::from),
+        overlap_pct: u16_at(data, 0).map(|v| f64::from(v as i16)),
+        transpose: flags & 0x0001 != 0,
+        stacked: flags & 0x0002 != 0,
+        percent: flags & 0x0004 != 0,
+    })
+}
+
+/// The bar-grouping a `Bar` record's flags declare for the 3D path:
+/// `fStacked` (bit 1) ⇒ stacked, and `f100` (bit 2) — SUBORDINATED to
+/// `fStacked` per MS-XLS — makes it percent-stacked. `f100` alone (without
+/// `fStacked`) does NOT stack: the group stays clustered.
+fn legacy_bar3d_grouping(options: LegacyBarOptions) -> crate::convert::chart::Grouping {
+    if options.percent && options.stacked {
+        crate::convert::chart::Grouping::PercentStacked
+    } else if options.stacked {
+        crate::convert::chart::Grouping::Stacked
+    } else {
+        crate::convert::chart::Grouping::Clustered
+    }
+}
+
+/// Parse a `Chart3DBarShape` record (0x105F) into the engine's
+/// [`Bar3DShape`](crate::convert::chart_3d::Bar3DShape). MS-XLS: the body is
+/// exactly 2 bytes — `riser` (0 = rectangle, 1 = ellipse) then `taper`
+/// (0 = prism, 1 = point at each point's maximum, 2 = point at the group
+/// maximum truncated at the value). Documented tolerance: any other length
+/// or an out-of-table value invalidates the record — it is ignored and the
+/// group falls back to `box`. The record only applies to Bar/Column groups
+/// whose substream also carries a `3D` record; everywhere else it is
+/// ignored. The record is a CHART-GROUP record (it sits in the group's DAT
+/// sequence), not a per-series override: several occurrences in one
+/// substream mean several chart groups or a pathological file, so honouring
+/// the FIRST occurrence is safe.
+fn bar3d_shape_from_record(data: &[u8]) -> Option<crate::convert::chart_3d::Bar3DShape> {
+    use crate::convert::chart_3d::Bar3DShape as S;
+    let [riser, taper] = <[u8; 2]>::try_from(data).ok()?;
+    Some(match (riser, taper) {
+        (0, 0) => S::Box,
+        (1, 0) => S::Cylinder,
+        (0, 1) => S::Pyramid,
+        (1, 1) => S::Cone,
+        (0, 2) => S::PyramidToMax,
+        (1, 2) => S::ConeToMax,
+        _ => return None,
+    })
+}
+
 /// Parse the BIFF `3D` record (0x103A) into the shared 3D camera: anRot
 /// (u16@0, degrees 0..360) → `rot_y`, anElev (i16@2, −90..90) → `rot_x`,
 /// pcDist (u16@4) → `perspective` (same 0..100 percent convention — an
@@ -1563,20 +1674,43 @@ fn parse_3d_record(data: &[u8]) -> Option<crate::convert::chart_3d::View3D> {
     })
 }
 
+/// Everything read from one chart substream: the cached texts, the raw
+/// series references, the declared plot kind, the `3D` record's camera when
+/// present, and the Bar-group options for the 3D bar path.
+struct ChartSubstreamRead {
+    texts: Vec<String>,
+    series: Vec<RawChartSeries>,
+    kind: LegacyPlotKind,
+    view3d: Option<crate::convert::chart_3d::View3D>,
+    /// The (first) `Bar` record's group options — only consumed by the 3D
+    /// bar path; the 2D path is unchanged.
+    bar: Option<LegacyBarOptions>,
+    /// The FIRST `Chart3DBarShape` record's shape (a chart-group
+    /// record: later occurrences belong to other groups or a pathological
+    /// file and are ignored — first-wins is safe). `None` ⇒ the `box`
+    /// default.
+    bar3d_shape: Option<crate::convert::chart_3d::Bar3DShape>,
+}
+
+/// Read one chart substream (the records after its `BOF` — already consumed —
+/// up to its `EOF`) into a [`ChartSubstreamRead`]: text items, raw series
+/// references, the declared plot type, the optional `3D` camera and the
+/// Bar-group options. A stray `BOF` (corrupt nesting) ends the substream too.
+/// `extern_data` maps an `ixti` (3D-token sheet reference) to a data-sheet
+/// index. Two different plot-type records make a combination chart, reported
+/// as such rather than guessed.
 fn read_chart_substream(
     rr: &mut RecordReader,
     extern_data: &[Option<usize>],
-) -> (
-    Vec<String>,
-    Vec<RawChartSeries>,
-    LegacyPlotKind,
-    Option<crate::convert::chart_3d::View3D>,
-) {
+) -> ChartSubstreamRead {
     let mut texts = Vec::new();
     let mut series: Vec<RawChartSeries> = Vec::new();
     let mut current: Option<RawChartSeries> = None;
     let mut plot: Option<LegacyPlotKind> = None;
     let mut view3d = None;
+    let mut bar = None;
+    let mut bar3d_shape = None;
+    let mut bar3d_shape_seen = false;
     while let Some(record) = rr.next() {
         match record.typ {
             REC_EOF | REC_BOF => break,
@@ -1587,6 +1721,16 @@ fn read_chart_substream(
             }
             REC_CHART_3D => {
                 view3d = parse_3d_record(&record.data);
+            }
+            REC_CHART_3DBARSHAPE => {
+                // A chart-group record: only the first occurrence counts —
+                // later ones belong to other groups or a pathological file.
+                // An invalid first record invalidates the shape entirely
+                // (the group falls back to `box`).
+                if !bar3d_shape_seen {
+                    bar3d_shape_seen = true;
+                    bar3d_shape = bar3d_shape_from_record(&record.data);
+                }
             }
             REC_CHART_AI => {
                 let current = current.get_or_insert_with(RawChartSeries::default);
@@ -1605,6 +1749,9 @@ fn read_chart_substream(
                 }
             }
             typ => {
+                if typ == REC_CHART_BAR && bar.is_none() {
+                    bar = bar_options_from_record(&record.data);
+                }
                 if let Some(kind) = plot_kind_from_record(typ, &record.data) {
                     plot = Some(match (plot, kind) {
                         (None, kind) => kind,
@@ -1618,7 +1765,14 @@ fn read_chart_substream(
     if let Some(current) = current.take() {
         series.push(current);
     }
-    (texts, series, plot.unwrap_or(LegacyPlotKind::Column), view3d)
+    ChartSubstreamRead {
+        texts,
+        series,
+        kind: plot.unwrap_or(LegacyPlotKind::Column),
+        view3d,
+        bar,
+        bar3d_shape,
+    }
 }
 
 /// Resolve raw series references against the parsed data sheets, assigning
@@ -1695,12 +1849,14 @@ fn legacy_chart_blocks(
             && bof_substream(&record.data) == Some(BOF_CHART)
             && !skip_offsets.contains(&start)
         {
-            let (texts, raw, plot, view3d) = read_chart_substream(&mut records, extern_data);
+            let read = read_chart_substream(&mut records, extern_data);
             out.extend(finish_legacy_chart(
-                &texts,
-                resolve_chart_series(raw, sheets, plot),
-                plot,
-                view3d,
+                &read.texts,
+                resolve_chart_series(read.series, sheets, read.kind),
+                read.kind,
+                read.view3d,
+                read.bar,
+                read.bar3d_shape,
             ));
         }
     }
@@ -1748,12 +1904,14 @@ fn parse_chart_sheet(
         Some(r) if r.typ == REC_BOF && bof_substream(&r.data) == Some(BOF_CHART) => {}
         _ => return blocks,
     }
-    let (texts, raw, plot, view3d) = read_chart_substream(&mut rr, extern_data);
+    let read = read_chart_substream(&mut rr, extern_data);
     blocks.extend(finish_legacy_chart(
-        &texts,
-        resolve_chart_series(raw, sheets, plot),
-        plot,
-        view3d,
+        &read.texts,
+        resolve_chart_series(read.series, sheets, read.kind),
+        read.kind,
+        read.view3d,
+        read.bar,
+        read.bar3d_shape,
     ));
     blocks
 }
@@ -3633,6 +3791,696 @@ mod tests {
         assert!(
             !shapes_of(blocks).is_empty(),
             "mesh geometry present under the declared view"
+        );
+    }
+
+    // ── 3D bar/column groups: Bar record + 3D record + Chart3DBarShape ──
+
+    /// A realistic `3D` record body: anRot = 20°, anElev = 15°, pcDist = 30 —
+    /// the same camera as the OOXML defaults.
+    fn chart_3d_record() -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend(20u16.to_le_bytes()); // anRot
+        d.extend(15i16.to_le_bytes()); // anElev
+        d.extend(30u16.to_le_bytes()); // pcDist
+        d.extend([0; 8]); // pcHeight/pcDepth/pcGap/grbit
+        d
+    }
+
+    /// An orthographic, axis-aligned `3D` record body (anRot = 0, anElev =
+    /// 15°, pcDist = 0): with no rotation about the value axis, points at the
+    /// same world height project to the same canvas y regardless of their
+    /// category slot — what the stack-height comparisons need.
+    fn chart_3d_record_ortho() -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend(0u16.to_le_bytes()); // anRot
+        d.extend(15i16.to_le_bytes()); // anElev
+        d.extend(0u16.to_le_bytes()); // pcDist = orthographic
+        d.extend([0; 8]); // pcHeight/pcDepth/pcGap/grbit
+        d
+    }
+
+    /// A full `Bar` record body: pcOverlap (i16), pcGap (u16), then flags
+    /// (bit 0 = fTranspose, bit 1 = fStacked, bit 2 = f100).
+    fn bar_record_full(pc_overlap: i16, pc_gap: u16, flags: u16) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&pc_overlap.to_le_bytes());
+        d.extend_from_slice(&pc_gap.to_le_bytes());
+        d.extend_from_slice(&flags.to_le_bytes());
+        d
+    }
+
+    /// Filled shapes carrying a series colour (chromatic — walls are flat
+    /// greys) and large enough to be a data face (legend swatches are 8×8).
+    fn bar3d_data_faces(blocks: &[Block]) -> Vec<&crate::model::Shape> {
+        shapes_of(blocks)
+            .into_iter()
+            .filter(|s| {
+                s.fill.is_some_and(|f| {
+                    (f[0] - f[1]).abs() > 0.03
+                        || (f[1] - f[2]).abs() > 0.03
+                        || (f[0] - f[2]).abs() > 0.03
+                }) && shape_extent(s).is_some_and(|(w, h)| w > 9.0 || h > 9.0)
+            })
+            .collect()
+    }
+
+    /// Every segment END point of `shapes` (curve control points excluded).
+    fn face_points(shapes: &[&crate::model::Shape]) -> Vec<(f64, f64)> {
+        use crate::content::vector::PathSeg;
+        let mut pts = Vec::new();
+        for s in shapes {
+            for seg in &s.segments {
+                match seg {
+                    PathSeg::Move(x, y) | PathSeg::Line(x, y) | PathSeg::Cubic(.., x, y) => {
+                        pts.push((*x, *y))
+                    }
+                    PathSeg::Close => {}
+                }
+            }
+        }
+        pts
+    }
+
+    /// The x-width of the point band within ±(18 % of the height + 2 pt) of
+    /// an extreme — the silhouette width at that end (generous enough to
+    /// capture both ellipse tangent points of a cone/cylinder section).
+    fn band_x_width(pts: &[(f64, f64)], top: bool) -> f64 {
+        let ymin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let ymax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let band = (ymax - ymin) * 0.18 + 2.0;
+        let edge = if top { ymax } else { ymin };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in pts {
+            if (y - edge).abs() <= band {
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        if lo > hi {
+            0.0
+        } else {
+            hi - lo
+        }
+    }
+
+    /// Silhouette top/bottom x-width ratio of the LEFT bar of a 2-category
+    /// chart (the short bar, value 60 against the axis max 100): < 0.2 ⇒ the
+    /// bar converges (cone/pyramid), > 0.85 ⇒ straight sides (box/cylinder),
+    /// in between ⇒ a truncated point (`…ToMax` frustum). The silhouette is
+    /// the left bar's FRONT face (box/pyramid) or lateral tube (cone/
+    /// cylinder) — the one filled with the pure series colour, never the
+    /// lightened caps or shaded side faces — measured in its own y-bands so
+    /// the projection's slant does not pollute the widths.
+    fn left_bar_taper_ratio(blocks: &[Block]) -> f64 {
+        let faces = bar3d_data_faces(blocks);
+        let pts = face_points(&faces);
+        if pts.is_empty() {
+            return 0.0;
+        }
+        let xmin = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let xmax = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let mid = (xmin + xmax) / 2.0;
+        let series0 = crate::convert::chart::series_color(0);
+        let pure = |s: &&crate::model::Shape| {
+            s.fill
+                .is_some_and(|f| f.iter().zip(series0).all(|(a, b)| (a - b).abs() < 1e-9))
+        };
+        let centroid_x = |s: &crate::model::Shape| {
+            let p = face_points(&[s]);
+            (!p.is_empty()).then(|| p.iter().map(|q| q.0).sum::<f64>() / p.len() as f64)
+        };
+        // Prefer the pure-colour silhouette of the left bar; fall back to the
+        // left faces' tallest shape if the renderer changed its colouring.
+        let silhouette = faces
+            .iter()
+            .copied()
+            .filter(|s| pure(s) && centroid_x(s).is_some_and(|cx| cx <= mid))
+            .max_by(|a, b| {
+                let ya = shape_extent(a).map(|e| e.1).unwrap_or(0.0);
+                let yb = shape_extent(b).map(|e| e.1).unwrap_or(0.0);
+                ya.total_cmp(&yb)
+            })
+            .or_else(|| {
+                faces
+                    .iter()
+                    .copied()
+                    .filter(|s| centroid_x(s).is_some_and(|cx| cx <= mid))
+                    .max_by(|a, b| {
+                        let ya = shape_extent(a).map(|e| e.1).unwrap_or(0.0);
+                        let yb = shape_extent(b).map(|e| e.1).unwrap_or(0.0);
+                        ya.total_cmp(&yb)
+                    })
+            });
+        let Some(silhouette) = silhouette else {
+            return 0.0;
+        };
+        let spts = face_points(&[silhouette]);
+        band_x_width(&spts, true) / band_x_width(&spts, false).max(f64::MIN_POSITIVE)
+    }
+
+    /// Whether any data face is drawn with curved (cubic-Bézier) segments —
+    /// the elliptical silhouettes of cylinders and cones.
+    fn data_faces_have_curves(blocks: &[Block]) -> bool {
+        bar3d_data_faces(blocks).iter().any(|s| {
+            s.segments
+                .iter()
+                .any(|seg| matches!(seg, crate::content::vector::PathSeg::Cubic(..)))
+        })
+    }
+
+    /// Single-series, two-category workbook: A1:A2 = 60/100 (a shorter bar —
+    /// tall enough that its top band is measurable next to the depth tilt —
+    /// and the axis-max bar, so a `…ToMax` truncation is visible on the
+    /// short one), categories B1:B2 = 1/2, an embedded Bar-group chart with
+    /// the given Bar record, a `3D` record, and an optional Chart3DBarShape.
+    fn bar3d_taper_workbook(bar: Vec<u8>, shape: Option<Vec<u8>>) -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+        b.eof();
+        b.patch_boundsheet_bof(bs);
+        b.bof(BOF_WORKSHEET);
+        for (row, value) in [(0u16, 60.0f64), (1, 100.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 0, value));
+        }
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value));
+        }
+        b.eof();
+        b.bof(BOF_CHART);
+        // Real record order (MS-XLS grammar): the group's DAT sequence is
+        // DataFormat [Chart3DBarShape] [Bar], and the Chart3d record comes
+        // AFTER the group and series records.
+        if let Some(shape) = shape {
+            b.rec(REC_CHART_3DBARSHAPE, &shape);
+        }
+        b.rec(REC_CHART_BAR, &bar);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 1, 0)); // values: A1:A2
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 1, 1)); // categories: B1:B2
+        b.rec(REC_CHART_TEXT, &chart_text_record("T"));
+        b.rec(REC_CHART_3D, &chart_3d_record());
+        b.eof();
+        build_cfb("Workbook", &b.buf)
+    }
+
+    /// Two-series, two-category workbook for grouping tests: S1 = A1:A2,
+    /// S2 = B1:B2, shared categories C1:C2, an embedded Bar-group chart with
+    /// the given Bar record and a `3D` record (orthographic and axis-aligned
+    /// when `ortho`, so stack heights compare exactly; the realistic
+    /// rotated/perspective camera otherwise).
+    fn bar3d_two_series_workbook(
+        bar: Vec<u8>,
+        s1: (f64, f64),
+        s2: (f64, f64),
+        ortho: bool,
+    ) -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+        b.eof();
+        b.patch_boundsheet_bof(bs);
+        b.bof(BOF_WORKSHEET);
+        for (row, value) in [(0u16, s1.0), (1, s1.1)] {
+            b.rec(REC_NUMBER, &number_cell(row, 0, value));
+        }
+        for (row, value) in [(0u16, s2.0), (1, s2.1)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value));
+        }
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 2, value));
+        }
+        b.eof();
+        b.bof(BOF_CHART);
+        // Real record order: Bar in the group's DAT sequence, Chart3d after
+        // the group and series records.
+        b.rec(REC_CHART_BAR, &bar);
+        b.rec(REC_CHART_SERIES, &[]);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 1, 0)); // s1 values A1:A2
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 1, 2)); // s1 cats C1:C2
+        b.rec(REC_CHART_SERIES, &[]);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 1, 1)); // s2 values B1:B2
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 1, 2)); // s2 cats C1:C2
+        b.rec(REC_CHART_TEXT, &chart_text_record("T"));
+        b.rec(
+            REC_CHART_3D,
+            &if ortho {
+                chart_3d_record_ortho()
+            } else {
+                chart_3d_record()
+            },
+        );
+        b.eof();
+        build_cfb("Workbook", &b.buf)
+    }
+
+    /// Two-series workbook (S1 10/20, S2 10/40 — per-category sums 20 and
+    /// 60, so a plain stacked chart has unequal stack tops while
+    /// percent-stacked equalises them) under the orthographic camera.
+    fn bar3d_grouping_workbook(bar: Vec<u8>) -> Vec<u8> {
+        bar3d_two_series_workbook(bar, (10.0, 20.0), (10.0, 40.0), true)
+    }
+
+    /// Data faces of the SECOND series (orange fills: red channel well above
+    /// blue), used to tell the two series apart in a rendering.
+    fn series1_faces(blocks: &[Block]) -> Vec<&crate::model::Shape> {
+        bar3d_data_faces(blocks)
+            .into_iter()
+            .filter(|s| s.fill.is_some_and(|f| f[0] > f[2] + 0.1))
+            .collect()
+    }
+
+    /// Data faces of the FIRST series (blue fills: blue channel well above
+    /// red).
+    fn series0_faces(blocks: &[Block]) -> Vec<&crate::model::Shape> {
+        bar3d_data_faces(blocks)
+            .into_iter()
+            .filter(|s| s.fill.is_some_and(|f| f[2] > f[0] + 0.1))
+            .collect()
+    }
+
+    /// The lowest canvas y among the end points of `shapes`.
+    fn points_ymin(shapes: &[&crate::model::Shape]) -> f64 {
+        face_points(shapes)
+            .into_iter()
+            .map(|p| p.1)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn chart3dbarshape_record_maps_all_six_shapes() {
+        // MS-XLS `Chart3DBarShape` (0x105F): exactly 2 bytes — riser
+        // (0 = rectangle, 1 = ellipse), taper (0 = prism, 1 = point at each
+        // point's value, 2 = point at the group max truncated at the value).
+        use crate::convert::chart_3d::Bar3DShape as S;
+        let cases: [([u8; 2], S); 6] = [
+            ([0, 0], S::Box),
+            ([1, 0], S::Cylinder),
+            ([0, 1], S::Pyramid),
+            ([1, 1], S::Cone),
+            ([0, 2], S::PyramidToMax),
+            ([1, 2], S::ConeToMax),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(
+                bar3d_shape_from_record(&bytes),
+                Some(expected),
+                "riser/taper {bytes:?}"
+            );
+        }
+        // Documented tolerance: a record that is not exactly 2 bytes, or
+        // carries an out-of-table riser/taper, is IGNORED (None ⇒ the group
+        // falls back to `box`).
+        assert_eq!(bar3d_shape_from_record(&[]), None, "empty record");
+        assert_eq!(bar3d_shape_from_record(&[1]), None, "truncated record");
+        assert_eq!(bar3d_shape_from_record(&[0, 0, 0]), None, "overlong record");
+        assert_eq!(bar3d_shape_from_record(&[2, 0]), None, "riser out of table");
+        assert_eq!(bar3d_shape_from_record(&[0, 3]), None, "taper out of table");
+        assert_eq!(bar3d_shape_from_record(&[1, 9]), None, "taper out of table");
+    }
+
+    #[test]
+    fn bar_record_exposes_gap_overlap_and_grouping_flags() {
+        // Bar record (0x1017): pcOverlap i16@0, pcGap u16@2, flags u16@4 —
+        // bit 0 fTranspose, bit 1 fStacked, bit 2 f100.
+        let opts = bar_options_from_record(&bar_record_full(-30, 75, 0x0007))
+            .expect("full Bar record");
+        assert_eq!(opts.gap_width_pct, Some(75.0), "pcGap → gap width %");
+        assert_eq!(opts.overlap_pct, Some(-30.0), "pcOverlap → overlap %");
+        assert!(opts.transpose, "bit 0 = fTranspose");
+        assert!(opts.stacked, "bit 1 = fStacked");
+        assert!(opts.percent, "bit 2 = f100");
+        let plain = bar_options_from_record(&bar_record_full(0, 150, 0)).expect("plain");
+        assert!(!plain.transpose && !plain.stacked && !plain.percent);
+        assert!(bar_options_from_record(&[0, 0]).is_none(), "truncated ⇒ None");
+    }
+
+    #[test]
+    fn bar_group_with_3d_record_renders_3d_box_bars_without_shape_record() {
+        // Bar + 3D, NO Chart3DBarShape record ⇒ Bar3D with the default `box`
+        // shape: native 3D geometry (depth faces — a 2D bar is a plain
+        // rectangle with only 2 distinct x), straight edges, data table.
+        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(0), None))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let text = blocks_paragraph_text(blocks);
+        assert!(!text.contains("not rendered"), "rendered natively: {text}");
+        let faces = bar3d_data_faces(blocks);
+        assert!(!faces.is_empty(), "3D bar faces present");
+        assert!(
+            !data_faces_have_curves(blocks),
+            "box bars: straight edges only"
+        );
+        let has_depth = faces.iter().any(|s| {
+            let mut xs: Vec<f64> = face_points(&[*s]).into_iter().map(|p| p.0).collect();
+            xs.sort_by(f64::total_cmp);
+            xs.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            xs.len() >= 3
+        });
+        assert!(has_depth, "3D depth faces (not a flat 2D rectangle)");
+        assert!(
+            left_bar_taper_ratio(blocks) > 0.9,
+            "box bars keep their width"
+        );
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "accessible data table preserved"
+        );
+    }
+
+    #[test]
+    fn bar3d_each_shape_produces_its_geometry() {
+        // Every Chart3DBarShape value with a 3D record renders natively with
+        // its discriminating silhouette: cylinders/cones have curved
+        // (elliptical) edges, boxes/pyramids straight ones; plain cone and
+        // pyramid converge to a point at the value, the `…ToMax` variants
+        // are truncated (a frustum) below the axis max, box and cylinder
+        // keep their width.
+        struct Case {
+            record: [u8; 2],
+            curved: bool,
+            taper_min: f64,
+            taper_max: f64,
+            label: &'static str,
+        }
+        let cases = [
+            Case { record: [0, 0], curved: false, taper_min: 0.9, taper_max: 2.0, label: "box" },
+            Case { record: [1, 0], curved: true, taper_min: 0.9, taper_max: 2.0, label: "cylinder" },
+            Case { record: [0, 1], curved: false, taper_min: 0.0, taper_max: 0.2, label: "pyramid" },
+            Case { record: [1, 1], curved: true, taper_min: 0.0, taper_max: 0.2, label: "cone" },
+            Case { record: [0, 2], curved: false, taper_min: 0.3, taper_max: 0.95, label: "pyramidToMax" },
+            Case { record: [1, 2], curved: true, taper_min: 0.3, taper_max: 0.95, label: "coneToMax" },
+        ];
+        for case in cases {
+            let label = case.label;
+            let doc = xls_to_model(&bar3d_taper_workbook(
+                bar_record(0),
+                Some(case.record.to_vec()),
+            ))
+            .expect("chart workbook");
+            let blocks = &doc.sections[0].pages[0].blocks;
+            let text = blocks_paragraph_text(blocks);
+            assert!(
+                !text.contains("not rendered"),
+                "{label}: rendered natively: {text}"
+            );
+            assert!(
+                !bar3d_data_faces(blocks).is_empty(),
+                "{label}: 3D bar faces present"
+            );
+            assert_eq!(
+                data_faces_have_curves(blocks),
+                case.curved,
+                "{label}: curved silhouette"
+            );
+            let ratio = left_bar_taper_ratio(blocks);
+            assert!(
+                (case.taper_min..=case.taper_max).contains(&ratio),
+                "{label}: short-bar taper ratio {ratio:.3} in [{}, {}]",
+                case.taper_min,
+                case.taper_max
+            );
+            assert!(
+                blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+                "{label}: accessible data table preserved"
+            );
+            let finite = face_points(&bar3d_data_faces(blocks))
+                .into_iter()
+                .all(|(x, y)| x.is_finite() && y.is_finite());
+            assert!(finite, "{label}: no NaN in the geometry");
+        }
+    }
+
+    #[test]
+    fn bar3d_shape_record_without_3d_record_keeps_the_2d_path() {
+        // Chart3DBarShape but NO 3D record: the record is ignored — the
+        // historical 2D column rendering, unchanged (each bar a single
+        // axis-aligned rectangle, no curves, no depth faces).
+        let doc = xls_to_model(&embedded_chart_workbook(&[
+            (REC_CHART_BAR, bar_record(0)),
+            (REC_CHART_3DBARSHAPE, vec![1, 1]), // cone — must have NO effect
+        ]))
+        .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let bars: Vec<(f64, f64)> = shapes_of(blocks)
+            .iter()
+            .filter(|s| s.fill.is_some())
+            .filter_map(|s| shape_extent(s))
+            .collect();
+        assert!(
+            bars.iter().any(|(w, h)| h > w),
+            "2D vertical bars, exactly as before"
+        );
+        assert!(
+            !data_faces_have_curves(blocks),
+            "no 3D curved faces without a 3D record"
+        );
+    }
+
+    #[test]
+    fn bar3d_shape_record_has_no_effect_on_a_line_group() {
+        // Chart3DBarShape only applies to Bar/Column groups: a Line group
+        // with the record (even with a 3D record present) keeps its 2D
+        // polyline rendering.
+        let doc = xls_to_model(&embedded_chart_workbook(&[
+            (REC_CHART_LINE, Vec::new()),
+            (REC_CHART_3D, chart_3d_record()),
+            (REC_CHART_3DBARSHAPE, vec![1, 1]),
+        ]))
+        .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let shapes = shapes_of(blocks);
+        assert!(
+            shapes
+                .iter()
+                .any(|s| s.fill.is_none() && s.stroke.is_some() && !s.segments.is_empty()),
+            "the 2D polyline, unchanged"
+        );
+        assert!(
+            bar3d_data_faces(blocks).is_empty(),
+            "no 3D bar faces on a line chart"
+        );
+    }
+
+    #[test]
+    fn bar3d_transposed_group_renders_horizontal_3d_bars() {
+        // fTranspose = 1 + 3D record ⇒ Bar3DDir::Bar: the bars run along X
+        // (wide faces), natively rendered with a data table.
+        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(1), None))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let text = blocks_paragraph_text(blocks);
+        assert!(!text.contains("not rendered"), "rendered natively: {text}");
+        let horizontal = bar3d_data_faces(blocks)
+            .iter()
+            .filter_map(|s| shape_extent(s))
+            .any(|(w, h)| w > 1.5 * h);
+        assert!(horizontal, "horizontal 3D bars run along X");
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "accessible data table preserved"
+        );
+    }
+
+    #[test]
+    fn bar3d_stacked_flag_stacks_the_series() {
+        // fStacked (bit 1) transposes to Grouping::Stacked: with S1 = 40/60
+        // and S2 = 10/20, the SECOND series' (orange) segments sit ON TOP of
+        // the first series' — the lowest orange point floats at the first
+        // series' minimum value (40, i.e. half the axis max 80) above the
+        // first series' (blue) baseline, while a clustered group's series
+        // stand side by side: their baselines differ only by the small
+        // depth-row tilt.
+        let base_gap = |flags: u16| {
+            let doc = xls_to_model(&bar3d_two_series_workbook(
+                bar_record_full(0, 150, flags),
+                (40.0, 60.0),
+                (10.0, 20.0),
+                false,
+            ))
+            .expect("chart workbook");
+            let blocks = &doc.sections[0].pages[0].blocks;
+            points_ymin(&series1_faces(blocks)) - points_ymin(&series0_faces(blocks))
+        };
+        assert!(
+            base_gap(0x0000) < 25.0,
+            "clustered: series 2 baseline ≈ series 1 baseline (depth tilt only)"
+        );
+        assert!(
+            base_gap(0x0002) > 60.0,
+            "stacked: series 2 floats on series 1's segments"
+        );
+    }
+
+    #[test]
+    fn bar3d_f100_requires_fstacked() {
+        // MS-XLS subordinates f100 (bit 2) to fStacked (bit 1): f100 ALONE
+        // does not stack — the grouping stays clustered; fStacked alone is a
+        // plain stacked group; both together make percent-stacked.
+        use crate::convert::chart::Grouping as G;
+        let grouping_of = |flags: u16| {
+            legacy_bar3d_grouping(bar_options_from_record(&bar_record_full(0, 150, flags)).unwrap())
+        };
+        assert_eq!(grouping_of(0x0000), G::Clustered);
+        assert_eq!(grouping_of(0x0002), G::Stacked, "fStacked alone");
+        assert_eq!(
+            grouping_of(0x0004),
+            G::Clustered,
+            "f100 WITHOUT fStacked must NOT stack"
+        );
+        assert_eq!(grouping_of(0x0006), G::PercentStacked, "fStacked + f100");
+    }
+
+    #[test]
+    fn bar3d_f100_flag_equalises_stack_heights() {
+        // fStacked + f100 (bits 1|2) transposes to Grouping::PercentStacked:
+        // with category sums 20 and 60, a plain stacked group has unequal
+        // stack tops while percent-stacked normalises every stack to the
+        // full height — the left and right stack tops align.
+        let tops = |flags: u16| {
+            let doc = xls_to_model(&bar3d_grouping_workbook(bar_record_full(0, 150, flags)))
+                .expect("grouping workbook");
+            let blocks = &doc.sections[0].pages[0].blocks;
+            let pts = face_points(&bar3d_data_faces(blocks));
+            let xmin = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let xmax = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+            let mid = (xmin + xmax) / 2.0;
+            let top = |side: fn(f64) -> bool| {
+                pts.iter()
+                    .filter(|p| side(p.0 - mid))
+                    .map(|p| p.1)
+                    .fold(f64::NEG_INFINITY, f64::max)
+            };
+            (top(|d| d < 0.0), top(|d| d >= 0.0))
+        };
+        let (pl, pr) = tops(0x0002); // plain stacked
+        assert!(
+            (pr - pl).abs() > 20.0,
+            "plain stacked: unequal stack tops {pl:.1} / {pr:.1}"
+        );
+        let (nl, nr) = tops(0x0006); // fStacked + f100
+        assert!(
+            (nr - nl).abs() < 5.0,
+            "percent-stacked: equalised stack tops {nl:.1} / {nr:.1}"
+        );
+    }
+
+    #[test]
+    fn bar3d_pcgap_sets_the_gap_width() {
+        // pcGap transposes to `gap_width_pct`: pcGap 0 ⇒ bars span the whole
+        // category slot; pcGap 400 ⇒ narrow bars. Single series, 3
+        // categories ⇒ slot ≈ 140 pt.
+        let width = |pc_gap: u16| {
+            let doc = xls_to_model(&embedded_chart_workbook(&[
+                (REC_CHART_BAR, bar_record_full(0, pc_gap, 0)),
+                (REC_CHART_3D, chart_3d_record()),
+            ]))
+            .expect("chart workbook");
+            bar3d_data_faces(&doc.sections[0].pages[0].blocks)
+                .into_iter()
+                .filter_map(|s| shape_extent(s).map(|(w, _)| w))
+                .fold(0.0_f64, f64::max)
+        };
+        let (w0, w400) = (width(0), width(400));
+        assert!(w0 > 90.0, "pcGap 0: slot-wide bars ({w0:.1} pt)");
+        assert!(w400 < 60.0, "pcGap 400: narrow bars ({w400:.1} pt)");
+        assert!(w0 > w400 + 40.0, "pcGap is discriminating: {w0} vs {w400}");
+    }
+
+    #[test]
+    fn bar3d_only_the_first_shape_record_is_used() {
+        // Chart3DBarShape is a chart-GROUP record: a second occurrence in
+        // the same substream belongs to another group (or a pathological
+        // file), so honouring the FIRST is safe — cone first ⇒ curved
+        // geometry, the trailing box is ignored.
+        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(0), Some(vec![1, 1])));
+        let first_only = {
+            // Same chart with a SECOND, contradictory shape record (another
+            // group's, or a pathological file): the builder writes one
+            // record; write the second by hand here, in the real DAT order
+            // (shape records before Bar, Chart3d after the group records).
+            let mut b = Biff::new();
+            b.bof(BOF_GLOBALS);
+            let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+            b.eof();
+            b.patch_boundsheet_bof(bs);
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 10.0f64), (1, 100.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value));
+            }
+            for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 1, value));
+            }
+            b.eof();
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_3DBARSHAPE, &[1, 1]); // cone — FIRST: the group default
+            b.rec(REC_CHART_3DBARSHAPE, &[0, 0]); // box — another group's: ignored
+            b.rec(REC_CHART_BAR, &bar_record(0));
+            b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 1, 0));
+            b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 1, 1));
+            b.rec(REC_CHART_TEXT, &chart_text_record("T"));
+            b.rec(REC_CHART_3D, &chart_3d_record());
+            b.eof();
+            xls_to_model(&build_cfb("Workbook", &b.buf))
+        };
+        let blocks = &first_only.expect("chart workbook").sections[0].pages[0].blocks;
+        assert!(
+            data_faces_have_curves(blocks),
+            "the FIRST record (cone) wins over the trailing box"
+        );
+        drop(doc);
+    }
+
+    #[test]
+    fn bar3d_invalid_shape_record_falls_back_to_box() {
+        // An out-of-table riser (or a truncated record) invalidates the
+        // Chart3DBarShape record (documented tolerance): the group still
+        // renders natively in 3D, as the default box — never a parse failure,
+        // never a curved silhouette.
+        for bad in [vec![2, 0], vec![1], Vec::new()] {
+            let doc = xls_to_model(&bar3d_taper_workbook(bar_record(0), Some(bad.clone())))
+                .expect("chart workbook");
+            let blocks = &doc.sections[0].pages[0].blocks;
+            assert!(
+                !blocks_paragraph_text(blocks).contains("not rendered"),
+                "shape {bad:?}: still rendered natively"
+            );
+            assert!(
+                !bar3d_data_faces(blocks).is_empty(),
+                "shape {bad:?}: 3D faces present"
+            );
+            assert!(
+                !data_faces_have_curves(blocks),
+                "shape {bad:?}: invalid ⇒ box ⇒ straight edges"
+            );
+        }
+    }
+
+    #[test]
+    fn bar3d_real_grammar_order_renders_natively() {
+        // The MS-XLS grammar orders the group records as DAT = DataFormat
+        // [Chart3DBarShape] [Bar], with the Chart3d record AFTER the group
+        // and series records — i.e. the shape is read BEFORE the plot type
+        // is known and the 3D camera AFTER everything. The gates are
+        // deferred (shape stored, then applied only if a Bar/Column group
+        // AND a 3D record end up present), so this real order renders the
+        // full 3D cone geometry exactly like the canonical one.
+        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(0), Some(vec![1, 1])))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let text = blocks_paragraph_text(blocks);
+        assert!(!text.contains("not rendered"), "rendered natively: {text}");
+        assert!(
+            data_faces_have_curves(blocks),
+            "cone geometry with shape BEFORE Bar and Chart3d AFTER the group"
+        );
+        let ratio = left_bar_taper_ratio(blocks);
+        assert!(ratio < 0.2, "the cone converges (apex): ratio {ratio:.3}");
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "accessible data table preserved"
         );
     }
 

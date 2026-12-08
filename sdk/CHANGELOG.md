@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.70] - 2026-12-08
+
+### Added
+
+- Render legacy XLS Bar/Column groups with `Chart3d` as native vertical or
+  horizontal 3D charts. Decode `Chart3DBarShape` riser/taper into all six shapes,
+  preserve stacking, percent grouping and gap width, and ignore shapes without
+  `Chart3d` as specified. Non-bar 3D routing, gap-depth and overlap application
+  remain limited. Public SDK API unchanged.
+
 ## [0.125.69] - 2026-12-08
 
 ### Added
