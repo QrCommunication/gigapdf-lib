@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.55] - 2026-12-08
+
+### Added
+
+- Resolve uncached PPTX chart references through the chart's `externalData`
+  relationship to an embedded XLSX workbook, in both editable model and direct
+  HTML. The workbook is decompressed and parsed lazily only when the first field
+  actually lacks a cache; fully cached charts never open the embedding. Reuse the
+  bounded typed-cell resolver, including quoted cross-sheet A1 references.
+- Read package bytes only and never fetch external URLs. Missing, invalid or
+  non-XLSX embeddings preserve cache-only behavior without fabricated data.
+  Binary `.xls` embeddings, external workbook links and `autoUpdate` refreshes
+  remain unsupported. Public SDK API unchanged.
+
 ## [0.125.54] - 2026-12-08
 
 ### Added

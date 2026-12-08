@@ -3728,8 +3728,8 @@ type SheetCellMap = BTreeMap<(usize, usize), model::CellValue>;
 /// sheets, external links and invalid formulas resolve to nothing — never
 /// invented data. Bounded: one parse per sheet, 100_000 cells per range.
 struct XlsxChartRefResolver<'a> {
-    shared: &'a [String],
-    styles: &'a XlsxStyles,
+    shared: std::borrow::Cow<'a, [String]>,
+    styles: std::borrow::Cow<'a, XlsxStyles>,
     /// Workbook sheet names, index-aligned with `sheet_parts` (same mapping
     /// as `xlsx_to_model`).
     names: Vec<String>,
@@ -3738,7 +3738,11 @@ struct XlsxChartRefResolver<'a> {
 }
 
 impl<'a> XlsxChartRefResolver<'a> {
-    fn new(zip: &BTreeMap<String, Vec<u8>>, shared: &'a [String], styles: &'a XlsxStyles) -> Self {
+    fn new(
+        zip: &BTreeMap<String, Vec<u8>>,
+        shared: std::borrow::Cow<'a, [String]>,
+        styles: std::borrow::Cow<'a, XlsxStyles>,
+    ) -> Self {
         let names = zip
             .get("xl/workbook.xml")
             .map(|b| parse_sheet_names(&String::from_utf8_lossy(b)))
@@ -3792,8 +3796,8 @@ impl<'a> XlsxChartRefResolver<'a> {
                 let sheet = xlsx_sheet_model(
                     String::new(),
                     xml,
-                    self.shared,
-                    self.styles,
+                    &self.shared,
+                    &self.styles,
                     &BTreeMap::new(),
                     None,
                     false,
@@ -3999,7 +4003,11 @@ fn xlsx_drawing_anchor(
         let key = resolve_rel_part(drawing_dir, target);
         let bytes = zip.get(&key)?;
         let chart_xml = String::from_utf8_lossy(bytes);
-        let mut resolver = XlsxChartRefResolver::new(zip, shared, styles);
+        let mut resolver = XlsxChartRefResolver::new(
+            zip,
+            std::borrow::Cow::Borrowed(shared),
+            std::borrow::Cow::Borrowed(styles),
+        );
         let blocks = crate::convert::chart::parse_chart_with_resolver(&chart_xml, &mut |formula| {
             resolver.resolve(formula)
         });
@@ -7813,7 +7821,73 @@ fn pptx_chart_blocks(
     let Some(bytes) = zip.get(&key) else {
         return Vec::new();
     };
-    crate::convert::chart::parse_chart(&String::from_utf8_lossy(bytes))
+    let chart_xml = String::from_utf8_lossy(bytes);
+    // Uncached `c:f` references resolve against the chart's embedded workbook
+    // (`c:externalData` → `ppt/embeddings/*.xlsx`). The workbook is opened
+    // LAZILY at the first genuinely uncached field — a fully cached chart
+    // never pays the unzip. Missing/invalid/non-XLSX embeddings resolve to
+    // nothing, keeping the plain cache-only behaviour (no fabrication).
+    let mut resolver: Option<Option<XlsxChartRefResolver<'static>>> = None;
+    crate::convert::chart::parse_chart_with_resolver(&chart_xml, &mut |formula| {
+        resolver
+            .get_or_insert_with(|| pptx_embedded_workbook_resolver(zip, &key, &chart_xml))
+            .as_mut()?
+            .resolve(formula)
+    })
+}
+
+/// The `c:externalData@r:id` relationship id of a chart part, if declared.
+fn chart_external_data_rid(chart_xml: &str) -> Option<String> {
+    let mut x = Xml::new(chart_xml);
+    while let Some(tok) = x.next() {
+        if let Tok::Open(name, attrs, _) = tok {
+            if local(&name) == "externalData" {
+                return attr(&attrs, "id").map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+/// Open a chart part's embedded workbook (`c:externalData@r:id`, resolved via
+/// the chart's own rels from `ppt/charts` to `ppt/embeddings/*.xlsx`) as a
+/// chart-reference resolver over its sheets. `None` when there is no
+/// externalData, no such target in the package, a non-XLSX target (`.xls`
+/// binaries are out of scope), or an unreadable zip — the caller then keeps
+/// the cache-only behaviour. Only package bytes are read, never the network.
+fn pptx_embedded_workbook_resolver(
+    zip: &BTreeMap<String, Vec<u8>>,
+    chart_key: &str,
+    chart_xml: &str,
+) -> Option<XlsxChartRefResolver<'static>> {
+    let rid = chart_external_data_rid(chart_xml)?;
+    let (dir, file) = chart_key.rsplit_once('/')?;
+    let rels = zip
+        .get(&format!("{dir}/_rels/{file}.rels"))
+        .map(|b| parse_rels(&String::from_utf8_lossy(b)))?;
+    let target = rels.get(&rid)?;
+    if !target.to_ascii_lowercase().ends_with(".xlsx") {
+        return None; // .xls binaries and other package types: out of scope
+    }
+    let key = resolve_rel_part(dir, target);
+    let embedded = read_zip(zip.get(&key)?);
+    if embedded.is_empty() {
+        return None;
+    }
+    let shared = embedded
+        .get("xl/sharedStrings.xml")
+        .map(|b| parse_shared_strings(&String::from_utf8_lossy(b)))
+        .unwrap_or_default();
+    let theme = xlsx_theme(&embedded);
+    let styles = embedded
+        .get("xl/styles.xml")
+        .map(|b| parse_xlsx_styles(&String::from_utf8_lossy(b), &theme))
+        .unwrap_or_default();
+    Some(XlsxChartRefResolver::new(
+        &embedded,
+        std::borrow::Cow::Owned(shared),
+        std::borrow::Cow::Owned(styles),
+    ))
 }
 
 /// Resolve and lower a SmartArt diagram referenced by `rid` (the `dgm:relIds@r:dm`
@@ -15331,7 +15405,7 @@ fn style_attr(css: &str) -> String {
 /// combined non-fill CSS (font weight/style/underline/size/colour/family from
 /// the referenced `<font>`, a collapsed `border` from the referenced
 /// `<border>`, and `text-align`/`vertical-align` from the `xf`'s `<alignment>`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct XlsxStyles {
     /// cellXfs index → `Some("#RRGGBB")` solid fill, else `None`.
     fills: Vec<Option<String>>,
@@ -35778,6 +35852,305 @@ mod tests {
         );
         let json = doc.to_json();
         assert!(!json.contains("95.0"), "sizes not plotted either: {json}");
+    }
+
+    /// Build an embedded XLSX workbook (ZIP bytes) with one "Data" sheet of
+    /// real cells (A1:A3 X = 1/2/3, B1:B3 Y = 10/20/30, C1:C3 sizes 5/50/95,
+    /// D1 = "Bubbles") — no chart caches anywhere.
+    fn embedded_bubble_workbook() -> Vec<u8> {
+        let mut z = ZipWriter::new();
+        z.add_stored(
+            "xl/workbook.xml",
+            br#"<workbook><sheets><sheet name="Data"/></sheets></workbook>"#,
+        );
+        let rows = [
+            format!(
+                "<row r=\"1\">{}</row>",
+                [
+                    num_cell("A1", 1.0),
+                    num_cell("B1", 10.0),
+                    num_cell("C1", 5.0),
+                    r#"<c r="D1" t="inlineStr"><is><t>Bubbles</t></is></c>"#.to_string(),
+                ]
+                .concat()
+            ),
+            format!(
+                "<row r=\"2\">{}</row>",
+                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 50.0)].concat()
+            ),
+            format!(
+                "<row r=\"3\">{}</row>",
+                [num_cell("A3", 3.0), num_cell("B3", 30.0), num_cell("C3", 95.0)].concat()
+            ),
+        ]
+        .concat();
+        z.add_stored(
+            "xl/worksheets/sheet1.xml",
+            format!("<worksheet><sheetData>{rows}</sheetData></worksheet>").as_bytes(),
+        );
+        z.finish()
+    }
+
+    /// A `c:bubbleChart` part whose series use bare `c:f` references (no
+    /// caches), with `c:externalData r:id="rId9"` for the embedded workbook.
+    fn bubble_chart_with_external_data() -> String {
+        r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:tx><c:strRef><c:f>Data!$D$1</c:f></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:f>Data!$A$1:$A$3</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>Data!$B$1:$B$3</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>Data!$C$1:$C$3</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#
+            .to_string()
+    }
+
+    /// The PPTX package parts (text XML) for a slide with a chart
+    /// graphicFrame and the chart part wired to its embedded workbook: slide,
+    /// slide rels, chart XML, chart rels (`rId9` →
+    /// `../embeddings/Microsoft_Excel_Worksheet1.xlsx` when `with_rel`).
+    fn pptx_chart_embedding_text_parts(chart_xml: &str, with_rel: bool) -> Vec<(String, String)> {
+        let slide = r#"<p:sld xmlns:a="a" xmlns:p="p" xmlns:r="r"><p:cSld><p:spTree>
+              <p:graphicFrame>
+                <p:xfrm><a:off x="635000" y="635000"/><a:ext cx="3048000" cy="1905000"/></p:xfrm>
+                <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+                  <c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="r" r:id="rId1"/>
+                </a:graphicData></a:graphic>
+              </p:graphicFrame>
+            </p:spTree></p:cSld></p:sld>"#;
+        let slide_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>"#;
+        let chart_rels = if with_rel {
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/></Relationships>"#
+        } else {
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#
+        };
+        vec![
+            ("ppt/slides/slide1.xml".to_string(), slide.to_string()),
+            (
+                "ppt/slides/_rels/slide1.xml.rels".to_string(),
+                slide_rels.to_string(),
+            ),
+            ("ppt/charts/chart1.xml".to_string(), chart_xml.to_string()),
+            (
+                "ppt/charts/_rels/chart1.xml.rels".to_string(),
+                chart_rels.to_string(),
+            ),
+        ]
+    }
+
+    /// The same package as a `BTreeMap` (for `pptx_body_html`), with the
+    /// embedded workbook bytes when `embedded` is `Some`.
+    fn pptx_embedding_parts(
+        chart_xml: &str,
+        embedded: Option<Vec<u8>>,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let mut parts = BTreeMap::new();
+        for (k, v) in pptx_chart_embedding_text_parts(chart_xml, embedded.is_some()) {
+            parts.insert(k, v.into_bytes());
+        }
+        if let Some(bytes) = embedded {
+            parts.insert(
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx".into(),
+                bytes,
+            );
+        }
+        parts
+    }
+
+    #[test]
+    fn pptx_model_resolves_chart_refs_via_embedded_workbook() {
+        // No caches anywhere: X/Y/sizes and the series name resolve through
+        // the chart's embedded XLSX workbook.
+        let text = pptx_chart_embedding_text_parts(&bubble_chart_with_external_data(), true);
+        let refs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let wb = embedded_bubble_workbook();
+        let slide = pptx_model_slide_parts(
+            &refs,
+            &[(
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                wb.as_slice(),
+            )],
+        );
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        let table = slide
+            .shapes
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("bubble data table");
+        let text: String = table
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("Bubbles"), "series name from Data!D1: {text}");
+        assert!(text.contains("95"), "resolved sizes preserved: {text}");
+    }
+
+    #[test]
+    fn pptx_html_resolves_chart_refs_via_embedded_workbook() {
+        let parts = pptx_embedding_parts(
+            &bubble_chart_with_external_data(),
+            Some(embedded_bubble_workbook()),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "at least the three filled bubbles: {html}"
+        );
+        assert!(html.contains("Bubbles"), "series name in legend: {html}");
+    }
+
+    #[test]
+    fn pptx_chart_full_cache_never_needs_the_embedding() {
+        // Every field carries its cache; the externalData target is ABSENT
+        // from the package. The cache-only path must render untouched — the
+        // workbook is never opened (lazily or otherwise).
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>Data!$A$1:$A$2</c:f><c:numCache>
+          <c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt>
+        </c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>Data!$B$1:$B$2</c:f><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>
+        </c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>Data!$C$1:$C$2</c:f><c:numCache>
+          <c:pt idx="0"><c:v>50</c:v></c:pt><c:pt idx="1"><c:v>95</c:v></c:pt>
+        </c:numCache></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#;
+        let text = pptx_chart_embedding_text_parts(chart, false);
+        let refs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let slide = pptx_model_slide_parts(&refs, &[]);
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 2, "cache renders both points: {circles:?}");
+        let ratio = circles[0].2 / circles[1].2;
+        assert!(
+            (ratio - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "cache values, not resolver values: {circles:?}"
+        );
+    }
+
+    #[test]
+    fn pptx_chart_invalid_embedding_invents_nothing() {
+        // externalData resolves to garbage bytes and the chart has no caches:
+        // nothing resolves — no bubbles, no fabricated numbers.
+        let parts = pptx_embedding_parts(
+            &bubble_chart_with_external_data(),
+            Some(b"definitely not a zip file".to_vec()),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(
+            !html.matches("fill=\"#").any(|_| true) || !html.contains("M24.38"),
+            "no resolved bubble geometry: {html}"
+        );
+        let text = pptx_chart_embedding_text_parts(&bubble_chart_with_external_data(), true);
+        let refs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let slide = pptx_model_slide_parts(
+            &refs,
+            &[(
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                b"definitely not a zip file".as_slice(),
+            )],
+        );
+        assert!(
+            blocks_bubble_circles(&slide.shapes).is_empty(),
+            "no bubbles from an unreadable workbook"
+        );
+        assert!(
+            !slide
+                .shapes
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "no chart table with invented numbers"
+        );
+    }
+
+    #[test]
+    fn pptx_model_resolves_quoted_cross_sheet_in_embedding() {
+        // The embedded workbook holds the data on a sheet named O'Brien:
+        // quoted sheet name with the '' escape, cross-sheet, inside the PPTX.
+        let mut z = ZipWriter::new();
+        z.add_stored(
+            "xl/workbook.xml",
+            br#"<workbook><sheets><sheet name="O'Brien"/></sheets></workbook>"#,
+        );
+        let rows = [
+            format!(
+                "<row r=\"1\">{}</row>",
+                [num_cell("A1", 1.0), num_cell("B1", 10.0), num_cell("C1", 50.0)].concat()
+            ),
+            format!(
+                "<row r=\"2\">{}</row>",
+                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 95.0)].concat()
+            ),
+        ]
+        .concat();
+        z.add_stored(
+            "xl/worksheets/sheet1.xml",
+            format!("<worksheet><sheetData>{rows}</sheetData></worksheet>").as_bytes(),
+        );
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>'O''Brien'!$A$1:$A$2</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>'O''Brien'!$B$1:$B$2</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>'O''Brien'!$C$1:$C$2</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#;
+        let wb = z.finish();
+        let text = pptx_chart_embedding_text_parts(chart, true);
+        let refs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let slide = pptx_model_slide_parts(
+            &refs,
+            &[(
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                wb.as_slice(),
+            )],
+        );
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 2, "one bubble per point: {circles:?}");
+        let ratio = circles[0].2 / circles[1].2;
+        assert!(
+            (ratio - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "cross-sheet sizes resolve in the embedding: {circles:?}"
+        );
     }
 
     fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {

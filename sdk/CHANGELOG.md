@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.55] - 2026-12-08
+
+### Added
+
+- Resolve uncached PPTX chart formulas from embedded XLSX workbooks through
+  `externalData`, in model and direct HTML. Initialization is lazy at the first
+  uncached field; full caches never open the embedding. Quoted cross-sheet A1
+  ranges reuse the bounded typed-cell resolver. Only package bytes are read;
+  invalid/missing embeddings never invent data. Binary XLS embeddings, external
+  links and `autoUpdate` refreshes remain unsupported. Public SDK API unchanged.
+
 ## [0.125.54] - 2026-12-08
 
 ### Added
