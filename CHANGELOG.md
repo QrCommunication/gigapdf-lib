@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.47] - 2026-12-08
+
+### Fixed
+
+- Detect BIFF plot-type records and stop rendering horizontal bars, lines, pies,
+  areas, scatter/radar/surface and combination charts as false column charts.
+  Unsupported plot types retain their cached title, an explicit type label and an
+  accessible data table; vertical-column rendering remains unchanged.
+
 ## [0.125.46] - 2026-12-08
 
 ### Added
