@@ -34,25 +34,49 @@ pub fn html_to_model(html: &str) -> Document {
     crate::html::to_model(&nodes, &sheet)
 }
 
-/// Wrap a single raster image (PNG/JPEG/GIF/WebP) into a [`Document`]: one
-/// section / one page holding a full-page [`Image`](BlockKind::Image) block,
-/// sized to the image's own aspect ratio. The image header is decoded for its
-/// pixel dimensions (no full decode); the bytes are stored in the document's
-/// [`ResourceTable`](crate::model::ResourceTable). `None` if the bytes are not a
-/// recognized image.
+/// Wrap a raster image (PNG/JPEG/GIF/WebP/TIFF/AVIF) into a [`Document`]: one
+/// section, one page per image holding a full-page [`Image`](BlockKind::Image)
+/// block, sized to the image's own aspect ratio. The image header is decoded
+/// for its pixel dimensions (no full decode); the bytes are stored in the
+/// document's [`ResourceTable`](crate::model::ResourceTable). A **multi-page
+/// TIFF** yields one model page per IFD, each carrying its own PNG-transcoded
+/// resource and its own dimensions — pages are never silently dropped. `None`
+/// if the bytes are not a recognized image.
 pub fn image_to_model(bytes: &[u8]) -> Option<Document> {
+    // Multi-page TIFF: one model page per IFD (a single page keeps the
+    // verbatim path below). Undecodable TIFF variants fall through to the
+    // header-probe path unchanged.
+    if let Some(pages) = crate::content::image::decode_tiff_pages(bytes) {
+        if pages.len() > 1 {
+            let mut images = BTreeMap::new();
+            let mut model_pages = Vec::with_capacity(pages.len());
+            for (w, h, rgba) in &pages {
+                let png = crate::raster::png::encode_png(*w, *h, rgba);
+                let hash = fnv1a(&png);
+                images.insert(
+                    hash,
+                    ImageResource {
+                        bytes: png,
+                        format: "png".to_string(),
+                    },
+                );
+                model_pages.push(image_page(*w, *h, hash));
+            }
+            let mut doc = Document {
+                sections: vec![Section {
+                    geometry: crate::model::PageGeometry::default(),
+                    pages: model_pages,
+                    ..Default::default()
+                }],
+                ..Document::default()
+            };
+            doc.resources.images = images;
+            return Some(doc);
+        }
+    }
+
     let (w_px, h_px, format) = image_dimensions(bytes)?;
     let hash = fnv1a(bytes);
-
-    // Fit the image inside an A4 portrait content area, preserving aspect.
-    let geom = crate::model::PageGeometry::default();
-    let avail_w = (geom.width - geom.margins.left - geom.margins.right).max(1.0);
-    let avail_h = (geom.height - geom.margins.top - geom.margins.bottom).max(1.0);
-    let (iw, ih) = (w_px.max(1) as f64, h_px.max(1) as f64);
-    let scale = (avail_w / iw).min(avail_h / ih).min(1.0);
-    let (draw_w, draw_h) = (iw * scale, ih * scale);
-    let x = geom.margins.left + (avail_w - draw_w) / 2.0;
-    let y = geom.margins.top + (avail_h - draw_h) / 2.0;
 
     let mut images = BTreeMap::new();
     images.insert(
@@ -63,28 +87,42 @@ pub fn image_to_model(bytes: &[u8]) -> Option<Document> {
         },
     );
 
-    let block = Block {
-        frame: Some(Rect::new(x, y, draw_w, draw_h)),
-        kind: BlockKind::Image(ImageRef {
-            resource: hash,
-            ..Default::default()
-        }),
-        ..Block::default()
-    };
-
     let mut doc = Document {
         sections: vec![Section {
-            geometry: geom,
-            pages: vec![Page {
-                blocks: vec![block],
-                absolute: true,
-            }],
+            geometry: crate::model::PageGeometry::default(),
+            pages: vec![image_page(w_px, h_px, hash)],
             ..Default::default()
         }],
         ..Document::default()
     };
     doc.resources.images = images;
     Some(doc)
+}
+
+/// One absolute-positioned model page holding a full-page image block for
+/// `resource`, fit inside the A4 portrait content area (aspect preserved,
+/// never upscaled past 1:1).
+fn image_page(w_px: u32, h_px: u32, resource: u64) -> Page {
+    let geom = crate::model::PageGeometry::default();
+    let avail_w = (geom.width - geom.margins.left - geom.margins.right).max(1.0);
+    let avail_h = (geom.height - geom.margins.top - geom.margins.bottom).max(1.0);
+    let (iw, ih) = (w_px.max(1) as f64, h_px.max(1) as f64);
+    let scale = (avail_w / iw).min(avail_h / ih).min(1.0);
+    let (draw_w, draw_h) = (iw * scale, ih * scale);
+    let x = geom.margins.left + (avail_w - draw_w) / 2.0;
+    let y = geom.margins.top + (avail_h - draw_h) / 2.0;
+
+    Page {
+        blocks: vec![Block {
+            frame: Some(Rect::new(x, y, draw_w, draw_h)),
+            kind: BlockKind::Image(ImageRef {
+                resource,
+                ..Default::default()
+            }),
+            ..Block::default()
+        }],
+        absolute: true,
+    }
 }
 
 /// Plain text → [`Document`]: one paragraph per line (blank lines kept as empty
@@ -658,6 +696,91 @@ mod tests {
             other => panic!("expected image, got {other:?}"),
         };
         assert_eq!(doc.resources.images[&img_key].format, "tiff");
+    }
+
+    /// Build a two-page little-endian TIFF with full strip data: page 1 is
+    /// `w1×h1` grayscale, page 2 is `w2×h2` RGB (uncompressed, single strip
+    /// each). Pages get distinct dimensions and colours on purpose.
+    fn two_page_tiff_le(
+        (w1, h1, gray): (u16, u16, &[u8]),
+        (w2, h2, rgb): (u16, u16, &[u8]),
+    ) -> Vec<u8> {
+        let ifd = |w: u16, h: u16, spp: u16, phot: u16, strip_len: u32, strip_off: u32, next: u32| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&9u16.to_le_bytes());
+            for (tag, val) in [
+                (256u16, w as u32),
+                (257, h as u32),
+                (258, 8),
+                (259, 1),
+                (262, phot as u32),
+                (273, strip_off),
+                (277, spp as u32),
+                (278, h as u32),
+                (279, strip_len),
+            ] {
+                v.extend_from_slice(&tag.to_le_bytes());
+                v.extend_from_slice(&3u16.to_le_bytes());
+                v.extend_from_slice(&1u32.to_le_bytes());
+                let val = if tag == 273 { strip_off } else { val };
+                v.extend_from_slice(&val.to_le_bytes());
+            }
+            v.extend_from_slice(&next.to_le_bytes());
+            v
+        };
+        let ifd_len = 2 + 9 * 12 + 4;
+        let strip1_off = 8 + ifd_len;
+        let ifd2_off = strip1_off + gray.len();
+        let strip2_off = ifd2_off + ifd_len;
+        let mut out: Vec<u8> = vec![b'I', b'I', 0x2A, 0x00, 8, 0, 0, 0];
+        out.extend_from_slice(&ifd(w1, h1, 1, 1, gray.len() as u32, strip1_off as u32, ifd2_off as u32));
+        out.extend_from_slice(gray);
+        out.extend_from_slice(&ifd(w2, h2, 3, 2, rgb.len() as u32, strip2_off as u32, 0));
+        out.extend_from_slice(rgb);
+        out
+    }
+
+    #[test]
+    fn image_model_multi_page_tiff_one_page_per_ifd() {
+        // A two-page TIFF (2×2 grayscale, then 2×1 RGB red/green) becomes a
+        // document with ONE MODEL PAGE PER IFD — each with its own
+        // PNG-transcoded resource and its own dimensions, not the same TIFF
+        // resource duplicated.
+        let tiff = two_page_tiff_le((2, 2, &[10, 20, 30, 40]), (2, 1, &[255, 0, 0, 0, 255, 0]));
+        let doc = image_to_model(&tiff).expect("multi-page tiff → model");
+        let pages = &doc.sections[0].pages;
+        assert_eq!(pages.len(), 2, "one model page per IFD");
+
+        let mut keys = Vec::new();
+        for page in pages {
+            let img = match &page.blocks[0].kind {
+                BlockKind::Image(i) => i,
+                other => panic!("expected image, got {other:?}"),
+            };
+            keys.push(img.resource);
+        }
+        assert_ne!(keys[0], keys[1], "each page has its own image resource");
+        assert_eq!(doc.resources.images.len(), 2);
+        for k in &keys {
+            assert_eq!(doc.resources.images[k].format, "png", "transcoded PNG");
+        }
+
+        // Page 1 carries the grayscale page's pixels; page 2 the RGB page's.
+        let p1 = crate::raster::png_decode::decode_png(&doc.resources.images[&keys[0]].bytes)
+            .expect("page-1 PNG decodes");
+        assert_eq!((p1.width, p1.height), (2, 2));
+        assert_eq!(&p1.rgba[0..4], &[10, 10, 10, 255]);
+        let p2 = crate::raster::png_decode::decode_png(&doc.resources.images[&keys[1]].bytes)
+            .expect("page-2 PNG decodes");
+        assert_eq!((p2.width, p2.height), (2, 1));
+        assert_eq!(&p2.rgba[0..4], &[255, 0, 0, 255], "page 2 first px red");
+        assert_eq!(&p2.rgba[4..8], &[0, 255, 0, 255], "page 2 second px green");
+
+        // Each page's frame keeps its own aspect: 2×2 square vs 2×1 wide.
+        let f1 = pages[0].blocks[0].frame.expect("frame");
+        let f2 = pages[1].blocks[0].frame.expect("frame");
+        assert!((f1.w - f1.h).abs() < 0.01, "2×2 page is square");
+        assert!((f2.w - 2.0 * f2.h).abs() < 0.01, "2×1 page is twice as wide");
     }
 
     #[test]

@@ -551,7 +551,10 @@ sniffed by **magic bytes** and lowered with zero new dependencies
   little-/big-endian, 8-bit samples, grayscale / RGB / RGBA-with-`ExtraSamples` /
   palette, **Uncompressed / LZW / Deflate** strips, the horizontal-differencing
   **Predictor 2**) are each decoded to RGBA and lowered through the **same**
-  `/DeviceRGB` + optional `/SMask` path as PNG. Tiled / JPEG-in-TIFF / CMYK / >8-bit TIFFs remain out of scope. Multi-IFD (multi-page) TIFF is rejected explicitly rather than embedding only the first page and silently losing the rest.
+  `/DeviceRGB` + optional `/SMask` path as PNG. Tiled / JPEG-in-TIFF / CMYK / >8-bit TIFFs remain out of scope. Multi-IFD (multi-page) baseline TIFF documents are decoded page by page with
+cycle-guarded, checked IFD offsets and a 64 Mi-pixel cumulative budget. Image→model
+and image→PDF emit one page per IFD with distinct PNG resources and per-page
+dimensions; single-image embedding keeps the first-page behavior.
 
 **Raster allocation limits:** JPEG, GIF and AVIF decoders reject images above
 64 Mi pixels with checked dimension arithmetic before large pixel allocations.

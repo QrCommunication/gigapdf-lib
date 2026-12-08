@@ -214,13 +214,47 @@ pub fn office_needed_fonts(bytes: &[u8]) -> Option<Vec<crate::html::FontRequest>
 /// because the embedder only writes PNG/JPEG XObjects. Every step is pure Rust —
 /// no third-party image library.
 pub fn image_to_pdf(bytes: &[u8]) -> Option<Vec<u8>> {
-    use crate::model::{Margins, PageGeometry};
+    // Multi-page TIFF: one PDF page per IFD, each carrying its own
+    // PNG-transcoded image — pages are never silently dropped. Single-page
+    // input takes the regular path below.
+    if let Some(pages) = crate::content::image::decode_tiff_pages(bytes) {
+        if pages.len() > 1 {
+            let geom = crate::model::PageGeometry::default();
+            let mut builder = PdfBuilder::new();
+            for _ in &pages {
+                builder.add_page(geom.width, geom.height);
+            }
+            let mut doc = crate::Document::open(&builder.finish()).ok()?;
+            for (i, (w, h, rgba)) in pages.iter().enumerate() {
+                let png = crate::raster::png::encode_png(*w, *h, rgba);
+                let (x, y, draw_w, draw_h) = fit_image_on_a4(*w, *h);
+                doc.add_image((i + 1) as u32, &png, x, y, draw_w, draw_h, 1.0)
+                    .ok()?;
+            }
+            return Some(doc.save());
+        }
+    }
 
     // Reduce any input to embeddable PNG/JPEG bytes + pixel dimensions.
     let (embed, w_px, h_px) = embeddable_image(bytes)?;
-    let (iw, ih) = (w_px.max(1) as f64, h_px.max(1) as f64);
+    let (x, y, draw_w, draw_h) = fit_image_on_a4(w_px, h_px);
 
-    // A4 portrait with the default margins, the image fit inside the content box.
+    // Build a blank one-page PDF, then embed the image as a real XObject.
+    let geom = crate::model::PageGeometry::default();
+    let mut builder = PdfBuilder::new();
+    builder.add_page(geom.width, geom.height);
+    let mut doc = crate::Document::open(&builder.finish()).ok()?;
+    doc.add_image(1, &embed, x, y, draw_w, draw_h, 1.0).ok()?;
+    Some(doc.save())
+}
+
+/// Placement of an image centred on an A4 portrait page's content box
+/// (aspect preserved, never upscaled past 1:1; PDF user space is bottom-up).
+/// Returns `(x, y, draw_w, draw_h)`.
+fn fit_image_on_a4(w_px: u32, h_px: u32) -> (f64, f64, f64, f64) {
+    use crate::model::{Margins, PageGeometry};
+
+    let (iw, ih) = (w_px.max(1) as f64, h_px.max(1) as f64);
     let geom = PageGeometry::default();
     let Margins {
         top,
@@ -232,17 +266,11 @@ pub fn image_to_pdf(bytes: &[u8]) -> Option<Vec<u8>> {
     let avail_h = (geom.height - top - bottom).max(1.0);
     let scale = (avail_w / iw).min(avail_h / ih).min(1.0);
     let (draw_w, draw_h) = (iw * scale, ih * scale);
-    // PDF user space is bottom-up: centre horizontally, and place the image's
-    // lower-left so it is vertically centred in the content area.
+    // Centre horizontally, and place the image's lower-left so it is
+    // vertically centred in the content area.
     let x = left + (avail_w - draw_w) / 2.0;
     let y = bottom + (avail_h - draw_h) / 2.0;
-
-    // Build a blank one-page PDF, then embed the image as a real XObject.
-    let mut builder = PdfBuilder::new();
-    builder.add_page(geom.width, geom.height);
-    let mut doc = crate::Document::open(&builder.finish()).ok()?;
-    doc.add_image(1, &embed, x, y, draw_w, draw_h, 1.0).ok()?;
-    Some(doc.save())
+    (x, y, draw_w, draw_h)
 }
 
 /// Coerce a raster image to bytes the PDF image embedder accepts (PNG or JPEG)
@@ -2751,6 +2779,56 @@ mod tests {
         assert!(
             !doc.page_image_elements(1).is_empty(),
             "transcoded TIFF embedded as an image"
+        );
+    }
+
+    /// Append a second RGB page to a TIFF built by [`make_rgb_tiff_le`],
+    /// patching the first IFD's next-IFD offset to chain to it.
+    fn append_rgb_tiff_page(page1: &mut Vec<u8>, w: u16, h: u16, strip: &[u8]) {
+        // First IFD has 9 entries; its next-IFD field sits at 8+2+9*12 = 118.
+        let ifd2_off = page1.len() as u32;
+        page1[118..122].copy_from_slice(&ifd2_off.to_le_bytes());
+        let strip_off = ifd2_off + 2 + 9 * 12 + 4;
+        let entries: [(u16, u16, u32, u32); 9] = [
+            (256, 3, 1, w as u32),
+            (257, 3, 1, h as u32),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2),
+            (273, 4, 1, strip_off),
+            (277, 3, 1, 3),
+            (278, 3, 1, h as u32),
+            (279, 4, 1, strip.len() as u32),
+        ];
+        page1.extend_from_slice(&9u16.to_le_bytes());
+        for &(tag, ty, cnt, val) in &entries {
+            page1.extend_from_slice(&tag.to_le_bytes());
+            page1.extend_from_slice(&ty.to_le_bytes());
+            page1.extend_from_slice(&cnt.to_le_bytes());
+            page1.extend_from_slice(&val.to_le_bytes());
+        }
+        page1.extend_from_slice(&0u32.to_le_bytes()); // no further page
+        page1.extend_from_slice(strip);
+    }
+
+    #[test]
+    fn image_to_pdf_multi_page_tiff_one_pdf_page_per_ifd() {
+        // A two-page TIFF (2×1 red/green, then 1×1 blue) becomes a TWO-page
+        // PDF, each page embedding its own transcoded image — never silently
+        // dropping the pages after the first.
+        let mut tiff = make_rgb_tiff_le(2, 1, &[255, 0, 0, 0, 255, 0]);
+        append_rgb_tiff_page(&mut tiff, 1, 1, &[0, 0, 255]);
+        let pdf = image_to_pdf(&tiff).expect("multi-page tiff → pdf");
+        assert!(pdf.starts_with(b"%PDF-"), "valid PDF header");
+        let doc = opens(&pdf);
+        assert_eq!(doc.page_count(), 2, "one PDF page per TIFF page");
+        assert!(
+            !doc.page_image_elements(1).is_empty(),
+            "page 1 embeds TIFF page 1"
+        );
+        assert!(
+            !doc.page_image_elements(2).is_empty(),
+            "page 2 embeds TIFF page 2"
         );
     }
 

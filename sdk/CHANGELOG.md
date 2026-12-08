@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.44] - 2026-12-08
+
+### Added
+
+- Preserve every baseline multi-page TIFF in image→model and image→PDF with one
+  page per IFD, independent PNG resources, checked offsets and bounded cumulative
+  decoding.
+
 ## [0.125.43] - 2026-12-08
 
 ### Fixed

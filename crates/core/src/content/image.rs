@@ -288,9 +288,39 @@ pub(crate) fn decode_tiff_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     decode_tiff(data)
 }
 
-/// Decode a baseline TIFF into `(width, height, rgba)`. `None` for unsupported
-/// or malformed input.
+/// Cumulative pixel budget across ALL pages of a multi-page TIFF — the same
+/// 64 Mpx as the per-page cap, so total decoded memory stays bounded however
+/// many pages the chain declares.
+const MAX_TIFF_TOTAL_PIXELS: usize = 64 * 1024 * 1024;
+
+/// Hard cap on chained IFDs. Real documents have a handful of pages; this
+/// only bounds adversarial chains of tiny pages (each page costs a decode).
+const MAX_TIFF_PAGES: usize = 4096;
+
+/// Decode the FIRST page of a baseline TIFF into `(width, height, rgba)`.
+/// `None` for unsupported or malformed input (including a broken IFD chain —
+/// single-image callers get no page at all rather than a partial decode).
 fn decode_tiff(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    decode_tiff_pages(data)?.into_iter().next()
+}
+
+/// Decode EVERY page of a (possibly multi-page) baseline TIFF, in chain
+/// order. Exposed `pub(crate)` so the document conversions
+/// ([`crate::convert::import::image_to_model`], [`crate::convert::reverse::image_to_pdf`])
+/// can emit one page per IFD instead of silently dropping pages.
+pub(crate) fn decode_tiff_pages(data: &[u8]) -> Option<Vec<(u32, u32, Vec<u8>)>> {
+    decode_tiff_pages_bounded(data, MAX_TIFF_TOTAL_PIXELS)
+}
+
+/// [`decode_tiff_pages`] with an explicit cumulative-pixel budget (internal,
+/// so the budget is testable with small pages). The chain walk is bounded
+/// three ways: a page-count cap, a visited-offset set (cycle → reject), and
+/// the cumulative pixel budget (exceeded → reject the whole file, never a
+/// silent page drop).
+fn decode_tiff_pages_bounded(
+    data: &[u8],
+    max_total_pixels: usize,
+) -> Option<Vec<(u32, u32, Vec<u8>)>> {
     if data.len() < 8 {
         return None;
     }
@@ -320,16 +350,61 @@ fn decode_tiff(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if rd16(2)? != 42 {
         return None;
     }
-    let ifd_off = rd32(4)? as usize;
-    let entry_count = rd16(ifd_off)? as usize;
+    let mut ifd_off = rd32(4)? as usize;
 
-    // Multi-page TIFFs chain further IFDs through the next-IFD offset (right
-    // after this IFD's entries). Following the chain is out of scope, and
-    // decoding page 1 only would silently drop the rest of the document —
-    // reject honestly instead.
-    if rd32(ifd_off + 2 + entry_count * 12)? != 0 {
+    let mut pages = Vec::new();
+    let mut total_pixels = 0usize;
+    let mut visited = std::collections::HashSet::new();
+    while ifd_off != 0 {
+        if pages.len() >= MAX_TIFF_PAGES {
+            return None;
+        }
+        if !visited.insert(ifd_off) {
+            return None; // IFD chain cycle
+        }
+        let (w, h, rgba, next_ifd) = decode_tiff_ifd(data, le, ifd_off)?;
+        // w*h is already ≤ the per-page cap, so this product can't overflow.
+        total_pixels = total_pixels.checked_add(w as usize * h as usize)?;
+        if total_pixels > max_total_pixels {
+            return None;
+        }
+        pages.push((w, h, rgba));
+        ifd_off = next_ifd as usize;
+    }
+    if pages.is_empty() {
         return None;
     }
+    Some(pages)
+}
+
+/// Decode the single IFD at `ifd_off` into `(width, height, rgba, next_ifd)`,
+/// where `next_ifd` is the chained offset (0 = last page). `None` for
+/// unsupported or malformed input.
+fn decode_tiff_ifd(
+    data: &[u8],
+    le: bool,
+    ifd_off: usize,
+) -> Option<(u32, u32, Vec<u8>, u32)> {
+    let rd16 = |o: usize| -> Option<u16> {
+        let b = data.get(o..o + 2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let rd32 = |o: usize| -> Option<u32> {
+        let b = data.get(o..o + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+
+    let entry_count = rd16(ifd_off)? as usize;
+    // The next-IFD offset sits right after this IFD's entries.
+    let next_ifd = rd32(ifd_off.checked_add(2 + entry_count.checked_mul(12)?)?)?;
 
     // Collected tag values (only the ones we use).
     let mut width = 0u32;
@@ -525,7 +600,7 @@ fn decode_tiff(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         rgba[o + 3] = a;
     }
 
-    Some((width, height, rgba))
+    Some((width, height, rgba, next_ifd))
 }
 
 /// Undo TIFF horizontal differencing (Predictor 2) in place: each sample is the
@@ -1073,28 +1148,95 @@ mod tests {
         out
     }
 
-    #[test]
-    fn rejects_multi_page_tiff_instead_of_dropping_pages() {
-        // Two 2×2 grayscale pages. Until real multi-IFD support lands, the
-        // decoder must reject honestly rather than succeed with page 1 only
-        // (silently losing the rest of the document).
-        let entries = [
-            (256u16, 3u16, 1u32, 2), // ImageWidth = 2
-            (257, 3, 1, 2),          // ImageLength = 2
-            (258, 3, 1, 8),          // BitsPerSample = 8
-            (259, 3, 1, 1),          // Compression = none
-            (262, 3, 1, 1),          // Photometric = BlackIsZero
-            (273, 4, 1, 0),          // StripOffsets (filled in)
-            (277, 3, 1, 1),          // SamplesPerPixel = 1
-            (278, 3, 1, 2),          // RowsPerStrip = 2
-            (279, 4, 1, 4),          // StripByteCounts = 4
+    /// Two pages with different dimensions AND colours: page 1 is 2×2
+    /// grayscale, page 2 is 2×1 RGB (red, green).
+    fn two_distinct_pages_tiff() -> Vec<u8> {
+        let gray_2x2 = [
+            (256u16, 3u16, 1u32, 2),
+            (257, 3, 1, 2),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1), // BlackIsZero
+            (273, 4, 1, 0),
+            (277, 3, 1, 1),
+            (278, 3, 1, 2),
+            (279, 4, 1, 4),
         ];
-        let tiff = make_tiff_two_pages_le(&entries, &[10, 20, 30, 40], &entries, &[50, 60, 70, 80]);
-        assert!(is_tiff(&tiff));
-        assert!(
-            prepare_image(&tiff).is_none(),
-            "multi-page TIFF: pages would be lost → reject"
-        );
+        let rgb_2x1 = [
+            (256u16, 3u16, 1u32, 2),
+            (257, 3, 1, 1),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 2), // RGB
+            (273, 4, 1, 0),
+            (277, 3, 1, 3),
+            (278, 3, 1, 1),
+            (279, 4, 1, 6),
+        ];
+        make_tiff_two_pages_le(&gray_2x2, &[10, 20, 30, 40], &rgb_2x1, &[255, 0, 0, 0, 255, 0])
+    }
+
+    #[test]
+    fn multi_page_tiff_first_page_for_single_image_uses() {
+        // The single-image entry points (`decode_tiff` → `prepare_image`,
+        // watermark/mask) keep the historical first-page behaviour — the
+        // document conversions walk the whole chain instead.
+        let tiff = two_distinct_pages_tiff();
+        let (w, h, rgba) = decode_tiff(&tiff).expect("first page decodes");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(&rgba[0..4], &[10, 10, 10, 255]);
+        let prep = prepare_image(&tiff).expect("multi-page TIFF embeds page 1");
+        assert_eq!((prep.width, prep.height), (2, 2));
+        let rgb = flate_decode(&prep.data).expect("flate");
+        assert_eq!(&rgb[0..3], &[10, 10, 10], "page-1 grayscale, not page 2");
+    }
+
+    #[test]
+    fn decodes_every_page_of_a_multi_page_tiff() {
+        // The chain walker returns ALL pages, each decoded independently.
+        let pages = decode_tiff_pages(&two_distinct_pages_tiff()).expect("all pages decode");
+        assert_eq!(pages.len(), 2);
+        assert_eq!((pages[0].0, pages[0].1), (2, 2));
+        assert_eq!(&pages[0].2[0..4], &[10, 10, 10, 255]);
+        assert_eq!(&pages[0].2[12..16], &[40, 40, 40, 255], "last gray pixel");
+        assert_eq!((pages[1].0, pages[1].1), (2, 1));
+        assert_eq!(&pages[1].2[0..4], &[255, 0, 0, 255], "page 2 red");
+        assert_eq!(&pages[1].2[4..8], &[0, 255, 0, 255], "page 2 green");
+    }
+
+    #[test]
+    fn rejects_cyclic_tiff_ifd_chain() {
+        // Page 2's next-IFD offset points back at page 1: the walker must
+        // detect the cycle and reject, never loop.
+        let mut tiff = two_distinct_pages_tiff();
+        // Page 2's next-IFD field is the 4 bytes right before its strip (the
+        // strip is 6 bytes at the very end).
+        let next2_field = tiff.len() - 6 - 4;
+        tiff[next2_field..next2_field + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(decode_tiff_pages(&tiff).is_none(), "cycle → reject");
+        assert!(decode_tiff(&tiff).is_none());
+    }
+
+    #[test]
+    fn rejects_truncated_tiff_ifd_chain() {
+        // Page 1 chains to an IFD offset beyond EOF.
+        let mut tiff = two_distinct_pages_tiff();
+        // First IFD (9 entries) has its next-IFD field at 8+2+9*12 = 118.
+        tiff[118..122].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+        assert!(decode_tiff_pages(&tiff).is_none(), "dangling offset → reject");
+        assert!(decode_tiff(&tiff).is_none());
+    }
+
+    #[test]
+    fn tiff_cumulative_pixel_budget_fails_outright() {
+        // Pages are 2×2 + 2×1 = 6 pixels cumulated. A budget of 5 must fail
+        // the whole decode (no silent page drop); 6 lets both pages through.
+        let tiff = two_distinct_pages_tiff();
+        assert!(decode_tiff_pages_bounded(&tiff, 5).is_none());
+        let pages = decode_tiff_pages_bounded(&tiff, 6).expect("both pages fit");
+        assert_eq!(pages.len(), 2);
+        // The default budget accepts ordinary multi-page documents.
+        assert_eq!(decode_tiff_pages(&tiff).unwrap().len(), 2);
     }
 
     // ── #51: JPEG soft mask ────────────────────────────────────────────────

@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.44] - 2026-12-08
+
+### Added
+
+- Decode every page of baseline multi-IFD TIFF documents. Image→model and
+  image→PDF now emit one page per IFD with distinct PNG resources and per-page
+  dimensions instead of rejecting the document. IFD walking is cycle-guarded,
+  offset-checked and limited to 64 Mi accumulated pixels; single-image TIFF uses
+  retain their existing first-page behavior.
+
 ## [0.125.43] - 2026-12-08
 
 ### Fixed
