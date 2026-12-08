@@ -11,6 +11,16 @@
 //! static-image path for PDF embedding); [`decode_gif_frames`] returns the whole
 //! sequence, and [`decode_gif_frame`] extracts one composited frame by index.
 
+/// Pixel cap for the logical screen and any frame rectangle (64 Mpx, the
+/// same bound the TIFF path uses). Dimensions are u16s, so a tiny header can
+/// claim 65535×65535 (~4.3 Gpx → 17 GiB of canvas) — reject before allocating.
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+
+/// Cumulative pixel budget over all *retained* frames of an animation (each
+/// retained frame is a full-screen RGBA clone). Same 64 Mpx as the per-frame
+/// cap: total retained memory stays ≤ 256 MiB regardless of frame count.
+const MAX_TOTAL_FRAME_PIXELS: usize = 64 * 1024 * 1024;
+
 fn le16(d: &[u8], o: usize) -> usize {
     (*d.get(o).unwrap_or(&0) as usize) | ((*d.get(o + 1).unwrap_or(&0) as usize) << 8)
 }
@@ -82,12 +92,31 @@ pub fn decode_gif_frames(data: &[u8]) -> Option<GifAnimation> {
 /// Core frame walker. When `stop_at` is `Some(n)`, returns once frame `n` has
 /// been composited (its `frames` holds frames `0..=n`); when `None`, decodes
 /// every frame. Returns `None` only if not a GIF or no frame could be decoded.
+///
+/// Every retained frame clones the full logical-screen canvas, so the
+/// cumulative pixels over all retained frames are capped at
+/// [`MAX_TOTAL_FRAME_PIXELS`] — the same 64 Mpx budget as a single frame, i.e.
+/// a 256 MiB RGBA ceiling whichever way the animation is shaped.
 fn decode_frames(data: &[u8], stop_at: Option<usize>) -> Option<GifAnimation> {
+    decode_frames_bounded(data, stop_at, MAX_TOTAL_FRAME_PIXELS)
+}
+
+/// [`decode_frames`] with an explicit cumulative-pixel budget (internal, so
+/// the budget is testable with small frames).
+fn decode_frames_bounded(
+    data: &[u8],
+    stop_at: Option<usize>,
+    frame_pixel_budget: usize,
+) -> Option<GifAnimation> {
     if data.len() < 13 || (&data[0..3] != b"GIF") {
         return None;
     }
     let screen_w = le16(data, 6);
     let screen_h = le16(data, 8);
+    let screen_pixels = screen_w.checked_mul(screen_h)?;
+    if screen_pixels > MAX_PIXELS {
+        return None;
+    }
     let packed = data[10];
     let gct_flag = packed & 0x80 != 0;
     let gct_size = 2usize << (packed & 0x07);
@@ -102,8 +131,11 @@ fn decode_frames(data: &[u8], stop_at: Option<usize>) -> Option<GifAnimation> {
 
     // The persistent logical-screen canvas (transparent to start). Frame
     // sub-rectangles are blended onto it; disposal acts between frames.
-    let mut canvas: Vec<u8> = vec![0u8; screen_w * screen_h * 4];
+    let mut canvas: Vec<u8> = vec![0u8; screen_pixels * 4];
     let mut frames: Vec<GifFrame> = Vec::new();
+    // Pixels retained across `frames` so far — the next frame is only kept
+    // while the cumulative total stays within budget.
+    let mut retained_pixels = 0usize;
     // Pending graphic-control state for the *next* image descriptor.
     let mut transparent: Option<u8> = None;
     let mut disposal = Disposal::Keep;
@@ -153,6 +185,12 @@ fn decode_frames(data: &[u8], stop_at: Option<usize>) -> Option<GifAnimation> {
                 if palette.is_empty() || iw == 0 || ih == 0 {
                     return finalize(screen_w, screen_h, frames);
                 }
+                // A forged frame rect sizes the LZW index buffer — cap it like
+                // the canvas before decoding anything.
+                let frame_pixels = iw.checked_mul(ih)?;
+                if frame_pixels > MAX_PIXELS {
+                    return finalize(screen_w, screen_h, frames);
+                }
                 let min_code = *data.get(pos)?;
                 pos += 1;
                 let (lzw, next) = collect_sub_blocks(data, pos)?;
@@ -178,6 +216,15 @@ fn decode_frames(data: &[u8], stop_at: Option<usize>) -> Option<GifAnimation> {
                     &palette,
                     transparent,
                 );
+                // Budget the retained clone *before* allocating it: exceeding
+                // the cumulative cap fails the decode outright — returning a
+                // prefix would silently pass off an incomplete animation as
+                // complete.
+                let new_total = retained_pixels.checked_add(screen_pixels)?;
+                if new_total > frame_pixel_budget {
+                    return None;
+                }
+                retained_pixels = new_total;
                 frames.push(GifFrame {
                     width: screen_w as u32,
                     height: screen_h as u32,
@@ -609,6 +656,98 @@ mod tests {
         assert_eq!(&f1.rgba[right..right + 4], &[0, 255, 0, 255], "green right");
         // Out-of-range index → None.
         assert!(decode_gif_frame(&data, 5).is_none());
+    }
+
+    // ── allocation bounds: forged huge dimensions must be rejected ─────────
+    //
+    // GIF logical-screen and frame-rect dimensions are u16s, so a 13-byte
+    // header can claim 65535×65535 (~4.3 Gpx → 17 GiB of canvas). The decoder
+    // caps any decoded plane at 64 Mpx (the same bound the TIFF path uses)
+    // *before* allocating. The tests below use dims just over the cap so the
+    // pre-fix behaviour stays observable without a giant allocation.
+
+    /// 64 Mpx bound straddler: 8193×8192 = 64 Mpx + 8192 pixels.
+    const OVER_W: u16 = 8193;
+    const OVER_H: u16 = 8192;
+
+    #[test]
+    fn rejects_oversized_logical_screen() {
+        // A well-formed GIF with a valid small frame, but a logical screen of
+        // 8193×8192 (> 64 Mpx): today this allocates a ~256 MiB canvas and
+        // succeeds; it must be rejected outright.
+        let mut g = Vec::new();
+        g.extend_from_slice(b"GIF89a");
+        g.extend_from_slice(&OVER_W.to_le_bytes());
+        g.extend_from_slice(&OVER_H.to_le_bytes());
+        g.push(0x80 | 0x01); // GCT flag, 4 colours
+        g.extend_from_slice(&[0, 0]);
+        g.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        push_frame(&mut g, 0, 0, [0, 0, 0, 0], 5, 0, None);
+        g.push(0x3B);
+        assert!(
+            decode_gif(&g).is_none(),
+            "logical screen over 64 Mpx must be rejected"
+        );
+        assert!(decode_gif_frames(&g).is_none());
+    }
+
+    #[test]
+    fn rejects_oversized_frame_rect() {
+        // The logical screen sits exactly AT the cap (8192×8192 = 64 Mpx,
+        // allowed) but the frame's sub-rectangle is 8193×8192 (> cap): the
+        // LZW index buffer would be sized by the forged rect.
+        let mut g = Vec::new();
+        g.extend_from_slice(b"GIF89a");
+        g.extend_from_slice(&OVER_H.to_le_bytes()); // 8192 wide — exactly 64 Mpx screen
+        g.extend_from_slice(&OVER_H.to_le_bytes());
+        g.push(0x80 | 0x01);
+        g.extend_from_slice(&[0, 0]);
+        g.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        // Image descriptor with the oversized sub-rectangle.
+        g.push(0x2C);
+        g.extend_from_slice(&[0, 0, 0, 0]); // left, top
+        g.extend_from_slice(&OVER_W.to_le_bytes());
+        g.extend_from_slice(&OVER_H.to_le_bytes());
+        g.push(0x00); // no LCT
+        let bits = pack_2x2([0, 1, 2, 3]);
+        g.push(2); // min code size
+        g.push(bits.len() as u8);
+        g.extend_from_slice(&bits);
+        g.push(0x00);
+        g.push(0x3B);
+        assert!(
+            decode_gif(&g).is_none(),
+            "frame rect over 64 Mpx must be rejected"
+        );
+    }
+
+    #[test]
+    fn frame_budget_exceeded_fails_outright() {
+        // Real small frames: the 4×2 two-frame animation retains 8 pixels per
+        // frame. Exceeding the cumulative budget must FAIL the decode (None)
+        // rather than silently return a prefix as if the animation were
+        // complete; animations within budget stay intact.
+        let data = two_frame_gif();
+        assert!(
+            decode_frames_bounded(&data, None, 8).is_none(),
+            "budget 8 < 16 pixels needed → None, no partial animation"
+        );
+        assert!(
+            decode_frames_bounded(&data, None, 9).is_none(),
+            "budget between the two frame sizes → None"
+        );
+        // Both frames fit → identical to the unbounded behaviour.
+        let two = decode_frames_bounded(&data, None, 16).expect("both fit");
+        assert_eq!(two.frames.len(), 2, "budget 16 → both frames retained");
+        assert_eq!(two.frames[0].delay_cs, 10, "frame 0 intact");
+        assert_eq!(two.frames[1].delay_cs, 7, "frame 1 intact");
+        // A single frame at exactly its own size always fits.
+        let single = decode_frames_bounded(&data, Some(0), 8).expect("frame 0 fits");
+        assert_eq!(single.frames.len(), 1);
+        // The default entry points are unaffected for ordinary animations.
+        let anim = decode_gif_frames(&data).expect("default budget");
+        assert_eq!(anim.frames.len(), 2, "ordinary animation keeps all frames");
+        assert!(decode_gif_frame(&data, 1).is_some());
     }
 
     #[test]

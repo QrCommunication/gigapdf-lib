@@ -227,6 +227,10 @@ pub(crate) fn extract_av1_stream(avif: &[u8]) -> Option<Vec<u8>> {
 /// complete; the AV1 pixel decoder is built incrementally (returns `None` until
 /// it lands).
 pub fn decode_avif(avif: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    /// Pixel cap for a decoded frame (64 Mpx, the same bound the TIFF path
+    /// uses) — checked before the tile buffers are allocated from the
+    /// (possibly forged) frame dimensions.
+    const MAX_PIXELS: u64 = 64 * 1024 * 1024;
     let stream = extract_av1_stream(avif)?;
     let obus = split_obus(&stream)?;
     let seq = parse_sequence_header(obus.iter().find(|o| o.kind == OBU_SEQUENCE_HEADER)?.data)?;
@@ -236,6 +240,10 @@ pub fn decode_avif(avif: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         .iter()
         .find(|o| o.kind == OBU_FRAME || o.kind == OBU_FRAME_HEADER)?;
     let fh = parse_frame_header(&seq, frame.data)?;
+    // u64 product: 65536² would overflow u32 before the comparison.
+    if u64::from(fh.frame_width) * u64::from(fh.frame_height) > MAX_PIXELS {
+        return None;
+    }
     let off = tile::tile_data_offset(fh.header_bits);
     if off >= frame.data.len() {
         return None;
@@ -1445,5 +1453,161 @@ mod tests {
             }
         }
         assert_eq!(maxdiff, 0, "RGBA diverges from the reference conversion");
+    }
+
+    // ── allocation bounds: forged huge dimensions must be rejected ─────────
+    //
+    // The AV1 sequence header can declare frames up to 65536×65536 (~4.3 Gpx)
+    // in a few bits; the tile buffers are allocated from those dimensions.
+    // The decoder caps any frame at 64 Mpx (the same bound the TIFF path
+    // uses) *before* `Av1Tile` allocates. Dims are just over the cap so the
+    // pre-fix behaviour stays observable without a giant allocation.
+
+    /// MSB-first bit writer matching AV1's `f(n)` syntax element.
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit: usize,
+    }
+    impl BitWriter {
+        fn new() -> Self {
+            BitWriter {
+                bytes: Vec::new(),
+                bit: 0,
+            }
+        }
+        fn f(&mut self, n: u32, v: u32) {
+            for i in (0..n).rev() {
+                let b = (v >> i) & 1;
+                if self.bit & 7 == 0 {
+                    self.bytes.push(0);
+                }
+                let off = 7 - (self.bit & 7);
+                self.bytes[self.bit >> 3] |= (b as u8) << off;
+                self.bit += 1;
+            }
+        }
+    }
+
+    /// Re-encode the fixture's sequence-header OBU payload with the frame
+    /// dimensions replaced by 8193×8192 (64 Mpx + 8192 pixels). Everything
+    /// after the dimension fields is re-appended bit-for-bit, so the rest of
+    /// the header parses identically. Requires the reduced-still-picture
+    /// layout (what libaom emits for a still).
+    fn splice_seq_dims(payload: &[u8]) -> Vec<u8> {
+        let prefix_bits = {
+            let mut r = BitReader::new(payload);
+            r.f(3); // seq_profile
+            r.f(1); // still_picture
+            let reduced = r.f(1);
+            assert_eq!(reduced, 1, "fixture must use the reduced still header");
+            r.f(5); // seq_level_idx[0]
+            let wbits = r.f(4) + 1; // frame_width_bits_minus_1
+            let hbits = r.f(4) + 1; // frame_height_bits_minus_1
+            assert_eq!((r.f(wbits), r.f(hbits)), (31, 31), "fixture is 32×32");
+            r.bit
+        };
+        // Re-pack: identical prefix, then 14/13-bit counts for 8193×8192.
+        let mut w = BitWriter::new();
+        let mut src = BitReader::new(payload);
+        for _ in 0..10 {
+            w.f(1, src.f(1));
+        }
+        w.f(4, 13); // frame_width_bits = 14
+        w.f(4, 12); // frame_height_bits = 13
+        w.f(14, 8192); // max_frame_width_minus_1 → 8193
+        w.f(13, 8191); // max_frame_height_minus_1 → 8192
+        let mut tail = BitReader::new(payload);
+        tail.bit = prefix_bits;
+        for _ in prefix_bits..payload.len() * 8 {
+            w.f(1, tail.f(1));
+        }
+        w.bytes
+    }
+
+    /// Wrap `stream` (AV1 OBUs) in a minimal AVIF container: ftyp + meta
+    /// (pitm + iloc) + mdat, one primary item covering the whole stream.
+    fn wrap_in_avif_container(stream: &[u8]) -> Vec<u8> {
+        let mut ftyp = Vec::new();
+        ftyp.extend_from_slice(b"avif");
+        ftyp.extend_from_slice(&[0, 0, 0, 0]);
+        let mut pitm = vec![0, 0, 0, 0]; // FullBox version 0 + flags
+        pitm.extend_from_slice(&1u16.to_be_bytes()); // primary item id 1
+        // iloc v0: offset_size=4, length_size=4, base_offset_size=0; one item,
+        // one extent. Layout: ftyp(16) + meta box(8 + payload) + mdat header(8).
+        // meta payload = FullBox(4) + pitm box(14) + iloc box(8 + 22) = 48.
+        let stream_off = (16 + 8 + 48 + 8) as u32;
+        let mut iloc = vec![0, 0, 0, 0]; // FullBox version 0 + flags
+        iloc.push(0x44); // offset_size=4, length_size=4
+        iloc.push(0x00); // base_offset_size=0
+        iloc.extend_from_slice(&1u16.to_be_bytes()); // item_count
+        iloc.extend_from_slice(&1u16.to_be_bytes()); // item_id
+        iloc.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index
+        iloc.extend_from_slice(&1u16.to_be_bytes()); // extent_count
+        iloc.extend_from_slice(&stream_off.to_be_bytes());
+        iloc.extend_from_slice(&(stream.len() as u32).to_be_bytes());
+        debug_assert_eq!(iloc.len(), 22);
+        let mut meta = vec![0, 0, 0, 0]; // meta is a FullBox
+        meta.extend_from_slice(&(14u32).to_be_bytes());
+        meta.extend_from_slice(b"pitm");
+        meta.extend_from_slice(&pitm);
+        meta.extend_from_slice(&((8 + iloc.len()) as u32).to_be_bytes());
+        meta.extend_from_slice(b"iloc");
+        meta.extend_from_slice(&iloc);
+        let mut out = Vec::new();
+        out.extend_from_slice(&16u32.to_be_bytes());
+        out.extend_from_slice(b"ftyp");
+        out.extend_from_slice(&ftyp);
+        out.extend_from_slice(&((8 + meta.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"meta");
+        out.extend_from_slice(&meta);
+        debug_assert_eq!(out.len() + 8, stream_off as usize);
+        out.extend_from_slice(&((8 + stream.len()) as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(stream);
+        out
+    }
+
+    #[test]
+    fn rejects_oversized_avif_frame_dimensions() {
+        // Splice the 32×32 fixture's sequence header to declare 8193×8192
+        // (> 64 Mpx) — the frame OBU derives its size from the sequence in
+        // the reduced-still-picture path, so only the seq OBU changes.
+        let avif = include_bytes!("fixtures/av1test.avif");
+        let stream = extract_av1_stream(avif).unwrap();
+        let obus = split_obus(&stream).unwrap();
+        let seq = obus.iter().find(|o| o.kind == OBU_SEQUENCE_HEADER).unwrap();
+        let spliced = splice_seq_dims(seq.data);
+        // Sanity: the spliced header parses and declares the forged dims.
+        let sh = parse_sequence_header(&spliced).expect("spliced seq parses");
+        assert_eq!((sh.width, sh.height), (8193, 8192), "{sh:?}");
+
+        // Rebuild the AV1 stream: new seq OBU + the original remaining OBUs.
+        // (The fixture's first OBU is the sequence header.)
+        assert_eq!((stream[0] >> 3) & 0x0f, OBU_SEQUENCE_HEADER);
+        let seq_span = 1 + leb128_len(&stream, 1) + seq.data.len();
+        assert!(spliced.len() < 128, "single-byte LEB128 assumed");
+        let mut new_stream = Vec::new();
+        new_stream.push(0x0A); // OBU seq header, has_size, no extension
+        new_stream.push(spliced.len() as u8); // LEB128 (< 128)
+        new_stream.extend_from_slice(&spliced);
+        new_stream.extend_from_slice(&stream[seq_span..]);
+        let forged = wrap_in_avif_container(&new_stream);
+
+        // The forged file is structurally valid — only the declared frame
+        // size is absurd. The decoder must reject it before allocating the
+        // ~100 MiB of tile buffers, rather than decoding garbage.
+        assert!(
+            decode_avif(&forged).is_none(),
+            "frame over 64 Mpx must be rejected"
+        );
+    }
+
+    /// Length in bytes of the LEB128 size field starting at `pos`.
+    fn leb128_len(d: &[u8], pos: usize) -> usize {
+        let mut n = 0;
+        while d[pos + n] & 0x80 != 0 {
+            n += 1;
+        }
+        n + 1
     }
 }

@@ -549,6 +549,14 @@ sniffed by **magic bytes** and lowered with zero new dependencies
   **Predictor 2**) are each decoded to RGBA and lowered through the **same**
   `/DeviceRGB` + optional `/SMask` path as PNG. Tiled / JPEG-in-TIFF / CMYK / >8-bit TIFFs remain out of scope. Multi-IFD (multi-page) TIFF is rejected explicitly rather than embedding only the first page and silently losing the rest.
 
+**Raster allocation limits:** JPEG, GIF and AVIF decoders reject images above
+64 Mi pixels with checked dimension arithmetic before large pixel allocations.
+Animated GIFs also share a 64 Mi-pixel budget across retained frames; exceeding it
+returns `None` rather than a silently truncated sequence. PDF page rendering
+applies the same 64 Mi-pixel ceiling to the output canvas in every `renderPage`
+variant and to secondary soft-mask/standalone-shading reconstruction canvases; non-finite page dimensions or scales return an engine
+error. Ordinary page sizes and the historical minimum scale clamp are unchanged.
+
 **Vertical writing mode (CJK, ISO 32000-1 §9.4.4 / §9.7.4.3):** a composite
 (Type0) font whose `/Encoding` CMap selects vertical writing — a predefined `-V`
 name (`Identity-V`, `UniJIS-UCS2-V`, …) **or** an embedded CMap stream declaring

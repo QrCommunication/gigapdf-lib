@@ -7764,6 +7764,59 @@ impl Document {
         self.render_page_canvas_ex(page_no, scale, skip_text, &[], true, None)
     }
 
+    /// Hard cap on a rasterized page's output size: 64 Mi pixels (256 MiB of
+    /// RGBA). Hostile documents (huge `/MediaBox`) or hostile scales must fail
+    /// with a clean error rather than attempt a giant — potentially aborting —
+    /// canvas allocation.
+    const MAX_RENDER_PIXELS: u64 = 64 * 1024 * 1024;
+
+    /// Device-pixel dimensions for a page render, validated BEFORE any canvas
+    /// allocation: non-finite `scale`/box dimensions and outputs larger than
+    /// [`MAX_RENDER_PIXELS`](Self::MAX_RENDER_PIXELS) return a clean error.
+    /// All arithmetic is checked — nothing is cast to `u32`/`u64` until the
+    /// values are proven in range, so there is no saturating-cast or overflow
+    /// path. `/Rotate` only swaps width/height for 90°/270°, leaving the pixel
+    /// product unchanged, so the cap needs no rotation case. Degenerate inputs
+    /// keep the historical behaviour: scale clamps to 0.01 and a zero-sized
+    /// page renders as 1 px.
+    fn checked_render_dimensions(w_pts: f64, h_pts: f64, scale: f64) -> Result<(u32, u32)> {
+        if !scale.is_finite() {
+            return Err(EngineError::InvalidArgument(format!(
+                "render scale must be finite, got {scale}"
+            )));
+        }
+        if !w_pts.is_finite() || !h_pts.is_finite() {
+            return Err(EngineError::InvalidArgument(format!(
+                "page dimensions must be finite, got {w_pts}×{h_pts} pt"
+            )));
+        }
+        let scale = scale.max(0.01);
+        // w_pts/h_pts ≥ 0 (absolute box extents), so these ceils are ≥ 0; the
+        // product of two finite values can still overflow to ±∞.
+        let w_dev = (w_pts * scale).ceil();
+        let h_dev = (h_pts * scale).ceil();
+        let cap = Self::MAX_RENDER_PIXELS as f64;
+        if !(w_dev.is_finite() && h_dev.is_finite()) || w_dev > cap || h_dev > cap {
+            return Err(EngineError::InvalidArgument(format!(
+                "render output {w_dev}×{h_dev} px exceeds the {} px cap",
+                Self::MAX_RENDER_PIXELS
+            )));
+        }
+        // Both dims now fit u64 (≤ 64 Mi), so the casts are exact.
+        let w = (w_dev as u64).max(1);
+        let h = (h_dev as u64).max(1);
+        let pixels = w.checked_mul(h).ok_or_else(|| {
+            EngineError::InvalidArgument(format!("render output {w}×{h} px overflows"))
+        })?;
+        if pixels > Self::MAX_RENDER_PIXELS {
+            return Err(EngineError::InvalidArgument(format!(
+                "render output {w}×{h} = {pixels} px exceeds the {} px cap",
+                Self::MAX_RENDER_PIXELS
+            )));
+        }
+        Ok((w as u32, h as u32))
+    }
+
     /// Like [`render_page_canvas`](Self::render_page_canvas) but also suppresses
     /// the painting of the **top-level** content elements whose unified indices
     /// are in `excluded_indices` (resolved to op ranges via
@@ -7791,9 +7844,7 @@ impl Document {
         let [x0, y0, x1, y1] = media_box;
         let w_pts = (x1 - x0).abs();
         let h_pts = (y1 - y0).abs();
-        let scale = scale.max(0.01);
-        let width = ((w_pts * scale).ceil() as u32).max(1);
-        let height = ((h_pts * scale).ceil() as u32).max(1);
+        let (width, height) = Self::checked_render_dimensions(w_pts, h_pts, scale)?;
         let base =
             content::PageMatrix::new(scale, 0.0, 0.0, -scale, -x0 * scale, (y0 + h_pts) * scale);
         let content = self.page_content(page_no)?;
@@ -10105,8 +10156,10 @@ impl Document {
         let media_box = self.read_media_box(self.page_dict(page_no).ok()?);
         let [x0, y0, x1, y1] = media_box;
         let (w_pts, h_pts) = ((x1 - x0).abs(), (y1 - y0).abs());
-        let width = ((w_pts * SCALE).ceil() as u32).max(1);
-        let height = ((h_pts * SCALE).ceil() as u32).max(1);
+        // Same 64 Mi px cap as the page render, checked BEFORE the double
+        // black/white canvas allocation: a hostile MediaBox falls back to the
+        // unmasked shape (`None`) instead of aborting on a giant allocation.
+        let (width, height) = Self::checked_render_dimensions(w_pts, h_pts, SCALE).ok()?;
         let base =
             content::PageMatrix::new(SCALE, 0.0, 0.0, -SCALE, -x0 * SCALE, (y0 + h_pts) * SCALE);
         let resources = self.page_resources(page_no);
@@ -10193,8 +10246,10 @@ impl Document {
         let media_box = self.read_media_box(self.page_dict(page_no).ok()?);
         let [x0, y0, x1, y1] = media_box;
         let (w_pts, h_pts) = ((x1 - x0).abs(), (y1 - y0).abs());
-        let width = ((w_pts * SCALE).ceil() as u32).max(1);
-        let height = ((h_pts * SCALE).ceil() as u32).max(1);
+        // Same 64 Mi px cap as the page render, checked BEFORE the double
+        // black/white canvas allocation: a hostile MediaBox falls back to the
+        // vector shading (`None`) instead of aborting on a giant allocation.
+        let (width, height) = Self::checked_render_dimensions(w_pts, h_pts, SCALE).ok()?;
         let base =
             content::PageMatrix::new(SCALE, 0.0, 0.0, -SCALE, -x0 * SCALE, (y0 + h_pts) * SCALE);
         let resources = self.page_resources(page_no);
@@ -32559,6 +32614,138 @@ mod tests {
         assert!(
             n_without < n_with,
             "no-text render has fewer non-white pixels ({n_without}) than with text ({n_with})"
+        );
+    }
+
+    /// A document whose page 1 carries the given `/MediaBox` — including
+    /// hostile values no builder would emit — for render-guard tests.
+    fn doc_with_media_box(mb: [f64; 4]) -> Document {
+        let mut b = crate::convert::build::PdfBuilder::new();
+        b.add_page(612.0, 792.0);
+        let mut doc = Document::open(&b.finish()).unwrap();
+        let id = doc.page_object_id(1).unwrap();
+        let Some(Object::Dictionary(dict)) = doc.objects.get_mut(&id) else {
+            panic!("page dictionary")
+        };
+        dict.set(
+            b"MediaBox".to_vec(),
+            Object::Array(vec![
+                Object::Real(mb[0]),
+                Object::Real(mb[1]),
+                Object::Real(mb[2]),
+                Object::Real(mb[3]),
+            ]),
+        );
+        doc
+    }
+
+    /// A page whose output bitmap would exceed the 64 Mi px safety cap must
+    /// fail with a clean error — BEFORE any canvas allocation — never a panic,
+    /// a saturating `as u32` cast, or a hundreds-of-GiB allocation attempt.
+    #[test]
+    fn render_page_rejects_oversized_output_bitmap() {
+        // 1e6 × 1e6 pt at scale 1 → 1e12 px, way over the cap.
+        let doc = doc_with_media_box([0.0, 0.0, 1.0e6, 1.0e6]);
+        assert!(doc.render_page(1, 1.0).is_err(), "huge MediaBox rejected");
+        // A normal page at a hostile scale trips the same cap: 612×792 pt at
+        // 20000 → 12.24 M × 15.84 M px ≈ 1.9e14 px.
+        let doc = doc_with_media_box([0.0, 0.0, 612.0, 792.0]);
+        assert!(doc.render_page(1, 20_000.0).is_err(), "huge scale rejected");
+        // Every variant converges on the same guarded path.
+        assert!(doc.render_page_no_text(1, 20_000.0).is_err());
+        assert!(doc.render_page_excluding(1, &[], 20_000.0).is_err());
+        assert!(doc.render_page_excluding_marked_content(1, 20_000.0, false, "GPHF").is_err());
+    }
+
+    /// NaN/∞ scale or MediaBox dimensions must fail cleanly, not render a
+    /// bogus 1-px canvas (NaN) or attempt an unbounded allocation (∞).
+    #[test]
+    fn render_page_rejects_non_finite_inputs() {
+        let doc = doc_with_media_box([0.0, 0.0, 612.0, 792.0]);
+        assert!(doc.render_page(1, f64::NAN).is_err(), "NaN scale rejected");
+        assert!(doc.render_page(1, f64::INFINITY).is_err(), "∞ scale rejected");
+        let doc = doc_with_media_box([0.0, 0.0, f64::INFINITY, 792.0]);
+        assert!(doc.render_page(1, 1.0).is_err(), "∞ MediaBox rejected");
+        let doc = doc_with_media_box([0.0, f64::NAN, 612.0, 792.0]);
+        assert!(doc.render_page(1, 1.0).is_err(), "NaN MediaBox rejected");
+    }
+
+    /// Normal pages and scales are byte-for-byte unaffected by the guard,
+    /// including the historical 0.01 minimum-scale clamp.
+    #[test]
+    fn render_page_normal_sizes_unchanged() {
+        let doc = doc_with_media_box([0.0, 0.0, 612.0, 792.0]);
+        let img = crate::raster::decode_png(&doc.render_page(1, 2.0).unwrap()).unwrap();
+        assert_eq!((img.width, img.height), (1224, 1584), "612×792 @2×");
+        // A zero/degenerate scale still clamps to 0.01 (7×8 px at 612×792).
+        let img = crate::raster::decode_png(&doc.render_page(1, 0.0).unwrap()).unwrap();
+        assert_eq!((img.width, img.height), (7, 8), "scale clamps to 0.01");
+    }
+
+    /// The cap boundary itself: exactly 64 Mi px renders; one pixel row over
+    /// fails cleanly. Uses the canvas API directly to skip PNG encoding.
+    #[test]
+    fn render_page_at_the_pixel_cap_boundary() {
+        // 8192×8192 device px = exactly 64 Mi px.
+        let doc = doc_with_media_box([0.0, 0.0, 8192.0, 8192.0]);
+        let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!((canvas.width, canvas.height), (8192, 8192));
+        // One row over the cap → clean error.
+        let doc = doc_with_media_box([0.0, 0.0, 8192.0, 8193.0]);
+        assert!(doc.render_page_canvas(1, 1.0, false).is_err());
+    }
+
+    /// The isolated-path re-render (`render_soft_masked_path`, fixed 2× scale)
+    /// shares the cap: a hostile MediaBox must yield `None` — the caller's
+    /// pre-existing vector-shape fallback — never a saturating `as u32` cast
+    /// or a giant double-canvas allocation.
+    #[test]
+    fn soft_masked_path_render_rejects_hostile_media_box() {
+        let mut doc = doc_with_media_box([0.0, 0.0, 1.0e6, 1.0e6]);
+        doc.set_page_content(1, b"0 0 10 10 re f\n".to_vec()).unwrap();
+        let paths = doc.page_vector_paths(1).unwrap();
+        let vp = paths.first().expect("one painted path");
+        assert!(
+            doc.render_soft_masked_path(1, vp).is_none(),
+            "hostile MediaBox → fallback, not a 16 TB allocation"
+        );
+        // Non-finite MediaBox dimensions likewise.
+        let mut doc = doc_with_media_box([0.0, 0.0, f64::INFINITY, 792.0]);
+        doc.set_page_content(1, b"0 0 10 10 re f\n".to_vec()).unwrap();
+        let paths = doc.page_vector_paths(1).unwrap();
+        assert!(doc.render_soft_masked_path(1, paths.first().unwrap()).is_none());
+    }
+
+    /// The standalone-shading re-render (`render_standalone_shading`, fixed 2×
+    /// scale) is guarded the same way: hostile MediaBox → `None` fallback.
+    #[test]
+    fn standalone_shading_render_rejects_hostile_media_box() {
+        let mut doc = doc_with_media_box([0.0, 0.0, 1.0e6, 1.0e6]);
+        doc.set_page_content(1, b"/Sh1 sh\n".to_vec()).unwrap();
+        assert!(
+            doc.render_standalone_shading(1, 0).is_none(),
+            "hostile MediaBox → fallback, not a 16 TB allocation"
+        );
+        let mut doc = doc_with_media_box([0.0, f64::NAN, 612.0, 792.0]);
+        doc.set_page_content(1, b"/Sh1 sh\n".to_vec()).unwrap();
+        assert!(doc.render_standalone_shading(1, 0).is_none());
+    }
+
+    /// Both re-renders still work on a normal page (the guard must not change
+    /// any in-cap behaviour): a painted path isolates to a cropped RGBA image.
+    #[test]
+    fn soft_masked_path_render_normal_page_unchanged() {
+        let mut doc = doc_with_media_box([0.0, 0.0, 612.0, 792.0]);
+        doc.set_page_content(1, b"1 0 0 rg 100 100 50 40 re f\n".to_vec())
+            .unwrap();
+        let paths = doc.page_vector_paths(1).unwrap();
+        let vp = paths.first().expect("one painted path");
+        let (w, h, rgba, placed) = doc.render_soft_masked_path(1, vp).expect("isolates");
+        assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+        assert!((placed.x - 100.0).abs() < 1.0, "crop lands on the path");
+        assert!(
+            rgba.chunks_exact(4).any(|px| px[3] > 0),
+            "the isolated paint is visible"
         );
     }
 

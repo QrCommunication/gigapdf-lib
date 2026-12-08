@@ -20,6 +20,11 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
+/// Pixel cap for a decoded frame (64 Mpx, the same bound the TIFF path uses).
+/// SOF dimensions are u16s, so a tiny header can claim 65535×65535 (~4.3 Gpx
+/// → 17 GiB of f32 planes per component) — reject before any allocation.
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+
 /// Natural pixel index of each coefficient in zig-zag scan order.
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -527,6 +532,11 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 let l = be16(data, pos) as usize;
                 height = be16(data, pos + 3) as u32;
                 width = be16(data, pos + 5) as u32;
+                // Cap the frame before the coefficient store / plane buffers
+                // are sized from these (possibly forged) dimensions.
+                if (width as usize).checked_mul(height as usize)? > MAX_PIXELS {
+                    return None;
+                }
                 let n = *data.get(pos + 7).unwrap_or(&0) as usize;
                 // Bounds-check the component descriptors (3 bytes each); a
                 // truncated header aborts the decode rather than panicking.
@@ -2773,5 +2783,43 @@ mod tests {
                 assert_eq!(px[3], 255);
             }
         }
+    }
+
+    // ── allocation bounds: forged huge SOF dimensions must be rejected ──────
+    //
+    // SOF dimensions are u16s, so a 15-byte header can claim 65535×65535
+    // (~4.3 Gpx → 17 GiB of f32 planes per component). The decoder caps any
+    // frame at 64 Mpx (the same bound the TIFF path uses) *before* allocating
+    // coefficient stores or planes. Dims are just over the cap so the pre-fix
+    // behaviour stays observable without a giant allocation.
+
+    /// A header-only progressive JPEG (SOI + SOF2 + EOI) declaring `w`×`h`,
+    /// one grayscale component, sampling 1×1, quant table 0.
+    fn progressive_header_jpeg(w: u16, h: u16) -> Vec<u8> {
+        vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC2, 0x00, 0x0B, // SOF2, segment length 11
+            0x08, // 8-bit precision
+            (h >> 8) as u8, h as u8, // height
+            (w >> 8) as u8, w as u8, // width
+            0x01, // 1 component
+            0x01, 0x11, 0x00, // id 1, H/V sampling 1×1, quant 0
+            0xFF, 0xD9, // EOI
+        ]
+    }
+
+    #[test]
+    fn rejects_oversized_sof_dimensions() {
+        // 8193×8192 = 64 Mpx + 8192 pixels. The progressive path finalizes a
+        // zero-coefficient store even without any scan, so today this returns
+        // `Some` after allocating hundreds of MiB — it must be `None`.
+        assert!(
+            decode_jpeg(&progressive_header_jpeg(8193, 8192)).is_none(),
+            "SOF declaring over 64 Mpx must be rejected"
+        );
+        // A baseline (SOF0) variant with the same forged dims: rejected too.
+        let mut baseline = progressive_header_jpeg(8193, 8192);
+        baseline[3] = 0xC0;
+        assert!(decode_jpeg(&baseline).is_none());
     }
 }

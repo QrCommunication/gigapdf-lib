@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.41] - 2026-12-08
+
+### Security
+
+- Reject JPEG/GIF/AVIF images and PDF page renders above 64 Mi pixels before large
+  allocations, including secondary reconstruction canvases and accumulated GIF
+  animation frames. Oversized GIF animations fail explicitly rather than returning
+  a partial sequence. Non-finite render dimensions and scales produce clean errors.
+
 ## [0.125.40] - 2026-12-08
 
 ### Fixed

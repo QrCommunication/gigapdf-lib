@@ -7,6 +7,18 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.41] - 2026-12-08
+
+### Security
+
+- Cap decoded JPEG, GIF and AVIF images at 64 Mi pixels and reject hostile
+  dimensions with checked arithmetic before large allocations. Accumulated GIF
+  animation frames share a 64 Mi-pixel retained-frame budget; exceeding it fails
+  explicitly instead of returning a silently truncated animation.
+- Cap every PDF page-rendering variant and the soft-mask/standalone-shading
+  reconstruction paths at 64 Mi output pixels before canvas allocation. Reject non-finite page dimensions/scales and oversized outputs with
+  normal engine errors while preserving existing rendering at ordinary sizes.
+
 ## [0.125.40] - 2026-12-08
 
 ### Fixed
