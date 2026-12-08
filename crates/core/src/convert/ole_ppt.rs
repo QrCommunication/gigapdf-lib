@@ -65,6 +65,7 @@ const RT_SLIDE_LIST_WITH_TEXT: u16 = 0x0FF0; // SlideListWithTextContainer
 const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3; // SlidePersistAtom
 const RT_NOTES_ATOM: u16 = 0x03F1; // NotesAtom (notes → owning slide id)
 const RT_DOCUMENT_ATOM: u16 = 0x0401; // DocumentAtom (slideSize)
+const RT_COLOR_SCHEME_ATOM: u16 = 0x07F0; // ColorSchemeAtom (8 COLORREFs)
 
 const RT_PPDRAWING: u16 = 0x040C; // PPDrawingContainer
 const RT_TEXT_HEADER_ATOM: u16 = 0x0F9F; // TextHeaderAtom (placeholder kind)
@@ -479,14 +480,15 @@ fn inherited_master_content(
     master: Option<RecHeader>,
     pictures: &[Vec<u8>],
     resources: &mut BTreeMap<u64, crate::model::ImageResource>,
+    scheme: Option<&ColorScheme>,
 ) -> (Vec<Block>, Vec<Placeholder>) {
     let Some(master) = master else {
         return (Vec::new(), Vec::new());
     };
-    let mut shapes = slide_shape_blocks(stream, &master);
+    let mut shapes = slide_shape_blocks(stream, &master, scheme);
     shapes.extend(slide_picture_blocks(stream, &master, pictures, resources));
     let mut placeholders = Vec::new();
-    collect_drawing_text(stream, &master, &mut |tr| {
+    collect_drawing_text(stream, &master, scheme, &mut |tr| {
         if tr.is_placeholder {
             return;
         }
@@ -516,6 +518,9 @@ fn build_slides(
         return Vec::new();
     };
     let geometry = document_slide_geometry(stream, doc).unwrap_or_else(slide_geometry);
+    // The document's colour scheme resolves scheme-indexed COLORREFs (default
+    // fill/text/accent colours) anywhere below.
+    let scheme = read_color_scheme(stream, doc);
 
     // Slide + notes persist ids in document order, from SlideListWithText.
     let SlideListing {
@@ -542,7 +547,7 @@ fn build_slides(
             .or_else(|| notes_owner_slide(stream, &h))
             .unwrap_or(0);
         let mut paras = Vec::new();
-        collect_drawing_text(stream, &h, &mut |tr| {
+        collect_drawing_text(stream, &h, scheme.as_ref(), &mut |tr| {
             for p in tr.paragraphs {
                 if !p.runs.is_empty() {
                     paras.push(p);
@@ -566,13 +571,14 @@ fn build_slides(
             continue;
         }
         let master = master_for_slide(stream, &h, &masters, persist);
-        let (mut shapes, inherited) = inherited_master_content(stream, master, pictures, resources);
-        shapes.extend(slide_shape_blocks(stream, &h));
+        let (mut shapes, inherited) =
+            inherited_master_content(stream, master, pictures, resources, scheme.as_ref());
+        shapes.extend(slide_shape_blocks(stream, &h, scheme.as_ref()));
         shapes.extend(slide_picture_blocks(stream, &h, pictures, resources));
         let mut placeholders: Vec<Placeholder> = Vec::new();
         let mut title_first: Vec<Placeholder> = Vec::new();
 
-        collect_drawing_text(stream, &h, &mut |tr| {
+        collect_drawing_text(stream, &h, scheme.as_ref(), &mut |tr| {
             let role = role_of(tr.kind);
             let blocks = paras_to_blocks(&tr.paragraphs);
             if blocks.is_empty() {
@@ -760,7 +766,12 @@ fn notes_owner_slide(stream: &[u8], notes: &RecHeader) -> Option<u32> {
 /// once per recovered [`TextRun`]. The path is `…Container → PPDrawing →
 /// OfficeArtDgContainer → (spgr/sp)* → OfficeArtClientTextbox → text atoms`. The
 /// walk recurses through escher group containers with a depth bound.
-fn collect_drawing_text<F: FnMut(TextRun)>(stream: &[u8], container: &RecHeader, f: &mut F) {
+fn collect_drawing_text<F: FnMut(TextRun)>(
+    stream: &[u8],
+    container: &RecHeader,
+    scheme: Option<&ColorScheme>,
+    f: &mut F,
+) {
     // Find the PPDrawing inside the slide/notes container.
     let Some(ppd) = find_child(
         stream,
@@ -774,7 +785,7 @@ fn collect_drawing_text<F: FnMut(TextRun)>(stream: &[u8], container: &RecHeader,
     let Some(dg) = find_child(stream, ppd.data_start, ppd.data_end, RT_DG_CONTAINER) else {
         return;
     };
-    walk_escher(stream, dg.data_start, dg.data_end, 0, f);
+    walk_escher(stream, dg.data_start, dg.data_end, 0, scheme, f);
 }
 
 fn child_anchor_frame(anchor: escher::ChildAnchor) -> Rect {
@@ -825,7 +836,11 @@ fn slide_picture_blocks(
         .collect()
 }
 
-fn slide_shape_blocks(stream: &[u8], container: &RecHeader) -> Vec<Block> {
+fn slide_shape_blocks(
+    stream: &[u8],
+    container: &RecHeader,
+    scheme: Option<&ColorScheme>,
+) -> Vec<Block> {
     let Some(ppd) = find_child(
         stream,
         container.data_start,
@@ -852,11 +867,11 @@ fn slide_shape_blocks(stream: &[u8], container: &RecHeader) -> Vec<Block> {
                 20 => vec![PathSeg::Move(0.0, 0.0), PathSeg::Line(frame.w, frame.h)],
                 _ => rectangle_segments(frame.w, frame.h),
             };
-            let fill = reference.fill.and_then(colorref_to_rgb);
+            let fill = reference.fill.and_then(|c| colorref_to_rgb(c, scheme));
             let stroke = if reference.has_text {
                 None
             } else {
-                reference.stroke.and_then(colorref_to_rgb)
+                reference.stroke.and_then(|c| colorref_to_rgb(c, scheme))
             };
             if fill.is_none() && stroke.is_none() {
                 return None;
@@ -933,6 +948,7 @@ fn walk_escher<F: FnMut(TextRun)>(
     start: usize,
     end: usize,
     depth: usize,
+    scheme: Option<&ColorScheme>,
     f: &mut F,
 ) {
     if depth > 64 {
@@ -940,7 +956,7 @@ fn walk_escher<F: FnMut(TextRun)>(
     }
     for_each_child(stream, start, end, |h| match h.rec_type {
         RT_SPGR_CONTAINER | RT_DG_CONTAINER => {
-            walk_escher(stream, h.data_start, h.data_end, depth + 1, f);
+            walk_escher(stream, h.data_start, h.data_end, depth + 1, scheme, f);
         }
         RT_SP_CONTAINER => {
             // A shape carries at most one client-textbox as a direct child; decode
@@ -948,7 +964,7 @@ fn walk_escher<F: FnMut(TextRun)>(
             // further shapes, and recursing would re-find and double-count the same
             // client-textbox.
             if let Some(tb) = find_child(stream, h.data_start, h.data_end, RT_CLIENT_TEXTBOX) {
-                if let Some(mut tr) = decode_client_textbox(stream, &tb) {
+                if let Some(mut tr) = decode_client_textbox(stream, &tb, scheme) {
                     tr.frame = h
                         .data(stream)
                         .and_then(escher::slide_anchor)
@@ -959,7 +975,7 @@ fn walk_escher<F: FnMut(TextRun)>(
             }
         }
         RT_CLIENT_TEXTBOX => {
-            if let Some(tr) = decode_client_textbox(stream, h) {
+            if let Some(tr) = decode_client_textbox(stream, h, scheme) {
                 f(tr);
             }
         }
@@ -971,7 +987,11 @@ fn walk_escher<F: FnMut(TextRun)>(
 /// `TextHeaderAtom` (placeholder kind), the `TextCharsAtom`/`TextBytesAtom`
 /// payload, and an optional `StyleTextPropAtom` for per-run formatting. Returns
 /// `None` if it holds no text atom.
-fn decode_client_textbox(stream: &[u8], tb: &RecHeader) -> Option<TextRun> {
+fn decode_client_textbox(
+    stream: &[u8],
+    tb: &RecHeader,
+    scheme: Option<&ColorScheme>,
+) -> Option<TextRun> {
     let mut kind: Option<TextType> = None;
     let mut raw_text: Option<String> = None;
     let mut style_data: Option<Vec<u8>> = None;
@@ -1015,7 +1035,7 @@ fn decode_client_textbox(stream: &[u8], tb: &RecHeader) -> Option<TextRun> {
             ..TextRun::default()
         });
     }
-    let paragraphs = build_paragraphs(&text, style_data.as_deref());
+    let paragraphs = build_paragraphs(&text, style_data.as_deref(), scheme);
     Some(TextRun {
         kind,
         paragraphs,
@@ -1029,10 +1049,10 @@ fn decode_client_textbox(stream: &[u8], tb: &RecHeader) -> Option<TextRun> {
 /// `StyleTextPropAtom` formatting. Paragraph breaks are `\r` (0x0D); a
 /// vertical-tab (0x0B) becomes a soft line break within the paragraph. Runs are
 /// styled from the style atom's character-run table when present.
-fn build_paragraphs(text: &str, style: Option<&[u8]>) -> Vec<ModelPara> {
+fn build_paragraphs(text: &str, style: Option<&[u8]>, scheme: Option<&ColorScheme>) -> Vec<ModelPara> {
     // Character-run styling: a flat list of `(run_char_count, CharStyle)` and a
     // flat list of `(para_char_count, Align)`, both covering the text in order.
-    let parsed = style.map(|d| parse_style_text_prop(d, char_count(text)));
+    let parsed = style.map(|d| parse_style_text_prop(d, char_count(text), scheme));
 
     let mut paras: Vec<ModelPara> = Vec::new();
     let mut cur_runs: Vec<Inline> = Vec::new();
@@ -1148,11 +1168,12 @@ impl ParsedStyle {
 /// (the trailing paragraph mark). We decode alignment from the paragraph mask
 /// and bold/italic/underline/size/colour from the character mask; unknown masks
 /// are length-skipped so the table stays in sync. Best-effort and fully bounded.
-fn parse_style_text_prop(data: &[u8], text_len: usize) -> ParsedStyle {
+fn parse_style_text_prop(data: &[u8], text_len: usize, scheme: Option<&ColorScheme>) -> ParsedStyle {
     let target = text_len.saturating_add(1);
     let mut para_runs = Vec::new();
     let mut budget = 16_384usize;
-    let Some(char_runs) = parse_style_tables(data, 0, 0, target, &mut para_runs, &mut budget, 0)
+    let Some(char_runs) =
+        parse_style_tables(data, 0, 0, target, &mut para_runs, &mut budget, 0, scheme)
     else {
         return ParsedStyle::default();
     };
@@ -1166,6 +1187,7 @@ fn parse_character_runs(
     data: &[u8],
     mut pos: usize,
     target: usize,
+    scheme: Option<&ColorScheme>,
 ) -> Option<Vec<(usize, CharStyle)>> {
     let mut covered = 0usize;
     let mut out = Vec::new();
@@ -1175,7 +1197,7 @@ fn parse_character_runs(
             return None;
         }
         let mask = u32_at(data, pos + 4)?;
-        let (style, consumed) = decode_character_props(data, pos + 8, mask);
+        let (style, consumed) = decode_character_props(data, pos + 8, mask, scheme);
         pos = pos.checked_add(8)?.checked_add(consumed)?;
         if pos > data.len() {
             return None;
@@ -1186,6 +1208,7 @@ fn parse_character_runs(
     (pos == data.len()).then_some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_style_tables(
     data: &[u8],
     pos: usize,
@@ -1194,9 +1217,10 @@ fn parse_style_tables(
     para_runs: &mut Vec<(usize, Align)>,
     budget: &mut usize,
     depth: usize,
+    scheme: Option<&ColorScheme>,
 ) -> Option<Vec<(usize, CharStyle)>> {
     if covered == target {
-        return parse_character_runs(data, pos, target);
+        return parse_character_runs(data, pos, target, scheme);
     }
     if depth > 256 || pos + 8 > data.len() {
         return None;
@@ -1229,6 +1253,7 @@ fn parse_style_tables(
             para_runs,
             budget,
             depth + 1,
+            scheme,
         ) {
             return Some(char_runs);
         }
@@ -1297,7 +1322,12 @@ fn decode_paragraph_props(data: &[u8], start: usize, mask: u32) -> (Align, usize
 /// returning `(style, bytes_consumed)`. Field order follows the
 /// `CharFormatFlags`/`TextCFException` layout (MS-PPT §2.9.13/§2.9.17). Unknown
 /// trailing fields are skipped by width so the run table stays aligned.
-fn decode_character_props(data: &[u8], start: usize, mask: u32) -> (CharStyle, usize) {
+fn decode_character_props(
+    data: &[u8],
+    start: usize,
+    mask: u32,
+    scheme: Option<&ColorScheme>,
+) -> (CharStyle, usize) {
     let mut st = CharStyle::default();
     let mut pos = start;
 
@@ -1326,7 +1356,7 @@ fn decode_character_props(data: &[u8], start: usize, mask: u32) -> (CharStyle, u
     if mask & 0x0004_0000 != 0 {
         // color (u32 — OfficeArtCOLORREF: r,g,b,flags) — CFMasks.color
         if let Some(c) = u32_at(data, pos) {
-            st.color = colorref_to_rgb(c);
+            st.color = colorref_to_rgb(c, scheme);
         }
         pos = skip_u32(pos);
     }
@@ -1376,14 +1406,45 @@ fn align_from_code(v: u16) -> Align {
     }
 }
 
+/// The document's colour scheme, parsed from the `ColorSchemeAtom` (MS-PPT
+/// §2.8.26) that is a direct child of the `DocumentContainer`: eight consecutive
+/// `OfficeArtCOLORREF`s — background, textAndLines, shadows, titleText, fills,
+/// accent, accentAndHyperlink, accentAndFollowedHyperlink.
+#[derive(Debug, Clone, Copy)]
+struct ColorScheme([u32; 8]);
+
+/// Read the `ColorSchemeAtom` of the `DocumentContainer` `doc`. Returns `None`
+/// when the atom is absent or shorter than 8 × 4 bytes; reads are
+/// length-checked, so a truncated atom is simply ignored.
+fn read_color_scheme(stream: &[u8], doc: RecHeader) -> Option<ColorScheme> {
+    let atom = find_child(
+        stream,
+        doc.data_start,
+        doc.data_end,
+        RT_COLOR_SCHEME_ATOM,
+    )?;
+    let data = atom.data(stream)?;
+    let mut colors = [0u32; 8];
+    for (i, slot) in colors.iter_mut().enumerate() {
+        *slot = u32_at(data, i * 4)?;
+    }
+    Some(ColorScheme(colors))
+}
+
 /// Convert an `OfficeArtCOLORREF` (`r`,`g`,`b` in the low three bytes, flags in
-/// the high byte) to RGB `0.0..=1.0`. A scheme-index colour (the high "is index"
-/// flag set, bit 0x01000000) has no concrete RGB here, so it yields `None`.
-fn colorref_to_rgb(c: u32) -> Option<[f64; 3]> {
+/// the high byte) to RGB `0.0..=1.0`. A scheme-index colour (the "is index"
+/// flag set, bit 0x01000000) holds its colour-scheme index in the low 16 bits
+/// and resolves through the document [`ColorScheme`] when one was parsed; with
+/// no scheme, or an out-of-range index, it yields `None`.
+fn colorref_to_rgb(c: u32, scheme: Option<&ColorScheme>) -> Option<[f64; 3]> {
     // Bit 0 of the flags byte (0x01 << 24) marks a colour-scheme index, not a
-    // literal RGB. We can only honour literal RGB values.
+    // literal RGB.
     if c & 0x0100_0000 != 0 {
-        return None;
+        let index = (c & 0xFFFF) as usize;
+        let raw = *scheme?.0.get(index)?;
+        // The scheme entry is itself a literal COLORREF; resolve it without a
+        // scheme so a (malformed) nested index can never recurse.
+        return colorref_to_rgb(raw, None);
     }
     let r = (c & 0xFF) as f64 / 255.0;
     let g = ((c >> 8) & 0xFF) as f64 / 255.0;
@@ -1661,6 +1722,41 @@ mod tests {
         container(RT_SP_CONTAINER, 0, client_textbox(kind, atom))
     }
 
+    /// Build a `StyleTextPropAtom` covering a text of `text_len` chars with a
+    /// single paragraph run (no properties) and a single character run whose
+    /// only property is `CFMasks.color` set to `colorref`.
+    fn style_atom_with_color(text_len: usize, colorref: u32) -> Vec<u8> {
+        let count = (text_len + 1) as u32; // runs cover the trailing ¶ mark
+        let mut body = Vec::new();
+        body.extend_from_slice(&count.to_le_bytes()); // paragraph run count
+        body.extend_from_slice(&0u32.to_le_bytes()); // PFMasks: none
+        body.extend_from_slice(&count.to_le_bytes()); // character run count
+        body.extend_from_slice(&0x0004_0000u32.to_le_bytes()); // CFMasks.color
+        body.extend_from_slice(&colorref.to_le_bytes());
+        let mut r = Vec::new();
+        rec_header(&mut r, 0, 0, RT_STYLE_TEXT_PROP_ATOM, body.len() as u32);
+        r.extend_from_slice(&body);
+        r
+    }
+
+    /// A ClientTextbox holding a text-header + a text atom + a style atom.
+    fn styled_client_textbox(kind: u32, atom: Vec<u8>, style: Vec<u8>) -> Vec<u8> {
+        let mut inner = text_header_atom(kind);
+        inner.extend_from_slice(&atom);
+        inner.extend_from_slice(&style);
+        container(RT_CLIENT_TEXTBOX, 0, inner)
+    }
+
+    /// A `ColorSchemeAtom` record (record type 0x07F0) of 8 raw COLORREFs.
+    fn color_scheme_atom(colors: [u32; 8]) -> Vec<u8> {
+        let mut r = Vec::new();
+        rec_header(&mut r, 0, 0, RT_COLOR_SCHEME_ATOM, 32);
+        for c in colors {
+            r.extend_from_slice(&c.to_le_bytes());
+        }
+        r
+    }
+
     /// A slide's drawing: PPDrawing → DgContainer → (sp containers).
     fn drawing(sp_records: Vec<u8>) -> Vec<u8> {
         let dg = container(RT_DG_CONTAINER, 0, sp_records);
@@ -1720,6 +1816,17 @@ mod tests {
         notes: &[(u32, u32, Vec<u8>)],
         master: Option<(u32, Vec<u8>)>,
     ) -> DocStream {
+        build_doc_stream_full(slides, notes, master, None)
+    }
+
+    /// Like [`build_doc_stream_with_master`], additionally embedding
+    /// `color_scheme` (a `ColorSchemeAtom` record) in the `DocumentContainer`.
+    fn build_doc_stream_full(
+        slides: &[(u32, u32, Vec<u8>)],
+        notes: &[(u32, u32, Vec<u8>)],
+        master: Option<(u32, Vec<u8>)>,
+        color_scheme: Option<Vec<u8>>,
+    ) -> DocStream {
         let mut stream = Vec::new();
         let mut offsets: Vec<(u32, u32)> = Vec::new();
 
@@ -1753,6 +1860,9 @@ mod tests {
             let slides_list = container(RT_SLIDE_LIST_WITH_TEXT, 0, slist_inner);
 
             let mut doc_inner = slides_list;
+            if let Some(scheme) = color_scheme {
+                doc_inner.extend_from_slice(&scheme);
+            }
             if let Some((pid, _)) = &master {
                 doc_inner.extend_from_slice(&container(
                     RT_SLIDE_LIST_WITH_TEXT,
@@ -2329,7 +2439,7 @@ mod tests {
         }
         let stream = slide_container(container(RT_SP_CONTAINER, 0, shape));
         let slide = read_header(&stream, 0).expect("slide container");
-        let blocks = slide_shape_blocks(&stream, &slide);
+        let blocks = slide_shape_blocks(&stream, &slide, None);
         assert_eq!(blocks.len(), 1);
         assert_eq!(
             blocks[0].frame,
@@ -2338,8 +2448,8 @@ mod tests {
         let BlockKind::Shape(vector) = &blocks[0].kind else {
             panic!("ellipse must become a vector shape");
         };
-        assert_eq!(vector.fill, colorref_to_rgb(0x0097C920));
-        assert_eq!(vector.stroke, colorref_to_rgb(0x00BB7E4A));
+        assert_eq!(vector.fill, colorref_to_rgb(0x0097C920, None));
+        assert_eq!(vector.stroke, colorref_to_rgb(0x00BB7E4A, None));
         assert_eq!(vector.stroke_width, 1.0);
         assert!(vector
             .segments
@@ -2355,11 +2465,11 @@ mod tests {
             0x01, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x01, 0x00, 0x24, 0x00, 0x08, 0x7f, 0x5b, 0xfe,
             0x00, 0x00,
         ];
-        let parsed = parse_style_text_prop(&data, 24);
+        let parsed = parse_style_text_prop(&data, 24, None);
         let style = parsed.char_style_at(0);
         assert!(style.bold);
         assert_eq!(style.size_pt, 36.0);
-        assert_eq!(style.color, colorref_to_rgb(0xfe5b7f08));
+        assert_eq!(style.color, colorref_to_rgb(0xfe5b7f08, None));
     }
 
     #[test]
@@ -2371,7 +2481,7 @@ mod tests {
             0x08, 0x7f, 0x5b, 0xfe, // literal RGB #087F5B
             0x00, 0x00, // baseline position
         ];
-        let (style, consumed) = decode_character_props(&data, 0, 0x000f_0001);
+        let (style, consumed) = decode_character_props(&data, 0, 0x000f_0001, None);
         assert!(style.bold);
         assert_eq!(style.size_pt, 36.0);
         let color = style.color.expect("literal colour");
@@ -2404,5 +2514,94 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn colorref_scheme_index_bounds_and_literal_rgb() {
+        let scheme = ColorScheme([0x0001_0203; 8]);
+        // In-range scheme index resolves to the scheme entry's literal RGB.
+        assert_eq!(
+            colorref_to_rgb(0x0100_0003, Some(&scheme)),
+            Some([3.0 / 255.0, 2.0 / 255.0, 1.0 / 255.0])
+        );
+        // Out-of-range index and missing scheme both stay unresolved.
+        assert_eq!(colorref_to_rgb(0x0100_0008, Some(&scheme)), None);
+        assert_eq!(colorref_to_rgb(0x0100_0000, None), None);
+        // Literal RGB is unaffected by the presence of a scheme.
+        assert_eq!(
+            colorref_to_rgb(0x00A0_B0C0, Some(&scheme)),
+            Some([0xC0 as f64 / 255.0, 0xB0 as f64 / 255.0, 0xA0 as f64 / 255.0])
+        );
+    }
+
+    /// The first inline run found in a slide's placeholder text boxes.
+    fn first_run(slide: &Slide) -> Option<InlineRun> {
+        for ph in &slide.placeholders {
+            if let BlockKind::TextBox(tb) = &ph.block.kind {
+                for b in &tb.blocks {
+                    if let BlockKind::Paragraph(p) = &b.kind {
+                        for r in &p.runs {
+                            if let Inline::Run(run) = r {
+                                return Some(run.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn scheme_indexed_color_resolves_through_color_scheme_atom() {
+        // StyleTextPropAtom with CFMasks.color = 0x01_00_00_02: fSchemeIndex
+        // flag set, index 2 ⇒ the third ColorSchemeAtom entry.
+        let style = style_atom_with_color(2, 0x0100_0002);
+        let tb = styled_client_textbox(0, text_bytes_atom("Hi"), style);
+        let sp = container(RT_SP_CONTAINER, 0, tb);
+        let mut colors = [0u32; 8];
+        for (i, c) in colors.iter_mut().enumerate() {
+            *c = i as u32; // distinct, recognisable entries
+        }
+        colors[2] = 0x00BB_7E4A; // third scheme entry: r=0x4A g=0x7E b=0xBB
+        let doc_stream = build_doc_stream_full(
+            &[(2, 256, sp)],
+            &[],
+            None,
+            Some(color_scheme_atom(colors)),
+        );
+        let bytes = build_ppt_cfb(
+            &current_user_stream(doc_stream.offset_user_edit),
+            &doc_stream.bytes,
+        );
+        let doc = ppt_to_model(&bytes).expect("slide must parse");
+        let slides = collect_slides(&doc);
+        assert_eq!(slides.len(), 1, "one slide");
+        let run = first_run(&slides[0]).expect("a styled run");
+        assert_eq!(run.text, "Hi");
+        assert_eq!(
+            run.style.color,
+            Some([0x4A as f64 / 255.0, 0x7E as f64 / 255.0, 0xBB as f64 / 255.0]),
+            "scheme index 2 resolves to the third ColorSchemeAtom colour"
+        );
+    }
+
+    #[test]
+    fn scheme_indexed_color_without_color_scheme_atom_yields_no_color() {
+        // Same scheme-index colour but no ColorSchemeAtom in the document:
+        // the run must safely keep no colour rather than mis-resolve.
+        let style = style_atom_with_color(2, 0x0100_0002);
+        let tb = styled_client_textbox(0, text_bytes_atom("Hi"), style);
+        let sp = container(RT_SP_CONTAINER, 0, tb);
+        let bytes = build_ppt(&[(2, 256, sp)], &[]);
+        let doc = ppt_to_model(&bytes).expect("slide must parse");
+        let slides = collect_slides(&doc);
+        assert_eq!(slides.len(), 1, "one slide");
+        let run = first_run(&slides[0]).expect("a styled run");
+        assert_eq!(run.text, "Hi");
+        assert_eq!(
+            run.style.color, None,
+            "no ColorSchemeAtom ⇒ scheme index left unresolved"
+        );
     }
 }

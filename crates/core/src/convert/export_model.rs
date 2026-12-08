@@ -3579,6 +3579,172 @@ fn xlsx_border_style(width: f64) -> &'static str {
 
 /// The worksheet XML plus the sheet's **external** hyperlink targets in `rId`
 /// order (`rId1`…), which the caller turns into the worksheet's `.rels` part.
+/// Excel `<f>` expression for a model formula: strip a stray leading `=` or an
+/// OpenFormula namespace prefix (`of:=`), and translate simple OpenFormula
+/// cell references — `[.A1]`, `[.A1:.A9]`, `[.$A$1]`, `[Sheet2.A1]`,
+/// `['My Sheet'.A1]` — to Excel A1 form (`A1`, `A1:A9`, `$A$1`, `Sheet2!A1`).
+/// The model stores the *authored* expression (the ODS importer keeps the
+/// OpenFormula bracket syntax), which Excel rejects verbatim.
+///
+/// Deliberately scoped: only bracket groups whose whole content parses as such
+/// a reference are rewritten — anything else (Excel external-workbook refs
+/// like `[1]Sheet1!A1`, structured table refs) and everything inside
+/// double-quoted string literals passes through untouched. Function-name
+/// localisation and OpenFormula-only functions are out of scope.
+fn xlsx_formula(f: &str) -> String {
+    let f = f.strip_prefix('=').unwrap_or(f);
+    // `of:=…` / `oooc:=…`: a namespace qualifier sits before the first `=`.
+    let f = match (f.find(':'), f.find('=')) {
+        (Some(c), Some(e))
+            if c < e && f[..c].chars().all(|ch| ch.is_ascii_alphabetic()) =>
+        {
+            &f[e + 1..]
+        }
+        _ => f,
+    };
+    let mut out = String::with_capacity(f.len());
+    let mut in_string = false;
+    let mut i = 0;
+    while i < f.len() {
+        let c = f[i..].chars().next().unwrap();
+        if in_string {
+            out.push(c);
+            i += c.len_utf8();
+            if c == '"' {
+                if f[i..].starts_with('"') {
+                    // `""` — an escaped quote inside the string literal.
+                    out.push('"');
+                    i += 1;
+                } else {
+                    in_string = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+                i += 1;
+            }
+            '[' => {
+                let rewritten = f[i + 1..]
+                    .find(']')
+                    .and_then(|k| openformula_ref_to_excel(&f[i + 1..i + 1 + k]))
+                    .map(|excel_ref| (excel_ref, i + 1 + f[i + 1..].find(']').unwrap() + 1));
+                match rewritten {
+                    Some((excel_ref, close)) => {
+                        out.push_str(&excel_ref);
+                        i = close;
+                    }
+                    None => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+/// One bracket group's inner text (the `[…]` already stripped) as an Excel A1
+/// reference, or `None` when it is not a simple OpenFormula cell reference.
+/// OpenFormula always dot-separates the (optional) sheet from the address
+/// (`[.A1]`, `[Sheet2.A1]`); a bracket without that dot is never rewritten, so
+/// Excel external refs (`[1]…`, `[Book.xlsx]…`) survive verbatim.
+fn openformula_ref_to_excel(inner: &str) -> Option<String> {
+    // `$?COL{1,3}$?ROW+` at byte offset `i` → (end offset, matched text).
+    fn cell_ref(s: &str, i: usize) -> Option<(usize, &str)> {
+        let b = s.as_bytes();
+        let mut j = i;
+        if b.get(j) == Some(&b'$') {
+            j += 1;
+        }
+        let col0 = j;
+        while j < b.len() && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        if j == col0 || j - col0 > 3 {
+            return None;
+        }
+        if b.get(j) == Some(&b'$') {
+            j += 1;
+        }
+        let row0 = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == row0 {
+            return None;
+        }
+        Some((j, &s[i..j]))
+    }
+    // A single address or `addr:addr` range, consuming the whole string.
+    fn ref_range(s: &str) -> Option<String> {
+        let (end1, c1) = cell_ref(s, 0)?;
+        let mut out = c1.to_string();
+        let mut i = end1;
+        if s.as_bytes().get(i) == Some(&b':') {
+            i += 1;
+            if s.as_bytes().get(i) == Some(&b'.') {
+                i += 1;
+            }
+            let (end2, c2) = cell_ref(s, i)?;
+            i = end2;
+            out.push(':');
+            out.push_str(c2);
+        }
+        (i == s.len()).then_some(out)
+    }
+    // Candidate (sheet, rest) splits, all requiring the ODF `.` separator.
+    let mut candidates: Vec<(&str, &str)> = Vec::new();
+    if inner.starts_with('\'') {
+        // Quoted sheet name (`'My Sheet'`; `''` escapes a quote) — kept quoted.
+        let b = inner.as_bytes();
+        let mut j = 1;
+        loop {
+            match b.get(j) {
+                Some(&b'\'') if b.get(j + 1) == Some(&b'\'') => j += 2,
+                Some(&b'\'') => break,
+                Some(_) => j += 1,
+                None => return None,
+            }
+        }
+        let rest = inner[j + 1..].strip_prefix('.')?;
+        candidates.push((&inner[..=j], rest));
+    } else {
+        if let Some(rest) = inner.strip_prefix('.') {
+            candidates.push(("", rest));
+        }
+        for (idx, ch) in inner.char_indices() {
+            if ch == '.' && idx > 0 {
+                candidates.push((&inner[..idx], &inner[idx + 1..]));
+            }
+        }
+    }
+    for (sheet, rest) in candidates {
+        // No Excel `$` sheet prefix or `!` inside an ODF sheet name.
+        if sheet.starts_with('$') || sheet.contains('!') {
+            continue;
+        }
+        if let Some(r) = ref_range(rest) {
+            let mut out = String::new();
+            if !sheet.is_empty() {
+                out.push_str(sheet);
+                out.push('!');
+            }
+            out.push_str(&r);
+            return Some(out);
+        }
+    }
+    None
+}
+
 fn xlsx_sheet_from_model(sheet: &Sheet, styler: &mut XlsxStyler) -> (String, Vec<String>) {
     let mut data = String::new();
     // Cell hyperlinks: `(cell ref, target)` collected while walking the grid,
@@ -3601,12 +3767,14 @@ fn xlsx_sheet_from_model(sheet: &Sheet, styler: &mut XlsxStyler) -> (String, Vec
             }
             // The formula (`<f>`) precedes the cached `<v>` in the `<c>` (ECMA-376
             // §18.3.1.4). The model strips the leading `=`, but tolerate a stray
-            // one. A formula forces an explicit `<v>` value cell (never the
+            // one; a stored OpenFormula expression (`of:=SUM([.A1:.A9])`, kept
+            // verbatim by the ODS importer) is normalised to Excel A1 syntax.
+            // A formula forces an explicit `<v>` value cell (never the
             // `inlineStr` shorthand, which cannot carry `<f>`); a text result uses
             // `t="str"` per §18.18.11.
             let formula = cell.formula.as_deref().map(|f| {
                 let mut e = String::new();
-                esc(f.strip_prefix('=').unwrap_or(f), &mut e);
+                esc(&xlsx_formula(f), &mut e);
                 format!("<f>{e}</f>")
             });
             match (&cell.value, formula) {
@@ -6153,6 +6321,58 @@ style:parent-style-name=\"{parent}\">{props}</style:style>",
     format!("<text:{tag} text:style-name=\"{style_name}\"{extra}>{runs}</text:{tag}>")
 }
 
+/// Encode plain text as ODF character data: XML-escape it and replace the
+/// whitespace ODF keeps out of character data (ISO 26300 §6.1.3) with its
+/// elements — a run of n>1 spaces → `<text:s text:c="n"/>` (a single space
+/// stays literal), a tab → `<text:tab/>`, a newline (LF, CR or CRLF) →
+/// `<text:line-break/>`. Raw multiple spaces / newlines in `text:p` content are
+/// collapsed by conforming readers, so emitting them literally loses data.
+fn odf_text_encoded(text: &str, out: &mut String) {
+    fn flush(segment: &mut String, out: &mut String) {
+        if !segment.is_empty() {
+            esc(segment, out);
+            segment.clear();
+        }
+    }
+    let mut segment = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' => {
+                let mut n = 1usize;
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                    n += 1;
+                }
+                flush(&mut segment, out);
+                if n == 1 {
+                    out.push(' ');
+                } else {
+                    out.push_str(&format!("<text:s text:c=\"{n}\"/>"));
+                }
+            }
+            '\t' => {
+                flush(&mut segment, out);
+                out.push_str("<text:tab/>");
+            }
+            '\n' => {
+                flush(&mut segment, out);
+                out.push_str("<text:line-break/>");
+            }
+            '\r' => {
+                // A CRLF pair (or a lone CR) is one line break.
+                flush(&mut segment, out);
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<text:line-break/>");
+            }
+            _ => segment.push(c),
+        }
+    }
+    flush(&mut segment, out);
+}
+
 /// Inline runs → ODF text spans (each styled run gets an automatic text style).
 fn odt_runs(runs: &[Inline], ctx: &mut OdfCtx, out: &mut String) {
     for r in runs {
@@ -6165,15 +6385,7 @@ fn odt_runs(runs: &[Inline], ctx: &mut OdfCtx, out: &mut String) {
                 let sname = format!("{}T{sid}", ctx.prefix);
                 ctx.auto.push_str(&odf_span_style(&sname, &run.style));
                 out.push_str(&format!("<text:span text:style-name=\"{sname}\">"));
-                for part in run.text.split_inclusive('\t') {
-                    let text = part.trim_end_matches('\t');
-                    if !text.is_empty() {
-                        esc(text, out);
-                    }
-                    if part.ends_with('\t') {
-                        out.push_str("<text:tab/>");
-                    }
-                }
+                odf_text_encoded(&run.text, out);
                 out.push_str("</text:span>");
             }
             Inline::LineBreak => out.push_str("<text:line-break/>"),
@@ -7436,11 +7648,14 @@ fn ods_cell_from_model(
             disp = link(if *b { "TRUE" } else { "FALSE" }.to_string()),
         ),
         CellValue::Text(t) => {
-            let mut esc_t = String::new();
-            esc(t, &mut esc_t);
+            // Same ODF whitespace rules as the ODT runs (ISO 26300 §6.1.3):
+            // multiple spaces / tabs / newlines are `text:s`/`text:tab`/
+            // `text:line-break` elements, not raw character data.
+            let mut enc_t = String::new();
+            odf_text_encoded(t, &mut enc_t);
             format!(
                 "<table:table-cell{attrs} office:value-type=\"string\"><text:p>{disp}</text:p></table:table-cell>",
-                disp = link(esc_t),
+                disp = link(enc_t),
             )
         }
     }
@@ -13727,6 +13942,236 @@ style:family=\"paragraph\""
             collect_sheets(&back)[0].rows[0].cells[0].formula.as_deref(),
             Some("SUM(A1:A2)"),
             "formula survived XLSX → model → ODS → model"
+        );
+    }
+
+    /// All paragraph texts of a document (run texts concatenated,
+    /// `Inline::LineBreak` as `\n`), in document order.
+    fn paragraph_texts(doc: &Document) -> Vec<String> {
+        let mut out = Vec::new();
+        for section in &doc.sections {
+            for page in &section.pages {
+                for block in &page.blocks {
+                    if let BlockKind::Paragraph(p) = &block.kind {
+                        let mut t = String::new();
+                        for inline in &p.runs {
+                            match inline {
+                                Inline::Run(r) => t.push_str(&r.text),
+                                Inline::LineBreak => t.push('\n'),
+                                _ => {}
+                            }
+                        }
+                        out.push(t);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn text_doc(text: &str) -> Document {
+        Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![para(text)],
+                    absolute: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn text_sheet_doc(text: &str) -> Document {
+        sheet_doc(Sheet {
+            name: "W".to_string(),
+            rows: vec![SheetRow {
+                cells: vec![SheetCell {
+                    value: CellValue::Text(text.to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            merges: Vec::new(),
+            col_widths: Vec::new(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn odt_from_model_encodes_odf_whitespace_elements() {
+        let content = |text: &str| {
+            let odt = odt_from_model(&text_doc(text));
+            String::from_utf8(entry(&odt, "content.xml").unwrap()).unwrap()
+        };
+        // ODF collapses character-data whitespace (ISO 26300 §6.1.3): a run of
+        // n spaces must be a `text:s` with `text:c="n"`, never raw spaces.
+        let two = content("a  b");
+        assert!(
+            two.contains("a<text:s text:c=\"2\"/>b"),
+            "two spaces → <text:s text:c=\"2\"/>: {two}"
+        );
+        let three = content("a   b");
+        assert!(
+            three.contains("a<text:s text:c=\"3\"/>b"),
+            "three spaces → text:c=3: {three}"
+        );
+        // A single space stays literal character data.
+        let one = content("a b");
+        assert!(one.contains(">a b<"), "single space stays literal: {one}");
+        assert!(
+            !one.contains("<text:s "),
+            "no text:s for a single space: {one}"
+        );
+        // Tabs and newlines are ODF elements, not raw bytes.
+        let tab = content("a\tb");
+        assert!(tab.contains("a<text:tab/>b"), "tab → text:tab: {tab}");
+        let nl = content("a\nb");
+        assert!(
+            nl.contains("a<text:line-break/>b"),
+            "newline → text:line-break: {nl}"
+        );
+        assert!(!nl.contains("a\nb"), "no raw newline in content: {nl}");
+        // XML escaping composes with the whitespace encoding.
+        let meta = content("a <b> &  c");
+        assert!(
+            meta.contains("a &lt;b&gt; &amp;<text:s text:c=\"2\"/>c"),
+            "escaped text plus encoded space run: {meta}"
+        );
+    }
+
+    #[test]
+    fn odt_whitespace_round_trips_through_importer() {
+        let odt = odt_from_model(&text_doc("a  b\tc\nd"));
+        let back = crate::convert::office_import::odt_to_model(&read_zip(&odt));
+        assert!(
+            paragraph_texts(&back).iter().any(|t| t == "a  b\tc\nd"),
+            "text:s / text:tab / text:line-break re-imported as spaces/tab/newline"
+        );
+    }
+
+    #[test]
+    fn ods_from_model_encodes_odf_whitespace_elements() {
+        let content = |text: &str| {
+            let ods = ods_from_model(&text_sheet_doc(text));
+            String::from_utf8(entry(&ods, "content.xml").unwrap()).unwrap()
+        };
+        let two = content("a  b");
+        assert!(
+            two.contains("a<text:s text:c=\"2\"/>b"),
+            "cell: two spaces → <text:s text:c=\"2\"/>: {two}"
+        );
+        let three = content("a   b");
+        assert!(
+            three.contains("a<text:s text:c=\"3\"/>b"),
+            "cell: three spaces → text:c=3: {three}"
+        );
+        let one = content("a b");
+        assert!(
+            one.contains(">a b<"),
+            "cell: single space stays literal: {one}"
+        );
+        assert!(
+            !one.contains("<text:s "),
+            "cell: no text:s for a single space: {one}"
+        );
+        let tab = content("a\tb");
+        assert!(tab.contains("a<text:tab/>b"), "cell: tab → text:tab: {tab}");
+        let nl = content("a\nb");
+        assert!(
+            nl.contains("a<text:line-break/>b"),
+            "cell: newline → text:line-break: {nl}"
+        );
+        assert!(!nl.contains("a\nb"), "cell: no raw newline: {nl}");
+        let meta = content("a <  b");
+        assert!(
+            meta.contains("a &lt;<text:s text:c=\"2\"/>b"),
+            "cell: escaped text plus encoded space run: {meta}"
+        );
+        // Numbers keep their plain `<text:p>` rendering (no whitespace tokens).
+        let num_doc = sheet_doc(Sheet {
+            name: "N".to_string(),
+            rows: vec![SheetRow {
+                cells: vec![SheetCell {
+                    value: CellValue::Number(30.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            merges: Vec::new(),
+            col_widths: Vec::new(),
+            ..Default::default()
+        });
+        let ods = ods_from_model(&num_doc);
+        let num_content = String::from_utf8(entry(&ods, "content.xml").unwrap()).unwrap();
+        assert!(
+            num_content.contains("<text:p>30</text:p>"),
+            "number display text unchanged: {num_content}"
+        );
+        assert!(
+            !num_content.contains("<text:s "),
+            "no whitespace elements for numbers: {num_content}"
+        );
+    }
+
+    #[test]
+    fn xlsx_from_model_translates_openformula_refs() {
+        let f_xml = |formula: &str| {
+            let xlsx = xlsx_from_model(&sheet_doc(formula_sheet(formula)));
+            String::from_utf8(entry(&xlsx, "xl/worksheets/sheet1.xml").unwrap()).unwrap()
+        };
+        // An OpenFormula expression (as the ODS importer stores it) must not
+        // land verbatim in `<f>` — Excel rejects the `[.A1]` bracket syntax.
+        let range = f_xml("SUM([.A1:.A9])");
+        assert!(
+            range.contains("<f>SUM(A1:A9)</f>"),
+            "OpenFormula range → A1 range: {range}"
+        );
+        // … including when the model kept the `of:=` namespace prefix.
+        let prefixed = f_xml("of:=SUM([.A1:.A9])");
+        assert!(
+            prefixed.contains("<f>SUM(A1:A9)</f>"),
+            "of:= prefix stripped, refs translated: {prefixed}"
+        );
+        let absolute = f_xml("SUM([.$A$1:.$A$9])");
+        assert!(
+            absolute.contains("<f>SUM($A$1:$A$9)</f>"),
+            "absolute refs keep their $: {absolute}"
+        );
+        let qualified = f_xml("[Sheet2.A1]+[.B2]");
+        assert!(
+            qualified.contains("<f>Sheet2!A1+B2</f>"),
+            "sheet-qualified ref: {qualified}"
+        );
+        // Excel external-workbook refs also use brackets — leave them alone.
+        let external = f_xml("[1]Sheet1!A1+1");
+        assert!(
+            external.contains("<f>[1]Sheet1!A1+1</f>"),
+            "Excel external ref untouched: {external}"
+        );
+        // … and bracket text inside a string literal is not a reference
+        // (the `"` is XML-escaped as `&quot;` in `<f>` character data).
+        let stringy = f_xml("IF(A1=\"[.B2]\",1,0)");
+        assert!(
+            stringy.contains("<f>IF(A1=&quot;[.B2]&quot;,1,0)</f>"),
+            "string literal untouched: {stringy}"
+        );
+        // Plain A1 formulas pass through unchanged.
+        let plain = f_xml("SUM(A1:A9)");
+        assert!(
+            plain.contains("<f>SUM(A1:A9)</f>"),
+            "native Excel formula unchanged: {plain}"
+        );
+    }
+
+    #[test]
+    fn xlsx_openformula_round_trip_imports_as_a1() {
+        let xlsx = xlsx_from_model(&sheet_doc(formula_sheet("of:=SUM([.A1:.A9])")));
+        let model = crate::convert::office_import::xlsx_to_model(&read_zip(&xlsx));
+        assert_eq!(
+            collect_sheets(&model)[0].rows[0].cells[0].formula.as_deref(),
+            Some("SUM(A1:A9)"),
+            "XLSX re-import stores the translated A1 form"
         );
     }
 

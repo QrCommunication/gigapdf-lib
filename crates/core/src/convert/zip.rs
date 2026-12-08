@@ -233,14 +233,20 @@ fn read_zip_central(zip: &[u8]) -> Option<std::collections::BTreeMap<String, Vec
             return None;
         }
         let z64 = le64(zip, eocd - 20 + 8);
-        if z64 + 56 > zip.len() || zip[z64..z64 + 4] != [0x50, 0x4b, 0x06, 0x06] {
+        // `z64` is attacker-controlled u64: a plain `z64 + 56` overflows (or
+        // wraps past the bounds check into an out-of-range slice) near
+        // u64::MAX — checked arithmetic + `get` keep invalid offsets a `None`.
+        let z64_end = z64.checked_add(56)?;
+        if z64_end > zip.len() || zip.get(z64..z64 + 4) != Some(&[0x50, 0x4b, 0x06, 0x06]) {
             return None;
         }
         count = le64(zip, z64 + 32); // total entries
         cd_offset = le64(zip, z64 + 48); // central directory offset
     }
 
-    if cd_offset + 46 > zip.len() || zip[cd_offset..cd_offset + 4] != [0x50, 0x4b, 0x01, 0x02] {
+    // Same guard for the (possibly ZIP64-sourced) directory offset.
+    let cd_end = cd_offset.checked_add(46)?;
+    if cd_end > zip.len() || zip.get(cd_offset..cd_offset + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
         return None; // the directory the EOCD points at is not there
     }
 
@@ -568,6 +574,112 @@ mod tests {
 
         let map = read_zip(&archive);
         assert_eq!(map.get("doc.xml"), Some(&data));
+    }
+
+    #[test]
+    fn read_zip_survives_zip64_locator_with_huge_eocd_offset() {
+        // EOCD marked ZIP64 (masked entry count) + a locator whose ZIP64-EOCD
+        // offset sits next to u64::MAX: `z64 + 56` must not overflow (debug)
+        // or wrap into a bogus bounds pass followed by an out-of-range slice
+        // (release). Both are plain, harness-catchable panics — no abort, no
+        // allocation. The reader must simply yield nothing.
+        let mut zip = Vec::new();
+        // ZIP64 EOCD locator (`PK\x06\x07`, 20 bytes).
+        zip.extend_from_slice(&[0x50, 0x4b, 0x06, 0x07]);
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
+        zip.extend_from_slice(&(u64::MAX - 50).to_le_bytes()); // ZIP64 EOCD offset
+        zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        // Classic EOCD (`PK\x05\x06`, 22 bytes) with a masked count.
+        zip.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        zip.extend_from_slice(&0u16.to_le_bytes()); // this disk
+        zip.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
+        zip.extend_from_slice(&0xFFFFu16.to_le_bytes()); // entries this disk: masked
+        zip.extend_from_slice(&0xFFFFu16.to_le_bytes()); // total entries: masked
+        zip.extend_from_slice(&0u32.to_le_bytes()); // CD size
+        zip.extend_from_slice(&0u32.to_le_bytes()); // CD offset
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+        let map = read_zip(&zip);
+        assert!(map.is_empty(), "bogus ZIP64 locator yields nothing");
+    }
+
+    #[test]
+    fn read_zip_reads_zip64_archive_through_zip64_eocd() {
+        // The valid neighbour of the PoC above: a complete (tiny) ZIP64
+        // layout — one stored entry, central directory, ZIP64 EOCD + locator,
+        // and a classic EOCD whose count/size/offset are all masked.
+        let name = b"h.txt";
+        let data = b"hi";
+        let crc = crc32(data);
+        let mut zip = Vec::new();
+        // Local header.
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0u16.to_le_bytes()); // date
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        // Central directory record.
+        let cd_offset = zip.len() as u64;
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0u16.to_le_bytes()); // date
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        zip.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        zip.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        zip.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        zip.extend_from_slice(name);
+        let cd_size = zip.len() as u64 - cd_offset;
+        // ZIP64 EOCD (56 bytes).
+        let z64_offset = zip.len() as u64;
+        zip.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&44u64.to_le_bytes()); // size of the rest
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u32.to_le_bytes()); // this disk
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk with CD
+        zip.extend_from_slice(&1u64.to_le_bytes()); // entries this disk
+        zip.extend_from_slice(&1u64.to_le_bytes()); // total entries (+32)
+        zip.extend_from_slice(&cd_size.to_le_bytes()); // CD size (+40)
+        zip.extend_from_slice(&cd_offset.to_le_bytes()); // CD offset (+48)
+        // ZIP64 EOCD locator.
+        zip.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
+        zip.extend_from_slice(&z64_offset.to_le_bytes());
+        zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        // Classic EOCD, everything masked.
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        zip.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let map = read_zip(&zip);
+        assert_eq!(
+            map.get("h.txt").map(|v| v.as_slice()),
+            Some(b"hi".as_slice()),
+            "ZIP64 central directory resolves the stored entry"
+        );
     }
 
     #[test]

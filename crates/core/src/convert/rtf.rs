@@ -1149,6 +1149,12 @@ impl<'a> Parser<'a> {
     }
 
     fn set_font(&mut self, idx: usize, mut entry: FontEntry) {
+        // RTF font indices live in the u16 domain: a hostile `\f<N>` with N
+        // beyond 0xFFFF would `resize` the table to a gigantic length — drop
+        // the entry instead of allocating.
+        if idx > 0xFFFF {
+            return;
+        }
         // Belt-and-braces: a Symbol/Wingdings family is a symbol font even when
         // the writer omitted `\fcharset2`.
         if !entry.symbol {
@@ -2059,11 +2065,21 @@ fn decode_dib(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let (w, h) = (width as u32, height);
+    // Cap the pixel count (and thus the RGBA allocation below) at 64 Mpx:
+    // individually-legal dimensions can still multiply into a 16 GiB buffer.
+    if (w as u64) * (h as u64) > 64 << 20 {
+        return None;
+    }
 
-    // Palette (BGRA quads) for indexed depths.
+    // Palette (BGRA quads) for indexed depths. `clr_used` is capped at the
+    // bit-depth maximum: a lying header would otherwise push the palette
+    // (and the bits offset behind it) gigabytes past the real data.
     let mut clr_used = rd_u32(32).unwrap_or(0);
-    if clr_used == 0 && bit_count <= 8 {
-        clr_used = 1u32 << bit_count;
+    if bit_count <= 8 {
+        let max_colors = 1u32 << bit_count;
+        if clr_used == 0 || clr_used > max_colors {
+            clr_used = max_colors;
+        }
     }
     let palette_len = if bit_count <= 8 { clr_used as usize } else { 0 };
     let mut palette: Vec<[u8; 3]> = Vec::with_capacity(palette_len);
@@ -2810,6 +2826,34 @@ mod tests {
     }
 
     #[test]
+    fn fonttbl_index_above_u16_range_is_ignored() {
+        // `\f65536` sits one past the RTF font-index domain (u16): the entry
+        // must be dropped, not grown into the table — an unbounded `resize`
+        // to a hostile index would allocate gigabytes. 65537 default entries
+        // here are only ~3 MiB, so the pre-fix run is safe; the assertion is
+        // what fails before the bound lands.
+        let rtf = r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}{\f65536 Rogue;}}\f0 hi\par}";
+        let mut parser = Parser::new(rtf);
+        let _ = parser.drive();
+        assert!(
+            parser.fonts.len() <= 65_536,
+            "font table stays bounded: {}",
+            parser.fonts.len()
+        );
+        assert_eq!(parser.fonts[0].name, "Helvetica");
+    }
+
+    #[test]
+    fn fonttbl_small_valid_index_is_kept() {
+        // In-range indices (\f65535 included, by the same u16 bound — not
+        // exercised here to keep the test allocation tiny) still register.
+        let rtf = r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}{\f2\fswiss Arial;}}\f2 hi\par}";
+        let mut parser = Parser::new(rtf);
+        let _ = parser.drive();
+        assert_eq!(parser.fonts.get(2).map(|f| f.name.as_str()), Some("Arial"));
+    }
+
+    #[test]
     fn star_destination_is_skipped() {
         let rtf = r"{\rtf1\ansi {\*\fldinst HYPERLINK secret}visible\par}";
         let html = rtf_to_html(rtf);
@@ -3198,6 +3242,61 @@ mod tests {
         assert!(
             tl[0] > 200 && tl[1] < 80 && tl[2] < 80 && tl[3] == 255,
             "DIB top-left should be opaque red, got {tl:?}"
+        );
+    }
+
+    #[test]
+    fn dib_palette_count_is_capped_to_bit_depth() {
+        // 8 bpp with a lying clr_used = 300 (> 1<<8): the palette is capped at
+        // the bit-depth maximum, so the pixel bits are read right after the
+        // 256 palette quads. Before the cap the decoder looks for bits 176
+        // entries later, finds nothing, and returns None. Only ~1 KiB here —
+        // no dangerous allocation on the red run.
+        let mut d = Vec::new();
+        d.extend_from_slice(&40u32.to_le_bytes()); // header size
+        d.extend_from_slice(&1i32.to_le_bytes()); // width
+        d.extend_from_slice(&1i32.to_le_bytes()); // height (bottom-up)
+        d.extend_from_slice(&1u16.to_le_bytes()); // planes
+        d.extend_from_slice(&8u16.to_le_bytes()); // bit count
+        d.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        d.extend_from_slice(&0u32.to_le_bytes()); // image size
+        d.extend_from_slice(&0u32.to_le_bytes()); // x ppm
+        d.extend_from_slice(&0u32.to_le_bytes()); // y ppm
+        d.extend_from_slice(&300u32.to_le_bytes()); // clr_used (lies)
+        d.extend_from_slice(&0u32.to_le_bytes()); // clr important
+        // 256 palette quads (BGRA): index 1 = red.
+        for i in 0..=255u8 {
+            let (r, g, b) = if i == 1 { (255, 0, 0) } else { (0, 0, 0) };
+            d.extend_from_slice(&[b, g, r, 0]);
+        }
+        d.extend_from_slice(&[1, 0, 0, 0]); // one pixel row (palette idx 1, padded to 4)
+        let (w, h, rgba) = decode_dib(&d).expect("capped DIB decodes");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(
+            &rgba[..4],
+            &[255, 0, 0, 255],
+            "bits read after the capped 256-entry palette"
+        );
+    }
+
+    #[test]
+    fn dib_rejects_pixel_count_above_cap_before_allocating() {
+        // 8192×8193 = 67 117 056 px, just over the 64 Mpx cap, with both
+        // dimensions individually legal: rejected BEFORE the RGBA buffer
+        // (~256 MiB) is allocated. The pre-fix run still allocates it — via
+        // `alloc_zeroed`, lazily committed, and the row loop bails on the
+        // first missing row — so the red run stays fast and safe.
+        let mut d = Vec::new();
+        d.extend_from_slice(&40u32.to_le_bytes()); // header size
+        d.extend_from_slice(&8192i32.to_le_bytes()); // width
+        d.extend_from_slice(&8193i32.to_le_bytes()); // height
+        d.extend_from_slice(&1u16.to_le_bytes()); // planes
+        d.extend_from_slice(&24u16.to_le_bytes()); // bit count
+        d.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        d.extend_from_slice(&[0u8; 20]); // size, ppm, clr_used, clr_important
+        assert!(
+            decode_dib(&d).is_none(),
+            "67 Mpx DIB rejected before the RGBA allocation"
         );
     }
 

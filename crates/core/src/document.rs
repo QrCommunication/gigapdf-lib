@@ -28048,10 +28048,9 @@ mod tests {
 
     #[test]
     fn vector_path_index_skips_clip_only_paths() {
-        // [text, clip-only path (W n → Path element but NO VectorPath), painted
-        // path]. The painted path's unified index must be 2 (after text=0 and the
-        // clip-only Path element=1), proving the correlation is robust to the
-        // element/vector count divergence.
+        // [text, painted path]. Clip-only paths (`W n`) produce no element and no
+        // VectorPath, so the painted path's unified index is 1 (after text=0).
+        // This proves element/vector correlation stays aligned without phantom paths.
         let pdf = crate::convert::reverse::txt_to_pdf("seed");
         let mut doc = Document::open(&pdf).unwrap();
         let content = b"BT /F0 12 Tf 50 750 Td (Hi) Tj ET\n\
@@ -28068,19 +28067,15 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            vec![
-                content::ElementKind::Text,
-                content::ElementKind::Path, // clip-only `… W n`
-                content::ElementKind::Path, // the painted `re f`
-            ],
-            "clip-only path is a Path element too"
+            vec![content::ElementKind::Text, content::ElementKind::Path],
+            "only the painted path becomes a Path element"
         );
 
         let paths = doc.page_vector_paths(1).unwrap();
         assert_eq!(paths.len(), 1, "only the painted path is a VectorPath");
         assert_eq!(
-            paths[0].index, 2,
-            "painted path's unified index is 2 (clip-only path took index 1)"
+            paths[0].index, 1,
+            "painted path's unified index follows the text element"
         );
 
         // And that unified index restyles the painted path, not the clip path.

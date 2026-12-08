@@ -315,8 +315,29 @@ fn build_fat_sector_list(
 ) -> Vec<u32> {
     let mut list = Vec::new();
 
+    // Structural ceiling on the FAT-sector count: one FAT sector covers
+    // `sector_size / 4` sectors, so covering the whole file never needs more
+    // than `total_sectors / (sector_size/4) + 1` FAT sectors (at least 1).
+    // A valid file always fits within this bound; anything beyond is DIFAT
+    // corruption. `num_fat_sectors == 0` declares nothing, so fall back to the
+    // structural ceiling rather than trusting the whole DIFAT walk — otherwise
+    // a lying chain lists ~127 pointers per sector in the file and the FAT
+    // allocation balloons to ~127× the file size.
+    let entries_per_fat = sector_size / 4;
+    let structural_max = (total_sectors / entries_per_fat)
+        .saturating_add(1)
+        .max(1);
+    let max_list = if num_fat_sectors > 0 {
+        num_fat_sectors.min(structural_max)
+    } else {
+        structural_max
+    };
+
     // Inline DIFAT: 109 entries in the header.
     for k in 0..HEADER_DIFAT_COUNT {
+        if list.len() >= max_list {
+            break;
+        }
         if let Some(sec) = read_u32(bytes, HEADER_DIFAT_OFFSET + k * 4) {
             if is_real_sector(sec) {
                 list.push(sec);
@@ -333,7 +354,7 @@ fn build_fat_sector_list(
     let mut difat = difat_start;
     let mut steps = 0usize;
     let cap = num_difat.saturating_add(total_sectors).saturating_add(1);
-    while is_real_sector(difat) && steps < cap {
+    'walk: while is_real_sector(difat) && steps < cap {
         let idx = difat as usize;
         if idx < visited.len() {
             if visited[idx] {
@@ -349,6 +370,9 @@ fn build_fat_sector_list(
                 u32::from_le_bytes([sec[k * 4], sec[k * 4 + 1], sec[k * 4 + 2], sec[k * 4 + 3]]);
             if is_real_sector(v) {
                 list.push(v);
+                if list.len() >= max_list {
+                    break 'walk; // structural bound reached: stop early
+                }
             }
         }
         // Next DIFAT sector is the final pointer in this sector.
@@ -357,12 +381,9 @@ fn build_fat_sector_list(
         steps += 1;
     }
 
-    // Keep at most the declared number of FAT sectors when that is the tighter
-    // bound; a corrupt DIFAT can over-list, and reading extra junk sectors would
-    // only pollute the FAT. `num_fat_sectors == 0` means "trust what we found".
-    if num_fat_sectors > 0 && list.len() > num_fat_sectors {
-        list.truncate(num_fat_sectors);
-    }
+    // Final safeguard: a corrupt DIFAT can over-list, and reading extra junk
+    // sectors would only pollute the FAT.
+    list.truncate(max_list);
     list
 }
 
@@ -892,6 +913,91 @@ mod tests {
         bytes[30] = 0x07; // 128-byte sectors: not a legal CFB shift
         bytes[31] = 0x00;
         assert!(Cfb::open(&bytes).is_none(), "illegal sector shift ⇒ None");
+    }
+
+    /// Forge a buffer whose DIFAT chain over-lists FAT pointers: three chained
+    /// DIFAT sectors, each packed with 127 pointers to sector 1. The header's
+    /// declared FAT-sector count and chain cyclicity are parameters so the
+    /// same fixture drives the bounding tests.
+    fn lying_difat_cfb(num_fat_sectors: u32, cyclic: bool, total_sectors: usize) -> Vec<u8> {
+        assert!(total_sectors >= 4, "fixture needs sectors 0, 2 and 3");
+        let mut bytes = vec![0u8; 512 + total_sectors * 512];
+        bytes[0..8].copy_from_slice(&SIGNATURE);
+        Builder::put_u16(&mut bytes, 28, 0xFFFE);
+        Builder::put_u16(&mut bytes, 30, 0x0009);
+        Builder::put_u16(&mut bytes, 32, 0x0006);
+        Builder::put_u32(&mut bytes, 44, num_fat_sectors);
+        // DIFAT chain starts at sector 0; the header lies about its length.
+        Builder::put_u32(&mut bytes, 68, 0);
+        Builder::put_u32(&mut bytes, 72, 3);
+        // Inline DIFAT: all free, so every entry comes from the chain walk.
+        for k in 0..HEADER_DIFAT_COUNT {
+            Builder::put_u32(&mut bytes, HEADER_DIFAT_OFFSET + k * 4, FREESECT);
+        }
+        // Sectors 0, 2, 3 are DIFAT sectors packed with pointers to sector 1.
+        let difats = [0usize, 2, 3];
+        for (i, &sec) in difats.iter().enumerate() {
+            let base = 512 + sec * 512;
+            for k in 0..(512 / 4 - 1) {
+                Builder::put_u32(&mut bytes[base..base + 512], k * 4, 1);
+            }
+            let next = if cyclic {
+                0 // point back at sector 0: a DIFAT cycle
+            } else if i + 1 < difats.len() {
+                difats[i + 1] as u32
+            } else {
+                ENDOFCHAIN
+            };
+            Builder::put_u32(&mut bytes[base..base + 512], 512 - 4, next);
+        }
+        bytes
+    }
+
+    #[test]
+    fn difat_walk_bounded_when_num_fat_sectors_zero() {
+        let bytes = lying_difat_cfb(0, false, 4);
+        let structural_max = 1;
+        let list = build_fat_sector_list(&bytes, 512, 0, 3, 0, 4);
+        assert!(
+            list.len() <= structural_max,
+            "num_fat_sectors=0 must still bound the list: got {} entries, structural max {}",
+            list.len(),
+            structural_max
+        );
+        assert!(!list.is_empty(), "at least one FAT sector is kept");
+    }
+
+    #[test]
+    fn difat_cycle_with_zero_fat_sectors_terminates_bounded() {
+        let bytes = lying_difat_cfb(0, true, 4);
+        // Even with a cyclic chain and a huge declared DIFAT count, the walk
+        // must terminate and the list stay within the structural bound.
+        let list = build_fat_sector_list(&bytes, 512, 0, u32::MAX as usize, 0, 4);
+        assert!(
+            list.len() <= 1,
+            "cyclic DIFAT with num_fat_sectors=0 must terminate bounded: got {}",
+            list.len()
+        );
+    }
+
+    #[test]
+    fn absurd_declared_fat_count_capped_by_file_size() {
+        let bytes = lying_difat_cfb(u32::MAX, false, 4);
+        let list = build_fat_sector_list(&bytes, 512, 0, 3, u32::MAX as usize, 4);
+        assert!(
+            list.len() <= 1,
+            "declared count beyond the file's sector count is clamped: got {}",
+            list.len()
+        );
+    }
+
+    #[test]
+    fn declared_fat_count_still_truncates() {
+        // 200 sectors ⇒ structural max = 200/128 + 1 = 2; a declared count of
+        // 2 remains the effective bound, as before the change.
+        let bytes = lying_difat_cfb(2, false, 200);
+        let list = build_fat_sector_list(&bytes, 512, 0, 3, 2, 200);
+        assert_eq!(list.len(), 2, "declared count remains the tighter bound");
     }
 
     #[test]

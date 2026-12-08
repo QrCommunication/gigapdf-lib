@@ -4,6 +4,20 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.40] - 2026-12-08
+
+### Fixed
+
+- Restore complete PDF graphics/text state and clipping across `q`/`Q` and Form
+  XObjects; omit clip-only paths and preserve text rise during reconstruction.
+- Harden JPEG/soft-mask/TIFF handling and reject multi-page TIFF instead of
+  silently dropping pages.
+- Preserve DOC field results and all pictures, correct XLS built-in formats 5–8,
+  resolve PPT colour schemes, and retain additional Office/ODF flowchart shapes.
+- Round-trip ODF whitespace and XLSX inline-string padding, enforce worksheet
+  limits, and normalize simple OpenFormula references for XLSX.
+- Bound malformed ZIP64, RTF and CFB allocation and offset calculations.
+
 ## [0.125.39] - 2026-12-08
 
 ### Fixed

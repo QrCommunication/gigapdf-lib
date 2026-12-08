@@ -7,6 +7,27 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.40] - 2026-12-08
+
+### Fixed
+
+- Restore the complete PDF graphics and text state across `q`/`Q`, restore every
+  clipping level, avoid emitting clip-only paths as editable artwork, apply text
+  rise to reconstructed segments, and propagate parent clips into Form XObjects.
+- Accept baseline and progressive 8-bit JPEG frames, ignore mismatched soft masks,
+  and reject multi-page TIFF explicitly rather than silently dropping later pages.
+- Preserve cached DOC field results without their instructions, emit every DOC
+  picture placeholder including images inside table cells, and use the MS-XLS
+  built-in number formats 5–8 without invented currency symbols.
+- Resolve legacy PPT scheme-indexed text colours through `ColorSchemeAtom` and
+  preserve Office/ODF flowchart decision, off-page connector and input/output
+  geometry.
+- Preserve ODF spaces, tabs and line breaks on ODT/ODS import and export, retain
+  XLSX inline-string padding, enforce OOXML worksheet bounds, and translate simple
+  OpenFormula references to Excel A1 syntax outside quoted strings.
+- Bound ZIP64 offset arithmetic, RTF font/palette/pixel allocation, and CFB
+  DIFAT/FAT amplification on malformed input.
+
 ## [0.125.39] - 2026-12-08
 
 ### Fixed

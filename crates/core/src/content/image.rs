@@ -200,7 +200,11 @@ fn prepare_jpeg(data: &[u8], smask_source: Option<&[u8]>) -> Option<PreparedImag
         data: data.to_vec(),
         smask: smask_source
             .and_then(decode_smask_gray)
-            .map(|g| flate_encode(&g)),
+            // The PDF writes the JPEG's dimensions on the /SMask as well, so a
+            // mask of a different size would produce an invalid stream — drop
+            // it rather than resize.
+            .filter(|&(mw, mh, _)| mw == frame.width as u32 && mh == frame.height as u32)
+            .map(|(_, _, g)| flate_encode(&g)),
         cmyk_invert: color == ImageColor::Cmyk && frame.adobe,
     })
 }
@@ -213,16 +217,18 @@ pub fn prepare_jpeg_with_smask(jpeg: &[u8], smask: &[u8]) -> Option<PreparedImag
     prepare_jpeg(jpeg, Some(smask))
 }
 
-/// Decode an arbitrary raster (PNG / WebP / GIF / TIFF / JPEG**) to an 8-bit
-/// grayscale buffer suitable for a `/DeviceGray` `/SMask`: the per-pixel alpha
-/// when the source has transparency, otherwise the perceptual luma. Returns
-/// `None` if the mask source can't be decoded.
+/// Decode an arbitrary raster (PNG / WebP / GIF / TIFF / JPEG**) to
+/// `(width, height, gray)` — an 8-bit grayscale buffer suitable for a
+/// `/DeviceGray` `/SMask`: the per-pixel alpha when the source has
+/// transparency, otherwise the perceptual luma. Returns `None` if the mask
+/// source can't be decoded. The caller must check the dimensions against the
+/// masked image before attaching the mask.
 ///
 /// (** A JPEG mask is decoded via the same RGBA path as colour JPEGs is not
 /// available here — `prepare_image` keeps JPEG verbatim — so a JPEG mask source
 /// is unsupported and yields `None`; PNG/WebP/GIF/TIFF masks are the useful
 /// cases since they round-trip to RGBA.)
-fn decode_smask_gray(source: &[u8]) -> Option<Vec<u8>> {
+fn decode_smask_gray(source: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, rgba) = if is_png(source) {
         let img = decode_png(source)?;
         (img.width, img.height, img.rgba)
@@ -259,7 +265,7 @@ fn decode_smask_gray(source: &[u8]) -> Option<Vec<u8>> {
         };
         gray.push(v);
     }
-    Some(gray)
+    Some((w, h, gray))
 }
 
 // ─── TIFF strip reader ───────────────────────────────────────────────────────
@@ -316,6 +322,14 @@ fn decode_tiff(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     let ifd_off = rd32(4)? as usize;
     let entry_count = rd16(ifd_off)? as usize;
+
+    // Multi-page TIFFs chain further IFDs through the next-IFD offset (right
+    // after this IFD's entries). Following the chain is out of scope, and
+    // decoding page 1 only would silently drop the rest of the document —
+    // reject honestly instead.
+    if rd32(ifd_off + 2 + entry_count * 12)? != 0 {
+        return None;
+    }
 
     // Collected tag values (only the ones we use).
     let mut width = 0u32;
@@ -566,10 +580,15 @@ fn scan_jpeg(data: &[u8]) -> Option<JpegFrame> {
         }
         let payload = data.get(i + 2..i + len)?;
         match marker {
-            // SOF0/1/2/3, 5/6/7, 9/10/11, 13/14/15 — every non-differential and
-            // differential frame header shares the same prefix layout. DHP (C4),
-            // DAC (CC) are excluded.
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+            // SOF0/1/2 (baseline & progressive Huffman DCT) — the only frames
+            // a PDF consumer decodes via /DCTDecode. 12-bit precision, lossless
+            // and arithmetic/differential frames embed verbatim but render as
+            // garbage, so they are rejected below instead.
+            0xC0..=0xC2 => {
+                if *payload.first()? != 8 {
+                    // Only 8-bit sample precision is /DCTDecode-decodable.
+                    return None;
+                }
                 let height = u16::from_be_bytes([*payload.get(1)?, *payload.get(2)?]);
                 let width = u16::from_be_bytes([*payload.get(3)?, *payload.get(4)?]);
                 let components = *payload.get(5)?;
@@ -583,6 +602,11 @@ fn scan_jpeg(data: &[u8]) -> Option<JpegFrame> {
                     adobe,
                 });
             }
+            // Any other Start-Of-Frame (lossless C3, differential C5–C7,
+            // arithmetic C9–CB, differential arithmetic CD–CF) means the file
+            // is not /DCTDecode-decodable — reject rather than embed garbage.
+            // (C4 = DHT and CC = DAC are table segments, not frames.)
+            0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return None,
             0xEE => {
                 // APP14 "Adobe" marker.
                 if payload.starts_with(b"Adobe") {
@@ -1020,6 +1044,59 @@ mod tests {
         assert_eq!(&rgb[3..6], &[0, 255, 0], "index 1 = green");
     }
 
+    /// Append a second page (IFD) to a TIFF built by [`make_tiff_le`]: the
+    /// first IFD's next-IFD offset is patched to point at the appended page.
+    fn make_tiff_two_pages_le(
+        entries1: &[(u16, u16, u32, u32)],
+        strip1: &[u8],
+        entries2: &[(u16, u16, u32, u32)],
+        strip2: &[u8],
+    ) -> Vec<u8> {
+        let mut out = make_tiff_le(entries1, strip1, 273);
+        // First IFD's next-IFD field sits right after its entries.
+        let next_ifd_field = 8 + 2 + entries1.len() * 12;
+        let ifd2_off = out.len() as u32;
+        out[next_ifd_field..next_ifd_field + 4].copy_from_slice(&ifd2_off.to_le_bytes());
+        // Second page: same layout as make_tiff_le but without the header.
+        let ifd2_bytes = 2 + entries2.len() * 12 + 4;
+        let strip2_off = ifd2_off + ifd2_bytes as u32;
+        out.extend_from_slice(&(entries2.len() as u16).to_le_bytes());
+        for &(tag, ftype, count, val) in entries2 {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ftype.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            let v = if tag == 273 { strip2_off } else { val };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&[0, 0, 0, 0]); // page 2 has no further page
+        out.extend_from_slice(strip2);
+        out
+    }
+
+    #[test]
+    fn rejects_multi_page_tiff_instead_of_dropping_pages() {
+        // Two 2×2 grayscale pages. Until real multi-IFD support lands, the
+        // decoder must reject honestly rather than succeed with page 1 only
+        // (silently losing the rest of the document).
+        let entries = [
+            (256u16, 3u16, 1u32, 2), // ImageWidth = 2
+            (257, 3, 1, 2),          // ImageLength = 2
+            (258, 3, 1, 8),          // BitsPerSample = 8
+            (259, 3, 1, 1),          // Compression = none
+            (262, 3, 1, 1),          // Photometric = BlackIsZero
+            (273, 4, 1, 0),          // StripOffsets (filled in)
+            (277, 3, 1, 1),          // SamplesPerPixel = 1
+            (278, 3, 1, 2),          // RowsPerStrip = 2
+            (279, 4, 1, 4),          // StripByteCounts = 4
+        ];
+        let tiff = make_tiff_two_pages_le(&entries, &[10, 20, 30, 40], &entries, &[50, 60, 70, 80]);
+        assert!(is_tiff(&tiff));
+        assert!(
+            prepare_image(&tiff).is_none(),
+            "multi-page TIFF: pages would be lost → reject"
+        );
+    }
+
     // ── #51: JPEG soft mask ────────────────────────────────────────────────
 
     fn baseline_jpeg_16x8() -> Vec<u8> {
@@ -1031,6 +1108,66 @@ mod tests {
             0x11, 0x01, 0x03, 0x11, 0x01, // SOF0 16x8x3
             0xFF, 0xD9, // EOI
         ]
+    }
+
+    // ── JPEG: only /DCTDecode-compatible frames may embed verbatim ─────────
+    //
+    // PDF's /DCTDecode covers 8-bit Huffman DCT JPEG — baseline (SOF0/1) and,
+    // by Adobe extension honoured by every modern viewer, progressive (SOF2).
+    // 12-bit precision, lossless (SOF3) and arithmetic/differential frames
+    // decode differently and would produce an unreadable PDF if embedded.
+
+    #[test]
+    fn rejects_jpeg_with_non_8bit_precision() {
+        // The 16×8 fixture with its sample precision patched 8 → 12 bits.
+        let mut jpeg = baseline_jpeg_16x8();
+        // SOF0 payload starts right after `FF C0 00 11`; byte 0 is precision.
+        let sof = jpeg
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        jpeg[sof + 4] = 0x0C;
+        assert!(
+            prepare_image(&jpeg).is_none(),
+            "12-bit JPEG is not /DCTDecode-decodable → reject"
+        );
+    }
+
+    #[test]
+    fn rejects_jpeg_with_unsupported_sof() {
+        // SOF3 (lossless Huffman) — the frame layout prefix is identical, only
+        // the marker changes.
+        let mut jpeg = baseline_jpeg_16x8();
+        let sof = jpeg
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        jpeg[sof + 1] = 0xC3;
+        assert!(
+            prepare_image(&jpeg).is_none(),
+            "lossless JPEG (SOF3) is not /DCTDecode-decodable → reject"
+        );
+        // SOF9 (extended sequential, arithmetic coding).
+        let mut jpeg = baseline_jpeg_16x8();
+        jpeg[sof + 1] = 0xC9;
+        assert!(
+            prepare_image(&jpeg).is_none(),
+            "arithmetic-coded JPEG (SOF9) is not /DCTDecode-decodable → reject"
+        );
+    }
+
+    #[test]
+    fn accepts_progressive_jpeg_sof2() {
+        // Progressive JPEG (SOF2) IS supported by /DCTDecode in practice.
+        let mut jpeg = baseline_jpeg_16x8();
+        let sof = jpeg
+            .windows(2)
+            .position(|w| w == [0xFF, 0xC0])
+            .expect("SOF0 marker");
+        jpeg[sof + 1] = 0xC2;
+        let prep = prepare_image(&jpeg).expect("progressive JPEG must embed");
+        assert_eq!((prep.width, prep.height), (16, 8));
+        assert_eq!(prep.filter, ImageFilter::Dct);
     }
 
     #[test]
@@ -1084,6 +1221,23 @@ mod tests {
         let jpeg = baseline_jpeg_16x8();
         let prep = prepare_jpeg_with_smask(&jpeg, b"not an image").expect("jpeg still embeds");
         assert!(prep.smask.is_none(), "undecodable mask → no smask");
+        assert_eq!(prep.data, jpeg);
+    }
+
+    #[test]
+    fn jpeg_with_mismatched_mask_size_drops_smask() {
+        // A 16×8 JPEG with a 4×4 mask: the PDF would declare the JPEG's
+        // dimensions on the /SMask too, so a size mismatch must drop the mask
+        // rather than write an invalid stream. (The same-size case is covered
+        // by `jpeg_with_smask_attaches_gray_alpha`.)
+        let jpeg = baseline_jpeg_16x8();
+        let rgba: Vec<u8> = (0..16).flat_map(|_| [128u8, 128, 128, 200]).collect();
+        let mask_png = encode_png(4, 4, &rgba);
+        let prep = prepare_jpeg_with_smask(&jpeg, &mask_png).expect("jpeg still embeds");
+        assert!(
+            prep.smask.is_none(),
+            "mask dimensions differ from the JPEG → no /SMask"
+        );
         assert_eq!(prep.data, jpeg);
     }
 

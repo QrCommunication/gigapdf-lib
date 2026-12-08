@@ -83,6 +83,9 @@ const CH_LINE: char = '\u{0B}';
 const CH_PAGE: char = '\u{0C}';
 /// Section mark (treated like a paragraph mark for splitting).
 const CH_SECTION: char = '\u{1E}'; // not used as a boundary; kept for clarity
+/// Deepest field nesting the split automaton tracks (real documents nest a
+/// handful of levels; anything deeper is corrupt and ignored).
+const MAX_FIELD_DEPTH: usize = 32;
 
 /// Parse `bytes` as a legacy Word `.doc` (MS-DOC) and lower it into the unified
 /// [`Document`] model. Returns `None` if the bytes are not a Compound File, lack
@@ -954,12 +957,15 @@ struct RawPara {
     fc: Vec<u32>,
     /// `true` when this paragraph's terminator was a cell mark, not a `\r`.
     ends_cell: bool,
-    has_picture: bool,
+    /// Number of `\u{01}` picture placeholders in the paragraph (several may
+    /// share one paragraph; each consumes one blip, in order).
+    pictures: u32,
     terminator_fc: Option<u32>,
 }
 
 /// Split the decoded text into logical paragraphs at `\r`, `\u{07}` (cell), page
-/// and section marks, stripping the field/picture control characters. A run of
+/// and section marks, stripping the field/picture control characters and the
+/// field *instructions* (keeping only each field's cached result). A run of
 /// cell-terminated paragraphs forms one table row (closed by the row's final cell
 /// mark — in MS-DOC a row ends with a cell mark whose paragraph carries the
 /// "table row end" property; lacking the full TAP parse we treat a `\u{07}`
@@ -968,6 +974,17 @@ struct RawPara {
 fn split_paragraphs(doc: &DocText) -> Vec<RawPara> {
     let mut paras = Vec::new();
     let mut cur = RawPara::default();
+    // Field automaton (MS-DOC §2.4.1): a bounded stack of the open fields, where
+    // `true` marks a field still in its *instruction* part (between `\u{13}` and
+    // `\u{14}`) — instruction text is metadata and drops; only the cached
+    // *result* between `\u{14}` and `\u{15}` is kept. Fields nest (a field may
+    // sit inside another's instruction or result); nesting past MAX_FIELD_DEPTH
+    // is counted but not tracked so matching ENDs cannot pop real fields. A
+    // field left open across a paragraph boundary is abandoned there — a
+    // corrupt unterminated instruction must not eat the rest of the story.
+    let mut field_stack: Vec<bool> = Vec::new();
+    let mut overflow_fields = 0usize;
+    let mut instruction_fields = 0usize;
     for (i, &ch) in doc.chars.iter().enumerate() {
         let fc = doc.fc.get(i).copied().unwrap_or(0);
         match ch {
@@ -975,23 +992,59 @@ fn split_paragraphs(doc: &DocText) -> Vec<RawPara> {
                 cur.ends_cell = false;
                 cur.terminator_fc = Some(fc);
                 paras.push(std::mem::take(&mut cur));
+                field_stack.clear();
+                overflow_fields = 0;
+                instruction_fields = 0;
             }
             CH_CELL => {
                 cur.ends_cell = true;
                 cur.terminator_fc = Some(fc);
                 paras.push(std::mem::take(&mut cur));
+                field_stack.clear();
+                overflow_fields = 0;
+                instruction_fields = 0;
             }
-            CH_PIC => cur.has_picture = true,
-            // Other control characters carry no visible text.
-            CH_FIELD_BEGIN | CH_FIELD_SEP | CH_FIELD_END | CH_SECTION => {}
+            CH_PIC => cur.pictures += 1,
+            CH_FIELD_BEGIN => {
+                if field_stack.len() < MAX_FIELD_DEPTH {
+                    field_stack.push(true);
+                    instruction_fields += 1;
+                } else {
+                    overflow_fields += 1;
+                }
+            }
+            CH_FIELD_SEP => {
+                if overflow_fields == 0 {
+                    if let Some(top) = field_stack.last_mut() {
+                        if *top {
+                            *top = false;
+                            instruction_fields -= 1;
+                        }
+                    }
+                }
+            }
+            CH_FIELD_END => {
+                if overflow_fields > 0 {
+                    overflow_fields -= 1;
+                } else if let Some(was_instruction) = field_stack.pop() {
+                    if was_instruction {
+                        instruction_fields -= 1;
+                    }
+                }
+            }
+            CH_SECTION => {}
             // Keep a hard line break as a real newline inside the paragraph text.
             CH_LINE => {
-                cur.chars.push('\n');
-                cur.fc.push(fc);
+                if instruction_fields == 0 {
+                    cur.chars.push('\n');
+                    cur.fc.push(fc);
+                }
             }
             _ => {
-                cur.chars.push(ch);
-                cur.fc.push(fc);
+                if instruction_fields == 0 {
+                    cur.chars.push(ch);
+                    cur.fc.push(fc);
+                }
             }
         }
     }
@@ -1032,35 +1085,24 @@ fn build_blocks(
     for (para_index, rp) in paras.iter().enumerate() {
         let row_end = is_table_row_end(rp, pap);
         let next_is_cell = paras.get(para_index + 1).is_some_and(|next| next.ends_cell);
-        if rp.has_picture && !rp.ends_cell {
-            if let Some(image) = images.get(picture_index) {
-                if !cur_cells.is_empty() {
-                    pending_rows.push(Row {
-                        cells: std::mem::take(&mut cur_cells),
-                        ..Row::default()
-                    });
-                }
-                if !pending_rows.is_empty() {
-                    blocks.push(table_block(
-                        std::mem::take(&mut pending_rows),
-                        std::mem::take(&mut pending_widths),
-                    ));
-                }
-                blocks.push(image.clone());
-                picture_index += 1;
-                if rp.chars.is_empty() {
-                    continue;
-                }
-            }
-        }
         if rp.ends_cell {
-            // This paragraph is a table cell. Build the cell's paragraph block and
-            // push it as a one-paragraph cell.
+            // This paragraph is a table cell. Build the cell's paragraph block
+            // and push it as a cell; picture placeholders inside the cell keep
+            // their images in the same cell, in blip order, so the pairing of
+            // placeholders to blips stays aligned across the table boundary.
             let para_block = build_paragraph_block(rp, chp, pap, base);
-            cur_cells.push(Cell {
+            let mut cell = Cell {
                 blocks: vec![para_block],
                 ..Cell::default()
-            });
+            };
+            for _ in 0..rp.pictures {
+                let Some(image) = images.get(picture_index) else {
+                    break;
+                };
+                cell.blocks.push(image.clone());
+                picture_index += 1;
+            }
+            cur_cells.push(cell);
             if row_end {
                 if let Some(run) = rp
                     .terminator_fc
@@ -1085,6 +1127,37 @@ fn build_blocks(
                 }
             }
             continue;
+        }
+
+        // Outside a table, every picture placeholder emits its image block in
+        // blip order; the first emission closes any open table.
+        if rp.pictures > 0 {
+            let mut emitted = false;
+            for _ in 0..rp.pictures {
+                let Some(image) = images.get(picture_index) else {
+                    break;
+                };
+                if !emitted {
+                    if !cur_cells.is_empty() {
+                        pending_rows.push(Row {
+                            cells: std::mem::take(&mut cur_cells),
+                            ..Row::default()
+                        });
+                    }
+                    if !pending_rows.is_empty() {
+                        blocks.push(table_block(
+                            std::mem::take(&mut pending_rows),
+                            std::mem::take(&mut pending_widths),
+                        ));
+                    }
+                    emitted = true;
+                }
+                blocks.push(image.clone());
+                picture_index += 1;
+            }
+            if emitted && rp.chars.is_empty() {
+                continue;
+            }
         }
 
         // A normal paragraph ends any open table row, then any open table.
@@ -1380,6 +1453,8 @@ mod tests {
     struct DocBuilder {
         word: Vec<u8>,
         table: Vec<u8>,
+        /// Optional `Data` stream payload (Escher blips); empty ⇒ stream omitted.
+        data: Vec<u8>,
     }
 
     impl DocBuilder {
@@ -1389,6 +1464,7 @@ mod tests {
                 // exceeds the 4096 mini-cutoff (⇒ regular FAT, simpler test wiring).
                 word: vec![0u8; 4096],
                 table: vec![0u8; 4096],
+                data: Vec::new(),
             }
         }
 
@@ -1538,16 +1614,29 @@ mod tests {
             plc.len() as u32
         }
 
+        /// Give the document a `Data` stream carrying `payload` (Escher blip
+        /// records), padded to the mini-stream cutoff at build time.
+        fn data_stream(&mut self, payload: &[u8]) {
+            self.data = payload.to_vec();
+        }
+
         /// Finalise: wire a CFB around the two streams and return the file bytes.
-        /// `WordDocument` gets directory slot 1, `1Table` slot 2 (siblings).
-        fn build(self) -> Vec<u8> {
+        /// `WordDocument` gets directory slot 1, `1Table` slot 2 (siblings); a
+        /// `Data` stream, when set, follows as slot 3.
+        fn build(mut self) -> Vec<u8> {
             const SIG: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+            let has_data = !self.data.is_empty();
+            if has_data && self.data.len() < 4096 {
+                self.data.resize(4096, 0);
+            }
             let word_sectors = self.word.len().div_ceil(512); // 8
             let table_sectors = self.table.len().div_ceil(512); // 8
-                                                                // sector 0 FAT, 1 directory, then WordDocument, then 1Table.
+            let data_sectors = self.data.len().div_ceil(512);
+            // sector 0 FAT, 1 directory, then WordDocument, then 1Table, then Data.
             let word_first = 2u32;
             let table_first = word_first + word_sectors as u32;
-            let total = 2 + word_sectors + table_sectors;
+            let data_first = table_first + table_sectors as u32;
+            let total = 2 + word_sectors + table_sectors + data_sectors;
 
             let mut sectors = vec![[0u8; 512]; total];
 
@@ -1570,6 +1659,16 @@ mod tests {
                 for k in 0..table_sectors {
                     let sec = table_first as usize + k;
                     let next = if k + 1 < table_sectors {
+                        sec as u32 + 1
+                    } else {
+                        0xFFFF_FFFE
+                    };
+                    DocBuilder::put_u32(fat, sec * 4, next);
+                }
+                // Data chain.
+                for k in 0..data_sectors {
+                    let sec = data_first as usize + k;
+                    let next = if k + 1 < data_sectors {
                         sec as u32 + 1
                     } else {
                         0xFFFF_FFFE
@@ -1607,18 +1706,32 @@ mod tests {
                     word_first,
                     self.word.len() as u64,
                 );
-                // 1Table: slot 2.
+                // 1Table: slot 2, right→slot 3 when a Data stream exists.
                 dir_entry(
                     dir,
                     2,
                     "1Table",
                     2,
                     NOSTREAM,
-                    NOSTREAM,
+                    if has_data { 3 } else { NOSTREAM },
                     NOSTREAM,
                     table_first,
                     self.table.len() as u64,
                 );
+                // Data: slot 3 (only when set).
+                if has_data {
+                    dir_entry(
+                        dir,
+                        3,
+                        "Data",
+                        2,
+                        NOSTREAM,
+                        NOSTREAM,
+                        NOSTREAM,
+                        data_first,
+                        self.data.len() as u64,
+                    );
+                }
             }
 
             // ---- stream payloads ----
@@ -1633,6 +1746,12 @@ mod tests {
                 let s = k * 512;
                 let e = (s + 512).min(self.table.len());
                 sec[..e - s].copy_from_slice(&self.table[s..e]);
+            }
+            for k in 0..data_sectors {
+                let sec = &mut sectors[data_first as usize + k];
+                let s = k * 512;
+                let e = (s + 512).min(self.data.len());
+                sec[..e - s].copy_from_slice(&self.data[s..e]);
             }
 
             // ---- assemble + header ----
@@ -2000,6 +2119,178 @@ mod tests {
         DocBuilder::put_u32(&mut plc, 8, pn);
         b.table_bytes(off, &plc);
         plc.len() as u32
+    }
+
+    #[test]
+    fn field_code_is_dropped_result_kept() {
+        // "\u{13}HYPERLINK x\u{14}Cliquer\u{15}\r" — the field *instruction*
+        // (between BEGIN and SEPARATOR) is metadata, not visible text; only the
+        // cached result between SEPARATOR and END survives.
+        let text = "\u{13}HYPERLINK x\u{14}Cliquer\u{15}\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        assert_eq!(page_paragraphs(&doc), vec!["Cliquer".to_string()]);
+    }
+
+    #[test]
+    fn unterminated_field_result_still_kept() {
+        // A field whose END never arrives keeps its result text (the trailing
+        // paragraph without a terminator still counts).
+        let text = "\u{13}HYPERLINK x\u{14}Cliquer";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        assert_eq!(page_paragraphs(&doc), vec!["Cliquer".to_string()]);
+    }
+
+    #[test]
+    fn unterminated_field_instruction_ends_at_paragraph() {
+        // A field with no SEPARATOR/END drops its instruction, and the paragraph
+        // mark bounds the damage: the next paragraph's text is untouched.
+        let text = "A\u{13}BROKEN x\rNext\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "Next".to_string()]
+        );
+    }
+
+    #[test]
+    fn nested_fields_drop_all_instructions() {
+        // "A\u{13}F\u{13}G\u{14}H\u{15}I\u{14}J\u{15}K\r" — a field nested inside
+        // another field's instruction: both instruction parts drop ("F", "G",
+        // and the inner result "H"/"I" which is still outer instruction text);
+        // only "J" (outer result) and the surrounding plain text survive.
+        let text = "A\u{13}F\u{13}G\u{14}H\u{15}I\u{14}J\u{15}K\r";
+        let cp_end = text.encode_utf16().count() as u32;
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        assert_eq!(page_paragraphs(&doc), vec!["AJK".to_string()]);
+    }
+
+    /// Wrap PNG bytes in a flat Escher blip record as found in a Word `Data`
+    /// stream: an 8-byte record header (ver/instance, type, length) then the
+    /// payload. The blip decoder sniffs the image magic inside the payload, so
+    /// no BSE container is needed for the test.
+    fn blip_record(png: &[u8]) -> Vec<u8> {
+        let mut d = Vec::with_capacity(8 + png.len());
+        d.extend_from_slice(&0x06E0u16.to_le_bytes()); // ver 0, instance 0x6E0
+        d.extend_from_slice(&0xF01Eu16.to_le_bytes()); // blip record type
+        d.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        d.extend_from_slice(png);
+        d
+    }
+
+    /// Two distinct 1-px-class PNGs: blip 0 is 2×1, blip 1 is 1×2 — their
+    /// `size_pt` (0.75 pt/px) identifies which is which in the model.
+    fn two_blip_data_stream() -> Vec<u8> {
+        let png1 = crate::raster::png::encode_png(2, 1, &[0xFF, 0, 0, 0xFF, 0, 0, 0, 0]);
+        let png2 = crate::raster::png::encode_png(1, 2, &[0, 0, 0xFF, 0xFF, 0, 0, 0, 0]);
+        let mut data = blip_record(&png1);
+        data.extend_from_slice(&blip_record(&png2));
+        data
+    }
+
+    /// The image blocks directly on the page (not nested in a table), as
+    /// `size_pt` pairs in document order.
+    fn top_level_image_sizes(doc: &Document) -> Vec<Option<(f64, f64)>> {
+        doc.sections[0].pages[0]
+            .blocks
+            .iter()
+            .filter_map(|blk| match &blk.kind {
+                BlockKind::Image(img) => Some(img.size_pt),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cell_picture_consumes_its_blip_and_keeps_order() {
+        // Text "A\u{01}\u{07}\u{01}\r": a cell holding "A" plus a picture, then
+        // a plain paragraph holding the second picture. Both blips must be
+        // emitted, in order — the cell's placeholder consumes blip 0 (2×1) and
+        // the paragraph gets blip 1 (1×2), not blip 0 again.
+        let text = "A\u{01}\u{07}\u{01}\r";
+        let cp_end = text.encode_utf16().count() as u32; // 5
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        b.data_stream(&two_blip_data_stream());
+
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        let table = doc.sections[0].pages[0]
+            .blocks
+            .iter()
+            .find_map(|blk| match &blk.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("one table block");
+        let cell_blocks = &table.rows[0].cells[0].blocks;
+        assert_eq!(
+            cell_blocks.first().map(para_text).as_deref(),
+            Some("A"),
+            "cell text paragraph first"
+        );
+        let cell_image = cell_blocks
+            .iter()
+            .find_map(|blk| match &blk.kind {
+                BlockKind::Image(img) => Some(img),
+                _ => None,
+            })
+            .expect("the cell keeps its picture");
+        assert_eq!(
+            cell_image.size_pt,
+            Some((1.5, 0.75)),
+            "blip 0 (2x1 px) stays with the cell"
+        );
+        assert_eq!(
+            top_level_image_sizes(&doc),
+            vec![Some((0.75, 1.5))],
+            "blip 1 (1x2 px) follows in order at top level"
+        );
+    }
+
+    #[test]
+    fn multiple_picture_placeholders_in_one_paragraph() {
+        // "\u{01}\u{01}\r" — two placeholders in one paragraph must consume two
+        // blips, in order.
+        let text = "\u{01}\u{01}\r";
+        let cp_end = text.encode_utf16().count() as u32; // 3
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16le(text));
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+        b.fib(cp_end, 0, lcb_clx, 0, 0, 0, 0);
+        b.data_stream(&two_blip_data_stream());
+
+        let doc = doc_to_model(&b.build()).expect("valid .doc must parse");
+        assert_eq!(
+            top_level_image_sizes(&doc),
+            vec![Some((1.5, 0.75)), Some((0.75, 1.5))],
+            "both placeholders emit, in blip order"
+        );
     }
 
     #[test]

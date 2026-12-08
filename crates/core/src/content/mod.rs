@@ -2283,6 +2283,7 @@ fn elements_from_ops_gstate(
         gstate_blend,
         &vector::NoNamedColors,
         Matrix::IDENTITY,
+        None,
         &|_| None,
         0,
         &mut visited,
@@ -2290,7 +2291,9 @@ fn elements_from_ops_gstate(
 }
 
 /// Like [`elements_from_ops`] but **recursing into form XObjects** (`Do`):
-/// `initial_ctm` seeds the CTM (identity at top level), and `resolve_form` maps
+/// `initial_ctm` seeds the CTM (identity at top level), `initial_clip` seeds
+/// the clip stack (the clip in effect at the `Do` when recursing, `None` at
+/// top level), and `resolve_form` maps
 /// an XObject resource name to a [`FormXObject`] when it is a form. A form's
 /// elements are interpreted with the CTM in effect at its `Do` composed with the
 /// form's `/Matrix`, so their bounds come out in page space exactly like
@@ -2307,6 +2310,7 @@ fn elements_from_ops_resolved(
     gstate_blend: &BTreeMap<String, String>,
     color_resolver: &dyn vector::NamedColorResolver,
     initial_ctm: Matrix,
+    initial_clip: Option<[f64; 4]>,
     resolve_form: &dyn Fn(&[u8]) -> Option<FormXObject>,
     depth: usize,
     visited: &mut BTreeSet<(u32, u16)>,
@@ -2314,9 +2318,11 @@ fn elements_from_ops_resolved(
     let mut elements = Vec::new();
 
     // Graphics state. The q/Q stack saves the CTM, fill alpha, fill colour
-    // space, stroke colour, text rendering mode and blend mode together,
-    // mirroring the PDF graphics-state save/restore semantics for the bits
-    // we surface on elements.
+    // space, fill colour, stroke colour, text rendering mode, blend mode and
+    // the whole text state (font, size, leading, spacings, scale, rise)
+    // together, mirroring the PDF graphics-state save/restore semantics
+    // (ISO 32000-1 §8.4.1: the text state parameters are part of the graphics
+    // state; the text/line matrices Tm/Tlm are NOT and stay untouched).
     let mut ctm = initial_ctm;
     let mut fill_alpha = 1.0f64;
     // Current non-stroking colour space (set by `cs`), needed to interpret a
@@ -2324,22 +2330,35 @@ fn elements_from_ops_resolved(
     // (`/Separation`, `/ICCBased`, `/Indexed`, `/DeviceN`) carry its real colour
     // instead of falling back to the last device colour (usually black).
     let mut fill_space = vector::CsKind::initial();
-    // `q` snapshot: (CTM, fill alpha, fill colour space, stroke colour, text
-    // rendering mode, blend mode) — restored together by `Q`.
-    type SavedGraphicsState = (
-        Matrix,
-        f64,
-        vector::CsKind,
-        Option<[f64; 3]>,
-        u8,
-        Option<String>,
-    );
+    // `q` snapshot — restored together by `Q`. The decoder is a shared
+    // reference into the caller's font table (or the local fallback), so the
+    // snapshot borrows it instead of cloning font resources.
+    struct SavedGraphicsState<'a> {
+        ctm: Matrix,
+        fill_alpha: f64,
+        fill_space: vector::CsKind,
+        fill_color: Option<[f64; 3]>,
+        stroke_color: Option<[f64; 3]>,
+        text_render_mode: u8,
+        blend_mode: Option<String>,
+        font_size: f64,
+        leading: f64,
+        char_spacing: f64,
+        word_spacing: f64,
+        h_scale: f64,
+        text_rise: f64,
+        current_font: Option<String>,
+        text_decoder: &'a TextDecoder,
+    }
     let mut ctm_stack: Vec<SavedGraphicsState> = Vec::new();
     // Clip-path bounding-box stack (Part C): each `W`/`W*` pushes the
     // conservative bbox of the current path; `Q` pops it. Elements intersect
     // their natural bounds with the active clip so the host knows the visible
     // region. The stack is saved/restored alongside the CTM stack on `q`/`Q`.
-    let mut clip_stack: Vec<Option<[f64; 4]>> = Vec::new();
+    // A form-XObject recursion seeds it with the clip in effect at its `Do`,
+    // so nested content is clipped exactly like the rasterizer clips it.
+    let mut clip_stack: Vec<Option<[f64; 4]>> =
+        initial_clip.map(|c| vec![Some(c)]).unwrap_or_default();
     // Text state.
     let mut tm = Matrix::IDENTITY;
     let mut tlm = Matrix::IDENTITY;
@@ -2392,28 +2411,53 @@ fn elements_from_ops_resolved(
         }
         match operator {
             b"q" => {
-                ctm_stack.push((
+                ctm_stack.push(SavedGraphicsState {
                     ctm,
                     fill_alpha,
-                    fill_space.clone(),
+                    fill_space: fill_space.clone(),
+                    fill_color,
                     stroke_color,
                     text_render_mode,
-                    blend_mode.clone(),
-                ));
+                    blend_mode: blend_mode.clone(),
+                    font_size,
+                    leading,
+                    char_spacing,
+                    word_spacing,
+                    h_scale,
+                    text_rise,
+                    current_font: current_font.clone(),
+                    text_decoder,
+                });
                 // Save the clip stack depth so `Q` can restore it.
                 clip_stack.push(None);
             }
             b"Q" => {
-                if let Some((m, a, cs, sc, tr, bm)) = ctm_stack.pop() {
-                    ctm = m;
-                    fill_alpha = a;
-                    fill_space = cs;
-                    stroke_color = sc;
-                    text_render_mode = tr;
-                    blend_mode = bm;
+                if let Some(saved) = ctm_stack.pop() {
+                    ctm = saved.ctm;
+                    fill_alpha = saved.fill_alpha;
+                    fill_space = saved.fill_space;
+                    fill_color = saved.fill_color;
+                    stroke_color = saved.stroke_color;
+                    text_render_mode = saved.text_render_mode;
+                    blend_mode = saved.blend_mode;
+                    font_size = saved.font_size;
+                    leading = saved.leading;
+                    char_spacing = saved.char_spacing;
+                    word_spacing = saved.word_spacing;
+                    h_scale = saved.h_scale;
+                    text_rise = saved.text_rise;
+                    current_font = saved.current_font;
+                    text_decoder = saved.text_decoder;
                 }
-                // Restore clip stack: pop any clips pushed since the matching `q`.
-                clip_stack.pop();
+                // Restore clip stack: pop EVERY clip pushed since the matching
+                // `q`, up to and including the `None` depth marker it pushed.
+                // Popping a single entry would let inner clips survive their
+                // scope and intersect later elements with a stale region.
+                while let Some(entry) = clip_stack.pop() {
+                    if entry.is_none() {
+                        break;
+                    }
+                }
             }
             b"cm" => {
                 let n = nums(op);
@@ -2633,10 +2677,23 @@ fn elements_from_ops_resolved(
                         crate::text::run_direction(&text),
                         crate::text::Direction::Rtl
                     );
+                // ISO 32000-1 §9.3.1: text rise (`Ts`) translates the baseline
+                // along the y-axis in *text space* before the text matrix is
+                // applied. Compose as a pre-multiplication on `tm` so the rise
+                // is transformed by both Tm and CTM into device space, exactly
+                // matching how the rasterizer places glyphs. Used for BOTH the
+                // element box and the positioned segments (which would otherwise
+                // tile `rise` points off their glyphs); the pen advance below
+                // keeps the raw `tm` — `Ts` shifts rendering, not the advance.
+                let tm_with_rise = if text_rise.abs() > 1e-12 {
+                    Matrix::translate(0.0, text_rise).then(&tm)
+                } else {
+                    tm
+                };
                 let (advance, segments) = if is_ltr_h {
                     run_layout(
                         op,
-                        &tm,
+                        &tm_with_rise,
                         &ctm,
                         font_size,
                         text_decoder,
@@ -2655,16 +2712,6 @@ fn elements_from_ops_resolved(
                             .unwrap_or(char_count as f64 * 0.5 * font_size),
                         Vec::new(),
                     )
-                };
-                // ISO 32000-1 §9.3.1: text rise (`Ts`) translates the baseline
-                // along the y-axis in *text space* before the text matrix is
-                // applied. Compose as a pre-multiplication on `tm` so the rise
-                // is transformed by both Tm and CTM into device space, exactly
-                // matching how the rasterizer places glyphs.
-                let tm_with_rise = if text_rise.abs() > 1e-12 {
-                    Matrix::translate(0.0, text_rise).then(&tm)
-                } else {
-                    tm
                 };
                 let bounds = if vertical {
                     let (col_w, vx, vy) = vertical_run_lead(&op.operands, text_decoder, font_size);
@@ -2746,6 +2793,11 @@ fn elements_from_ops_resolved(
                         continue;
                     }
                     let child_ctm = form.matrix.then(&ctm);
+                    // The form inherits the clip in effect at its `Do` — the
+                    // rasterizer intersects the form's content with the current
+                    // clipping path, so nested elements must report the same
+                    // collapsed bounds/`clip_bounds` as top-level content.
+                    let inherited_clip = active_clip_bounds(&clip_stack);
                     let pushed = form.ref_id.map(|id| visited.insert(id)).unwrap_or(false);
                     let mut child = elements_from_ops_resolved(
                         &parse_content(&form.content).unwrap_or_default(),
@@ -2755,6 +2807,7 @@ fn elements_from_ops_resolved(
                         gstate_blend,
                         color_resolver,
                         child_ctm,
+                        inherited_clip,
                         resolve_form,
                         depth + 1,
                         visited,
@@ -2866,6 +2919,15 @@ fn elements_from_ops_resolved(
                     let arr = [cb.x, cb.y, cb.x + cb.width, cb.y + cb.height];
                     clip_stack.push(Some(arr));
                 }
+            }
+            // `n` ends the path WITHOUT painting (ISO 32000-1 §8.5.3) — the
+            // typical `re W n` clip-only construct. Reset the pending path
+            // without emitting an element: a ghost Path here would shift
+            // element indices and let the index-based edit APIs destroy the
+            // clip construct.
+            b"n" => {
+                path_start = None;
+                path_bb = BoundsBuilder::new();
             }
             _ if is_path_painting(operator) => {
                 if let Some(start) = path_start.take() {
@@ -2991,6 +3053,7 @@ pub fn extract_elements_resolved_with_colors(
         gstate_blend,
         color_resolver,
         Matrix::IDENTITY,
+        None,
         resolve_form,
         0,
         &mut visited,
@@ -5605,5 +5668,289 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // Pure LTR text should not be touched at all.
         let ltr = "(hello)";
         assert_eq!(super::reorder_visual_rtl(ltr), None);
+    }
+
+    /// `Q` must restore the clip stack to the depth saved by its matching `q`:
+    /// EVERY clip (`W`/`W*`) pushed inside the pair is popped, not just one
+    /// entry. A surviving clip would intersect later elements' bounds with a
+    /// stale region (here collapsing Y to zero area outside the old clip).
+    #[test]
+    fn q_restores_all_clips_pushed_since_matching_save() {
+        let content = b"q 0 0 100 100 re W n q 0 0 50 50 re W n \
+                        BT /F1 10 Tf 10 10 Td (X) Tj ET Q Q \
+                        BT /F1 10 Tf 500 700 Td (Y) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2, "X and Y only, no ghost shapes");
+        // X is painted inside both clips → the tightest intersection (50×50).
+        assert_eq!(texts[0].clip_bounds, Some([0.0, 0.0, 50.0, 50.0]));
+        // After the two Q, no clip survives: Y reports None and keeps its
+        // natural bounds (a stale 100×100 clip would collapse them to zero).
+        let y = texts[1];
+        assert_eq!(y.clip_bounds, None, "both clips restored after two Q");
+        let b = y.bounds.unwrap();
+        assert!((b.x - 500.0).abs() < 1e-6, "natural x, got {}", b.x);
+        assert!(b.width > 0.0, "natural width, got {}", b.width);
+        assert!(b.height > 0.0, "natural height, got {}", b.height);
+    }
+
+    /// Several `W` clips pushed inside a SINGLE `q … Q` are all popped by the
+    /// one restore.
+    #[test]
+    fn q_restores_multiple_clips_from_one_save() {
+        let content = b"q 0 0 100 100 re W n 0 0 80 80 re W n \
+                        BT /F1 10 Tf 10 10 Td (X) Tj ET Q \
+                        BT /F1 10 Tf 500 700 Td (Y) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0].clip_bounds, Some([0.0, 0.0, 80.0, 80.0]));
+        assert_eq!(
+            texts[1].clip_bounds, None,
+            "single Q pops both clips pushed in its q"
+        );
+    }
+
+    /// Empty `q Q` pairs and an unbalanced trailing `Q` leave the clip stack
+    /// consistent (no panic, no phantom clip).
+    #[test]
+    fn empty_and_unbalanced_q_q_leave_no_clip() {
+        let content = b"q Q q 0 0 50 50 re W n Q Q \
+                        BT /F1 10 Tf 500 700 Td (Y) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].clip_bounds, None);
+    }
+
+    /// Mirror of vector.rs `clip_only_path_is_not_emitted`: `re W n` sets the
+    /// clip and ends the path WITHOUT painting — the element list must contain
+    /// only the text, no ghost `Path` element (a ghost shifts element indices
+    /// and lets the index-based edit APIs destroy the clip construct).
+    #[test]
+    fn clip_only_path_emits_no_shape_element() {
+        let content = b"0 0 200 100 re W n BT /F1 10 Tf 10 10 Td (Hi) Tj ET";
+        let els = extract_elements(content).unwrap();
+        assert_eq!(els.len(), 1, "only the text element, no clip-only shape");
+        assert_eq!(els[0].kind, ElementKind::Text);
+        assert_eq!(els[0].label, "Hi");
+        assert_eq!(els[0].clip_bounds, Some([0.0, 0.0, 200.0, 100.0]));
+    }
+
+    /// `Ts` (text rise) translates the baseline; a positioned `TJ` run's
+    /// segments must ride the SAME translation as the element box, otherwise
+    /// the host tiles each fragment `rise` points off its glyphs.
+    #[test]
+    fn text_rise_shifts_positioned_segments_with_the_run() {
+        let seg_run = |c: &[u8]| {
+            extract_elements(c)
+                .unwrap()
+                .into_iter()
+                .find(|e| e.kind == ElementKind::Text)
+                .unwrap()
+        };
+        let plain = seg_run(b"BT /F1 10 Tf 100 700 Td [(AB) -5000 (CD)] TJ ET");
+        let risen = seg_run(b"BT /F1 10 Tf 100 700 Td 3 Ts [(AB) -5000 (CD)] TJ ET");
+        assert_eq!(risen.segments.len(), 2, "TJ jump still splits the run");
+        for (a, b) in plain.segments.iter().zip(risen.segments.iter()) {
+            assert!(
+                (b.bounds.y - a.bounds.y - 3.0).abs() < 1e-6,
+                "segment rises with the run: {} vs {}",
+                b.bounds.y,
+                a.bounds.y,
+            );
+        }
+        // The element box rises by the same 3 (no double translation).
+        let dy = risen.bounds.unwrap().y - plain.bounds.unwrap().y;
+        assert!((dy - 3.0).abs() < 1e-6, "element box rises by Ts: {dy}");
+    }
+
+    // ── q/Q restores the full graphics + text state ─────────────────────────
+
+    /// `Q` restores the fill colour AND the text state (`Tc` here), per ISO
+    /// 32000-1 §8.4.1 (text state is part of the graphics state). A run after
+    /// the `Q` paints with the colour in effect before the `q` (default black)
+    /// and advances without the char spacing injected inside the pair.
+    #[test]
+    fn q_restores_fill_color_and_char_spacing() {
+        let content = b"BT /F1 10 Tf q 5 Tc 1 0 0 rg (A) Tj Q (B) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(texts[0].color, Some([1.0, 0.0, 0.0]), "A painted red");
+        let b = texts[1];
+        assert_eq!(b.color, None, "B back to default black after Q");
+        // B's width equals a plain (B) run — no +5 char spacing per glyph.
+        let plain_b = extract_elements(b"BT /F1 10 Tf (B) Tj ET")
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == ElementKind::Text)
+            .unwrap();
+        let wb = b.bounds.unwrap().width;
+        let wp = plain_b.bounds.unwrap().width;
+        assert!(
+            (wb - wp).abs() < 1e-6,
+            "B advances without the scoped Tc: {wb} vs {wp}"
+        );
+    }
+
+    /// `Q` restores the current font and font size (set by `Tf`): a run after
+    /// the pair is measured and styled with the font selected before the `q`.
+    #[test]
+    fn q_restores_font_and_font_size() {
+        let content = b"BT /F1 10 Tf q /F2 40 Tf (A) Tj Q (B) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        let b = texts[1];
+        assert_eq!(b.font.as_deref(), Some("F1"), "font restored by Q");
+        assert_eq!(b.font_size, Some(10.0), "font size restored by Q");
+    }
+
+    /// `Q` restores text rise (`Ts`): the baseline of a run after the pair is
+    /// NOT shifted by the rise set inside it.
+    #[test]
+    fn q_restores_text_rise() {
+        let content = b"BT /F1 10 Tf 100 700 Td (P) Tj q 5 Ts (A) Tj Q (B) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 3);
+        let yp = texts[0].bounds.unwrap().y;
+        let ya = texts[1].bounds.unwrap().y;
+        let yb = texts[2].bounds.unwrap().y;
+        assert!((ya - yp - 5.0).abs() < 1e-6, "A risen inside the pair: {ya}");
+        assert!((yb - yp).abs() < 1e-6, "B baseline back after Q: {yb} vs {yp}");
+    }
+
+    /// `Q` restores the horizontal scale (`Tz`): a run after the pair is not
+    /// squeezed by the scale set inside it.
+    #[test]
+    fn q_restores_h_scale() {
+        let content = b"BT /F1 10 Tf q 50 Tz (AAAA) Tj Q (AAAA) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        let w1 = texts[0].bounds.unwrap().width;
+        let w2 = texts[1].bounds.unwrap().width;
+        assert!(
+            (w2 - 2.0 * w1).abs() < 1e-6,
+            "restored 100% scale doubles the 50% run: {w2} vs 2×{w1}"
+        );
+    }
+
+    /// `Q` restores the leading (`TL`): `T*` after the pair steps by the
+    /// leading in effect before the `q` (initial 0), not the scoped one.
+    #[test]
+    fn q_restores_leading() {
+        let content = b"BT /F1 10 Tf 100 700 Td q 30 TL Q (A) Tj T* (B) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        let ya = texts[0].bounds.unwrap().y;
+        let yb = texts[1].bounds.unwrap().y;
+        assert!(
+            (yb - ya).abs() < 1e-6,
+            "leading restored to 0: B stays on A's line ({yb} vs {ya})"
+        );
+    }
+
+    // ── Form XObject clip inheritance ───────────────────────────────────────
+
+    fn clip_test_form_resolver(
+        form_content: &'static [u8],
+    ) -> impl Fn(&[u8]) -> Option<FormXObject> {
+        move |name: &[u8]| {
+            if name == b"Fm1" {
+                Some(FormXObject {
+                    content: form_content.to_vec(),
+                    fns: FontDecoders::new(),
+                    styles: FontStyles::new(),
+                    matrix: Matrix::IDENTITY,
+                    ref_id: None,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    /// A form XObject drawn inside an active clip inherits it: nested text
+    /// outside the parent's clip reports collapsed (zero-area) bounds and the
+    /// inherited `clip_bounds`, exactly like top-level content — the rasterizer
+    /// clips form content the same way.
+    #[test]
+    fn form_xobject_inherits_parent_clip() {
+        let content = b"q 0 0 100 100 re W n /Fm1 Do Q";
+        let els = extract_elements_resolved(
+            content,
+            &FontDecoders::new(),
+            &FontStyles::new(),
+            &BTreeMap::new(),
+            &clip_test_form_resolver(b"BT /F1 10 Tf 300 300 Td (X) Tj ET"),
+        )
+        .unwrap();
+        let text = els
+            .iter()
+            .find(|e| e.kind == ElementKind::Text)
+            .expect("the nested form text");
+        assert!(text.nested, "element comes from inside the form");
+        assert_eq!(
+            text.clip_bounds,
+            Some([0.0, 0.0, 100.0, 100.0]),
+            "nested text inherits the parent clip"
+        );
+        let b = text.bounds.unwrap();
+        assert_eq!(
+            (b.width, b.height),
+            (0.0, 0.0),
+            "text at 300,300 is outside the clip → collapsed bounds, got {b:?}"
+        );
+    }
+
+    /// Control: nested form text INSIDE the parent's clip keeps its natural
+    /// bounds — the inherited clip must not over-clip visible content.
+    #[test]
+    fn form_xobject_clip_keeps_visible_content_intact() {
+        let content = b"q 0 0 100 100 re W n /Fm1 Do Q";
+        let els = extract_elements_resolved(
+            content,
+            &FontDecoders::new(),
+            &FontStyles::new(),
+            &BTreeMap::new(),
+            &clip_test_form_resolver(b"BT /F1 10 Tf 50 50 Td (X) Tj ET"),
+        )
+        .unwrap();
+        let text = els
+            .iter()
+            .find(|e| e.kind == ElementKind::Text)
+            .expect("the nested form text");
+        assert_eq!(text.clip_bounds, Some([0.0, 0.0, 100.0, 100.0]));
+        let b = text.bounds.unwrap();
+        assert!((b.x - 50.0).abs() < 1e-6, "natural x kept: {}", b.x);
+        assert!(b.width > 0.0 && b.height > 0.0, "visible bounds kept: {b:?}");
     }
 }

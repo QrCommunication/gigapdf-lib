@@ -3764,8 +3764,8 @@ fn xlsx_drawing_anchor(
                 };
                 let target = if from_marker { &mut from } else { &mut to };
                 match field_name {
-                    "col" => target.col = value.max(0.0) as usize,
-                    "row" => target.row = value.max(0.0) as usize,
+                    "col" => target.col = (value.max(0.0) as usize).min(XLSX_MAX_COL - 1),
+                    "row" => target.row = (value.max(0.0) as usize).min(XLSX_MAX_ROW - 1),
                     "colOff" => target.col_off = value,
                     "rowOff" => target.row_off = value,
                     _ => {}
@@ -4320,13 +4320,13 @@ fn xlsx_sheet_model(
                     in_sheet_data = true;
                 }
                 "row" if in_sheet_data => {
-                    let r = attr(&attrs, "r")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .map(|n| n.saturating_sub(1));
+                    let r = attr(&attrs, "r").and_then(xlsx_row_of_ref);
                     if !sc {
                         row_open = true;
                         row_cells.clear();
-                        row_idx = r.unwrap_or(next_auto_row);
+                        // Capped at the OOXML grid so `rows.resize(row_idx)`
+                        // below stays within the legal 1 048 576 rows.
+                        row_idx = r.unwrap_or(next_auto_row).min(XLSX_MAX_ROW - 1);
                         next_auto_row = row_idx + 1;
                     }
                     // `<row hidden="1">` — removed from the grid after the walk
@@ -4426,7 +4426,7 @@ fn xlsx_sheet_model(
                 "f" => in_formula = false,
                 "c" => {
                     if in_cell {
-                        let value = xlsx_cell_value(&cell_type, cell_text.trim(), shared);
+                        let value = xlsx_cell_value(&cell_type, &cell_text, shared);
                         let formula = resolve_cell_formula(
                             cell_formula.trim(),
                             f_shared_si,
@@ -4740,18 +4740,24 @@ fn col_to_letters(mut col: usize) -> String {
 /// Resolve one XLSX cell's typed value: shared-string index (`t="s"`),
 /// inline/string text (`t="str"`/`t="inlineStr"`), boolean (`t="b"`), else a
 /// parsed [`CellValue::Number`] (or text when unparseable). Empty input ⇒
-/// [`CellValue::Empty`].
+/// [`CellValue::Empty`]. Whitespace is trimmed for the classification alone
+/// (numeric/boolean/index parse); a text payload keeps its padding verbatim
+/// — the export writes `xml:space="preserve"`, so it is significant.
 fn xlsx_cell_value(cell_type: &str, raw: &str, shared: &[String]) -> model::CellValue {
     use model::CellValue;
     match cell_type {
         "s" => raw
+            .trim()
             .parse::<usize>()
             .ok()
             .and_then(|i| shared.get(i))
             .cloned()
             .map(CellValue::Text)
             .unwrap_or(CellValue::Empty),
-        "b" => CellValue::Bool(raw == "1" || raw.eq_ignore_ascii_case("true")),
+        "b" => {
+            let t = raw.trim();
+            CellValue::Bool(t == "1" || t.eq_ignore_ascii_case("true"))
+        }
         "str" | "inlineStr" => {
             if raw.is_empty() {
                 CellValue::Empty
@@ -4760,9 +4766,10 @@ fn xlsx_cell_value(cell_type: &str, raw: &str, shared: &[String]) -> model::Cell
             }
         }
         _ => {
-            if raw.is_empty() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 CellValue::Empty
-            } else if let Ok(n) = raw.parse::<f64>() {
+            } else if let Ok(n) = trimmed.parse::<f64>() {
                 CellValue::Number(n)
             } else {
                 CellValue::Text(raw.to_string())
@@ -6395,7 +6402,8 @@ fn pptx_adjustable_polygon_segments(prst: &str, w: f64, h: f64, adj: f64) -> Vec
 /// adjustments, concave-corner plaques, ellipses, adjustable parallelogram/trapezoid/homePlate/chevron
 /// polygons and diagonal stripes, regular pentagon/hexagon/octagon, normalized four-to-eight-point star
 /// and math-plus/math-minus/math-multiply outlines, straight lines/connectors
-/// (the box diagonal), exact triangle/right-triangle/diamond polygons, and ECMA
+/// (the box diagonal), exact triangle/right-triangle/diamond polygons, the fixed-path
+/// flowchart decision/off-page-connector/input-output polygons, and ECMA
 /// right/left/up/down single and left-right/up-down double-arrow outlines with
 /// literal `a:avLst` adjustments. Every other preset (other `star*`, callout shapes,
 /// bent/curved connectors…) falls back to the bounding rectangle so the
@@ -6455,6 +6463,29 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             PathSeg::Line(w, h / 2.0),
             PathSeg::Line(w / 2.0, h),
             PathSeg::Line(0.0, h / 2.0),
+            PathSeg::Close,
+        ],
+        // Fixed-path flowchart presets (no adjustments).
+        "flowChartDecision" => vec![
+            PathSeg::Move(0.0, h / 2.0),
+            PathSeg::Line(w / 2.0, 0.0),
+            PathSeg::Line(w, h / 2.0),
+            PathSeg::Line(w / 2.0, h),
+            PathSeg::Close,
+        ],
+        "flowChartOffpageConnector" => vec![
+            PathSeg::Move(0.0, 0.0),
+            PathSeg::Line(w, 0.0),
+            PathSeg::Line(w, 0.8 * h),
+            PathSeg::Line(w / 2.0, h),
+            PathSeg::Line(0.0, 0.8 * h),
+            PathSeg::Close,
+        ],
+        "flowChartInputOutput" => vec![
+            PathSeg::Move(0.0, h),
+            PathSeg::Line(w / 5.0, 0.0),
+            PathSeg::Line(w, 0.0),
+            PathSeg::Line(4.0 * w / 5.0, h),
             PathSeg::Close,
         ],
         "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
@@ -15986,7 +16017,9 @@ fn cell_ref_rc(r: &str) -> Option<(usize, usize)> {
     }
     let col = col_of_ref(&r[..col_end]);
     let row: usize = r[col_end..].trim().parse().ok()?;
-    if row == 0 {
+    // Out-of-grid rows are rejected so a merge range over an absurd ref
+    // cannot make `MergeMap::build` iterate billions of rows.
+    if row == 0 || row > XLSX_MAX_ROW {
         return None;
     }
     Some((row - 1, col))
@@ -16086,17 +16119,40 @@ fn parse_sheet_names(xml: &str) -> Vec<String> {
     out
 }
 
-/// Column index (0-based) from a cell reference like `"C3"` / `"AB12"`.
+/// OOXML worksheet grid limits (ECMA-376 §18.3): 16 384 columns ×
+/// 1 048 576 rows. Cell/anchor indices are capped to these so an absurd ref
+/// can neither overflow nor force a giant allocation downstream.
+const XLSX_MAX_COL: usize = 16_384;
+const XLSX_MAX_ROW: usize = 1_048_576;
+
+/// Column index (0-based) from a cell reference like `"C3"` / `"AB12"`,
+/// saturating at the OOXML grid limit ([`XLSX_MAX_COL`]).
 fn col_of_ref(r: &str) -> usize {
     let mut col = 0usize;
     for c in r.chars() {
-        if c.is_ascii_alphabetic() {
-            col = col * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1);
-        } else {
+        if !c.is_ascii_alphabetic() {
             break;
+        }
+        let digit = c.to_ascii_uppercase() as usize - 'A' as usize + 1;
+        col = col
+            .checked_mul(26)
+            .and_then(|c| c.checked_add(digit))
+            .unwrap_or(XLSX_MAX_COL);
+        if col >= XLSX_MAX_COL {
+            return XLSX_MAX_COL - 1;
         }
     }
     col.saturating_sub(1)
+}
+
+/// 0-based row index from a 1-based `<row r="…">` value, capped at the OOXML
+/// grid limit ([`XLSX_MAX_ROW`]) so an absurd ref cannot force a giant
+/// row-vector resize.
+fn xlsx_row_of_ref(r: &str) -> Option<usize> {
+    r.trim()
+        .parse::<usize>()
+        .ok()
+        .map(|n| n.saturating_sub(1).min(XLSX_MAX_ROW - 1))
 }
 
 // ════════════════════════════════════ PPTX ════════════════════════════════════
@@ -18055,7 +18111,8 @@ fn odf_line_endpoints(ln: &str, attrs: &[(String, String)]) -> Option<(f64, f64,
 /// (`svg:viewBox` + `draw:points`). `draw:path` reuses the SVG path parser and
 /// maps its `svg:d` coordinates through `svg:viewBox`. `draw:custom-shape`
 /// enhanced ellipse/rounded-rectangle/triangle/right-triangle/diamond, regular
-/// pentagon/hexagon/octagon, and default single-arrow types reuse the same exact
+/// pentagon/hexagon/octagon, default single-arrow types, and the fixed-path
+/// flowchart decision/input-output/off-page-connector types reuse the same exact
 /// geometry; other enhanced-geometry
 /// paths fall back to the bounding rectangle — placement, fill and stroke are
 /// still imported, only the decorative outline is approximated.
@@ -18080,6 +18137,13 @@ fn odf_shape_segments(
         Some("left-arrow") => return pptx_preset_segments("leftArrow", w, h),
         Some("up-arrow") => return pptx_preset_segments("upArrow", w, h),
         Some("down-arrow") => return pptx_preset_segments("downArrow", w, h),
+        Some("flowchart-decision") => return pptx_preset_segments("flowChartDecision", w, h),
+        Some("flowchart-input-output") => {
+            return pptx_preset_segments("flowChartInputOutput", w, h);
+        }
+        Some("flowchart-off-page-connector") => {
+            return pptx_preset_segments("flowChartOffpageConnector", w, h);
+        }
         _ => {}
     }
     match ln {
@@ -20337,6 +20401,20 @@ fn ods_cell_content(x: &mut Xml, cell_tag: &str) -> (String, Option<String>, Vec
                     link = attr(&attrs, "href")
                         .map(str::to_string)
                         .filter(|h| !h.is_empty());
+                } else if ln == "s" && depth > 0 {
+                    // text:s = run of spaces (count via text:c), bounded so an
+                    // absurd count cannot force a huge allocation.
+                    let n = attr(&attrs, "c")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .min(1_024);
+                    for _ in 0..n {
+                        out.push(' ');
+                    }
+                } else if ln == "tab" && depth > 0 {
+                    out.push('\t');
+                } else if ln == "line-break" && depth > 0 {
+                    out.push('\n');
                 }
             }
             Tok::Text(t) => {
@@ -21469,6 +21547,25 @@ mod tests {
         assert_eq!(col_of_ref("Z9"), 25);
         assert_eq!(col_of_ref("AA1"), 26);
         assert_eq!(col_of_ref("AB10"), 27);
+    }
+
+    #[test]
+    fn col_of_ref_caps_at_ooxml_grid() {
+        // XFD is the last legal OOXML column (16 384). An absurd ref must
+        // saturate there instead of overflowing into a billion-wide index
+        // (pure arithmetic — no allocation involved).
+        assert_eq!(col_of_ref("XFD1"), 16_383, "last legal column");
+        assert_eq!(col_of_ref("ZZZZZZZZ1"), 16_383, "absurd ref capped");
+    }
+
+    #[test]
+    fn xlsx_row_of_ref_caps_at_ooxml_grid() {
+        // Pure arithmetic again: the last legal row is 1 048 576; anything
+        // past it saturates instead of resizing a billion-slot row vector.
+        assert_eq!(xlsx_row_of_ref("1"), Some(0));
+        assert_eq!(xlsx_row_of_ref("1048576"), Some(1_048_575));
+        assert_eq!(xlsx_row_of_ref("1048577"), Some(1_048_575), "capped");
+        assert_eq!(xlsx_row_of_ref("abc"), None);
     }
 
     // ── DOCX ──
@@ -28164,6 +28261,61 @@ mod tests {
     }
 
     #[test]
+    fn ods_cell_content_reads_whitespace_elements() {
+        // `text:s` (counted via `text:c`), `text:tab` and `text:line-break`
+        // are ODF's whitespace elements (ISO 26300 §6.1.2–6.1.4) — the ones
+        // the ODS export itself emits — so a cell must re-import them as
+        // spaces, a tab and a newline instead of dropping them.
+        let cell = |inner: &str| {
+            let xml = format!("<table:table-cell>{inner}</table:table-cell>");
+            let mut x = Xml::new(&xml);
+            assert!(matches!(x.next(), Some(Tok::Open(..))), "cell open");
+            ods_cell_content(&mut x, "table-cell").0
+        };
+        assert_eq!(
+            cell(r#"<text:p>a <text:s/>b<text:line-break/>c</text:p>"#),
+            "a  b\nc"
+        );
+        assert_eq!(
+            cell(r#"<text:p>a<text:s text:c="3"/>b<text:tab/>c</text:p>"#),
+            "a   b\tc"
+        );
+        // An absurd `text:c` is bounded: no giant allocation, a sane space run.
+        let huge = cell(r#"<text:p>a<text:s text:c="999999999"/>b</text:p>"#);
+        assert!(huge.starts_with('a') && huge.ends_with('b'), "{huge:?}");
+        let run = &huge[1..huge.len() - 1];
+        assert!(
+            !run.is_empty() && run.len() <= 1024 && run.chars().all(|c| c == ' '),
+            "bounded space run, got {} bytes",
+            run.len()
+        );
+    }
+
+    #[test]
+    fn ods_model_cell_whitespace_elements_survive() {
+        // Same whitespace elements through the whole ODS → model path.
+        let content = r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t">
+  <office:body><office:spreadsheet>
+    <table:table table:name="S">
+      <table:table-row>
+        <table:table-cell><text:p>a <text:s/>b<text:line-break/>c</text:p></table:table-cell>
+        <table:table-cell><text:p>x<text:s text:c="3"/>y<text:tab/>z</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+        let sheet = ods_sheet(content, None);
+        assert_eq!(
+            sheet.rows[0].cells[0].value,
+            model::CellValue::Text("a  b\nc".into())
+        );
+        assert_eq!(
+            sheet.rows[0].cells[1].value,
+            model::CellValue::Text("x   y\tz".into())
+        );
+    }
+
+    #[test]
     fn ods_model_number_format_percentage_and_currency() {
         // A percentage style → `0.00%`; a currency style → `$#,##0.00`.
         let content = r##"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t" xmlns:style="st" xmlns:fo="fo" xmlns:number="nb">
@@ -28600,6 +28752,33 @@ mod tests {
                 PathSeg::Line(w, h / 2.0),
                 PathSeg::Line(w / 2.0, h),
                 PathSeg::Line(0.0, h / 2.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn odp_model_enhanced_flowchart_decision_preserves_polygon_outline() {
+        let slide = odp_model_slide_with_styles(
+            r##"<style:style style:name="gf" style:family="graphic">
+                 <style:graphic-properties draw:fill="solid" draw:fill-color="#FF0000"/>
+               </style:style>"##,
+            r#"<draw:custom-shape draw:style-name="gf" svg:x="1cm" svg:y="1cm" svg:width="4cm" svg:height="2cm">
+                 <draw:enhanced-geometry draw:type="flowchart-decision"/>
+               </draw:custom-shape>"#,
+        );
+        let BlockKind::Shape(shape) = &slide.shapes[0].kind else {
+            panic!("expected Shape");
+        };
+        let cm = 28.3464567;
+        let (w, h) = (4.0 * cm, 2.0 * cm);
+        assert_eq!(
+            shape.segments,
+            vec![
+                PathSeg::Move(0.0, h / 2.0),
+                PathSeg::Line(w / 2.0, 0.0),
+                PathSeg::Line(w, h / 2.0),
+                PathSeg::Line(w / 2.0, h),
                 PathSeg::Close,
             ]
         );
@@ -29834,6 +30013,50 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_model_preserves_inline_str_padding() {
+        // The XLSX export writes `xml:space="preserve"` on padded text, so the
+        // importer must keep that padding instead of trimming it away.
+        let sheet = r#"<worksheet><sheetData>
+          <row r="1">
+            <c r="A1" t="inlineStr"><is><t xml:space="preserve"> pad </t></is></c>
+            <c r="B1" t="str"><v> pad </v></c>
+          </row>
+        </sheetData></worksheet>"#;
+        let s = xlsx_model_sheet("", sheet, None);
+        assert_eq!(
+            s.rows[0].cells[0].value,
+            model::CellValue::Text(" pad ".into()),
+            "inlineStr padding preserved"
+        );
+        assert_eq!(
+            s.rows[0].cells[1].value,
+            model::CellValue::Text(" pad ".into()),
+            "str padding preserved"
+        );
+    }
+
+    #[test]
+    fn xlsx_model_trims_only_value_classification() {
+        // Whitespace around a numeric/boolean payload is insignificant for the
+        // classification itself; only a text payload keeps its spaces.
+        let sheet = r#"<worksheet><sheetData>
+          <row r="1">
+            <c r="A1"><v> 42 </v></c>
+            <c r="B1" t="b"><v> 1 </v></c>
+            <c r="C1"><v>  not-a-number  </v></c>
+          </row>
+        </sheetData></worksheet>"#;
+        let s = xlsx_model_sheet("", sheet, None);
+        assert_eq!(s.rows[0].cells[0].value, model::CellValue::Number(42.0));
+        assert_eq!(s.rows[0].cells[1].value, model::CellValue::Bool(true));
+        assert_eq!(
+            s.rows[0].cells[2].value,
+            model::CellValue::Text("  not-a-number  ".into()),
+            "unparseable payload keeps its padding as text"
+        );
+    }
+
+    #[test]
     fn translate_formula_refs_relative_and_absolute() {
         // Relative refs shift by (dc, dr); `$`-anchored components stay put.
         assert_eq!(translate_formula_refs("A1+B1", 0, 1), "A2+B2");
@@ -30112,6 +30335,51 @@ mod tests {
                 PathSeg::Line(75.0, 40.0),
                 PathSeg::Line(100.0, 40.0),
                 PathSeg::Line(50.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_flowchart_decision_preset_uses_exact_vertices() {
+        assert_eq!(
+            pptx_preset_segments("flowChartDecision", 100.0, 80.0),
+            vec![
+                PathSeg::Move(0.0, 40.0),
+                PathSeg::Line(50.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(50.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_flowchart_offpage_connector_preset_uses_exact_vertices() {
+        assert_eq!(
+            pptx_preset_segments("flowChartOffpageConnector", 100.0, 80.0),
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(100.0, 64.0),
+                PathSeg::Line(50.0, 80.0),
+                PathSeg::Line(0.0, 64.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_flowchart_input_output_preset_uses_exact_vertices() {
+        // Fixed 1/5 slant, NOT the adjustable parallelogram (whose offset
+        // depends on the small side).
+        assert_eq!(
+            pptx_preset_segments("flowChartInputOutput", 100.0, 80.0),
+            vec![
+                PathSeg::Move(0.0, 80.0),
+                PathSeg::Line(20.0, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(80.0, 80.0),
                 PathSeg::Close,
             ]
         );

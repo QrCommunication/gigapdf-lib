@@ -544,7 +544,10 @@ fn builtin_format(id: u16) -> Option<&'static str> {
         2 => "0.00",
         3 => "#,##0",
         4 => "#,##0.00",
-        5..=8 => "$#,##0.00",
+        5 => "#,##0",
+        6 => "#,##0;[Red]-#,##0",
+        7 => "#,##0.00",
+        8 => "#,##0.00;[Red]-#,##0.00",
         9 => "0%",
         10 => "0.00%",
         11 => "0.00E+00",
@@ -2016,6 +2019,59 @@ mod tests {
         assert!(
             json.contains("10") && json.contains("20"),
             "chart values recovered"
+        );
+    }
+
+    #[test]
+    fn builtin_formats_5_to_8_match_ms_xls() {
+        // MS-XLS built-in number formats: ids 5–8 are the thousands-separated
+        // numeric formats (no currency symbol invented); 6 and 8 add the red
+        // negative section.
+        assert_eq!(builtin_format(5), Some("#,##0"));
+        assert_eq!(builtin_format(6), Some("#,##0;[Red]-#,##0"));
+        assert_eq!(builtin_format(7), Some("#,##0.00"));
+        assert_eq!(builtin_format(8), Some("#,##0.00;[Red]-#,##0.00"));
+    }
+
+    #[test]
+    fn xf_builtin_format_ids_5_to_8_reach_the_cells() {
+        // Four XFs referencing built-in format ids 5–8; four NUMBER cells using
+        // them must carry the resolved code (no FORMAT record override).
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        for fmt in [5u16, 6, 7, 8] {
+            let mut xf = vec![0u8; 20];
+            put_u16(&mut xf, 0, 0); // font idx
+            put_u16(&mut xf, 2, fmt); // fmt idx
+            b.rec(REC_XF, &xf);
+        }
+        let bs_off = b.rec(REC_BOUNDSHEET, &boundsheet(0, "S"));
+        b.eof();
+        b.patch_boundsheet_bof(bs_off);
+        b.bof(BOF_WORKSHEET);
+        for col in 0u16..4 {
+            let mut num = cell_header(0, col, col); // cell at column `col` uses XF `col`
+            num.extend_from_slice(&1.0f64.to_le_bytes());
+            b.rec(REC_NUMBER, &num);
+        }
+        b.eof();
+        let xls = build_cfb("Workbook", &b.buf);
+
+        let doc = xls_to_model(&xls).expect("xls → model");
+        let sheet = first_sheet(&doc);
+        let codes: Vec<Option<String>> = sheet.rows[0]
+            .cells
+            .iter()
+            .map(|c| c.number_format.clone())
+            .collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some("#,##0".to_string()),
+                Some("#,##0;[Red]-#,##0".to_string()),
+                Some("#,##0.00".to_string()),
+                Some("#,##0.00;[Red]-#,##0.00".to_string()),
+            ]
         );
     }
 
