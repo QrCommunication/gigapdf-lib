@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.57] - 2026-12-08
+
+### Added
+
+- Resolve chart-reference unions across XLSX and embedded XLSX/XLS workbooks,
+  including parenthesized/unparenthesized areas, sheet groups, inherited sheets
+  and quoted names containing commas or parentheses. Preserve zone/row-major
+  order and cap the total union at 100,000 cells; malformed/external references
+  invent nothing. Defined names, whole-row/column and 3D references remain
+  unresolved. Public SDK API unchanged.
+
 ## [0.125.56] - 2026-12-08
 
 ### Added

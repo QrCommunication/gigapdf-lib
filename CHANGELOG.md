@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.57] - 2026-12-08
+
+### Added
+
+- Resolve multi-area `c:f` chart references for XLSX and PPTX embedded XLSX/XLS
+  workbooks. Support parenthesized and unparenthesized unions, sheet-grouped
+  ranges and bare zones inheriting the previous sheet, with quote-aware parsing
+  for commas, parentheses and escaped apostrophes in sheet names.
+- Preserve union-zone order and row-major order within each zone across every
+  resolver. Apply the 100,000-cell budget to the total union, reject empty or
+  malformed zones and external links, and keep cache/lazy-loading behavior
+  unchanged. Defined names, whole-row/column ranges and 3D references remain
+  unresolved. Public SDK API unchanged.
+
 ## [0.125.56] - 2026-12-08
 
 ### Added

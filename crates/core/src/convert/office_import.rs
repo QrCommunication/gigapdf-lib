@@ -3677,31 +3677,138 @@ struct XlsxAnchorMarker {
     row_off: f64,
 }
 
-/// Parse a chart reference formula (`Sheet1!$A$1:$A$3`, `'O''Brien'!B2`,
-/// optional leading `=`) into `(sheet_name, r0, c0, r1, c1)` — 0-based,
-/// inclusive, normalized so first ≤ last. `None` for external workbook
-/// references (`[1]…`), unions, whole-row/column ranges, or garbage; ranges
-/// spanning more than 100_000 cells are refused (budget).
-fn parse_chart_ref(formula: &str) -> Option<(String, usize, usize, usize, usize)> {
+/// One zone of a chart reference union: sheet name + 0-based inclusive range
+/// corners `(r0, c0, r1, c1)` (normalized so first ≤ last).
+type ChartRefZone = (String, usize, usize, usize, usize);
+
+/// Parse a chart reference formula — a single range (`Sheet1!$A$1:$A$3`,
+/// `'O''Brien'!B2`) or a union of zones — into its zones, in order. Accepted
+/// union syntaxes: `(S!A1:A2,S!C1:C2)` with outer parens, `S!A1:A2,S!C1:C2`
+/// without, and `S!(A1:A2,C1:C2)` propagating the sheet into a parenthesised
+/// group (a bare zone after a comma also inherits the previous zone's sheet).
+/// Quoted sheet names may contain commas/parens, with `''` escapes. `None`
+/// for external workbook references (`[1]…`), empty segments, unbalanced
+/// parens, whole-row/column ranges, garbage — and for unions whose TOTAL
+/// cell count exceeds 100_000 (the budget spans all zones, not each one).
+fn parse_chart_ref(formula: &str) -> Option<Vec<ChartRefZone>> {
     let f = formula.trim();
     let f = f.strip_prefix('=').unwrap_or(f);
-    // External workbook link (`[1]Sheet1!A1`) — never resolvable here.
     if f.contains('[') {
+        return None; // external workbook link — never resolvable here
+    }
+    let f = strip_outer_parens(f)?;
+    let mut zones: Vec<ChartRefZone> = Vec::new();
+    let mut current_sheet: Option<String> = None;
+    let mut total = 0usize;
+    for seg in split_top_level_commas(f) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            return None; // empty segment
+        }
+        if let Some((sheet, rest)) = split_sheet_prefix(seg) {
+            current_sheet = Some(sheet);
+            let rest = strip_outer_parens(rest.trim())?;
+            for sub in split_top_level_commas(rest) {
+                let sub = sub.trim();
+                if sub.is_empty() {
+                    return None;
+                }
+                let (r0, c0, r1, c1) = parse_cell_range(sub)?;
+                total = total.saturating_add((r1 - r0 + 1) * (c1 - c0 + 1));
+                zones.push((current_sheet.clone()?, r0, c0, r1, c1));
+            }
+        } else {
+            // A bare range: it inherits the previous zone's sheet.
+            let sheet = current_sheet.clone()?;
+            let (r0, c0, r1, c1) = parse_cell_range(seg)?;
+            total = total.saturating_add((r1 - r0 + 1) * (c1 - c0 + 1));
+            zones.push((sheet, r0, c0, r1, c1));
+        }
+    }
+    if zones.is_empty() || total > 100_000 {
         return None;
     }
-    let (sheet, range) = f.split_once('!')?;
-    let sheet = unquote_sheet_name(sheet)?;
-    let (a, b) = range.split_once(':').unwrap_or((range, range));
+    Some(zones)
+}
+
+/// Parse one `A1` or `A1:B2` range into normalized 0-based inclusive corners
+/// `(r0, c0, r1, c1)`. `None` for whole-row/column refs or garbage (unlike
+/// the print-area parser, chart references must be bounded).
+fn parse_cell_range(s: &str) -> Option<(usize, usize, usize, usize)> {
+    let (a, b) = s.split_once(':').unwrap_or((s, s));
     let (c0, r0) = parse_a1_endpoint(a)?;
     let (c1, r1) = parse_a1_endpoint(b)?;
     let (r0, r1, c0, c1) = (r0?, r1?, c0?, c1?);
-    let (ra, rb) = (r0.min(r1), r0.max(r1));
-    let (ca, cb) = (c0.min(c1), c0.max(c1));
-    let count = (rb - ra + 1).saturating_mul(cb - ca + 1);
-    if count > 100_000 {
+    Some((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+}
+
+/// Strip one outer pair of parentheses wrapping the whole string (quote-aware
+/// balance). `None` when a `(` is opened but never balanced to the end.
+fn strip_outer_parens(s: &str) -> Option<&str> {
+    let s = s.trim();
+    if !s.starts_with('(') {
+        return Some(s);
+    }
+    let mut depth = 0i32;
+    let mut in_quote = false;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' => in_quote = !in_quote,
+            '(' if !in_quote => depth += 1,
+            ')' if !in_quote => {
+                depth -= 1;
+                if depth < 0 || (depth == 0 && i != s.len() - 1) {
+                    return None; // unbalanced, or closes before the end
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
         return None;
     }
-    Some((sheet, ra, ca, rb, cb))
+    Some(&s[1..s.len() - 1])
+}
+
+/// Split on commas at paren depth 0 outside quotes (`''` escapes honoured, so
+/// commas inside `'quoted sheet names'` and in nested groups don't split).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut in_quote = false;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' => in_quote = !in_quote,
+            '(' if !in_quote => depth += 1,
+            ')' if !in_quote => depth -= 1,
+            ',' if !in_quote && depth == 0 => {
+                out.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+/// Split `Sheet!rest` at the first `!` outside quotes, unquoting the sheet
+/// name (`'O''Brien'` → `O'Brien`). `None` when no top-level `!` is present
+/// (the segment is then a bare range).
+fn split_sheet_prefix(s: &str) -> Option<(String, &str)> {
+    let mut in_quote = false;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '\'' => in_quote = !in_quote,
+            '!' if !in_quote => {
+                let sheet = unquote_sheet_name(&s[..i])?;
+                return Some((sheet, &s[i + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Unquote a sheet name as it appears before `!` in a formula: `'O''Brien'`
@@ -3790,9 +3897,13 @@ impl<'a> XlsxChartRefResolver<'a> {
     }
 
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
-        let (sheet, r0, c0, r1, c1) = parse_chart_ref(formula)?;
-        let cells = self.sheet_cells(&sheet)?;
-        Some(collect_ref_cells(cells, r0, c0, r1, c1))
+        let zones = parse_chart_ref(formula)?;
+        let mut out = Vec::new();
+        for (sheet, r0, c0, r1, c1) in &zones {
+            let cells = self.sheet_cells(sheet)?;
+            out.extend(collect_ref_cells(cells, *r0, *c0, *r1, *c1));
+        }
+        Some(out)
     }
 
     /// The typed cells of one sheet (memoized parse), `None` when the name is
@@ -7895,13 +8006,17 @@ impl XlsChartRefResolver {
     }
 
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
-        let (sheet, r0, c0, r1, c1) = parse_chart_ref(formula)?;
-        let cells = self
-            .sheets
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&sheet))
-            .map(|(_, cells)| cells)?;
-        Some(collect_ref_cells(cells, r0, c0, r1, c1))
+        let zones = parse_chart_ref(formula)?;
+        let mut out = Vec::new();
+        for (sheet, r0, c0, r1, c1) in &zones {
+            let cells = self
+                .sheets
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(sheet))
+                .map(|(_, cells)| cells)?;
+            out.extend(collect_ref_cells(cells, *r0, *c0, *r1, *c1));
+        }
+        Some(out)
     }
 }
 
@@ -36513,6 +36628,260 @@ mod tests {
             !html.contains("M24.38") && !html.contains("Bubbles"),
             "no fabricated geometry from garbage .xls: {html}"
         );
+    }
+
+    #[test]
+    fn chart_ref_union_parsing_forms() {
+        // Parenthesised union of two zones on one sheet.
+        let zones = parse_chart_ref("(Data!$A$1:$A$2,Data!$C$1:$C$2)").unwrap();
+        assert_eq!(
+            zones,
+            vec![
+                ("Data".to_string(), 0, 0, 1, 0),
+                ("Data".to_string(), 0, 2, 1, 2),
+            ]
+        );
+        // Without the outer parens.
+        assert_eq!(
+            parse_chart_ref("Data!$A$1:$A$2,Data!$C$1")
+                .unwrap()
+                .len(),
+            2
+        );
+        // Sheet propagated into a parenthesised group: Data!(A1:A2, C1:C2).
+        let zones = parse_chart_ref("Data!($A$1:$A$2,$C$1:$C$2)").unwrap();
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[1].0, "Data");
+        assert_eq!(zones[1], ("Data".to_string(), 0, 2, 1, 2));
+        // Bare zone inheriting the previous sheet after a comma.
+        let zones = parse_chart_ref("Data!$A$1,$B$2").unwrap();
+        assert_eq!(zones[1].0, "Data");
+        assert_eq!(zones[1], ("Data".to_string(), 1, 1, 1, 1));
+        // Quoted sheet name containing a comma and doubled quotes.
+        let zones = parse_chart_ref("'My, ''Q'' Sheet'!$A$1,'My, ''Q'' Sheet'!$B$1").unwrap();
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[0].0, "My, 'Q' Sheet");
+        // Rejects: empty segment, external link, empty group, garbage.
+        assert!(parse_chart_ref("Data!$A$1,").is_none(), "trailing comma");
+        assert!(parse_chart_ref("[1]Data!$A$1").is_none(), "external");
+        assert!(parse_chart_ref("Data!()").is_none(), "empty group");
+        assert!(parse_chart_ref("(Data!$A$1").is_none(), "unbalanced");
+        // The 100_000-cell budget applies to the UNION total, not per zone.
+        assert!(
+            parse_chart_ref("Data!$A$1:$A$60000,Data!$B$1:$B$50001").is_none(),
+            "union over budget"
+        );
+        assert!(
+            parse_chart_ref("Data!$A$1:$A$60000,Data!$B$1:$B$40000").is_some(),
+            "union within budget"
+        );
+    }
+
+    /// A complete XLSX whose chart unions disjoint zones: X = A1:A2+A4:A5,
+    /// Y = B1:B2+B4:B5, sizes = C1:C2+C4:C5 (rows 1,2,4,5 — row 3 is a decoy).
+    fn xlsx_chart_union_fixture(chart_xml: &str) -> BTreeMap<String, Vec<u8>> {
+        let mut parts = xlsx_chart_ref_fixture();
+        let rows = (1..=5)
+            .map(|r| {
+                format!(
+                    "<row r=\"{r}\">{}</row>",
+                    [
+                        num_cell(&format!("A{r}"), r as f64),
+                        num_cell(&format!("B{r}"), (r * 10) as f64),
+                        num_cell(&format!("C{r}"), [5.0, 50.0, 1.0, 60.0, 95.0][r - 1]),
+                    ]
+                    .concat()
+                )
+            })
+            .collect::<String>();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&rows).into_bytes(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            chart_xml.as_bytes().to_vec(),
+        );
+        parts
+    }
+
+    /// The union chart XML: X = (Data!A1:A2, Data!A4:A5), Y likewise in B,
+    /// sizes likewise in C — 4 points, X = 1,2,4,5, Y = 10,20,40,50,
+    /// sizes = 5,50,60,95.
+    fn union_chart_xml(xval: &str, yval: &str, sizes: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>{xval}</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>{yval}</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>{sizes}</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    #[test]
+    fn xlsx_model_resolves_chart_ref_unions() {
+        let xml = union_chart_xml(
+            "(Data!$A$1:$A$2,Data!$A$4:$A$5)",
+            "(Data!$B$1:$B$2,Data!$B$4:$B$5)",
+            "(Data!$C$1:$C$2,Data!$C$4:$C$5)",
+        );
+        let doc = xlsx_to_model(&xlsx_chart_union_fixture(&xml));
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 4, "one bubble per union point: {circles:?}");
+        // Zone order preserved: X = 1, 2, 4, 5 (NOT sorted) — canvas centres
+        // 46/151.5/362.5/468 over [1, 5], fitted × 0.5 into the 240 pt anchor
+        // at x = 64: 87, 139.75, 245.25, 298.
+        let expected_x = [87.0, 139.75, 245.25, 298.0];
+        for (c, ex) in circles.iter().zip(expected_x) {
+            assert!((c.0 - ex).abs() < 0.5, "zone order preserved: {circles:?}");
+        }
+        // Sizes 5/50/60/95, area ratios √.
+        let r_max = circles[3].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        assert!(
+            (circles[2].2 / r_max - (60.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "third bubble ∝ √(60/95): {circles:?}"
+        );
+        let json = doc.to_json();
+        assert!(json.contains("40"), "Y from the second zone: {json}");
+    }
+
+    #[test]
+    fn xlsx_model_resolves_union_without_outer_parens_and_sheet_group() {
+        // Same data, two other syntaxes: bare comma union, and
+        // Data!(range, range) sheet propagation.
+        for (xval, yval, sizes) in [
+            (
+                "Data!$A$1:$A$2,Data!$A$4:$A$5",
+                "Data!$B$1:$B$2,Data!$B$4:$B$5",
+                "Data!$C$1:$C$2,Data!$C$4:$C$5",
+            ),
+            (
+                "Data!($A$1:$A$2,$A$4:$A$5)",
+                "Data!($B$1:$B$2,$B$4:$B$5)",
+                "Data!($C$1:$C$2,$C$4:$C$5)",
+            ),
+        ] {
+            let xml = union_chart_xml(xval, yval, sizes);
+            let doc = xlsx_to_model(&xlsx_chart_union_fixture(&xml));
+            let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+            assert_eq!(circles.len(), 4, "syntax {xval}: {circles:?}");
+            assert!(
+                (circles[2].0 - 245.25).abs() < 0.5,
+                "X = 4 from the second zone (canvas 362.5 × 0.5 + 64): {circles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xlsx_html_resolves_chart_ref_unions() {
+        let xml = union_chart_xml(
+            "(Data!$A$1:$A$2,Data!$A$4:$A$5)",
+            "(Data!$B$1:$B$2,Data!$B$4:$B$5)",
+            "(Data!$C$1:$C$2,Data!$C$4:$C$5)",
+        );
+        let html = xlsx_body_html(&xlsx_chart_union_fixture(&xml));
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            html.matches("fill=\"#").count() >= 4,
+            "at least the four filled bubbles: {html}"
+        );
+    }
+
+    #[test]
+    fn xlsx_model_resolves_quoted_sheet_with_comma_union() {
+        // Sheet named "My, Sheet": the comma inside the quotes must not split
+        // the union; two zones on that sheet (5 rows of data, as the union
+        // fixture lays out).
+        let xml = union_chart_xml(
+            "'My, Sheet'!$A$1:$A$2,'My, Sheet'!$A$4:$A$5",
+            "'My, Sheet'!$B$1:$B$2,'My, Sheet'!$B$4:$B$5",
+            "'My, Sheet'!($C$1:$C$2,$C$4:$C$5)",
+        );
+        let mut parts = xlsx_chart_union_fixture(&xml);
+        parts.insert(
+            "xl/workbook.xml".into(),
+            br#"<workbook><sheets><sheet name="My, Sheet"/></sheets></workbook>"#.to_vec(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+        assert_eq!(circles.len(), 4, "quoted-comma union: {circles:?}");
+        assert!(
+            (circles[2].0 - 245.25).abs() < 0.5,
+            "second zone resolved on the quoted sheet: {circles:?}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_resolves_union_in_embedded_xls() {
+        // Legacy .xls embedding + union formulas: zones on the BIFF "Data"
+        // sheet (X = A1:A2+A4:A5, Y = B…, sizes = C…).
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>(Data!$A$1:$A$2,Data!$A$4:$A$5)</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>(Data!$B$1:$B$2,Data!$B$4:$B$5)</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>(Data!$C$1:$C$2,Data!$C$4:$C$5)</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#;
+        let mut cells = xls_data_cells();
+        cells.extend_from_slice(&[
+            (3, 0, 4.0), (4, 0, 5.0),
+            (3, 1, 40.0), (4, 1, 50.0),
+            (3, 2, 60.0), (4, 2, 95.0),
+        ]);
+        let parts = pptx_embedding_parts_xls(xml, Some(xls_workbook_bytes("Data", &cells)));
+        let html = pptx_body_html(&parts);
+        assert!(
+            html.matches("fill=\"#").count() >= 4,
+            "four bubbles from the .xls union: {html}"
+        );
+    }
+
+    #[test]
+    fn xlsx_chart_union_over_budget_and_invalid_syntax_invents_nothing() {
+        // Total over 100_000 cells across the union → nothing; unbalanced
+        // parens or an empty segment → nothing. The *values* field carries
+        // the poisoned formula so the series is dropped (not just degraded).
+        for formula in [
+            "(Data!$A$1:$A$60000,Data!$B$1:$B$50001)",
+            "(Data!$A$1:$A$2,Data!$B$1",
+            "(Data!$A$1:$A$2,)",
+        ] {
+            let xml = union_chart_xml("Data!$A$1:$A$3", formula, "Data!$C$1:$C$3");
+            let doc = xls_friendly_doc(&xml);
+            assert!(
+                blocks_bubble_circles(&doc.sections[0].pages[0].blocks).is_empty(),
+                "no bubbles from {formula}"
+            );
+            assert!(
+                !doc.sections[0].pages[0]
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.kind, BlockKind::Table(_))),
+                "no chart table from {formula}"
+            );
+        }
+    }
+
+    /// Parse the union fixture chart with the union XLSX (shortcut).
+    fn xls_friendly_doc(chart_xml: &str) -> Document {
+        xlsx_to_model(&xlsx_chart_union_fixture(chart_xml))
     }
 
     fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {
