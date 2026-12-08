@@ -1,0 +1,1475 @@
+//! Native vector rendering of the OOXML 3D chart types (`c:bar3DChart`,
+//! `c:line3DChart`, `c:area3DChart`, `c:pie3DChart`).
+//!
+//! # Specified vs. rendering choices
+//!
+//! **Specified by ECMA-376 (parsed and honoured)**: `c:view3D` — `rotX`
+//! (−90..90, default 15), `rotY` (0..360, default 20), `hPercent` (5..500,
+//! default 100), `depthPercent` (20..2000, default 100), `rAngAx` (default 0),
+//! `perspective` (0..100, default 30); `bar3DChart`'s `barDir`/`grouping`/
+//! `shape` (`box`, `cylinder`)/`gapWidth`/`gapDepth`/`overlap`;
+//! `line3DChart`/`area3DChart`'s `grouping`/`gapDepth`; `pie3DChart`'s
+//! `firstSliceAng`.
+//!
+//! **Rendering choices (not published by Excel, calibrated — do not read as
+//! spec)**: the camera distance `d = frontDiag / tan(fov/2)` with
+//! `fov = 45° × perspective/100` (`perspective = 0` ⇒ orthographic); the
+//! rotation order `R = Rx(rotX)·Ry(rotY)` about the box centre; the oblique
+//! projection used for `rAngAx = 1` (a fixed 45° depth vector whose vertical
+//! component scales with `rotX / 15`; `rotY` and `perspective` are then
+//! ignored, as Excel does); the physical depth `zd = depthPercent/100 ×
+//! min(plot_w, plot_h) × 0.5`; the flat face shading (front = series colour,
+//! top = `lighten(c, 0.2)`, side = `shade(c, 0.25)`) — the model has no
+//! gradients, so Excel's shaded faces are approximated by one colour per face;
+//! the uniform fit-to-plot scaling (95 % of the plot rectangle, centred).
+//!
+//! # Honest limits (never faked)
+//!
+//! - `cone`/`coneToMax`/`pyramid`/`pyramidToMax` bar shapes: NOT rendered —
+//!   converging-tip geometry would be a rough truncated fake, so these
+//!   variants keep the explicit named fallback (see `chart.rs` validation).
+//! - `barDir=bar` (horizontal 3D bars): named fallback.
+//! - `c:serAx` (series-axis labels), `c:serLines`, and wall `spPr` textures
+//!   are parsed-tolerated but ignored (the walls use flat light greys).
+//! - The painter's sort can show artefacts with deeply interleaved prisms
+//!   (high `overlap`); there is no z-buffer in the block model.
+
+use super::chart::{
+    data_label, draw_cat_axis_title, draw_legend, draw_legend_items, fmt_num, label_block,
+    lighten, line_shape, marker_shape, nice_step, plot_rect, push_data_label,
+    series_color, shape_block, text_path_shape, text_path_width, value_range, Chart, Grouping,
+    AXIS_RGB, CHART_H, DATA_LABEL_SIZE, GRID_RGB,
+};
+use crate::content::vector::PathSeg;
+use crate::model::{Align, Block, Rect};
+
+// ─────────────────────────────── specified settings ─────────────────────────
+
+/// The `c:view3D` camera settings, with the OOXML defaults. All angles in
+/// degrees. Everything here is **specified** (ECMA-376 CT_View3D).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct View3D {
+    /// `rotX`: elevation, −90..90 (default 15).
+    pub(crate) rot_x: f64,
+    /// `rotY`: rotation about the value axis, 0..360 (default 20).
+    pub(crate) rot_y: f64,
+    /// `hPercent`: plot height as % of its base size, 5..500 (default 100).
+    pub(crate) h_percent: f64,
+    /// `depthPercent`: plot depth as % of its base size, 20..2000 (default 100).
+    pub(crate) depth_percent: f64,
+    /// `rAngAx`: right-angle axes (oblique projection) when true (default 0).
+    pub(crate) r_ang_ax: bool,
+    /// `perspective`: foreshortening strength, 0..100 (default 30; 0 = ortho).
+    pub(crate) perspective: f64,
+}
+
+impl Default for View3D {
+    fn default() -> Self {
+        Self {
+            rot_x: 15.0,
+            rot_y: 20.0,
+            h_percent: 100.0,
+            depth_percent: 100.0,
+            r_ang_ax: false,
+            perspective: 30.0,
+        }
+    }
+}
+
+/// The `c:shape` of a `c:bar3DChart` (specified; schema default `box`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Bar3DShape {
+    /// `box` — a right rectangular prism (default).
+    #[default]
+    Box,
+    /// `cylinder` — circular cross-section.
+    Cylinder,
+    /// `cone` — converging tip: NOT natively rendered (named fallback).
+    Cone,
+    /// `coneToMax` — full-height cone: NOT natively rendered (named fallback).
+    ConeToMax,
+    /// `pyramid` — converging tip: NOT natively rendered (named fallback).
+    Pyramid,
+    /// `pyramidToMax` — full-height pyramid: NOT natively rendered (fallback).
+    PyramidToMax,
+}
+
+/// The `c:shape` values this engine refuses to fake, for the fallback signal.
+pub(crate) fn unsupported_shape_name(shape: Bar3DShape) -> Option<&'static str> {
+    match shape {
+        Bar3DShape::Box | Bar3DShape::Cylinder => None,
+        Bar3DShape::Cone => Some("cone"),
+        Bar3DShape::ConeToMax => Some("coneToMax"),
+        Bar3DShape::Pyramid => Some("pyramid"),
+        Bar3DShape::PyramidToMax => Some("pyramidToMax"),
+    }
+}
+
+// ─────────────────────────────── projection ─────────────────────────────────
+
+/// A 3D→2D projection of the plot box: local coordinates `x ∈ [0,w]`
+/// (categories), `y ∈ [0,hh]` (values, already `hPercent`-scaled), `z ∈
+/// [0,zd]` (series depth), origin front-left-bottom, canvas Y-up.
+pub(crate) struct Projection {
+    /// Plot box width (local units = canvas points before fitting).
+    w: f64,
+    /// Plot box height after `hPercent` scaling.
+    hh: f64,
+    /// Physical plot depth (`depthPercent`-scaled).
+    zd: f64,
+    sin_x: f64,
+    cos_x: f64,
+    sin_y: f64,
+    cos_y: f64,
+    /// Camera distance in local units; `f64::INFINITY` = orthographic.
+    cam_d: f64,
+    /// Oblique (rAngAx) mode: fixed depth vector per unit z.
+    oblique: bool,
+    obl_dx: f64,
+    obl_dy: f64,
+    /// Uniform fit into the plot rectangle: scale + offsets.
+    scale: f64,
+    ox: f64,
+    oy: f64,
+}
+
+impl Projection {
+    /// Build the projection for a view and a target plot rectangle
+    /// `(x0, y0, w, h)` (canvas Y-up).
+    fn new(view: &View3D, plot: (f64, f64, f64, f64)) -> Self {
+        let (x0, y0, w, h) = plot;
+        // Schema ranges clamped (specified bounds).
+        let rot_x = view.rot_x.clamp(-90.0, 90.0);
+        let rot_y = view.rot_y.rem_euclid(360.0);
+        let hh = h * (view.h_percent.clamp(5.0, 500.0) / 100.0);
+        let zd = (view.depth_percent.clamp(20.0, 2000.0) / 100.0) * w.min(h) * 0.5;
+        let (sin_x, cos_x) = rot_x.to_radians().sin_cos();
+        let (sin_y, cos_y) = rot_y.to_radians().sin_cos();
+        let oblique = view.r_ang_ax;
+        // Oblique depth vector per unit z — RENDERING CHOICE (Excel's exact
+        // rAngAx geometry is not published): a fixed 45° direction; its
+        // vertical component scales with rotX/15 (the default elevation),
+        // clamped to [0, 2]; rotY and perspective are then ignored.
+        let obl_dx = std::f64::consts::FRAC_1_SQRT_2;
+        let obl_dy = std::f64::consts::FRAC_1_SQRT_2 * (rot_x / 15.0).clamp(0.0, 2.0);
+        // Camera distance — RENDERING CHOICE (Excel's perspective function is
+        // not published): fov = 45° × perspective/100; 0 ⇒ orthographic.
+        let perspective = view.perspective.clamp(0.0, 100.0);
+        let cam_d = if perspective <= 0.0 {
+            f64::INFINITY
+        } else {
+            let fov = 45.0_f64.to_radians() * perspective / 100.0;
+            (w * w + hh * hh).sqrt() / (fov / 2.0).tan()
+        };
+        let mut p = Self {
+            w,
+            hh,
+            zd,
+            sin_x,
+            cos_x,
+            sin_y,
+            cos_y,
+            cam_d,
+            oblique,
+            obl_dx,
+            obl_dy,
+            scale: 1.0,
+            ox: 0.0,
+            oy: 0.0,
+        };
+        // Fit the projected box (all 8 corners) into the plot rect: uniform
+        // scale at 95 %, centred (RENDERING CHOICE: framing margin).
+        let (mut minx, mut maxx) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut miny, mut maxy) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &cx8 in &[0.0, w] {
+            for &cy8 in &[0.0, hh] {
+                for &cz8 in &[0.0, zd] {
+                    let (px, py) = p.project_raw(cx8, cy8, cz8);
+                    minx = minx.min(px);
+                    maxx = maxx.max(px);
+                    miny = miny.min(py);
+                    maxy = maxy.max(py);
+                }
+            }
+        }
+        let bw = (maxx - minx).max(1.0);
+        let bh = (maxy - miny).max(1.0);
+        let scale = 0.95 * (w / bw).min(h / bh);
+        p.scale = scale;
+        p.ox = x0 + (w - bw * scale) / 2.0 - minx * scale;
+        p.oy = y0 + (h - bh * scale) / 2.0 - miny * scale;
+        p
+    }
+
+    /// Project a local point, before the fit-to-plot transform (box-centred
+    /// coordinates — the unit tests assert on this raw form).
+    fn project_raw(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+        let px = x - self.w / 2.0;
+        let py = y - self.hh / 2.0;
+        let pz = z - self.zd / 2.0;
+        if self.oblique {
+            return (px + z * self.obl_dx, py + z * self.obl_dy);
+        }
+        // R = Rx(rotX)·Ry(rotY), about the box centre (rendering choice).
+        let x1 = px * self.cos_y + pz * self.sin_y;
+        let z1 = -px * self.sin_y + pz * self.cos_y;
+        let y2 = py * self.cos_x - z1 * self.sin_x;
+        let z2 = py * self.sin_x + z1 * self.cos_x;
+        let f = if self.cam_d.is_infinite() {
+            1.0
+        } else {
+            (self.cam_d / (self.cam_d - z2)).clamp(0.1, 10.0)
+        };
+        (x1 * f, y2 * f)
+    }
+
+    /// The painter-sort key of a local point (larger = nearer to the camera).
+    fn raw_depth(&self, x: f64, y: f64, z: f64) -> f64 {
+        if self.oblique {
+            return z;
+        }
+        let px = x - self.w / 2.0;
+        let py = y - self.hh / 2.0;
+        let pz = z - self.zd / 2.0;
+        let z1 = -px * self.sin_y + pz * self.cos_y;
+        py * self.sin_x + z1 * self.cos_x
+    }
+
+    /// Project a local point to canvas Y-up coordinates (raw + fit transform).
+    fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+        let (sx, sy) = self.project_raw(x, y, z);
+        (self.ox + self.scale * sx, self.oy + self.scale * sy)
+    }
+
+    /// Whether the x = 0 side faces face the camera (else the x = w side) —
+    /// from the rotated face normals (oblique mode shifts depth rightward, so
+    /// the left side shows).
+    fn side_x0_visible(&self) -> bool {
+        if self.oblique {
+            return true;
+        }
+        self.sin_y * self.cos_x > 0.0
+    }
+}
+
+/// Blend `color` toward black by fraction `t` (the flat-shading complement of
+/// `lighten`): side faces and pie bands use `shade(c, 0.25)` — RENDERING
+/// CHOICE (the model has no gradients; one flat colour per face).
+fn shade(color: [f64; 3], t: f64) -> [f64; 3] {
+    [
+        color[0] * (1.0 - t),
+        color[1] * (1.0 - t),
+        color[2] * (1.0 - t),
+    ]
+}
+
+/// The pie3D top-face ellipse radii for a base radius `r` and an elevation
+/// `rot_x` (degrees, clamped into (0, 90]): `ry = rx · sin(rot_x)` — the exact
+/// orthographic projection of a horizontal circle. A non-positive elevation
+/// collapses the ellipse, so it is clamped to 1° (never a zero-height pie).
+fn pie_radii(r: f64, rot_x: f64) -> (f64, f64) {
+    let elev = rot_x.abs().clamp(1.0, 90.0).to_radians();
+    (r, r * elev.sin())
+}
+
+/// The pie3D layout for a plot rectangle: `(cx, cy, rx, ry, thickness)` of the
+/// top ellipse (canvas Y-up), with the extrusion band below it. Thickness =
+/// `zd·sin(elevation)` capped at 35 % of the plot height (RENDERING CHOICE —
+/// Excel's exact pie depth mapping is not published).
+fn pie_layout(view: &View3D, plot: (f64, f64, f64, f64)) -> (f64, f64, f64, f64, f64) {
+    let (x0, y0, w, h) = plot;
+    let elev = view.rot_x.abs().clamp(1.0, 90.0).to_radians();
+    let zd = (view.depth_percent.clamp(20.0, 2000.0) / 100.0) * w.min(h) * 0.5;
+    let t = (zd * elev.sin()).min(h * 0.35);
+    // Fit: the ellipse plus its band must stay inside 92 % of the plot height
+    // and 95 % of its width.
+    let rx = (w * 0.475).min(((h * 0.92 - t).max(10.0)) / (2.0 * elev.sin()));
+    let (_, ry) = pie_radii(rx, view.rot_x);
+    let cx = x0 + w / 2.0;
+    // Anchor the band's bottom near the plot bottom; the top then sits at
+    // cy + ry ≤ y0 + 0.96·h by construction.
+    let cy = y0 + h * 0.04 + ry + t;
+    (cx, cy, rx, ry, t)
+}
+
+// ─────────────────────────────── curve helpers ──────────────────────────────
+
+/// Append cubic-Bézier segments approximating an axis-aligned ellipse arc:
+/// centre `(cx, cy)`, radii `(rx, ry)`, from angle `a0` to `a1` (radians,
+/// point(θ) = `(cx + rx·cos θ, cy + ry·sin θ)`), split into ≤ 90° spans.
+/// Assumes the current point is already at the arc start.
+fn ellipse_arc_to(
+    segs: &mut Vec<PathSeg>,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    a0: f64,
+    a1: f64,
+) {
+    ellipse_axes_arc(segs, (cx, cy), (rx, 0.0), (0.0, ry), a0, a1);
+}
+
+/// The generic form of [`ellipse_arc_to`]: ellipse `m + u·cos θ + v·sin θ`
+/// from centre `m` and axis vectors `u`, `v`. Used for projected circles
+/// (cylinder caps), where the projection of a 3D circle is approximated by
+/// the ellipse through the four projected axis points — exact under
+/// orthographic projection, approximate with perspective (documented).
+fn ellipse_axes_arc(
+    segs: &mut Vec<PathSeg>,
+    m: (f64, f64),
+    u: (f64, f64),
+    v: (f64, f64),
+    a0: f64,
+    a1: f64,
+) {
+    let total = a1 - a0;
+    let n = (total.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let delta = total / n as f64;
+    let mut a = a0;
+    for _ in 0..n {
+        let next = a + delta;
+        let k = 4.0 / 3.0 * (delta / 4.0).tan();
+        let p0 = (m.0 + u.0 * a.cos() + v.0 * a.sin(), m.1 + u.1 * a.cos() + v.1 * a.sin());
+        let p1 = (
+            m.0 + u.0 * next.cos() + v.0 * next.sin(),
+            m.1 + u.1 * next.cos() + v.1 * next.sin(),
+        );
+        // dP/dθ = −u·sin θ + v·cos θ.
+        let d0 = (-u.0 * a.sin() + v.0 * a.cos(), -u.1 * a.sin() + v.1 * a.cos());
+        let d1 = (
+            -u.0 * next.sin() + v.0 * next.cos(),
+            -u.1 * next.sin() + v.1 * next.cos(),
+        );
+        segs.push(PathSeg::Cubic(
+            p0.0 + k * d0.0,
+            p0.1 + k * d0.1,
+            p1.0 - k * d1.0,
+            p1.1 - k * d1.1,
+            p1.0,
+            p1.1,
+        ));
+        a = next;
+    }
+}
+
+// ─────────────────────────────── walls & axes ───────────────────────────────
+
+/// Draw the 3D scaffolding: floor / back wall / side wall (flat light greys —
+/// wall `spPr` textures are ignored in v1), the value grid projected on the
+/// back wall, the axis edges, and the undeformed 2D tick labels (as Excel
+/// draws them). Category labels sit on the floor's front edge.
+fn draw_walls_and_axes(chart: &Chart, proj: &Projection, lo: f64, hi: f64, out: &mut Vec<Block>) {
+    let (w, hh, zd) = (proj.w, proj.hh, proj.zd);
+    let p = |x: f64, y: f64, z: f64| proj.project(x, y, z);
+    let quad = |pts: [(f64, f64, f64); 4], fill: [f64; 3], out: &mut Vec<Block>| {
+        let mut segs = Vec::with_capacity(5);
+        let (x, y, z) = pts[0];
+        let (sx, sy) = p(x, y, z);
+        segs.push(PathSeg::Move(sx, sy));
+        for &(x, y, z) in &pts[1..] {
+            let (sx, sy) = p(x, y, z);
+            segs.push(PathSeg::Line(sx, sy));
+        }
+        segs.push(PathSeg::Close);
+        out.push(shape_block(segs, Some(fill), None, 0.0));
+    };
+    // Back wall (z = 0), then the visible side wall, then the floor.
+    quad([(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, hh, 0.0), (0.0, hh, 0.0)], [0.93, 0.93, 0.93], out);
+    let xs = if proj.side_x0_visible() { 0.0 } else { w };
+    quad([(xs, 0.0, 0.0), (xs, 0.0, zd), (xs, hh, zd), (xs, hh, 0.0)], [0.96, 0.96, 0.96], out);
+    quad([(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, 0.0, zd), (0.0, 0.0, zd)], [0.90, 0.90, 0.90], out);
+
+    // Value grid on the back wall + tick labels at the left edge (2D).
+    let span = (hi - lo).max(f64::MIN_POSITIVE);
+    let step = nice_step(hi - lo, 5);
+    let mut t = (lo / step).floor() * step;
+    while t <= hi + step * 0.5 {
+        if t >= lo - step * 0.5 {
+            let yv = (t - lo) / span * hh;
+            let (gx0, gy0) = p(0.0, yv, 0.0);
+            let (gx1, gy1) = p(w, yv, 0.0);
+            out.push(line_shape(gx0, gy0, gx1, gy1, GRID_RGB, 0.5));
+            out.push(label_block(
+                &fmt_num(t),
+                gx0 - 42.0,
+                CHART_H - gy0 - 5.0,
+                38.0,
+                8.0,
+                Align::Right,
+            ));
+        }
+        t += step;
+    }
+    // Axis edges: back-left vertical, back-bottom, floor front edge.
+    let (ax0, ay0) = p(0.0, 0.0, 0.0);
+    let (ax1, ay1) = p(0.0, hh, 0.0);
+    out.push(line_shape(ax0, ay0, ax1, ay1, AXIS_RGB, 1.0));
+    let (bx1, by1) = p(w, 0.0, 0.0);
+    out.push(line_shape(ax0, ay0, bx1, by1, AXIS_RGB, 1.0));
+    let (fx0, fy0) = p(0.0, 0.0, zd);
+    let (fx1, fy1) = p(w, 0.0, zd);
+    out.push(line_shape(fx0, fy0, fx1, fy1, AXIS_RGB, 1.0));
+
+    // Category labels along the floor's front edge, one per slot.
+    let cats = chart.categories();
+    let n = cats.len().max(1);
+    let slot = w / n as f64;
+    let (s0x, _) = p(0.0, 0.0, zd);
+    let (s1x, _) = p(slot, 0.0, zd);
+    let sw = (s1x - s0x).abs().max(8.0);
+    for (i, c) in cats.iter().enumerate() {
+        let (px, py) = p(slot * (i as f64 + 0.5), 0.0, zd);
+        out.push(label_block(c, px - sw / 2.0, CHART_H - py + 2.0, sw, 8.0, Align::Center));
+    }
+
+    // Value-axis title: a text path rotated −90° along the left margin, like
+    // the 2D charts (the title itself is not projected).
+    if !chart.val_axis_title.is_empty() {
+        let size = 8.0;
+        let drawn = text_path_width(&chart.val_axis_title, size);
+        let (_, edge_cy) = p(0.0, hh / 2.0, 0.0);
+        if let Some(b) =
+            text_path_shape(&chart.val_axis_title, 9.0, edge_cy - drawn / 2.0, size, 90.0, AXIS_RGB)
+        {
+            out.push(b);
+        }
+    }
+}
+
+// ─────────────────────────────── prisms (bar3D) ─────────────────────────────
+
+/// One projected prism face, in emission order, with its shading role.
+struct Face {
+    points: Vec<(f64, f64)>,
+    role: FaceRole,
+}
+
+/// Flat-shading roles — RENDERING CHOICE (one flat colour per face).
+enum FaceRole {
+    Top,
+    Side,
+    Front,
+}
+
+/// The visible faces of a box prism whose front rect (in local units) spans
+/// `(x0, y0)–(x1, y1)` between `z_back` and `z_front`, in emission order:
+/// side, top (when the camera looks down), front.
+fn prism_faces(
+    proj: &Projection,
+    rect: (f64, f64, f64, f64),
+    z_back: f64,
+    z_front: f64,
+    side_x0: bool,
+) -> Vec<Face> {
+    let (x0, y0, x1, y1) = rect;
+    let p = |x: f64, y: f64, z: f64| proj.project(x, y, z);
+    let mut faces = Vec::with_capacity(3);
+    let xs = if side_x0 { x0 } else { x1 };
+    faces.push(Face {
+        points: vec![
+            p(xs, y0, z_front),
+            p(xs, y0, z_back),
+            p(xs, y1, z_back),
+            p(xs, y1, z_front),
+        ],
+        role: FaceRole::Side,
+    });
+    if proj.oblique || proj.sin_x > 0.0 {
+        faces.push(Face {
+            points: vec![
+                p(x0, y1, z_front),
+                p(x1, y1, z_front),
+                p(x1, y1, z_back),
+                p(x0, y1, z_back),
+            ],
+            role: FaceRole::Top,
+        });
+    }
+    faces.push(Face {
+        points: vec![
+            p(x0, y0, z_front),
+            p(x1, y0, z_front),
+            p(x1, y1, z_front),
+            p(x0, y1, z_front),
+        ],
+        role: FaceRole::Front,
+    });
+    faces
+}
+
+/// The colour for a face role, from the series colour (flat shading).
+fn role_color(role: &FaceRole, color: [f64; 3]) -> [f64; 3] {
+    match role {
+        FaceRole::Top => lighten(color, 0.2),
+        FaceRole::Side => shade(color, 0.25),
+        FaceRole::Front => color,
+    }
+}
+
+/// A polygon block from projected points.
+fn poly_block(points: &[(f64, f64)], fill: [f64; 3]) -> Block {
+    let mut segs = Vec::with_capacity(points.len() + 1);
+    segs.push(PathSeg::Move(points[0].0, points[0].1));
+    for &(x, y) in &points[1..] {
+        segs.push(PathSeg::Line(x, y));
+    }
+    segs.push(PathSeg::Close);
+    shape_block(segs, Some(fill), None, 0.0)
+}
+
+/// The blocks of a box prism (side, top, front).
+fn box_prism_blocks(
+    proj: &Projection,
+    rect: (f64, f64, f64, f64),
+    z_back: f64,
+    z_front: f64,
+    side_x0: bool,
+    color: [f64; 3],
+) -> Vec<Block> {
+    prism_faces(proj, rect, z_back, z_front, side_x0)
+        .into_iter()
+        .map(|f| poly_block(&f.points, role_color(&f.role, color)))
+        .collect()
+}
+
+/// The blocks of a cylinder prism: the front tube (with the cap's visible
+/// half-arc) and the full projected cap ellipse. The cap circle lives in the
+/// XZ plane at the prism top; its projection is approximated by the ellipse
+/// through the four projected axis points (documented approximation — exact
+/// under orthographic projection).
+fn cylinder_prism_blocks(
+    proj: &Projection,
+    rect: (f64, f64, f64, f64),
+    z_back: f64,
+    z_front: f64,
+    color: [f64; 3],
+) -> Vec<Block> {
+    let (x0, y0, x1, y1) = rect;
+    let cx = (x0 + x1) / 2.0;
+    let r = (x1 - x0) / 2.0;
+    let zc = (z_back + z_front) / 2.0;
+    let m = proj.project(cx, y1, zc);
+    let px0 = proj.project(cx - r, y1, zc);
+    let px1 = proj.project(cx + r, y1, zc);
+    let pz0 = proj.project(cx, y1, zc - r);
+    let pz1 = proj.project(cx, y1, zc + r);
+    let u = ((px1.0 - px0.0) / 2.0, (px1.1 - px0.1) / 2.0);
+    let v = ((pz1.0 - pz0.0) / 2.0, (pz1.1 - pz0.1) / 2.0);
+
+    // The cap half facing the camera: the depth direction maximising the
+    // painter key is sin(θ − rotY) ⇒ the visible half starts at θ0 = rotY
+    // (θ = 0 in oblique mode, where depth is +z).
+    let t0 = if proj.oblique {
+        0.0
+    } else {
+        proj.sin_y.atan2(proj.cos_y)
+    };
+    let (c0, s0) = (t0.cos(), t0.sin());
+    // Tube: bottom chord, up to the cap arc end, cap arc over the visible
+    // half, close. The arc endpoints at height y0 mirror those at y1.
+    let e0 = proj.project(cx + r * c0, y0, zc + r * s0);
+    let e1 = proj.project(cx - r * c0, y0, zc - r * s0);
+    let a1p = (m.0 - u.0 * c0 - v.0 * s0, m.1 - u.1 * c0 - v.1 * s0);
+    let mut tube = vec![
+        PathSeg::Move(e0.0, e0.1),
+        PathSeg::Line(e1.0, e1.1),
+        PathSeg::Line(a1p.0, a1p.1),
+    ];
+    ellipse_axes_arc(&mut tube, m, u, v, t0 + std::f64::consts::PI, t0 + std::f64::consts::TAU);
+    tube.push(PathSeg::Close);
+
+    // Cap: the full ellipse.
+    let mut cap = vec![PathSeg::Move(m.0 + u.0, m.1 + u.1)];
+    ellipse_axes_arc(&mut cap, m, u, v, 0.0, std::f64::consts::TAU);
+    cap.push(PathSeg::Close);
+
+    vec![
+        shape_block(tube, Some(color), None, 0.0),
+        shape_block(cap, Some(lighten(color, 0.2)), None, 0.0),
+    ]
+}
+
+/// Render a `bar3DChart`: clustered (series along Z, series 0 in front) or
+/// stacked/percentStacked (accumulated in Y, one shared depth row) prisms,
+/// painter-sorted far → near, over the walls and projected axes.
+pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
+    let cats = chart.categories();
+    let n_cat = chart.cat_count().max(1);
+    let n_ser = chart.series.len();
+    if n_ser == 0 {
+        return;
+    }
+    let view = chart.view3d.unwrap_or_default();
+    let (x0, y0, w, h) = plot_rect();
+    let proj = Projection::new(&view, (x0, y0, w, h));
+    let stacked = matches!(chart.grouping, Grouping::Stacked | Grouping::PercentStacked);
+    let percent = matches!(chart.grouping, Grouping::PercentStacked);
+    let (lo, hi) = if percent { (0.0, 1.0) } else { value_range(chart) };
+    draw_walls_and_axes(chart, &proj, lo, hi, out);
+
+    let (hh, zd) = (proj.hh, proj.zd);
+    let gap_w = chart.gap_width_pct.unwrap_or(150.0).max(0.0);
+    let gap_d = chart.gap_depth_pct.unwrap_or(150.0).max(0.0);
+    let slot = w / n_cat as f64;
+    let bw = slot / (1.0 + gap_w / 100.0);
+    let span = (hi - lo).max(f64::MIN_POSITIVE);
+    let mapv = |v: f64| (v - lo) / span * hh;
+    let y_base = mapv(0.0_f64.clamp(lo, hi));
+    let shape = chart.bar3d_shape.unwrap_or_default();
+    let side_x0 = proj.side_x0_visible();
+
+    // Painter primitives: (depth key, blocks in emission order).
+    let mut prims: Vec<(f64, Vec<Block>)> = Vec::new();
+    let mut labels: Vec<(String, f64, f64)> = Vec::new();
+    // Stacked accumulation bases (positive, negative), per category.
+    let mut acc = vec![(0.0_f64, 0.0_f64); n_cat];
+    for (si, s) in chart.series.iter().enumerate() {
+        let color = series_color(si);
+        // Depth row: clustered ⇒ one row per series (series 0 in front);
+        // stacked ⇒ a single row shared by every series.
+        let (z_back, z_front) = if stacked {
+            let t = zd / (1.0 + gap_d / 100.0);
+            ((zd - t) / 2.0, (zd + t) / 2.0)
+        } else {
+            let row = zd / n_ser as f64;
+            let t = row / (1.0 + gap_d / 100.0);
+            let z_front = zd - row * si as f64;
+            (z_front - t, z_front)
+        };
+        let z_mid = (z_back + z_front) / 2.0;
+        for (ci, acc_ci) in acc.iter_mut().enumerate() {
+            let raw = s.values.get(ci).copied().unwrap_or(0.0);
+            let v = if percent {
+                let tot: f64 = chart
+                    .series
+                    .iter()
+                    .map(|s2| s2.values.get(ci).copied().unwrap_or(0.0).abs())
+                    .sum();
+                if tot > 0.0 { raw / tot } else { 0.0 }
+            } else {
+                raw
+            };
+            let (yb, yt) = if stacked {
+                if v >= 0.0 {
+                    let y0 = mapv(acc_ci.0);
+                    acc_ci.0 += v;
+                    (y0, mapv(acc_ci.0))
+                } else {
+                    let y0 = mapv(acc_ci.1);
+                    acc_ci.1 += v;
+                    (mapv(acc_ci.1), y0)
+                }
+            } else {
+                let yv = mapv(v);
+                (y_base.min(yv), y_base.max(yv))
+            };
+            if (yt - yb).abs() < f64::EPSILON {
+                continue;
+            }
+            let cx_slot = slot * (ci as f64 + 0.5);
+            let key = proj.raw_depth(cx_slot, (yb + yt) / 2.0, z_mid);
+            let rect = (cx_slot - bw / 2.0, yb, cx_slot + bw / 2.0, yt);
+            let blocks = match shape {
+                Bar3DShape::Box => box_prism_blocks(&proj, rect, z_back, z_front, side_x0, color),
+                Bar3DShape::Cylinder => cylinder_prism_blocks(&proj, rect, z_back, z_front, color),
+                // chart.rs' validation already routed these to the fallback.
+                _ => Vec::new(),
+            };
+            prims.push((key, blocks));
+            if let Some(text) = data_label(chart, si, ci, raw, &cats) {
+                let (lx, ly) = proj.project(cx_slot, yt, z_front);
+                labels.push((text, lx, ly));
+            }
+        }
+    }
+    prims.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, blocks) in prims {
+        out.extend(blocks);
+    }
+    // Data labels on top of everything.
+    let mut placed: Vec<Rect> = Vec::new();
+    for (text, lx, ly) in labels {
+        push_data_label(
+            out,
+            &mut placed,
+            &text,
+            lx - 30.0,
+            CHART_H - ly - DATA_LABEL_SIZE * 1.4,
+            60.0,
+            Align::Center,
+        );
+    }
+    draw_cat_axis_title(chart, out, false);
+    draw_legend(chart, out, &cats);
+}
+
+// ─────────────────────────── line / area planes (3D) ────────────────────────
+
+/// Shared renderer for `line3DChart` and `area3DChart`: one plane per series
+/// at its depth-row centre, drawn back → front. (The 3D `gapDepth` spaces
+/// depth rows; a line/area plane sits at its row centre, so it has no visible
+/// thickness effect here — documented.)
+fn render_line_or_area3d(chart: &Chart, out: &mut Vec<Block>, area: bool) {
+    let cats = chart.categories();
+    let n_cat = chart.cat_count().max(1);
+    let n_ser = chart.series.len();
+    if n_ser == 0 {
+        return;
+    }
+    let (lo, hi) = value_range(chart);
+    let view = chart.view3d.unwrap_or_default();
+    let (x0, y0, w, h) = plot_rect();
+    let proj = Projection::new(&view, (x0, y0, w, h));
+    draw_walls_and_axes(chart, &proj, lo, hi, out);
+
+    let (hh, zd) = (proj.hh, proj.zd);
+    let slot = w / n_cat as f64;
+    let span = (hi - lo).max(f64::MIN_POSITIVE);
+    let mapv = |v: f64| (v - lo) / span * hh;
+    let y_base = mapv(0.0_f64.clamp(lo, hi));
+    let row = zd / n_ser as f64;
+    // Series 0 in front (the Excel convention), one depth row per series.
+    let z_of = |si: usize| zd - row * (si as f64 + 0.5);
+
+    let mut order: Vec<usize> = (0..n_ser).collect();
+    order.sort_by(|&a, &b| {
+        proj.raw_depth(w / 2.0, hh / 2.0, z_of(a))
+            .total_cmp(&proj.raw_depth(w / 2.0, hh / 2.0, z_of(b)))
+    });
+
+    let mut placed: Vec<Rect> = Vec::new();
+    for si in order {
+        let s = &chart.series[si];
+        let color = series_color(si);
+        let z = z_of(si);
+        let pts: Vec<(f64, f64)> = s
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| proj.project(slot * (i as f64 + 0.5), mapv(v), z))
+            .collect();
+        if pts.is_empty() {
+            continue;
+        }
+        if area {
+            // Filled region: along the points, then back along the baseline —
+            // same policy as the 2D area (lightened fill, colour outline).
+            let b0 = proj.project(slot * 0.5, y_base, z);
+            let b1 = proj.project(slot * (pts.len() as f64 - 0.5), y_base, z);
+            let mut segs = Vec::with_capacity(pts.len() + 3);
+            segs.push(PathSeg::Move(b0.0, b0.1));
+            for &(x, y) in &pts {
+                segs.push(PathSeg::Line(x, y));
+            }
+            segs.push(PathSeg::Line(b1.0, b1.1));
+            segs.push(PathSeg::Close);
+            out.push(shape_block(segs, Some(lighten(color, 0.45)), Some(color), 1.0));
+        }
+        // The polyline itself (always drawn, also atop an area fill).
+        if pts.len() >= 2 {
+            let mut segs = Vec::with_capacity(pts.len());
+            segs.push(PathSeg::Move(pts[0].0, pts[0].1));
+            for &(x, y) in &pts[1..] {
+                segs.push(PathSeg::Line(x, y));
+            }
+            out.push(shape_block(segs, None, Some(color), 1.5));
+        }
+        // Point markers, then data labels.
+        for &(x, y) in &pts {
+            out.push(marker_shape(x, y, 2.0, color));
+        }
+        for (i, (&(x, y), &v)) in pts.iter().zip(&s.values).enumerate() {
+            if let Some(text) = data_label(chart, si, i, v, &cats) {
+                push_data_label(
+                    out,
+                    &mut placed,
+                    &text,
+                    x - 20.0,
+                    CHART_H - y - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    40.0,
+                    Align::Center,
+                );
+            }
+        }
+    }
+    draw_cat_axis_title(chart, out, false);
+    draw_legend(chart, out, &cats);
+}
+
+/// Render a `line3DChart`: one polyline plane per series along the depth axis.
+pub(crate) fn render_line3d(chart: &Chart, out: &mut Vec<Block>) {
+    render_line_or_area3d(chart, out, false);
+}
+
+/// Render an `area3DChart`: one filled plane per series along the depth axis.
+pub(crate) fn render_area3d(chart: &Chart, out: &mut Vec<Block>) {
+    render_line_or_area3d(chart, out, true);
+}
+
+// ─────────────────────────────── pie3D ──────────────────────────────────────
+
+/// Render a `pie3DChart`: the top face is the exact orthographic ellipse of
+/// the tilted disk (`ry = rx·sin(rotX)`); each wedge's side band covers the
+/// front (screen-lower) half of its arc; `firstSliceAng` rotates the first
+/// slice clockwise from 3 o'clock, as specified.
+pub(crate) fn render_pie3d(chart: &Chart, out: &mut Vec<Block>) {
+    let series = match chart.series.first() {
+        Some(s) if !s.values.is_empty() => s,
+        _ => return,
+    };
+    let values = &series.values;
+    let total: f64 = values.iter().map(|v| v.max(0.0)).sum();
+    if total <= 0.0 {
+        return;
+    }
+    let view = chart.view3d.unwrap_or_default();
+    let (cx, cy, rx, ry, t) = pie_layout(&view, plot_rect());
+    let cats: Vec<String> = if !series.categories.is_empty() {
+        series.categories.clone()
+    } else {
+        (1..=values.len()).map(|i| i.to_string()).collect()
+    };
+    // Screen angles: the pie angle shifted by −rotY (documented convention —
+    // the sign chosen so `firstSliceAng` matches Excel's clockwise-from-3h).
+    let rot_y = view.rot_y.rem_euclid(360.0).to_radians();
+    // 0 = 3 o'clock, clockwise positive (specified), into math-clockwise
+    // screen angles (the same convention as the 2D pie).
+    let mut a0 = -chart.first_slice_ang.unwrap_or(0.0).to_radians();
+
+    struct Wedge {
+        i: usize,
+        p0: f64, // screen angle of the arc start
+        p1: f64, // screen angle of the arc end (p1 < p0)
+        key: f64, // painter key: sin of the mid angle (up-screen ⇒ far)
+    }
+    let mut wedges: Vec<Wedge> = Vec::new();
+    for (i, &v) in values.iter().enumerate() {
+        let frac = v.max(0.0) / total;
+        if frac <= 0.0 {
+            continue;
+        }
+        let a1 = a0 - frac * std::f64::consts::TAU;
+        let (p0, p1) = (a0 - rot_y, a1 - rot_y);
+        wedges.push(Wedge {
+            i,
+            p0,
+            p1,
+            key: ((p0 + p1) / 2.0).sin(),
+        });
+        a0 = a1;
+    }
+    // Painter: the far (up-screen) wedges first, tops after the bands.
+    wedges.sort_by(|a, b| b.key.total_cmp(&a.key));
+
+    let pt = |p: f64, cyv: f64| (cx + rx * p.cos(), cyv + ry * p.sin());
+    let mut placed: Vec<Rect> = Vec::new();
+
+    // Side bands: the arc portions on the screen-lower half (sin φ < 0), i.e.
+    // φ ∈ (−π − 2kπ, −2kπ). Up to three windows cover any sweep.
+    for wdg in &wedges {
+        let color = series_color(wdg.i);
+        let (lo, hi) = (wdg.p1, wdg.p0);
+        for k in 0..3 {
+            let (wlo, whi) = (
+                -std::f64::consts::PI - std::f64::consts::TAU * k as f64,
+                -std::f64::consts::TAU * k as f64,
+            );
+            let (a, b) = (lo.max(wlo), hi.min(whi));
+            if b - a <= 1e-9 {
+                continue;
+            }
+            let mut segs = vec![PathSeg::Move(pt(a, cy).0, pt(a, cy).1)];
+            ellipse_arc_to(&mut segs, cx, cy, rx, ry, a, b);
+            let (bx, by) = pt(b, cy - t);
+            segs.push(PathSeg::Line(bx, by));
+            ellipse_arc_to(&mut segs, cx, cy - t, rx, ry, b, a);
+            segs.push(PathSeg::Close);
+            out.push(shape_block(segs, Some(shade(color, 0.25)), None, 0.0));
+        }
+    }
+    // Tops.
+    for wdg in &wedges {
+        let color = series_color(wdg.i);
+        let (sx, sy) = pt(wdg.p0, cy);
+        let mut segs = vec![PathSeg::Move(cx, cy), PathSeg::Line(sx, sy)];
+        ellipse_arc_to(&mut segs, cx, cy, rx, ry, wdg.p0, wdg.p1);
+        segs.push(PathSeg::Close);
+        out.push(shape_block(segs, Some(color), Some([1.0, 1.0, 1.0]), 0.75));
+        // Data label at the mid-arc point (~0.7 radius), like the 2D pie.
+        if let Some(text) = data_label(chart, 0, wdg.i, values[wdg.i], &cats) {
+            let am = (wdg.p0 + wdg.p1) / 2.0;
+            let (lx, ly) = (cx + rx * 0.7 * am.cos(), cy + ry * 0.7 * am.sin());
+            push_data_label(
+                out,
+                &mut placed,
+                &text,
+                lx - 30.0,
+                CHART_H - ly - DATA_LABEL_SIZE * 0.7,
+                60.0,
+                Align::Center,
+            );
+        }
+    }
+    // The legend lists the categories (each is a slice).
+    draw_legend_items(&cats, out, series_color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::convert::chart::parse_chart;
+    use crate::model::{BlockKind, Inline, Shape, Table};
+
+    // ── local mini-helpers ──────────────────────────────────────────────────
+
+    fn shapes(blocks: &[Block]) -> Vec<&Shape> {
+        blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Shape(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_table(blocks: &[Block]) -> Option<&Table> {
+        blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    fn cell_str(cell: &crate::model::Cell) -> String {
+        let mut s = String::new();
+        for b in &cell.blocks {
+            if let BlockKind::Paragraph(p) = &b.kind {
+                for run in &p.runs {
+                    if let Inline::Run(r) = run {
+                        s.push_str(&r.text);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn table_cell_texts(blocks: &[Block]) -> Vec<String> {
+        first_table(blocks)
+            .map(|t| {
+                t.rows
+                    .iter()
+                    .flat_map(|r| r.cells.iter().map(cell_str))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn label_texts(blocks: &[Block]) -> Vec<String> {
+        let mut out = Vec::new();
+        for b in blocks {
+            if let BlockKind::Paragraph(p) = &b.kind {
+                let mut s = String::new();
+                for run in &p.runs {
+                    if let Inline::Run(r) = run {
+                        s.push_str(&r.text);
+                    }
+                }
+                if !s.is_empty() {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    fn rgb_eq(a: [f64; 3], b: [f64; 3]) -> bool {
+        a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    /// A legend swatch is an 8×8 filled rect — never a data face.
+    fn is_legend_swatch(s: &Shape) -> bool {
+        if s.segments.len() != 5 || !matches!(s.segments.last(), Some(PathSeg::Close)) {
+            return false;
+        }
+        let pts = poly_points(s);
+        if pts.len() != 4 {
+            return false;
+        }
+        let (minx, maxx) = (
+            pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max),
+        );
+        let (miny, maxy) = (
+            pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max),
+        );
+        (maxx - minx - 8.0).abs() < 1e-9 && (maxy - miny - 8.0).abs() < 1e-9
+    }
+
+    /// Count filled data shapes whose fill equals `c` (legend swatches and
+    /// point markers excluded).
+    fn filled_with(blocks: &[Block], c: [f64; 3]) -> Vec<&Shape> {
+        shapes(blocks)
+            .into_iter()
+            .filter(|s| s.fill.is_some_and(|f| rgb_eq(f, c)) && !is_legend_swatch(s))
+            .collect()
+    }
+
+    /// The `(x, y)` points of a closed polygon shape.
+    fn poly_points(s: &Shape) -> Vec<(f64, f64)> {
+        s.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                PathSeg::Move(x, y) | PathSeg::Line(x, y) => Some((*x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn polygon_area(pts: &[(f64, f64)]) -> f64 {
+        let mut a = 0.0;
+        for i in 0..pts.len() {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % pts.len()];
+            a += x0 * y1 - x1 * y0;
+        }
+        a.abs() / 2.0
+    }
+
+    // ── XML builders ────────────────────────────────────────────────────────
+
+    fn ser(name: &str, v0: f64, v1: f64) -> String {
+        format!(
+            r#"<c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>{name}</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>{v0}</c:v></c:pt><c:pt idx="1"><c:v>{v1}</c:v></c:pt>
+        </c:numCache></c:numRef></c:val>
+      </c:ser>"#
+        )
+    }
+
+    fn bar3d_xml(shape: Option<&str>, grouping: Option<&str>, extras: &str) -> String {
+        let shape_xml = shape
+            .map(|s| format!(r#"<c:shape val="{s}"/>"#))
+            .unwrap_or_default();
+        let grouping_xml = grouping
+            .map(|g| format!(r#"<c:grouping val="{g}"/>"#))
+            .unwrap_or_default();
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bar3DChart>
+      <c:barDir val="col"/>
+      {grouping_xml}
+      {s1}
+      {s2}
+      {shape_xml}
+      {extras}
+    </c:bar3DChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#,
+            s1 = ser("S1", 10.0, 30.0),
+            s2 = ser("S2", 20.0, 15.0),
+        )
+    }
+
+    fn chart3d_xml(tag: &str, body: &str, view3d: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:{tag}>
+      {body}
+    </c:{tag}>
+  </c:plotArea>{view3d}</c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    // ── pure projection tests ───────────────────────────────────────────────
+
+    const PLOT: (f64, f64, f64, f64) = (46.0, 54.0, 422.0, 218.0);
+
+    #[test]
+    fn identity_on_zero_rotations() {
+        let view = View3D {
+            rot_x: 0.0,
+            rot_y: 0.0,
+            perspective: 0.0,
+            r_ang_ax: false,
+            ..Default::default()
+        };
+        let p = Projection::new(&view, PLOT);
+        // Box-centred: the box centre maps to (0, 0); offsets are preserved on
+        // the z = 0 plane, and z has no effect at zero rotations (ortho).
+        let (sx, sy) = p.project_raw(p.w / 2.0 + 10.0, p.hh / 2.0, 0.0);
+        assert!((sx - 10.0).abs() < 1e-9 && sy.abs() < 1e-9, "({sx}, {sy})");
+        let (sx, sy) = p.project_raw(p.w / 2.0, p.hh / 2.0 + 5.0, 0.0);
+        assert!(sx.abs() < 1e-9 && (sy - 5.0).abs() < 1e-9, "({sx}, {sy})");
+        let (sx, sy) = p.project_raw(p.w / 2.0 + 10.0, p.hh / 2.0, p.zd);
+        assert!((sx - 10.0).abs() < 1e-9 && sy.abs() < 1e-9, "({sx}, {sy})");
+    }
+
+    #[test]
+    fn top_view_flattens_front_face() {
+        // rotX = 90° looks straight down: the front face (z = const) has no
+        // projected area — discriminates broken elevation handling.
+        let view = View3D {
+            rot_x: 90.0,
+            rot_y: 0.0,
+            perspective: 0.0,
+            r_ang_ax: false,
+            ..Default::default()
+        };
+        let p = Projection::new(&view, PLOT);
+        let pts: Vec<(f64, f64)> = [
+            (0.0, 0.0),
+            (p.w, 0.0),
+            (p.w, p.hh),
+            (0.0, p.hh),
+        ]
+        .iter()
+        .map(|&(x, y)| p.project_raw(x, y, p.zd))
+        .collect();
+        assert!(
+            polygon_area(&pts) < 1e-9,
+            "front face area at rotX=90: {}",
+            polygon_area(&pts)
+        );
+    }
+
+    #[test]
+    fn rot_y_180_inverts_painter_order() {
+        let mut view = View3D {
+            rot_x: 15.0,
+            rot_y: 0.0,
+            perspective: 0.0,
+            r_ang_ax: false,
+            ..Default::default()
+        };
+        let p = Projection::new(&view, PLOT);
+        let (near, far) = (
+            p.raw_depth(p.w / 2.0, p.hh / 2.0, p.zd),
+            p.raw_depth(p.w / 2.0, p.hh / 2.0, 0.0),
+        );
+        assert!(near > far, "rotY=0: high z is nearer ({near} vs {far})");
+        view.rot_y = 180.0;
+        let p = Projection::new(&view, PLOT);
+        let (near, far) = (
+            p.raw_depth(p.w / 2.0, p.hh / 2.0, p.zd),
+            p.raw_depth(p.w / 2.0, p.hh / 2.0, 0.0),
+        );
+        assert!(near < far, "rotY=180: order inverts ({near} vs {far})");
+    }
+
+    #[test]
+    fn oblique_rangax_uses_fixed_depth_vector() {
+        let view = View3D {
+            rot_x: 15.0,
+            rot_y: 90.0, // ignored in rAngAx mode
+            perspective: 100.0, // ignored too
+            r_ang_ax: true,
+            ..Default::default()
+        };
+        let p = Projection::new(&view, PLOT);
+        let (x0, y0) = p.project_raw(0.0, 0.0, 0.0);
+        let (x1, y1) = p.project_raw(0.0, 0.0, p.zd);
+        let f = std::f64::consts::FRAC_1_SQRT_2;
+        // The calibrated fixed depth vector: (zd·cos45°, zd·sin45°) at the
+        // default rotX=15 (vertical part scales with rotX/15).
+        assert!(
+            (x1 - x0 - p.zd * f).abs() < 1e-9 && (y1 - y0 - p.zd * f).abs() < 1e-9,
+            "oblique depth vector: ({}, {}) vs ({}, {})",
+            x1 - x0,
+            y1 - y0,
+            p.zd * f,
+            p.zd * f
+        );
+        // rotY truly ignored: the same vector with rotY=0.
+        let view0 = View3D {
+            rot_y: 0.0,
+            ..view
+        };
+        let p0 = Projection::new(&view0, PLOT);
+        let (a0, b0) = p0.project_raw(0.0, 0.0, 0.0);
+        let (a1, b1) = p0.project_raw(0.0, 0.0, p0.zd);
+        assert!(
+            (a1 - a0 - (x1 - x0)).abs() < 1e-9 && (b1 - b0 - (y1 - y0)).abs() < 1e-9,
+            "rAngAx ignores rotY"
+        );
+    }
+
+    #[test]
+    fn perspective_magnifies_near_points() {
+        let view = View3D {
+            rot_x: 0.0,
+            rot_y: 0.0,
+            perspective: 30.0,
+            r_ang_ax: false,
+            ..Default::default()
+        };
+        let p = Projection::new(&view, PLOT);
+        let (sx, _) = p.project_raw(p.w / 2.0 + 10.0, p.hh / 2.0, p.zd);
+        assert!(
+            sx > 10.0 + 1e-9,
+            "a point at the front (z = zd) is magnified: {sx}"
+        );
+        // perspective=0 ⇒ exactly the orthographic offset.
+        let ortho = View3D {
+            perspective: 0.0,
+            ..view
+        };
+        let p = Projection::new(&ortho, PLOT);
+        let (sx, _) = p.project_raw(p.w / 2.0 + 10.0, p.hh / 2.0, p.zd);
+        assert!((sx - 10.0).abs() < 1e-9, "orthographic: {sx}");
+    }
+
+    #[test]
+    fn pie_ellipse_flattens_with_elevation() {
+        let (rx, ry) = pie_radii(100.0, 15.0);
+        assert!((rx - 100.0).abs() < 1e-9, "rx unchanged: {rx}");
+        assert!(ry < rx, "ry < rx at elevation 15°: {ry}");
+        assert!((ry - 100.0 * 15.0_f64.to_radians().sin()).abs() < 1e-9, "ry = r·sin: {ry}");
+        let (rx, ry) = pie_radii(100.0, 90.0);
+        assert!((ry - rx).abs() < 1e-9, "top view: full circle");
+        let (_, ry) = pie_radii(100.0, 0.0);
+        assert!(ry > 0.0, "never a zero-height ellipse: {ry}");
+    }
+
+    #[test]
+    fn shade_darkens_toward_black() {
+        assert!(rgb_eq(shade([0.8, 0.4, 0.2], 0.25), [0.6, 0.3, 0.15]));
+        assert!(rgb_eq(shade([0.5, 0.5, 0.5], 1.0), [0.0, 0.0, 0.0]));
+    }
+
+    // ── integration: XML → blocks ───────────────────────────────────────────
+
+    #[test]
+    fn bar3d_clustered_prisms_exact() {
+        let blocks = parse_chart(&bar3d_xml(None, None, ""));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively: {texts:?}"
+        );
+        let (c0, c1) = (series_color(0), series_color(1));
+        // 4 prisms (2 series × 2 categories) × 3 faces = 12 filled shapes:
+        // fronts in the series colour, tops lightened, sides shaded.
+        assert_eq!(filled_with(&blocks, c0).len(), 2, "series 0 fronts");
+        assert_eq!(filled_with(&blocks, c1).len(), 2, "series 1 fronts");
+        assert_eq!(filled_with(&blocks, lighten(c0, 0.2)).len(), 2, "series 0 tops");
+        assert_eq!(filled_with(&blocks, lighten(c1, 0.2)).len(), 2, "series 1 tops");
+        assert_eq!(filled_with(&blocks, shade(c0, 0.25)).len(), 2, "series 0 sides");
+        assert_eq!(filled_with(&blocks, shade(c1, 0.25)).len(), 2, "series 1 sides");
+        // Box shapes: straight edges only (no curves anywhere).
+        assert!(
+            filled_with(&blocks, c0)
+                .iter()
+                .all(|s| !s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+            "box prisms have no curves"
+        );
+        // Front faces are projected quads (Move + 3 Line + Close).
+        assert!(
+            filled_with(&blocks, c0)
+                .iter()
+                .all(|s| s.segments.len() == 5
+                    && matches!(s.segments[0], PathSeg::Move(..))
+                    && matches!(s.segments[4], PathSeg::Close)),
+            "front faces are quads"
+        );
+        // Legend + accessible table carry the data.
+        assert!(texts.iter().any(|t| t == "S1"), "legend S1: {texts:?}");
+        assert!(texts.iter().any(|t| t == "S2"), "legend S2: {texts:?}");
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "30"), "data preserved: {cells:?}");
+    }
+
+    #[test]
+    fn bar3d_cylinder_front_is_curved() {
+        let blocks = parse_chart(&bar3d_xml(Some("cylinder"), None, ""));
+        let (c0, c1) = (series_color(0), series_color(1));
+        // The cylinder's front tube contains the cap arc (cubic Béziers).
+        for c in [c0, c1] {
+            let fronts: Vec<_> = filled_with(&blocks, c);
+            assert_eq!(fronts.len(), 2, "one tube front per category");
+            assert!(
+                fronts
+                    .iter()
+                    .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                "curved cylinder front"
+            );
+        }
+        // The elliptical cap is drawn too (lightened, curved).
+        assert!(
+            filled_with(&blocks, lighten(c0, 0.2))
+                .iter()
+                .any(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+            "elliptical cap"
+        );
+    }
+
+    #[test]
+    fn bar3d_stacked_shares_one_depth_row() {
+        let blocks = parse_chart(&bar3d_xml(None, Some("stacked"), ""));
+        let (c0, c1) = (series_color(0), series_color(1));
+        let fronts0 = filled_with(&blocks, c0);
+        let fronts1 = filled_with(&blocks, c1);
+        assert_eq!(fronts0.len(), 2);
+        assert_eq!(fronts1.len(), 2);
+        // Each series-1 prism sits exactly on its series-0 counterpart: the
+        // bottom edge of the upper prism's front face IS the top edge of the
+        // lower one's (identical projected points — the shared depth row).
+        // (X ranges alone would NOT discriminate: under perspective the upper
+        // prism's x shifts with its height — the shared edge is the proof.)
+        // points: A=(x0,y0) B=(x1,y0) C=(x1,y1) D=(x0,y1) of the front quad.
+        for f0 in &fronts0 {
+            let p0 = poly_points(f0);
+            let f1 = fronts1
+                .iter()
+                .map(|f| poly_points(f))
+                .find(|p1| {
+                    (p1[0].0 - p0[3].0).abs() < 1e-6 && (p1[0].1 - p0[3].1).abs() < 1e-6
+                        && (p1[1].0 - p0[2].0).abs() < 1e-6 && (p1[1].1 - p0[2].1).abs() < 1e-6
+                })
+                .unwrap_or_else(|| panic!("a stacked prism shares the depth row: {p0:?}"));
+            assert_eq!(f1.len(), 4, "quad front face");
+        }
+    }
+
+    #[test]
+    fn bar3d_cone_and_pyramid_fall_back() {
+        for shape in ["cone", "coneToMax", "pyramid", "pyramidToMax"] {
+            let blocks = parse_chart(&bar3d_xml(Some(shape), None, ""));
+            let texts = label_texts(&blocks);
+            assert!(
+                texts.iter().any(|t| t.contains("bar3DChart") && t.contains(shape)),
+                "explicit signal for shape={shape}: {texts:?}"
+            );
+            assert!(
+                filled_with(&blocks, series_color(0)).is_empty(),
+                "no fake truncated prisms for {shape}"
+            );
+            let cells = table_cell_texts(&blocks);
+            assert!(cells.iter().any(|c| c == "30"), "data preserved: {cells:?}");
+        }
+    }
+
+    #[test]
+    fn bar3d_horizontal_falls_back() {
+        let xml = bar3d_xml(None, None, "").replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let blocks = parse_chart(&xml);
+        let texts = label_texts(&blocks);
+        assert!(
+            texts.iter().any(|t| t.contains("bar3DChart") && t.contains("barDir")),
+            "explicit signal: {texts:?}"
+        );
+        assert!(filled_with(&blocks, series_color(0)).is_empty());
+    }
+
+    #[test]
+    fn line3d_series_planes() {
+        let xml = chart3d_xml("line3DChart", &format!("{}{}", ser("S1", 10.0, 30.0), ser("S2", 20.0, 15.0)), "");
+        let blocks = parse_chart(&xml);
+        let texts = label_texts(&blocks);
+        assert!(!texts.iter().any(|t| t.contains("not rendered")), "{texts:?}");
+        // One open polyline per series, in the series colour.
+        for (i, c) in [series_color(0), series_color(1)].into_iter().enumerate() {
+            let polylines: Vec<_> = shapes(&blocks)
+                .into_iter()
+                .filter(|s| {
+                    s.fill.is_none()
+                        && s.stroke.is_some_and(|st| rgb_eq(st, c))
+                        && s.segments.len() >= 2
+                })
+                .collect();
+            assert!(!polylines.is_empty(), "polyline for series {i}");
+        }
+        assert!(texts.iter().any(|t| t == "S1"), "legend: {texts:?}");
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "30"), "data preserved: {cells:?}");
+    }
+
+    #[test]
+    fn area3d_filled_planes() {
+        let xml = chart3d_xml("area3DChart", &format!("{}{}", ser("S1", 10.0, 30.0), ser("S2", 20.0, 15.0)), "");
+        let blocks = parse_chart(&xml);
+        let texts = label_texts(&blocks);
+        assert!(!texts.iter().any(|t| t.contains("not rendered")), "{texts:?}");
+        // One filled plane per series (lightened fill like the 2D area).
+        for (i, c) in [series_color(0), series_color(1)].into_iter().enumerate() {
+            assert_eq!(
+                filled_with(&blocks, lighten(c, 0.45)).len(),
+                1,
+                "filled area plane for series {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn pie3d_extrusion_and_first_slice_ang() {
+        let view3d = r#"<c:view3D><c:rotX val="30"/><c:rotY val="0"/><c:perspective val="0"/></c:view3D>"#;
+        let body = format!(
+            r#"{s}<c:firstSliceAng val="90"/>"#,
+            s = ser("S1", 40.0, 30.0)
+        );
+        let blocks = parse_chart(&chart3d_xml("pie3DChart", &body, view3d));
+        let texts = label_texts(&blocks);
+        assert!(!texts.iter().any(|t| t.contains("not rendered")), "{texts:?}");
+
+        // The layout the renderer must have used (same helpers — in-module).
+        let view = View3D {
+            rot_x: 30.0,
+            rot_y: 0.0,
+            perspective: 0.0,
+            r_ang_ax: false,
+            ..Default::default()
+        };
+        let (cx, cy, _rx, ry, _t) = pie_layout(&view, PLOT);
+
+        // Two top wedges (2 points), each curved, centred on (cx, cy).
+        let tops0 = filled_with(&blocks, series_color(0));
+        let tops1 = filled_with(&blocks, series_color(1));
+        assert_eq!(tops0.len(), 1, "first slice top");
+        assert_eq!(tops1.len(), 1, "second slice top");
+        let w0 = &tops0[0].segments;
+        assert!(
+            matches!(w0[0], PathSeg::Move(x, y) if (x - cx).abs() < 1e-6 && (y - cy).abs() < 1e-6),
+            "wedge from the ellipse centre: {:?}",
+            w0[0]
+        );
+        // firstSliceAng=90 (clockwise from 3 o'clock) ⇒ the first slice starts
+        // at the BOTTOM of the ellipse (6 o'clock), rotY=0.
+        assert!(
+            matches!(w0[1], PathSeg::Line(x, y)
+                if (x - cx).abs() < 1e-6 && (y - (cy - ry)).abs() < 1e-6),
+            "first slice at 6 o'clock: {:?} vs ({cx}, {})",
+            w0[1],
+            cy - ry
+        );
+        // The extrusion band of at least one slice (shaded side).
+        assert!(
+            filled_with(&blocks, shade(series_color(0), 0.25)).len()
+                + filled_with(&blocks, shade(series_color(1), 0.25)).len()
+                >= 1,
+            "a side band exists"
+        );
+        // Legend lists the categories; the table keeps the values.
+        assert!(texts.iter().any(|t| t == "A"), "legend A: {texts:?}");
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "40"), "data preserved: {cells:?}");
+    }
+
+    #[test]
+    fn view3d_absent_uses_schema_defaults() {
+        // No c:view3D at all: the OOXML defaults (rotX=15/rotY=20/perspective
+        // =30) still give a genuine 3D look — side faces exist.
+        let blocks = parse_chart(&bar3d_xml(None, None, ""));
+        assert_eq!(filled_with(&blocks, shade(series_color(0), 0.25)).len(), 2);
+    }
+
+
+}

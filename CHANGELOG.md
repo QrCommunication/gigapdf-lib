@@ -7,6 +7,21 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.65] - 2026-12-08
+
+### Added
+
+- Render OOXML bar/line/area/pie 3D charts with pre-projected vector geometry,
+  painter ordering, projected walls/axes, flat face shading, legends and accessible
+  data. Honor `view3D` rotations, height/depth, right-angle/perspective options;
+  column box/cylinder shapes, clustered/stacked/percent groups, line/area depth
+  planes and extruded pie slices with `firstSliceAng`.
+- Document the non-published Excel camera mapping, empirical right-angle oblique
+  projection and flat shading as rendering choices rather than proven 1:1 parity.
+  Horizontal 3D bars, cone/pyramid/unknown shapes and unsupported 3D wall/series
+  options retain explicit fallbacks or documented omissions; Surface remains a
+  fallback in this release. Public SDK API unchanged.
+
 ## [0.125.64] - 2026-12-08
 
 ### Added

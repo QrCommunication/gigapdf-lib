@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.65] - 2026-12-08
+
+### Added
+
+- Render OOXML bar/line/area/pie 3D charts with projected vectors, depth ordering,
+  walls/axes, flat face shading and accessible data. Honor standard view/depth,
+  grouping, box/cylinder and pie-slice options. Non-published camera mapping and
+  flat shading are documented rendering choices; horizontal bars, cone/pyramid
+  shapes and unsupported wall/series options remain limited. Surface remains a
+  fallback. Public SDK API unchanged.
+
 ## [0.125.64] - 2026-12-08
 
 ### Added

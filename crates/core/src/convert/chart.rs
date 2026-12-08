@@ -109,6 +109,15 @@ pub(crate) enum ChartKind {
     OfPie,
     /// `c:stockChart` — HLC / OHLC candlesticks (rendered by `chart_stock`).
     Stock,
+    /// `c:bar3DChart` — 3D columns (rendered by `chart_3d`). Only the
+    /// vertical (`barDir=col`) `box`/`cylinder` forms render natively.
+    Bar3D,
+    /// `c:line3DChart` — per-series line planes in depth (by `chart_3d`).
+    Line3D,
+    /// `c:area3DChart` — per-series area planes in depth (by `chart_3d`).
+    Area3D,
+    /// `c:pie3DChart` — extruded pie (rendered by `chart_3d`).
+    Pie3D,
     /// `c:areaChart`.
     Area,
     /// `c:scatterChart`.
@@ -136,7 +145,7 @@ pub(crate) enum ChartKind {
 
 /// Grouping of a bar/area chart (`c:grouping`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Grouping {
+pub(crate) enum Grouping {
     #[default]
     Clustered,
     Stacked,
@@ -217,8 +226,8 @@ pub(crate) struct Series {
 /// The fully-parsed chart.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chart {
-    kind: ChartKind,
-    grouping: Grouping,
+    pub(crate) kind: ChartKind,
+    pub(crate) grouping: Grouping,
     /// Doughnut inner-radius fraction (`0.0` = a solid pie).
     inner_fraction: f64,
     pub(crate) series: Vec<Series>,
@@ -229,7 +238,7 @@ pub(crate) struct Chart {
     /// Category-axis title text, if any.
     cat_axis_title: String,
     /// Value-axis title text, if any.
-    val_axis_title: String,
+    pub(crate) val_axis_title: String,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
     /// `c:sizeRepresents` — `true` when the file maps bubble size to *width*
@@ -259,6 +268,16 @@ pub(crate) struct Chart {
     pub(crate) has_drop_lines: bool,
     /// `c:gapWidth` of a stock chart (`None` = the Excel default 150 %).
     pub(crate) gap_width_pct: Option<f64>,
+    /// `c:view3D` camera settings of a 3D chart (`None` = the OOXML defaults).
+    pub(crate) view3d: Option<super::chart_3d::View3D>,
+    /// `c:shape` of a `c:bar3DChart` (`None` = the schema default `box`).
+    pub(crate) bar3d_shape: Option<super::chart_3d::Bar3DShape>,
+    /// `c:gapDepth` percentage of a 3D chart (`None` = the default 150).
+    pub(crate) gap_depth_pct: Option<f64>,
+    /// `c:overlap` percentage of a `c:bar3DChart` (`None` = the schema default).
+    pub(crate) overlap_pct: Option<f64>,
+    /// `c:firstSliceAng` of a `c:pie3DChart`, in degrees (`None` = 0).
+    pub(crate) first_slice_ang: Option<f64>,
     /// The local name of an unrecognized `*Chart` plot element
     /// (`ofPieChart`, `bar3DChart`, …), carried into the fallback signal when
     /// `kind` is [`ChartKind::Unsupported`].
@@ -289,7 +308,7 @@ impl Chart {
     }
 
     /// Number of category slots.
-    fn cat_count(&self) -> usize {
+    pub(crate) fn cat_count(&self) -> usize {
         self.series
             .iter()
             .map(|s| s.values.len())
@@ -799,6 +818,10 @@ fn known_plot_kind(ln: &str) -> Option<ChartKind> {
         "scatterChart" => ChartKind::Scatter,
         "bubbleChart" => ChartKind::Bubble,
         "radarChart" => ChartKind::Radar,
+        "bar3DChart" => ChartKind::Bar3D,
+        "line3DChart" => ChartKind::Line3D,
+        "area3DChart" => ChartKind::Area3D,
+        "pie3DChart" => ChartKind::Pie3D,
         "surfaceChart" | "surface3DChart" => ChartKind::Surface,
         _ => return None,
     })
@@ -859,6 +882,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
     let mut dlbl = PointLabel::default();
     let mut dlbl_idx: Option<usize> = None;
 
+    // Inside a chart-level `c:view3D` element (3D camera settings).
+    let mut in_view3d = false;
+
     while let Some(tok) = x.next() {
         match tok {
             Tok::Open(name, attrs, sc) => {
@@ -887,9 +913,11 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             }
                         }
                     }
-                    // `c:bubble3D` is accepted and ignored: the engine renders
-                    // every chart 2D (its universal convention — positions and
-                    // sizes stay true, only the 3D styling is dropped).
+                    // `c:bubble3D` is accepted and ignored: the bubble
+                    // renderer is 2D-only (the genuine 3D chart types —
+                    // bar/line/area/pie 3D — have their own perspective
+                    // renderer in `chart_3d`; a bubble's "3D" flag is styling
+                    // only, so positions and sizes stay true).
                     "sizeRepresents" => {
                         if let Some(v) = attr(&attrs, "val") {
                             chart.size_is_width = v.eq_ignore_ascii_case("w");
@@ -909,7 +937,16 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         }
                     }
                     "barDir" => {
-                        if let Some(v) = attr(&attrs, "val") {
+                        if current_plot == Some(ChartKind::Bar3D) {
+                            // Horizontal 3D bars are a different geometry the
+                            // 3D renderer does not cover: explicit fallback,
+                            // never a rotated fake.
+                            if attr(&attrs, "val").is_some_and(|v| v.eq_ignore_ascii_case("bar")) {
+                                chart.kind = ChartKind::Unsupported;
+                                chart.unsupported_tag =
+                                    Some("bar3DChart (barDir=bar)".to_string());
+                            }
+                        } else if let Some(v) = attr(&attrs, "val") {
                             let bar_kind = if v.eq_ignore_ascii_case("bar") {
                                 ChartKind::Bar
                             } else {
@@ -985,12 +1022,114 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "hiLowLines" => chart.has_hi_low_lines = true,
                     "upDownBars" => chart.has_up_down_bars = true,
                     "dropLines" => chart.has_drop_lines = true,
-                    // `c:gapWidth` is only honoured for stock charts (the bar
-                    // charts' own gapWidth stays ignored, as before).
+                    // `c:gapWidth` is only honoured for stock and 3D bar
+                    // charts (the 2D bar charts' own gapWidth stays ignored,
+                    // as before).
                     "gapWidth" => {
-                        if current_plot == Some(ChartKind::Stock) {
+                        if matches!(current_plot, Some(ChartKind::Stock | ChartKind::Bar3D)) {
                             chart.gap_width_pct =
                                 attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    // ── 3D group settings ──────────────────────────────────
+                    "shape" => {
+                        // `c:shape` is only meaningful inside a `c:bar3DChart`
+                        // group (the name could collide with other elements).
+                        if current_plot == Some(ChartKind::Bar3D) {
+                            if let Some(v) = attr(&attrs, "val") {
+                                use super::chart_3d::Bar3DShape;
+                                chart.bar3d_shape = Some(match v {
+                                    "cylinder" => Bar3DShape::Cylinder,
+                                    "cone" => Bar3DShape::Cone,
+                                    "coneToMax" => Bar3DShape::ConeToMax,
+                                    "pyramid" => Bar3DShape::Pyramid,
+                                    "pyramidToMax" => Bar3DShape::PyramidToMax,
+                                    "box" => Bar3DShape::Box,
+                                    // An unknown shape cannot be rendered
+                                    // correctly: explicit named fallback.
+                                    other => {
+                                        chart.kind = ChartKind::Unsupported;
+                                        chart.unsupported_tag =
+                                            Some(format!("bar3DChart (shape={other})"));
+                                        Bar3DShape::Box
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    "gapDepth" => {
+                        if matches!(
+                            current_plot,
+                            Some(ChartKind::Bar3D | ChartKind::Line3D | ChartKind::Area3D)
+                        ) {
+                            chart.gap_depth_pct =
+                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    "overlap" => {
+                        if current_plot == Some(ChartKind::Bar3D) {
+                            chart.overlap_pct =
+                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    "firstSliceAng" => {
+                        if current_plot == Some(ChartKind::Pie3D) {
+                            chart.first_slice_ang =
+                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    // `c:view3D` is a chart-level element (sibling of the plot
+                    // area): parsed wherever it appears; its children carry
+                    // the camera parameters.
+                    "view3D" => {
+                        chart.view3d.get_or_insert_with(super::chart_3d::View3D::default);
+                        if !sc {
+                            in_view3d = true;
+                        }
+                    }
+                    "rotX" if in_view3d => {
+                        if let (Some(view), Some(v)) = (
+                            chart.view3d.as_mut(),
+                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                        ) {
+                            view.rot_x = v;
+                        }
+                    }
+                    "rotY" if in_view3d => {
+                        if let (Some(view), Some(v)) = (
+                            chart.view3d.as_mut(),
+                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                        ) {
+                            view.rot_y = v;
+                        }
+                    }
+                    "hPercent" if in_view3d => {
+                        if let (Some(view), Some(v)) = (
+                            chart.view3d.as_mut(),
+                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                        ) {
+                            view.h_percent = v;
+                        }
+                    }
+                    "depthPercent" if in_view3d => {
+                        if let (Some(view), Some(v)) = (
+                            chart.view3d.as_mut(),
+                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                        ) {
+                            view.depth_percent = v;
+                        }
+                    }
+                    "rAngAx" if in_view3d => {
+                        if let Some(view) = chart.view3d.as_mut() {
+                            view.r_ang_ax = xml_bool(attr(&attrs, "val"));
+                        }
+                    }
+                    "perspective" if in_view3d => {
+                        if let (Some(view), Some(v)) = (
+                            chart.view3d.as_mut(),
+                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                        ) {
+                            view.perspective = v;
                         }
                     }
                     "legend" => chart.has_legend = true,
@@ -1186,6 +1325,7 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "catAx" => axis_scope = TitleScope::None,
                     "valAx" => axis_scope = TitleScope::None,
+                    "view3D" => in_view3d = false,
                     "title" => {
                         in_title = false;
                         let t = title_buf.trim().to_string();
@@ -1247,6 +1387,17 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                 chart.unsupported_tag = Some("stockChart".to_string());
             }
         }
+        // Converging-tip bar shapes (cone/pyramid families) would be a
+        // truncated fake: keep the explicit named fallback for them.
+        ChartKind::Bar3D => {
+            if let Some(name) = chart
+                .bar3d_shape
+                .and_then(super::chart_3d::unsupported_shape_name)
+            {
+                chart.kind = ChartKind::Unsupported;
+                chart.unsupported_tag = Some(format!("bar3DChart (shape={name})"));
+            }
+        }
         _ => {}
     }
     chart
@@ -1277,14 +1428,18 @@ fn is_column_line_combo(kinds: &[ChartKind]) -> bool {
 /// always included (charts read against zero). For stacked groupings the per-
 /// category stack total is used as the maximum. Returns a non-degenerate range
 /// (a flat dataset gets a unit span so axis ticks are still drawn).
-fn value_range(chart: &Chart) -> (f64, f64) {
+pub(crate) fn value_range(chart: &Chart) -> (f64, f64) {
     let mut lo = 0.0_f64;
     let mut hi = 0.0_f64;
     match chart.grouping {
         Grouping::Stacked | Grouping::PercentStacked
             if matches!(
                 chart.kind,
-                ChartKind::Column | ChartKind::Bar | ChartKind::Area
+                ChartKind::Column
+                    | ChartKind::Bar
+                    | ChartKind::Area
+                    | ChartKind::Bar3D
+                    | ChartKind::Area3D
             ) =>
         {
             let n = chart.cat_count();
@@ -1324,7 +1479,7 @@ fn value_range(chart: &Chart) -> (f64, f64) {
 
 /// A "nice" axis step for a value span and an approximate desired tick count.
 /// Rounds the raw step up to the nearest 1/2/5 × 10ⁿ. Always `> 0`.
-fn nice_step(span: f64, target_ticks: usize) -> f64 {
+pub(crate) fn nice_step(span: f64, target_ticks: usize) -> f64 {
     let target = target_ticks.max(1) as f64;
     let raw = (span / target).abs().max(f64::MIN_POSITIVE);
     let mag = 10f64.powf(raw.log10().floor());
@@ -1343,7 +1498,7 @@ fn nice_step(span: f64, target_ticks: usize) -> f64 {
 
 /// Format a numeric tick label compactly: integers print without a fractional
 /// part; non-integers keep up to two decimals, trailing zeros trimmed.
-fn fmt_num(v: f64) -> String {
+pub(crate) fn fmt_num(v: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
     }
@@ -1486,7 +1641,7 @@ pub(crate) fn line_shape(x1: f64, y1: f64, x2: f64, y2: f64, stroke: [f64; 3], w
 /// A small text label as a positioned [`Paragraph`] block. `(x, y_top)` is the
 /// top-left of the label box in **top-left / Y-down** canvas points (the block
 /// frame convention); `align` sets the in-box horizontal alignment.
-fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, align: Align) -> Block {
+pub(crate) fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, align: Align) -> Block {
     let h = size_pt * 1.4;
     Block {
         frame: Some(Rect::new(x, y_top, w, h)),
@@ -1883,7 +2038,7 @@ fn glyph(c: char) -> Glyph {
 /// that anchor. Returns one stroked, fill-less [`Shape`] block holding all the
 /// strokes (a `Move` per stroke start, `Line`s along it). Empty when `text` has
 /// no drawable glyphs.
-fn text_path_shape(
+pub(crate) fn text_path_shape(
     text: &str,
     x: f64,
     y: f64,
@@ -1923,7 +2078,7 @@ fn text_path_shape(
 }
 
 /// The drawn width of `text` at cap height `size` in the stroke font (points).
-fn text_path_width(text: &str, size: f64) -> f64 {
+pub(crate) fn text_path_width(text: &str, size: f64) -> f64 {
     let n = text.chars().count();
     if n == 0 {
         return 0.0;
@@ -1975,6 +2130,10 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         ChartKind::Pie => render_pie(chart, out),
         ChartKind::OfPie => super::chart_ofpie::render_of_pie(chart, out),
         ChartKind::Stock => super::chart_stock::render_stock(chart, out),
+        ChartKind::Bar3D => super::chart_3d::render_bar3d(chart, out),
+        ChartKind::Line3D => super::chart_3d::render_line3d(chart, out),
+        ChartKind::Area3D => super::chart_3d::render_area3d(chart, out),
+        ChartKind::Pie3D => super::chart_3d::render_pie3d(chart, out),
     }
 }
 
@@ -3000,12 +3159,12 @@ fn arc_to(segs: &mut Vec<PathSeg>, cx: f64, cy: f64, r: f64, a0: f64, a1: f64) {
 
 /// A small filled square marker (a tiny `Shape`) centred at `(x, y)` (canvas
 /// Y-up) with half-size `hs`. Used for line/scatter point marks.
-fn marker_shape(x: f64, y: f64, hs: f64, color: [f64; 3]) -> Block {
+pub(crate) fn marker_shape(x: f64, y: f64, hs: f64, color: [f64; 3]) -> Block {
     rect_shape(x - hs, y - hs, hs * 2.0, hs * 2.0, Some(color), None, 0.0)
 }
 
 /// Blend `color` toward white by fraction `t` (`0` ⇒ unchanged, `1` ⇒ white).
-fn lighten(color: [f64; 3], t: f64) -> [f64; 3] {
+pub(crate) fn lighten(color: [f64; 3], t: f64) -> [f64; 3] {
     [
         color[0] + (1.0 - color[0]) * t,
         color[1] + (1.0 - color[1]) * t,
@@ -4194,36 +4353,30 @@ mod tests {
 
     #[test]
     fn unknown_chart_types_are_named_and_never_faked() {
-        // Plot elements this engine does NOT know (the 3D variants, sunburst,
-        // future types) must NOT fall back to a fake line/column chart: a
-        // visible signal names the element; title and data survive. (`ofPie`
-        // and `stock` have native renderers now — see `chart_ofpie` /
-        // `chart_stock`; their non-canonical variants still fall back.)
-        for tag in [
-            "bar3DChart",
-            "line3DChart",
-            "area3DChart",
-            "pie3DChart",
-            "sunburstChart",
-        ] {
-            let blocks = parse_chart(&chart_xml_with_plot(&format!(
-                "<c:{tag}>{}</c:{tag}>",
-                one_series()
-            )));
-            assert!(
-                shapes(&blocks).is_empty(),
-                "no invented geometry for {tag}: {:?}",
-                shapes(&blocks).len()
-            );
-            let texts = label_texts(&blocks);
-            assert!(
-                texts.iter().any(|t| t.contains(tag)),
-                "signal names {tag}: {texts:?}"
-            );
-            assert!(texts.iter().any(|t| t == "Titre"), "title preserved");
-            let cells = table_cell_texts(&blocks);
-            assert!(cells.iter().any(|c| c == "95"), "data preserved: {cells:?}");
-        }
+        // Plot elements this engine does NOT know (sunburst, future types)
+        // must NOT fall back to a fake line/column chart: a visible signal
+        // names the element; title and data survive. (`ofPie`, `stock` and
+        // the bar/line/area/pie 3D types have native renderers now — see
+        // `chart_ofpie` / `chart_stock` / `chart_3d`; their non-canonical
+        // variants still fall back.)
+        let tag = "sunburstChart";
+        let blocks = parse_chart(&chart_xml_with_plot(&format!(
+            "<c:{tag}>{}</c:{tag}>",
+            one_series()
+        )));
+        assert!(
+            shapes(&blocks).is_empty(),
+            "no invented geometry for {tag}: {:?}",
+            shapes(&blocks).len()
+        );
+        let texts = label_texts(&blocks);
+        assert!(
+            texts.iter().any(|t| t.contains(tag)),
+            "signal names {tag}: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Titre"), "title preserved");
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "95"), "data preserved: {cells:?}");
     }
 
     #[test]
