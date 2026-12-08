@@ -7,6 +7,21 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.59] - 2026-12-08
+
+### Added
+
+- Resolve whole-column and whole-row chart references (`A:A`, `$A:$A`, `1:1`,
+  multi-column/row spans) for XLSX and embedded XLSX/XLS workbooks, including
+  unions and defined-name definitions. Clamp open axes to the actual non-empty
+  cells in the selected rows/columns rather than the Excel grid; empty selections
+  yield no data and lazy/cache behavior is unchanged.
+- Apply the 100,000-cell total budget after clamping and across unions, rejecting
+  excessive sparse spans without fabrication. Add checked chart-specific A1
+  conversion: XFD is accepted exactly, XFE/overflow are rejected and defined names
+  remain distinguishable from column references. 3D references remain unresolved.
+  Public SDK API unchanged.
+
 ## [0.125.58] - 2026-12-08
 
 ### Added

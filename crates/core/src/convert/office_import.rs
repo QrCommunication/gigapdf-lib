@@ -3678,8 +3678,17 @@ struct XlsxAnchorMarker {
 }
 
 /// One zone of a chart reference union: sheet name + 0-based inclusive range
-/// corners `(r0, c0, r1, c1)` (normalized so first ≤ last).
-type ChartRefZone = (String, usize, usize, usize, usize);
+/// corners (normalized so first ≤ last when bounded). A `None` axis bound
+/// means "whole column/row" (`A:A`, `1:1`) — clamped later to the referenced
+/// sheet's real data extent, never to the Excel grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChartRefZone {
+    sheet: String,
+    r0: Option<usize>,
+    c0: Option<usize>,
+    r1: Option<usize>,
+    c1: Option<usize>,
+}
 
 /// Parse a chart reference formula — a single range (`Sheet1!$A$1:$A$3`,
 /// `'O''Brien'!B2`) or a union of zones — into its zones, in order. Accepted
@@ -3714,15 +3723,31 @@ fn parse_chart_ref(formula: &str) -> Option<Vec<ChartRefZone>> {
                     return None;
                 }
                 let (r0, c0, r1, c1) = parse_cell_range(sub)?;
-                total = total.saturating_add((r1 - r0 + 1) * (c1 - c0 + 1));
-                zones.push((current_sheet.clone()?, r0, c0, r1, c1));
+                if let (Some(r0), Some(c0), Some(r1), Some(c1)) = (r0, c0, r1, c1) {
+                    total = total.saturating_add((r1 - r0 + 1) * (c1 - c0 + 1));
+                }
+                zones.push(ChartRefZone {
+                    sheet: current_sheet.clone()?,
+                    r0,
+                    c0,
+                    r1,
+                    c1,
+                });
             }
         } else {
             // A bare range: it inherits the previous zone's sheet.
             let sheet = current_sheet.clone()?;
             let (r0, c0, r1, c1) = parse_cell_range(seg)?;
-            total = total.saturating_add((r1 - r0 + 1) * (c1 - c0 + 1));
-            zones.push((sheet, r0, c0, r1, c1));
+            if let (Some(r0), Some(c0), Some(r1), Some(c1)) = (r0, c0, r1, c1) {
+                total = total.saturating_add((r1 - r0 + 1) * (c1 - c0 + 1));
+            }
+            zones.push(ChartRefZone {
+                sheet,
+                r0,
+                c0,
+                r1,
+                c1,
+            });
         }
     }
     if zones.is_empty() || total > 100_000 {
@@ -3731,15 +3756,87 @@ fn parse_chart_ref(formula: &str) -> Option<Vec<ChartRefZone>> {
     Some(zones)
 }
 
-/// Parse one `A1` or `A1:B2` range into normalized 0-based inclusive corners
-/// `(r0, c0, r1, c1)`. `None` for whole-row/column refs or garbage (unlike
-/// the print-area parser, chart references must be bounded).
-fn parse_cell_range(s: &str) -> Option<(usize, usize, usize, usize)> {
+/// The corners of a chart reference zone, before clamping (an omitted axis
+/// stays `None` = whole column/row).
+type RefCorners = (Option<usize>, Option<usize>, Option<usize>, Option<usize>);
+
+/// Base-26 column index for `letters`, 0-based (`A` = 0, `XFD` = 16_383 —
+/// the last in-grid column, accepted). `None` for XFE and beyond or on
+/// overflow — never saturated, so a defined-name identifier that merely
+/// looks like a far column ("Vals", "SerX") fails cleanly instead of
+/// collapsing onto the grid edge.
+fn col_of_ref_checked(letters: &str) -> Option<usize> {
+    let mut col = 0usize;
+    for c in letters.chars() {
+        if !c.is_ascii_alphabetic() {
+            return None;
+        }
+        let digit = c.to_ascii_uppercase() as usize - 'A' as usize + 1;
+        col = col.checked_mul(26)?.checked_add(digit)?;
+        if col > XLSX_MAX_COL {
+            return None;
+        }
+    }
+    Some(col - 1)
+}
+
+/// Checked A1-style endpoint parser for CHART references, the unambiguous
+/// counterpart of [`parse_a1_endpoint`] (whose `col_of_ref` saturates at the
+/// grid edge): out-of-grid columns (XFE+) and rows are rejected, `XFD` is
+/// accepted. `$`/whitespace-tolerant; either axis may be absent
+/// (whole-column / whole-row).
+fn parse_chart_a1_endpoint(s: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let s: String = s
+        .chars()
+        .filter(|c| *c != '$' && !c.is_whitespace())
+        .collect();
+    if s.is_empty() {
+        return None;
+    }
+    let letters_len = s.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+    let (letters, digits) = s.split_at(letters_len);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let col = if letters.is_empty() {
+        None
+    } else {
+        Some(col_of_ref_checked(letters)?)
+    };
+    let row = if digits.is_empty() {
+        None
+    } else {
+        let r = digits.parse::<usize>().ok()?.checked_sub(1)?;
+        if r >= XLSX_MAX_ROW {
+            return None;
+        }
+        Some(r)
+    };
+    if col.is_none() && row.is_none() {
+        return None;
+    }
+    Some((col, row))
+}
+
+/// Parse one range endpoint pair into normalized corners `(r0, c0, r1, c1)`
+/// — `A1`, `A1:B2`, `A:A`/`$A:$A` (whole columns), `A:C`, `1:1`/`$1:$1`,
+/// `1:3` (whole rows), including the in-grid edge `XFD`. An omitted axis
+/// stays `None` (unbounded) and is clamped to real data at collect time;
+/// out-of-grid endpoints (`XFE`, row 1_048_577) are NOT ranges.
+fn parse_cell_range(s: &str) -> Option<RefCorners> {
     let (a, b) = s.split_once(':').unwrap_or((s, s));
-    let (c0, r0) = parse_a1_endpoint(a)?;
-    let (c1, r1) = parse_a1_endpoint(b)?;
-    let (r0, r1, c0, c1) = (r0?, r1?, c0?, c1?);
-    Some((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+    let (ca, ra) = parse_chart_a1_endpoint(a)?;
+    let (cb, rb) = parse_chart_a1_endpoint(b)?;
+    let minmax = |x: Option<usize>, y: Option<usize>| match (x, y) {
+        (Some(x), Some(y)) if x > y => (Some(y), Some(x)),
+        other => other,
+    };
+    let (r0, r1) = minmax(ra.or(rb), rb.or(ra));
+    let (c0, c1) = minmax(ca.or(cb), cb.or(ca));
+    if c0.is_none() && r0.is_none() {
+        return None;
+    }
+    Some((r0, c0, r1, c1))
 }
 
 /// Strip one outer pair of parentheses wrapping the whole string (quote-aware
@@ -3828,17 +3925,55 @@ fn unquote_sheet_name(s: &str) -> Option<String> {
 /// The typed cells of one worksheet, keyed by 0-based (row, col).
 type SheetCellMap = BTreeMap<(usize, usize), model::CellValue>;
 
-/// Collect a parsed reference range out of a sheet's typed cells, row-major,
-/// `Empty` for missing cells — the shared tail of every embedded-workbook
-/// resolver (XLSX parts and legacy `.xls` alike).
+/// Collect one zone out of a sheet's typed cells, row-major, `Empty` for
+/// missing cells — the shared tail of every embedded-workbook resolver (XLSX
+/// parts and legacy `.xls` alike). Whole-column/row bounds (`None`) are
+/// clamped to the sheet's real data extent (min/max of non-empty cells within
+/// the selected rows/columns — never the Excel grid): an empty selection
+/// yields an empty vec, and a clamped SPAN over `budget` cells is refused
+/// (`None`), however few non-empty cells it holds.
 fn collect_ref_cells(
     cells: &SheetCellMap,
-    r0: usize,
-    c0: usize,
-    r1: usize,
-    c1: usize,
-) -> Vec<model::CellValue> {
-    let mut out = Vec::with_capacity((r1 - r0 + 1) * (c1 - c0 + 1));
+    r0: Option<usize>,
+    c0: Option<usize>,
+    r1: Option<usize>,
+    c1: Option<usize>,
+    budget: usize,
+) -> Option<Vec<model::CellValue>> {
+    let rows_bounded = r0.is_some() && r1.is_some();
+    let cols_bounded = c0.is_some() && c1.is_some();
+    let (r0, c0, r1, c1) = if rows_bounded && cols_bounded {
+        (r0?, c0?, r1?, c1?)
+    } else {
+        let (mut rmin, mut rmax) = (usize::MAX, 0usize);
+        let (mut cmin, mut cmax) = (usize::MAX, 0usize);
+        let mut any = false;
+        for &(r, c) in cells.keys() {
+            let in_rows = !rows_bounded || (r >= r0.unwrap() && r <= r1.unwrap());
+            let in_cols = !cols_bounded || (c >= c0.unwrap() && c <= c1.unwrap());
+            if in_rows && in_cols {
+                any = true;
+                rmin = rmin.min(r);
+                rmax = rmax.max(r);
+                cmin = cmin.min(c);
+                cmax = cmax.max(c);
+            }
+        }
+        if !any {
+            return Some(Vec::new()); // empty selection ⇒ no data
+        }
+        (
+            r0.unwrap_or(rmin),
+            c0.unwrap_or(cmin),
+            r1.unwrap_or(rmax),
+            c1.unwrap_or(cmax),
+        )
+    };
+    let span = (r1 - r0 + 1).saturating_mul(c1 - c0 + 1);
+    if span > budget {
+        return None;
+    }
+    let mut out = Vec::with_capacity(span);
     for r in r0..=r1 {
         for c in c0..=c1 {
             out.push(
@@ -3849,7 +3984,7 @@ fn collect_ref_cells(
             );
         }
     }
-    out
+    Some(out)
 }
 
 /// Workbook defined names (`<definedNames>`), global and sheet-local, keyed
@@ -3968,9 +4103,19 @@ impl<'a> XlsxChartRefResolver<'a> {
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
         let zones = parse_chart_ref(formula).or_else(|| self.defined_name_zones(formula))?;
         let mut out = Vec::new();
-        for (sheet, r0, c0, r1, c1) in &zones {
-            let cells = self.sheet_cells(sheet)?;
-            out.extend(collect_ref_cells(cells, *r0, *c0, *r1, *c1));
+        let mut spent = 0usize;
+        for zone in &zones {
+            let cells = self.sheet_cells(&zone.sheet)?;
+            let collected = collect_ref_cells(
+                cells,
+                zone.r0,
+                zone.c0,
+                zone.r1,
+                zone.c1,
+                100_000usize.saturating_sub(spent),
+            )?;
+            spent += collected.len();
+            out.extend(collected);
         }
         Some(out)
     }
@@ -8128,13 +8273,23 @@ impl XlsChartRefResolver {
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
         let zones = parse_chart_ref(formula)?;
         let mut out = Vec::new();
-        for (sheet, r0, c0, r1, c1) in &zones {
+        let mut spent = 0usize;
+        for zone in &zones {
             let cells = self
                 .sheets
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(sheet))
+                .find(|(name, _)| name.eq_ignore_ascii_case(&zone.sheet))
                 .map(|(_, cells)| cells)?;
-            out.extend(collect_ref_cells(cells, *r0, *c0, *r1, *c1));
+            let collected = collect_ref_cells(
+                cells,
+                zone.r0,
+                zone.c0,
+                zone.r1,
+                zone.c1,
+                100_000usize.saturating_sub(spent),
+            )?;
+            spent += collected.len();
+            out.extend(collected);
         }
         Some(out)
     }
@@ -36757,8 +36912,20 @@ mod tests {
         assert_eq!(
             zones,
             vec![
-                ("Data".to_string(), 0, 0, 1, 0),
-                ("Data".to_string(), 0, 2, 1, 2),
+                ChartRefZone {
+                    sheet: "Data".to_string(),
+                    r0: Some(0),
+                    c0: Some(0),
+                    r1: Some(1),
+                    c1: Some(0),
+                },
+                ChartRefZone {
+                    sheet: "Data".to_string(),
+                    r0: Some(0),
+                    c0: Some(2),
+                    r1: Some(1),
+                    c1: Some(2),
+                },
             ]
         );
         // Without the outer parens.
@@ -36771,16 +36938,17 @@ mod tests {
         // Sheet propagated into a parenthesised group: Data!(A1:A2, C1:C2).
         let zones = parse_chart_ref("Data!($A$1:$A$2,$C$1:$C$2)").unwrap();
         assert_eq!(zones.len(), 2);
-        assert_eq!(zones[1].0, "Data");
-        assert_eq!(zones[1], ("Data".to_string(), 0, 2, 1, 2));
+        assert_eq!(zones[1].sheet, "Data");
+        assert_eq!(zones[1].c0, Some(2));
         // Bare zone inheriting the previous sheet after a comma.
         let zones = parse_chart_ref("Data!$A$1,$B$2").unwrap();
-        assert_eq!(zones[1].0, "Data");
-        assert_eq!(zones[1], ("Data".to_string(), 1, 1, 1, 1));
+        assert_eq!(zones[1].sheet, "Data");
+        assert_eq!(zones[1].r0, Some(1));
+        assert_eq!(zones[1].c0, Some(1));
         // Quoted sheet name containing a comma and doubled quotes.
         let zones = parse_chart_ref("'My, ''Q'' Sheet'!$A$1,'My, ''Q'' Sheet'!$B$1").unwrap();
         assert_eq!(zones.len(), 2);
-        assert_eq!(zones[0].0, "My, 'Q' Sheet");
+        assert_eq!(zones[0].sheet, "My, 'Q' Sheet");
         // Rejects: empty segment, external link, empty group, garbage.
         assert!(parse_chart_ref("Data!$A$1,").is_none(), "trailing comma");
         assert!(parse_chart_ref("[1]Data!$A$1").is_none(), "external");
@@ -37288,6 +37456,309 @@ mod tests {
                 "no chart table from {defs}"
             );
         }
+    }
+
+    #[test]
+    fn xlsx_model_resolves_whole_column_refs() {
+        // Whole-column references ($A:$A etc.) clamp to the sheet's REAL data
+        // extent (3 rows), not a million cells.
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$D$1", "Data!$A:$A", "Data!$B:$B", "Data!$C:$C").into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "one bubble per row of data: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        let json = doc.to_json();
+        assert!(json.contains("Bubbles"), "series name: {json}");
+        assert!(json.contains("95"), "sizes: {json}");
+    }
+
+    #[test]
+    fn xlsx_model_resolves_whole_row_refs() {
+        // Data laid across ROWS: X in row 1 (1/2/3), Y in row 2 (10/20/30),
+        // sizes in row 3 (5/50/95) — $1:$1, $2:$2, $3:$3 clamp to cols A..C.
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(
+                &[
+                    "<row r=\"1\">".to_string()
+                        + &num_cell("A1", 1.0)
+                        + &num_cell("B1", 2.0)
+                        + &num_cell("C1", 3.0)
+                        + r#"<c r="D1" t="inlineStr"><is><t>Bubbles</t></is></c></row>"#,
+                    "<row r=\"2\">".to_string()
+                        + &num_cell("A2", 10.0)
+                        + &num_cell("B2", 20.0)
+                        + &num_cell("C2", 30.0)
+                        + "</row>",
+                    "<row r=\"3\">".to_string()
+                        + &num_cell("A3", 5.0)
+                        + &num_cell("B3", 50.0)
+                        + &num_cell("C3", 95.0)
+                        + "</row>",
+                ]
+                .concat(),
+            )
+            .into_bytes(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$D$1", "Data!$1:$1", "Data!$2:$2", "Data!$3:$3").into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+        assert_eq!(circles.len(), 3, "one bubble per data column: {circles:?}");
+        assert!(
+            (circles[0].2 / circles[2].2 - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "row-major through a whole-row ref: {circles:?}"
+        );
+    }
+
+    #[test]
+    fn xlsx_model_resolves_union_with_a_whole_column() {
+        // Union mixing a bounded zone and a whole column: X = A1:A2 then
+        // column B (10/20/30) — order preserved, clamped to real data.
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml(
+                "Data!$D$1",
+                "(Data!$A$1:$A$2,Data!$B:$B)",
+                "Data!$A$1:$A$5",
+                "(Data!$C$1:$C$2,Data!$C$3:$C$5)",
+            )
+            .into_bytes(),
+        );
+        let rows = (1..=5)
+            .map(|r| {
+                format!(
+                    "<row r=\"{r}\">{}</row>",
+                    [
+                        num_cell(&format!("A{r}"), r as f64),
+                        num_cell(&format!("B{r}"), (r * 10) as f64),
+                        num_cell(&format!("C{r}"), [5.0, 50.0, 60.0, 70.0, 95.0][r - 1]),
+                    ]
+                    .concat()
+                )
+            })
+            .collect::<String>();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&rows).into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+        assert_eq!(circles.len(), 5, "2 bounded + 5 whole-column cells (5 used): {circles:?}");
+        // X order preserved: [1, 2, 10, 20, 30] used of the union
+        // A1:A2 + B:B (B has 5 data rows → x-range [1, 50]); canvas
+        // 46 + (v−1)/49·422, fitted × 0.5 at x = 64.
+        let expected_x = [87.0, 91.31, 125.76, 168.82, 211.88];
+        for (c, ex) in circles.iter().zip(expected_x) {
+            assert!((c.0 - ex).abs() < 0.6, "union order with whole column: {circles:?}");
+        }
+    }
+
+    #[test]
+    fn xlsx_model_resolves_defined_name_to_whole_column() {
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            workbook_with_defined_names(
+                r#"<definedName name="SerX">Data!$A:$A</definedName>
+<definedName name="SerY">Data!$B:$B</definedName>
+<definedName name="SerS">Data!$C:$C</definedName>
+<definedName name="SerName">Data!$D$1</definedName>"#,
+            ),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("SerName", "SerX", "SerY", "SerS").into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+        assert_eq!(circles.len(), 3, "defined name → whole column: {circles:?}");
+    }
+
+    #[test]
+    fn xlsx_html_resolves_whole_column_refs() {
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$D$1", "Data!$A:$A", "Data!$B:$B", "Data!$C:$C").into_bytes(),
+        );
+        let html = xlsx_body_html(&parts);
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "at least the three filled bubbles: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_resolves_whole_column_in_embedded_xls() {
+        // Legacy .xls embedding + whole-column refs (Data!$A:$A etc.).
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>Data!$A:$A</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>Data!$B:$B</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>Data!$C:$C</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#;
+        let parts =
+            pptx_embedding_parts_xls(chart, Some(xls_workbook_bytes("Data", &xls_data_cells())));
+        let html = pptx_body_html(&parts);
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "three bubbles from the .xls whole column: {html}"
+        );
+    }
+
+    #[test]
+    fn xlsx_chart_whole_col_empty_or_sparse_over_budget_invents_nothing() {
+        // Empty column (no cells at all): the field resolves to NO data → no
+        // series, no chart. Sparse clamp over the budget: cells at A1 and
+        // A100001 only → span 100_001 > 100_000 → refused, no fabrication.
+        let mut empty = xlsx_chart_ref_fixture();
+        empty.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$D$1", "Data!$A:$A", "Data!$E:$E", "Data!$C:$C").into_bytes(),
+        );
+        let doc = xlsx_to_model(&empty);
+        assert!(
+            blocks_bubble_circles(&doc.sections[0].pages[0].blocks).is_empty(),
+            "empty column ⇒ no bubbles"
+        );
+
+        let mut sparse = xlsx_chart_ref_fixture();
+        sparse.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(
+                &[
+                    "<row r=\"1\">".to_string()
+                        + &num_cell("A1", 1.0)
+                        + &num_cell("B1", 10.0)
+                        + &num_cell("C1", 95.0),
+                    "<row r=\"100001\">".to_string()
+                        + &num_cell("A100001", 2.0)
+                        + &num_cell("B100001", 20.0)
+                        + &num_cell("C100001", 90.0),
+                ]
+                .concat(),
+            )
+            .into_bytes(),
+        );
+        sparse.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$A$1", "Data!$A:$A", "Data!$B:$B", "Data!$C:$C").into_bytes(),
+        );
+        let doc = xlsx_to_model(&sparse);
+        assert!(
+            blocks_bubble_circles(&doc.sections[0].pages[0].blocks).is_empty(),
+            "sparse span 100_001 over budget ⇒ refused, no bubbles"
+        );
+        assert!(
+            !doc.sections[0].pages[0]
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "no chart table with a fabricated span"
+        );
+    }
+
+    #[test]
+    fn chart_ref_parses_grid_edge_columns() {
+        // XFD — the LAST in-grid column — is a valid reference (single cell
+        // and whole-column span alike); XFE and beyond are not ranges at all.
+        let zones = parse_chart_ref("Data!$XFD$1").unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].c0, Some(XLSX_MAX_COL - 1));
+        assert_eq!(zones[0].c1, Some(XLSX_MAX_COL - 1));
+        let zones = parse_chart_ref("Data!$A:$XFD").unwrap();
+        assert_eq!(zones[0].c0, Some(0));
+        assert_eq!(zones[0].c1, Some(XLSX_MAX_COL - 1));
+        assert!(parse_chart_ref("Data!$XFE$1").is_none(), "XFE refused");
+        assert!(parse_chart_ref("Data!$XFE:$XFE").is_none(), "XFE span refused");
+        // The checked base-26 conversion itself, no saturation anywhere.
+        assert_eq!(col_of_ref_checked("A"), Some(0));
+        assert_eq!(col_of_ref_checked("XFD"), Some(XLSX_MAX_COL - 1));
+        assert_eq!(col_of_ref_checked("XFE"), None);
+        assert_eq!(col_of_ref_checked("XFEGG"), None);
+        assert_eq!(col_of_ref_checked("ZZZZZZZZZZ"), None, "overflow");
+    }
+
+    #[test]
+    fn xlsx_model_resolves_xfd_column_at_grid_edge() {
+        // A real cell at XFD1: whole-column `$XFD:$XFD` clamps to it.
+        let mut parts = xlsx_chart_ref_fixture();
+        let row = "<row r=\"1\">".to_string()
+            + &num_cell("A1", 1.0)
+            + &num_cell("B1", 5.0)
+            + r#"<c r="XFD1"><v>42</v></c></row>"#;
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&row).into_bytes(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$A$1", "Data!$A$1", "Data!$XFD:$XFD", "Data!$B$1").into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+        assert_eq!(circles.len(), 1, "the XFD cell resolves: {circles:?}");
+        let json = doc.to_json();
+        assert!(json.contains("42"), "XFD value in the model: {json}");
+    }
+
+    #[test]
+    fn xlsx_chart_xfe_refused_invents_nothing() {
+        // XFE is out of the OOXML grid: the field is unresolvable — no data,
+        // no fabricated chart.
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$A$1", "Data!$A$1:$A$3", "Data!$XFE$1", "Data!$C$1:$C$3").into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        assert!(
+            blocks_bubble_circles(&doc.sections[0].pages[0].blocks).is_empty(),
+            "no bubbles from XFE"
+        );
+        assert!(
+            !doc.sections[0].pages[0]
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "no chart table from XFE"
+        );
+    }
+
+    #[test]
+    fn chart_ref_parses_whole_axes() {
+        // Whole column: rows unbounded.
+        let zones = parse_chart_ref("Data!$A:$A").unwrap();
+        assert_eq!(zones.len(), 1);
+        // Whole row: columns unbounded; union keeps unbounded zones too.
+        let zones = parse_chart_ref("Data!$1:$1").unwrap();
+        assert_eq!(zones.len(), 1);
+        let zones = parse_chart_ref("(Data!$A:$A,Data!$1:$1)").unwrap();
+        assert_eq!(zones.len(), 2);
+        // Columns-only span: A:C is valid whole-column span.
+        assert_eq!(parse_chart_ref("Data!A:C").unwrap().len(), 1);
     }
 
     fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {

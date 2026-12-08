@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.59] - 2026-12-08
+
+### Added
+
+- Resolve whole-row/column chart formulas in XLSX and embedded XLSX/XLS, including
+  unions and defined names. Open axes clamp to used cells in the selection; total
+  budgets apply after clamping and sparse over-budget spans fail safely. Checked
+  chart A1 parsing accepts XFD, rejects XFE/overflow and preserves defined-name
+  resolution. Empty selections and 3D references never invent data. Public SDK API
+  unchanged.
+
 ## [0.125.58] - 2026-12-08
 
 ### Added
