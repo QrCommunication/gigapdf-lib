@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.56] - 2026-12-08
+
+### Added
+
+- Resolve PPTX chart references from embedded legacy XLS OLE2/BIFF workbooks via
+  the existing typed-sheet reader, in model and direct HTML. Share bounded A1
+  collection and quoted cross-sheet support with XLSX; lazy loading and cache
+  priority remain intact, and invalid binaries invent nothing. XLSB and other
+  embedding types remain cache-only. Public SDK API unchanged.
+
 ## [0.125.55] - 2026-12-08
 
 ### Added

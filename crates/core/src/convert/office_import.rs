@@ -3721,6 +3721,30 @@ fn unquote_sheet_name(s: &str) -> Option<String> {
 /// The typed cells of one worksheet, keyed by 0-based (row, col).
 type SheetCellMap = BTreeMap<(usize, usize), model::CellValue>;
 
+/// Collect a parsed reference range out of a sheet's typed cells, row-major,
+/// `Empty` for missing cells — the shared tail of every embedded-workbook
+/// resolver (XLSX parts and legacy `.xls` alike).
+fn collect_ref_cells(
+    cells: &SheetCellMap,
+    r0: usize,
+    c0: usize,
+    r1: usize,
+    c1: usize,
+) -> Vec<model::CellValue> {
+    let mut out = Vec::with_capacity((r1 - r0 + 1) * (c1 - c0 + 1));
+    for r in r0..=r1 {
+        for c in c0..=c1 {
+            out.push(
+                cells
+                    .get(&(r, c))
+                    .cloned()
+                    .unwrap_or(model::CellValue::Empty),
+            );
+        }
+    }
+    out
+}
+
 /// Lazily resolve chart `c:f` formulas against the workbook's worksheets for
 /// [`chart::parse_chart_with_resolver`](crate::convert::chart::parse_chart_with_resolver).
 /// Each referenced sheet is parsed once (memoized) through `xlsx_sheet_model`
@@ -3768,18 +3792,7 @@ impl<'a> XlsxChartRefResolver<'a> {
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
         let (sheet, r0, c0, r1, c1) = parse_chart_ref(formula)?;
         let cells = self.sheet_cells(&sheet)?;
-        let mut out = Vec::with_capacity((r1 - r0 + 1) * (c1 - c0 + 1));
-        for r in r0..=r1 {
-            for c in c0..=c1 {
-                out.push(
-                    cells
-                        .get(&(r, c))
-                        .cloned()
-                        .unwrap_or(model::CellValue::Empty),
-                );
-            }
-        }
-        Some(out)
+        Some(collect_ref_cells(cells, r0, c0, r1, c1))
     }
 
     /// The typed cells of one sheet (memoized parse), `None` when the name is
@@ -7827,7 +7840,7 @@ fn pptx_chart_blocks(
     // LAZILY at the first genuinely uncached field — a fully cached chart
     // never pays the unzip. Missing/invalid/non-XLSX embeddings resolve to
     // nothing, keeping the plain cache-only behaviour (no fabrication).
-    let mut resolver: Option<Option<XlsxChartRefResolver<'static>>> = None;
+    let mut resolver: Option<Option<EmbeddedWorkbook>> = None;
     crate::convert::chart::parse_chart_with_resolver(&chart_xml, &mut |formula| {
         resolver
             .get_or_insert_with(|| pptx_embedded_workbook_resolver(zip, &key, &chart_xml))
@@ -7849,45 +7862,109 @@ fn chart_external_data_rid(chart_xml: &str) -> Option<String> {
     None
 }
 
+/// The legacy-`.xls` counterpart of [`XlsxChartRefResolver`]: the whole
+/// workbook is parsed once from package bytes through
+/// [`xls_to_model`](crate::convert::ole_xls::xls_to_model) (never the
+/// network), and each named sheet's typed cells are held as a
+/// [`SheetCellMap`]. `resolve` applies the same [`parse_chart_ref`] grammar,
+/// budget and row-major order as the XLSX path.
+struct XlsChartRefResolver {
+    sheets: std::collections::HashMap<String, SheetCellMap>,
+}
+
+impl XlsChartRefResolver {
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let doc = crate::convert::ole_xls::xls_to_model(bytes)?;
+        let page = doc.sections.first()?.pages.first()?;
+        let BlockKind::Sheet(sheet_block) = &page.blocks.first()?.kind else {
+            return None;
+        };
+        let mut sheets = std::collections::HashMap::new();
+        for sheet in &sheet_block.sheets {
+            let mut map = BTreeMap::new();
+            for (r, row) in sheet.rows.iter().enumerate() {
+                for (c, cell) in row.cells.iter().enumerate() {
+                    if !matches!(cell.value, model::CellValue::Empty) {
+                        map.insert((r, c), cell.value.clone());
+                    }
+                }
+            }
+            sheets.insert(sheet.name.clone(), map);
+        }
+        Some(XlsChartRefResolver { sheets })
+    }
+
+    fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
+        let (sheet, r0, c0, r1, c1) = parse_chart_ref(formula)?;
+        let cells = self
+            .sheets
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&sheet))
+            .map(|(_, cells)| cells)?;
+        Some(collect_ref_cells(cells, r0, c0, r1, c1))
+    }
+}
+
+/// An embedded workbook opened for chart-reference resolution: a modern
+/// `.xlsx` package or a legacy `.xls` binary.
+enum EmbeddedWorkbook {
+    Xlsx(XlsxChartRefResolver<'static>),
+    Xls(XlsChartRefResolver),
+}
+
+impl EmbeddedWorkbook {
+    fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
+        match self {
+            EmbeddedWorkbook::Xlsx(r) => r.resolve(formula),
+            EmbeddedWorkbook::Xls(r) => r.resolve(formula),
+        }
+    }
+}
+
 /// Open a chart part's embedded workbook (`c:externalData@r:id`, resolved via
-/// the chart's own rels from `ppt/charts` to `ppt/embeddings/*.xlsx`) as a
-/// chart-reference resolver over its sheets. `None` when there is no
-/// externalData, no such target in the package, a non-XLSX target (`.xls`
-/// binaries are out of scope), or an unreadable zip — the caller then keeps
-/// the cache-only behaviour. Only package bytes are read, never the network.
+/// the chart's own rels from `ppt/charts` to `ppt/embeddings/*.xlsx|*.xls`)
+/// as a chart-reference resolver over its sheets. `None` when there is no
+/// externalData, no such target in the package, an unreadable container, or
+/// an unsupported target type — the caller then keeps the cache-only
+/// behaviour. Only package bytes are read, never the network.
 fn pptx_embedded_workbook_resolver(
     zip: &BTreeMap<String, Vec<u8>>,
     chart_key: &str,
     chart_xml: &str,
-) -> Option<XlsxChartRefResolver<'static>> {
+) -> Option<EmbeddedWorkbook> {
     let rid = chart_external_data_rid(chart_xml)?;
     let (dir, file) = chart_key.rsplit_once('/')?;
     let rels = zip
         .get(&format!("{dir}/_rels/{file}.rels"))
         .map(|b| parse_rels(&String::from_utf8_lossy(b)))?;
     let target = rels.get(&rid)?;
-    if !target.to_ascii_lowercase().ends_with(".xlsx") {
-        return None; // .xls binaries and other package types: out of scope
-    }
     let key = resolve_rel_part(dir, target);
-    let embedded = read_zip(zip.get(&key)?);
-    if embedded.is_empty() {
-        return None;
+    let bytes = zip.get(&key)?;
+    let lower = target.to_ascii_lowercase();
+    if lower.ends_with(".xlsx") {
+        let embedded = read_zip(bytes);
+        if embedded.is_empty() {
+            return None;
+        }
+        let shared = embedded
+            .get("xl/sharedStrings.xml")
+            .map(|b| parse_shared_strings(&String::from_utf8_lossy(b)))
+            .unwrap_or_default();
+        let theme = xlsx_theme(&embedded);
+        let styles = embedded
+            .get("xl/styles.xml")
+            .map(|b| parse_xlsx_styles(&String::from_utf8_lossy(b), &theme))
+            .unwrap_or_default();
+        Some(EmbeddedWorkbook::Xlsx(XlsxChartRefResolver::new(
+            &embedded,
+            std::borrow::Cow::Owned(shared),
+            std::borrow::Cow::Owned(styles),
+        )))
+    } else if lower.ends_with(".xls") {
+        XlsChartRefResolver::from_bytes(bytes).map(EmbeddedWorkbook::Xls)
+    } else {
+        None
     }
-    let shared = embedded
-        .get("xl/sharedStrings.xml")
-        .map(|b| parse_shared_strings(&String::from_utf8_lossy(b)))
-        .unwrap_or_default();
-    let theme = xlsx_theme(&embedded);
-    let styles = embedded
-        .get("xl/styles.xml")
-        .map(|b| parse_xlsx_styles(&String::from_utf8_lossy(b), &theme))
-        .unwrap_or_default();
-    Some(XlsxChartRefResolver::new(
-        &embedded,
-        std::borrow::Cow::Owned(shared),
-        std::borrow::Cow::Owned(styles),
-    ))
 }
 
 /// Resolve and lower a SmartArt diagram referenced by `rid` (the `dgm:relIds@r:dm`
@@ -36150,6 +36227,291 @@ mod tests {
         assert!(
             (ratio - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
             "cross-sheet sizes resolve in the embedding: {circles:?}"
+        );
+    }
+
+    /// A minimal v3 CFB (512-byte sectors) holding a single regular stream —
+    /// mirrors the `ole_xls.rs` test builder, kept local to these tests so no
+    /// production API is exposed.
+    fn cfb_single_stream(name: &str, payload: &[u8]) -> Vec<u8> {
+        const FREESECT: u32 = 0xFFFF_FFFF;
+        const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
+        let put_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let put_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let min_len = payload.len().max(4096);
+        let nsectors = min_len.div_ceil(512);
+        let mut data = payload.to_vec();
+        data.resize(nsectors * 512, 0);
+        let total = 2 + nsectors;
+        let mut sectors = vec![[0u8; 512]; total];
+        {
+            let fat = &mut sectors[0];
+            put_u32(fat, 0, 0xFFFF_FFFD); // FAT sector
+            put_u32(fat, 4, ENDOFCHAIN); // directory
+            for k in 0..nsectors {
+                let sec = 2 + k as u32;
+                let next = if k + 1 < nsectors { sec + 1 } else { ENDOFCHAIN };
+                put_u32(fat, sec as usize * 4, next);
+            }
+            for sec in total..(512 / 4) {
+                put_u32(fat, sec * 4, FREESECT);
+            }
+        }
+        {
+            let dir = &mut sectors[1];
+            // Root Entry (no mini stream) + the stream as its child.
+            let mut entry = |i: usize, name: &str, obj_type: u8, left: u32, right: u32,
+                             child: u32,
+                             start: u32,
+                             size: u64| {
+                let base = i * 128;
+                let mut nlen = 0usize;
+                for (k, ch) in name.encode_utf16().enumerate() {
+                    put_u16(dir, base + k * 2, ch);
+                    nlen = (k + 1) * 2;
+                }
+                nlen += 2;
+                put_u16(dir, base + 64, nlen as u16);
+                dir[base + 66] = obj_type;
+                dir[base + 67] = 1;
+                put_u32(dir, base + 68, left);
+                put_u32(dir, base + 72, right);
+                put_u32(dir, base + 76, child);
+                put_u32(dir, base + 116, start);
+                put_u32(dir, base + 120, (size & 0xFFFF_FFFF) as u32);
+                put_u32(dir, base + 124, (size >> 32) as u32);
+            };
+            entry(0, "Root Entry", 5, FREESECT, FREESECT, 1, ENDOFCHAIN, 0);
+            entry(1, name, 2, FREESECT, FREESECT, FREESECT, 2, data.len() as u64);
+        }
+        for (k, sec) in sectors.iter_mut().enumerate().skip(2) {
+            let s = (k - 2) * 512;
+            sec.copy_from_slice(&data[s..s + 512]);
+        }
+        let mut out = vec![0u8; 512 + total * 512];
+        for (i, sec) in sectors.iter().enumerate() {
+            out[512 + i * 512..512 + (i + 1) * 512].copy_from_slice(sec);
+        }
+        out[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        put_u16(&mut out, 24, 0x0003);
+        put_u16(&mut out, 26, 0x003E);
+        put_u16(&mut out, 28, 0xFFFE);
+        put_u16(&mut out, 30, 0x0009);
+        put_u16(&mut out, 32, 0x0006);
+        put_u32(&mut out, 44, 1);
+        put_u32(&mut out, 48, 1);
+        put_u32(&mut out, 56, 4096);
+        put_u32(&mut out, 60, ENDOFCHAIN);
+        put_u32(&mut out, 64, 0);
+        put_u32(&mut out, 68, ENDOFCHAIN);
+        put_u32(&mut out, 72, 0);
+        put_u32(&mut out, 76, 0);
+        for k in 1..109 {
+            put_u32(&mut out, 76 + k * 4, FREESECT);
+        }
+        out
+    }
+
+    /// A minimal BIFF8 `Workbook` stream: globals with one BOUNDSHEET named
+    /// `name`, then a worksheet with the given NUMBER cells `(row, col, v)`.
+    fn biff_workbook(name: &str, cells: &[(u16, u16, f64)]) -> Vec<u8> {
+        let put_u16 = |buf: &mut Vec<u8>, off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let mut b = Vec::new();
+        let rec = |b: &mut Vec<u8>, typ: u16, data: &[u8]| -> usize {
+            let off = b.len();
+            b.extend_from_slice(&typ.to_le_bytes());
+            b.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            b.extend_from_slice(data);
+            off
+        };
+        let bof = |b: &mut Vec<u8>, dt: u16| -> usize {
+            let mut d = vec![0u8; 16];
+            d[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+            d[2..4].copy_from_slice(&dt.to_le_bytes());
+            rec(b, 0x0809, &d)
+        };
+        // Globals.
+        bof(&mut b, 0x0005);
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&0u32.to_le_bytes()); // BOF offset, patched below
+        bs.push(0x00); // visible
+        bs.push(0x00); // worksheet
+        bs.push(name.len() as u8);
+        bs.push(0x00); // compressed
+        bs.extend_from_slice(name.as_bytes());
+        let bs_off = rec(&mut b, 0x0085, &bs);
+        rec(&mut b, 0x000A, &[]); // EOF
+        // Patch the BOUNDSHEET BOF offset to here, then the worksheet.
+        let here = b.len() as u32;
+        bs[0..4].copy_from_slice(&here.to_le_bytes());
+        b[bs_off + 4..bs_off + 8].copy_from_slice(&here.to_le_bytes());
+        bof(&mut b, 0x0010);
+        for &(row, col, v) in cells {
+            let mut d = Vec::new();
+            d.extend_from_slice(&row.to_le_bytes());
+            d.extend_from_slice(&col.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes()); // xf
+            d.extend_from_slice(&v.to_le_bytes());
+            rec(&mut b, 0x0203, &d);
+        }
+        rec(&mut b, 0x000A, &[]); // EOF
+        let _ = put_u16;
+        b
+    }
+
+    /// A real legacy `.xls` (CFB + BIFF8) with one sheet holding the given
+    /// NUMBER cells — the embedding for the resolver tests.
+    fn xls_workbook_bytes(name: &str, cells: &[(u16, u16, f64)]) -> Vec<u8> {
+        cfb_single_stream("Workbook", &biff_workbook(name, cells))
+    }
+
+    /// The bubble-chart fixture (uncached refs) retargeted at a legacy `.xls`
+    /// embedding named `Microsoft_Excel_Worksheet.xls`.
+    fn pptx_embedding_parts_xls(
+        chart_xml: &str,
+        embedded: Option<Vec<u8>>,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let mut parts = pptx_embedding_parts(chart_xml, None);
+        let rels = if embedded.is_some() {
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet.xls"/></Relationships>"#
+        } else {
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"#
+        };
+        parts.insert(
+            "ppt/charts/_rels/chart1.xml.rels".into(),
+            rels.as_bytes().to_vec(),
+        );
+        if let Some(bytes) = embedded {
+            parts.insert("ppt/embeddings/Microsoft_Excel_Worksheet.xls".into(), bytes);
+        }
+        parts
+    }
+
+    /// The "Data" sheet cells shared by the `.xls` fixtures (X/Y/sizes/name).
+    fn xls_data_cells() -> Vec<(u16, u16, f64)> {
+        vec![
+            (0, 0, 1.0), (1, 0, 2.0), (2, 0, 3.0),
+            (0, 1, 10.0), (1, 1, 20.0), (2, 1, 30.0),
+            (0, 2, 5.0), (1, 2, 50.0), (2, 2, 95.0),
+        ]
+    }
+
+    #[test]
+    fn pptx_model_resolves_chart_refs_via_embedded_xls() {
+        // The embedding is a REAL legacy .xls (CFB + BIFF): X/Y/sizes and the
+        // series name resolve through `xls_to_model`'s typed sheets.
+        let parts = pptx_embedding_parts_xls(
+            &bubble_chart_with_external_data(),
+            Some(xls_workbook_bytes("Data", &xls_data_cells())),
+        );
+        let html_doc = pptx_body_html(&parts);
+        assert!(html_doc.contains("<svg"), "vector chart SVG: {html_doc}");
+        let text = pptx_chart_embedding_text_parts(&bubble_chart_with_external_data(), false);
+        let mut refs: Vec<(&str, &str)> =
+            text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        // Use the .xls rels for the model path too.
+        let slide_rels_chart = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet.xls"/></Relationships>"#;
+        refs.retain(|(k, _)| *k != "ppt/charts/_rels/chart1.xml.rels");
+        refs.push(("ppt/charts/_rels/chart1.xml.rels", slide_rels_chart));
+        let wb = xls_workbook_bytes("Data", &xls_data_cells());
+        let slide = pptx_model_slide_parts(
+            &refs,
+            &[("ppt/embeddings/Microsoft_Excel_Worksheet.xls", wb.as_slice())],
+        );
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        let table = slide
+            .shapes
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("bubble data table");
+        let text: String = table
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("95"), "resolved sizes preserved: {text}");
+    }
+
+    #[test]
+    fn pptx_html_resolves_chart_refs_via_embedded_xls() {
+        let parts = pptx_embedding_parts_xls(
+            &bubble_chart_with_external_data(),
+            Some(xls_workbook_bytes("Data", &xls_data_cells())),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "at least the three filled bubbles: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_resolves_quoted_sheet_in_embedded_xls() {
+        // A legacy sheet named O'Brien: quoted sheet name with the '' escape.
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>'O''Brien'!$A$1:$A$2</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>'O''Brien'!$B$1:$B$2</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>'O''Brien'!$C$1:$C$2</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#;
+        let parts = pptx_embedding_parts_xls(
+            chart,
+            Some(xls_workbook_bytes(
+                "O'Brien",
+                &[(0, 0, 1.0), (1, 0, 2.0), (0, 1, 10.0), (1, 1, 20.0), (0, 2, 50.0), (1, 2, 95.0)],
+            )),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(
+            html.matches("fill=\"#").count() >= 2,
+            "two bubbles from the quoted .xls sheet: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_chart_invalid_xls_embedding_invents_nothing() {
+        // A `.xls` target with garbage bytes and no caches: nothing resolves.
+        let parts = pptx_embedding_parts_xls(
+            &bubble_chart_with_external_data(),
+            Some(b"not a compound file at all".to_vec()),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(
+            !html.contains("M24.38") && !html.contains("Bubbles"),
+            "no fabricated geometry from garbage .xls: {html}"
         );
     }
 

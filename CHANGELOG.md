@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.56] - 2026-12-08
+
+### Added
+
+- Resolve uncached PPTX chart formulas from legacy embedded `.xls` workbooks as
+  well as XLSX. Parse the OLE2/BIFF package through the existing `xls_to_model`
+  reader and feed its named typed sheets into the same bounded A1 resolver,
+  including quoted cross-sheet references, in model and direct HTML. Lazy loading
+  and full-cache priority are unchanged; invalid binaries invent nothing.
+- Binary OOXML `.xlsb` and other embedding types remain cache-only. Legacy XLS
+  formula evaluation remains limited to the values recovered by the existing BIFF
+  reader. Public SDK API unchanged.
+
 ## [0.125.55] - 2026-12-08
 
 ### Added
