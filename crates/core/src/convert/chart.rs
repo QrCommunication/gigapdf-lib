@@ -109,6 +109,8 @@ pub(crate) enum ChartKind {
     Scatter,
     /// `c:radarChart`.
     Radar,
+    /// `c:bubbleChart` — a scatter layout with per-point size values.
+    Bubble,
 }
 
 /// Grouping of a bar/area chart (`c:grouping`).
@@ -180,6 +182,8 @@ struct Series {
     values: Vec<f64>,
     /// X numbers for a scatter series (`c:xVal`); empty for non-scatter.
     x_values: Vec<f64>,
+    /// Bubble size values (`c:bubbleSize`); empty for non-bubble charts.
+    sizes: Vec<f64>,
     /// The series' own `c:dLbls` data-label settings, if present.
     labels: Option<DataLabels>,
 }
@@ -318,16 +322,52 @@ pub(crate) fn chart_from_cells_xy(
     categories: Vec<String>,
     series: Vec<(String, Vec<f64>, Vec<f64>)>,
 ) -> Vec<Block> {
+    chart_from_cells_xyz(
+        kind,
+        title,
+        categories,
+        series
+            .into_iter()
+            .map(|(name, values, x_values)| CellSeries {
+                name,
+                values,
+                x_values,
+                ..CellSeries::default()
+            })
+            .collect(),
+    )
+}
+
+/// A from-cells chart series: its name, values (Y), explicit X values
+/// (scatter/bubble; empty ⇒ the index-1..n fallback) and bubble sizes (bubble
+/// charts only; empty/invalid sizes stay undrawn rather than invented).
+#[derive(Default)]
+pub(crate) struct CellSeries {
+    pub name: String,
+    pub values: Vec<f64>,
+    pub x_values: Vec<f64>,
+    pub sizes: Vec<f64>,
+}
+
+/// [`chart_from_cells_xy`] with per-series bubble sizes (used by bubble
+/// charts), as [`CellSeries`] records.
+pub(crate) fn chart_from_cells_xyz(
+    kind: ChartKind,
+    title: String,
+    categories: Vec<String>,
+    series: Vec<CellSeries>,
+) -> Vec<Block> {
     let chart = Chart {
         kind,
         title,
         series: series
             .into_iter()
-            .map(|(name, values, x_values)| Series {
-                name,
+            .map(|s| Series {
+                name: s.name,
                 categories: categories.clone(),
-                values,
-                x_values,
+                values: s.values,
+                x_values: s.x_values,
+                sizes: s.sizes,
                 ..Series::default()
             })
             .collect(),
@@ -1567,6 +1607,7 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         ChartKind::Line => render_line_or_area(chart, out, false),
         ChartKind::Area => render_line_or_area(chart, out, true),
         ChartKind::Scatter => render_scatter(chart, out),
+        ChartKind::Bubble => render_bubble(chart, out),
         ChartKind::Radar => render_radar(chart, out),
         ChartKind::Pie => render_pie(chart, out),
     }
@@ -1992,6 +2033,135 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
                     Align::Center,
                 );
             }
+        }
+    }
+
+    draw_legend(chart, out, &cats);
+}
+
+/// Radius cap (points) of the largest bubble. Excel scales the biggest bubble
+/// to a small fraction of the plot (its exact default is not specified); the
+/// spec-driven part is the area proportionality across bubbles, which the
+/// ratio in [`bubble_radius`] carries.
+const BUBBLE_MAX_RADIUS: f64 = 12.0;
+
+/// Bubble radius for `size` given the series' maximum `max_size`, following
+/// Excel's default "size represents **area**" policy: the radius grows with
+/// the square root of the size ratio. Degenerate inputs (non-finite or
+/// non-positive size or max) yield 0 — no bubble, never an invented one.
+fn bubble_radius(size: f64, max_size: f64) -> f64 {
+    if !size.is_finite() || !max_size.is_finite() || size <= 0.0 || max_size <= 0.0 {
+        return 0.0;
+    }
+    BUBBLE_MAX_RADIUS * (size / max_size).sqrt()
+}
+
+/// A circle of radius `r` around `(cx, cy)` as four closed cubic-arc segments
+/// (canvas Y-up).
+fn circle_segments(cx: f64, cy: f64, r: f64) -> Vec<PathSeg> {
+    let mut segs = Vec::with_capacity(6);
+    segs.push(PathSeg::Move(cx + r, cy));
+    let mut a0 = 0.0;
+    for _ in 0..4 {
+        let a1 = a0 + std::f64::consts::FRAC_PI_2;
+        arc_to(&mut segs, cx, cy, r, a0, a1);
+        a0 = a1;
+    }
+    segs.push(PathSeg::Close);
+    segs
+}
+
+/// Bubble renderer: a scatter layout (both axes are value axes) whose point
+/// marks are circles sized by the series' `sizes`, area-proportional per
+/// Excel's default policy. Points with a missing, non-finite or non-positive
+/// size draw no bubble — never an invented one.
+fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
+    let (x0, y0, w, h) = plot_rect();
+    let mut xlo = f64::INFINITY;
+    let mut xhi = f64::NEG_INFINITY;
+    let mut ylo = 0.0_f64;
+    let mut yhi = 0.0_f64;
+    let mut max_size = 0.0_f64;
+    for s in &chart.series {
+        for &x in &s.x_values {
+            xlo = xlo.min(x);
+            xhi = xhi.max(x);
+        }
+        for &y in &s.values {
+            ylo = ylo.min(y);
+            yhi = yhi.max(y);
+        }
+        for &size in &s.sizes {
+            if size.is_finite() && size > 0.0 {
+                max_size = max_size.max(size);
+            }
+        }
+    }
+    let has_x = xlo.is_finite() && xhi.is_finite();
+    if !has_x {
+        // No explicit X — index the points 1..n (the scatter fallback).
+        xlo = 1.0;
+        xhi = chart.cat_count().max(1) as f64;
+    }
+    if (xhi - xlo).abs() < f64::EPSILON {
+        xhi = xlo + 1.0;
+    }
+    if (yhi - ylo).abs() < f64::EPSILON {
+        yhi = ylo + 1.0;
+    }
+
+    let _ = draw_value_axis(chart, out, ylo, yhi);
+
+    // X axis: category labels when X is index-based, else numeric ticks (the
+    // scatter renderer's layout).
+    let cats = chart.categories();
+    let cats_no_x = !has_x && !cats.is_empty();
+    if cats_no_x {
+        draw_category_labels(&cats, out);
+    } else {
+        let xstep = nice_step(xhi - xlo, 5);
+        let start = (xlo / xstep).floor() * xstep;
+        let mut t = start;
+        while t <= xhi + xstep * 0.5 {
+            if t >= xlo - xstep * 0.5 {
+                let vx = map_value_x(t, xlo, xhi, x0, w);
+                out.push(line_shape(vx, y0, vx, y0 + h, GRID_RGB, 0.5));
+                out.push(label_block(
+                    &fmt_num(t),
+                    vx - 18.0,
+                    CHART_H - MARGIN_BOTTOM + 3.0,
+                    36.0,
+                    8.0,
+                    Align::Center,
+                ));
+            }
+            t += xstep;
+        }
+    }
+
+    let n_slot = chart.cat_count().max(1);
+    let slot = w / n_slot as f64;
+    for (si, s) in chart.series.iter().enumerate() {
+        let color = series_color(si);
+        for (i, &y) in s.values.iter().enumerate() {
+            let size = s.sizes.get(i).copied().unwrap_or(f64::NAN);
+            let r = bubble_radius(size, max_size);
+            if r <= 0.0 {
+                continue;
+            }
+            let cx = if cats_no_x {
+                x0 + slot * (i as f64 + 0.5)
+            } else {
+                let xv = s.x_values.get(i).copied().unwrap_or((i + 1) as f64);
+                map_value_x(xv, xlo, xhi, x0, w)
+            };
+            let cy = map_value_y(y, ylo, yhi, y0, h);
+            out.push(shape_block(
+                circle_segments(cx, cy, r),
+                Some(lighten(color, 0.25)),
+                Some(color),
+                1.0,
+            ));
         }
     }
 
@@ -2472,6 +2642,9 @@ fn draw_legend_items(
 /// name) and one body row per category (`category, v₀, v₁, …`). Returns `None`
 /// when there is nothing tabular to show.
 fn chart_data_table(chart: &Chart) -> Option<Table> {
+    if chart.kind == ChartKind::Bubble {
+        return bubble_data_table(chart);
+    }
     if chart.series.is_empty() {
         return None;
     }
@@ -2513,6 +2686,57 @@ fn chart_data_table(chart: &Chart) -> Option<Table> {
 
     // Leave `col_widths` empty: the model fills equal defaults for a width-less
     // table, matching the ODF/PPTX shape-table lowering.
+    Some(Table {
+        rows,
+        col_widths: Vec::new(),
+        border: crate::model::BorderStyle {
+            width: 0.5,
+            color: [0.0, 0.0, 0.0],
+        },
+    })
+}
+
+/// The accessible data table of a bubble chart: one row per point and series
+/// with its X, Y and size values — the category/value layout has no room for
+/// the size dimension. A missing or invalid size leaves an empty cell rather
+/// than an invented value.
+fn bubble_data_table(chart: &Chart) -> Option<Table> {
+    if chart.series.is_empty() {
+        return None;
+    }
+    let mut rows = vec![Row {
+        cells: ["Series", "X", "Y", "Size"]
+            .iter()
+            .map(|h| cell_text(h))
+            .collect(),
+        height: None,
+        is_header: true,
+    }];
+    for (si, s) in chart.series.iter().enumerate() {
+        let name = if s.name.is_empty() {
+            format!("Series {}", si + 1)
+        } else {
+            s.name.clone()
+        };
+        for (i, &y) in s.values.iter().enumerate() {
+            let x = s.x_values.get(i).copied().unwrap_or((i + 1) as f64);
+            let size = s
+                .sizes
+                .get(i)
+                .copied()
+                .filter(|v| v.is_finite() && *v > 0.0);
+            rows.push(Row {
+                cells: vec![
+                    cell_text(&name),
+                    cell_text(&fmt_num(x)),
+                    cell_text(&fmt_num(y)),
+                    cell_text(&size.map(fmt_num).unwrap_or_default()),
+                ],
+                height: None,
+                is_header: false,
+            });
+        }
+    }
     Some(Table {
         rows,
         col_widths: Vec::new(),
@@ -2993,6 +3217,29 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn bubble_radius_scales_area_proportionally() {
+        // Excel's default "size represents area" policy: the radius follows
+        // √(size/max); the largest bubble takes the cap.
+        assert_eq!(bubble_radius(0.0, 100.0), 0.0);
+        assert_eq!(bubble_radius(100.0, 100.0), BUBBLE_MAX_RADIUS);
+        assert!(
+            (bubble_radius(25.0, 100.0) - BUBBLE_MAX_RADIUS / 2.0).abs() < 1e-9,
+            "quarter area ⇒ half radius"
+        );
+        // Degenerate inputs never invent a bubble.
+        for (size, max) in [
+            (-1.0, 100.0),
+            (f64::NAN, 100.0),
+            (f64::INFINITY, 100.0),
+            (5.0, 0.0),
+            (5.0, -3.0),
+            (5.0, f64::NAN),
+        ] {
+            assert_eq!(bubble_radius(size, max), 0.0, "size={size} max={max}");
+        }
     }
 
     const BAR_CHART: &str = r#"<?xml version="1.0"?>

@@ -12,12 +12,13 @@
 //! shared strings, per-cell font styling and number format, merge ranges and
 //! per-column widths — not a rasterised page. BIFF chart substreams resolve their
 //! `AI` cell ranges into the shared vector chart renderer and an accessible data
-//! table; column, bar, line, area, scatter, radar and pie charts render, while
-//! any other declared plot type (bubble — a scatter group with a size link,
-//! surface, radar-area, combinations, truncated records) is signalled
-//! explicitly with its data preserved, never silently drawn as columns. Pivot
-//! caches are not editable objects; their computed result cells are imported
-//! like other worksheet values.
+//! table; column, bar, line, area, scatter, radar, pie and bubble charts
+//! render (a bubble is a scatter group whose series carry a size link), while
+//! any other declared plot type (surface, radar-area, combinations, truncated
+//! records, bubbles without a single readable size) is signalled explicitly
+//! with its data preserved, never silently drawn as columns. Pivot caches are
+//! not editable objects; their computed result cells are imported like other
+//! worksheet values.
 //!
 //! Every read is length-bounded: a truncated or garbage stream yields whatever
 //! parsed so far (or `None` when nothing did), never a panic or an infinite
@@ -976,19 +977,39 @@ fn finish_legacy_chart(
         .unwrap_or_default();
     let title = texts.last().cloned().unwrap_or_default();
     // A scatter group whose series carry a bubble-size link (BRAI id = 3) is a
-    // bubble chart — BIFF has no dedicated Bubble record. The engine has no
-    // bubble renderer, and drawing a plain scatter would silently drop the
-    // size dimension, so the chart goes to the explicit fallback with its
-    // data preserved.
+    // bubble chart — BIFF has no dedicated Bubble record. It renders natively
+    // when at least one size resolves; with every size unreadable, drawing a
+    // plain scatter would silently drop a known dimension, so the chart goes
+    // to the explicit fallback with its data preserved.
     if kind == LegacyPlotKind::Scatter && series.iter().any(|s| s.has_size_link) {
-        return explicit_chart_fallback(
-            "bubble",
+        let any_valid_size = series
+            .iter()
+            .any(|s| s.sizes.iter().any(|v| v.is_finite() && *v > 0.0));
+        if !any_valid_size {
+            return explicit_chart_fallback(
+                "bubble",
+                title,
+                categories,
+                series
+                    .into_iter()
+                    .filter(|series| !series.values.is_empty())
+                    .map(|series| (series.name, series.values))
+                    .collect(),
+            );
+        }
+        return crate::convert::chart::chart_from_cells_xyz(
+            crate::convert::chart::ChartKind::Bubble,
             title,
             categories,
             series
                 .into_iter()
                 .filter(|series| !series.values.is_empty())
-                .map(|series| (series.name, series.values))
+                .map(|series| crate::convert::chart::CellSeries {
+                    name: series.name,
+                    values: series.values,
+                    x_values: series.x_values,
+                    sizes: series.sizes,
+                })
                 .collect(),
         );
     }
@@ -3169,11 +3190,10 @@ mod tests {
         assert!((xs[1] - 468.0).abs() < 0.5, "x=8 at plot right: {xs:?}");
     }
 
-    /// Workbook ("Data": A1:A3 = X 1/2/3, B1:B3 = Y 10/20/30, C1:C3 = bubble
-    /// sizes 5/50/95 — deliberately distinct) with an embedded chart: a
-    /// Scatter group whose series carries a size link (id = 3) — i.e. a BIFF
-    /// bubble chart (there is no dedicated Bubble record).
-    fn bubble_workbook() -> Vec<u8> {
+    /// Workbook ("Data": A1:A3 = X 1/2/3, B1:B3 = Y 10/20/30, C1:C3 = `sizes`)
+    /// with an embedded chart: a Scatter group whose series carries a size
+    /// link (id = 3) — i.e. a BIFF bubble chart (no dedicated Bubble record).
+    fn bubble_workbook_with_sizes(sizes: &[f64]) -> Vec<u8> {
         let mut b = Biff::new();
         b.bof(BOF_GLOBALS);
         let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
@@ -3186,8 +3206,8 @@ mod tests {
         for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
             b.rec(REC_NUMBER, &number_cell(row, 1, value));
         }
-        for (row, value) in [(0u16, 5.0f64), (1, 50.0), (2, 95.0)] {
-            b.rec(REC_NUMBER, &number_cell(row, 2, value));
+        for (row, &value) in sizes.iter().enumerate() {
+            b.rec(REC_NUMBER, &number_cell(row as u16, 2, value));
         }
         b.eof();
         b.bof(BOF_CHART);
@@ -3199,38 +3219,77 @@ mod tests {
         build_cfb("Workbook", &b.buf)
     }
 
+    /// The bubbles of a chart rendering: `(cx, cy, radius)` of every filled
+    /// circle (cubic-arc) shape, sorted by ascending centre X.
+    fn bubble_circles(blocks: &[Block]) -> Vec<(f64, f64, f64)> {
+        let mut out: Vec<(f64, f64, f64)> = shapes_of(blocks)
+            .iter()
+            .filter(|s| {
+                s.fill.is_some()
+                    && s.segments
+                        .iter()
+                        .any(|seg| matches!(seg, crate::content::vector::PathSeg::Cubic(..)))
+            })
+            .filter_map(|s| {
+                let (w, _) = shape_extent(s)?;
+                let r = w / 2.0;
+                match s.segments.first() {
+                    Some(crate::content::vector::PathSeg::Move(x, y)) => Some((x - r, *y, r)),
+                    _ => None,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
     #[test]
-    fn bubble_chart_is_explicit_not_faked_as_scatter() {
-        // A size-linked scatter group is a bubble chart. The engine has no
-        // bubble renderer: dropping the size dimension to draw a plain scatter
-        // would be a silent approximation — the explicit fallback wins.
-        let doc = xls_to_model(&bubble_workbook()).expect("bubble workbook");
+    fn bubble_chart_renders_area_proportional_bubbles() {
+        // Sizes 5/50/95: Excel's default "size represents area" policy ⇒ radii
+        // follow √(size/max): r50/r95 = √(50/95) ≈ 0.7255, r5/r95 ≈ 0.2294.
+        // Centres sit at the scatter positions of X = 1, 2, 3.
+        let doc = xls_to_model(&bubble_workbook_with_sizes(&[5.0, 50.0, 95.0]))
+            .expect("bubble workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
         assert!(
-            !blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))),
-            "no fake scatter rendering"
+            !blocks_paragraph_text(blocks).contains("not rendered"),
+            "rendered, no fallback signal"
         );
-        let text = blocks_paragraph_text(blocks);
-        assert!(text.contains("Bubble chart"), "signal names the type: {text}");
-        assert!(text.contains("not rendered"), "explicit signal: {text}");
+        let circles = bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let radii: Vec<f64> = circles.iter().map(|c| c.2).collect();
+        let r_max = radii[2];
+        assert!(
+            r_max > 0.0 && (radii[0] / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {radii:?}"
+        );
+        assert!(
+            (radii[1] / r_max - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "middle bubble ∝ √(50/95): {radii:?}"
+        );
+        // Centres at the scatter positions of X = 1, 2, 3 over [1, 3].
+        let expected_x = [46.0, 257.0, 468.0];
+        for (circle, ex) in circles.iter().zip(expected_x) {
+            assert!((circle.0 - ex).abs() < 0.5, "bubble at its X: {circles:?}");
+        }
+        // The accessible data table carries X, Y and the sizes.
         let table = blocks
             .iter()
             .find_map(|b| match &b.kind {
                 BlockKind::Table(t) => Some(t),
                 _ => None,
             })
-            .expect("data preserved as a table");
+            .expect("bubble data table");
         let data = table_text(table);
-        assert!(
-            data.contains("10") && data.contains("20") && data.contains("30"),
-            "vertical values preserved: {data}"
-        );
+        assert!(data.contains("Size"), "size column: {data}");
+        assert!(data.contains("95"), "sizes preserved: {data}");
+        assert!(data.contains("30"), "Y preserved: {data}");
     }
 
     #[test]
-    fn bubble_size_link_across_sheets_still_detects_bubble() {
-        // Sizes on S2 via ixti 1: bubble detection is structural (the link
-        // exists), independent of where the sizes live or whether they resolve.
+    fn bubble_chart_renders_sizes_from_another_sheet() {
+        // Sizes on S2 via ixti 1: the size link resolves through EXTERNSHEET
+        // like every other reference. Sizes 5/95 ⇒ ratio √(5/95).
         let s1 = |b: &mut Biff| {
             b.bof(BOF_WORKSHEET);
             for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
@@ -3265,12 +3324,67 @@ mod tests {
         );
         let doc = xls_to_model(&xls).expect("multi-sheet bubble");
         let chart_page = &doc.sections[0].pages[1];
+        let circles = bubble_circles(&chart_page.blocks);
+        assert_eq!(circles.len(), 2, "one bubble per point: {circles:?}");
+        let ratio = circles[0].2 / circles[1].2;
+        assert!(
+            (ratio - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest/largest = √(5/95): {circles:?}"
+        );
+        assert!((circles[0].0 - 46.0).abs() < 0.5, "x=1 at plot left: {circles:?}");
+        assert!((circles[1].0 - 468.0).abs() < 0.5, "x=2 at plot right: {circles:?}");
+    }
+
+    #[test]
+    fn bubble_chart_skips_invalid_sizes_without_fake_bubbles() {
+        // Sizes −5 / NaN / 90: non-positive and non-finite sizes draw no bubble
+        // (never an invented one); the single valid point gets the max radius.
+        let doc = xls_to_model(&bubble_workbook_with_sizes(&[-5.0, f64::NAN, 90.0]))
+            .expect("bubble workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = bubble_circles(blocks);
+        assert_eq!(circles.len(), 1, "invalid sizes skipped: {circles:?}");
+        assert!(circles[0].2 > 0.0, "the valid bubble keeps its radius");
+    }
+
+    #[test]
+    fn bubble_chart_with_unresolvable_sizes_keeps_explicit_fallback() {
+        // The size link points nowhere resolvable (ixti 7): the chart is a
+        // bubble structurally, but its sizes are unreadable — rendering plain
+        // scatter would silently drop a known dimension ⇒ explicit fallback.
+        let data_sheet = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value));
+            }
+            for (row, value) in [(0u16, 10.0f64), (1, 20.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 1, value));
+            }
+            b.eof();
+        };
+        let chart = |b: &mut Biff| {
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_SCATTER, &[]);
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 0, 0, 1, 0));
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 1, 1));
+            b.rec(REC_CHART_AI, &chart_ai_area3d(3, 7, 0, 1, 0)); // sizes: nowhere
+            b.eof();
+        };
+        let xls = build_xls_parts(
+            |b| {
+                b.rec(REC_SUPBOOK, &supbook_internal(2));
+                b.rec(REC_EXTERNSHEET, &externsheet_to_tabs(&[0]));
+            },
+            &[("Data", &data_sheet), ("B", &chart)],
+        );
+        let doc = xls_to_model(&xls).expect("safe parse");
+        let chart_page = &doc.sections[0].pages[1];
         assert!(
             !chart_page
                 .blocks
                 .iter()
                 .any(|b| matches!(b.kind, BlockKind::Shape(_))),
-            "no fake scatter rendering"
+            "no fake rendering without sizes"
         );
         let text = blocks_paragraph_text(&chart_page.blocks);
         assert!(text.contains("Bubble chart"), "signal names the type: {text}");

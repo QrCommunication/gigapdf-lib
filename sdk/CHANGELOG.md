@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.51] - 2026-12-08
+
+### Added
+
+- Render legacy XLS Bubble charts as area-proportional vector circles with real
+  X/Y and cross-sheet size references. Preserve Series/X/Y/Size in an accessible
+  table, skip invalid sizes and retain the explicit fallback when every size is
+  unresolved. The maximum display radius is a documented 12 pt rendering default;
+  width sizing, bubbleScale, 3D/labels and edge clipping remain limited. Public
+  SDK API unchanged.
+
 ## [0.125.50] - 2026-12-08
 
 ### Fixed

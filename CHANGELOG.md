@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.51] - 2026-12-08
+
+### Added
+
+- Render legacy BIFF Bubble charts as native vector circles with real X/Y cell
+  references, including cross-sheet ranges. Bubble areas are proportional to the
+  positive finite size values (default Excel area policy), with a documented
+  12 pt maximum display radius. An accessible long-format table preserves
+  Series, X, Y and Size; invalid sizes draw no bubble and leave an empty Size
+  cell. If every size is unresolved, retain the explicit Bubble fallback.
+  Width-based sizing, bubbleScale, 3D/labels and edge clipping remain limited;
+  public SDK API unchanged.
+
 ## [0.125.50] - 2026-12-08
 
 ### Fixed
