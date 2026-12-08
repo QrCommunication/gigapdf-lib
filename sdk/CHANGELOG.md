@@ -4,6 +4,19 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.52] - 2026-12-08
+
+### Added
+
+- Render OOXML Bubble charts with cached X/Y/size data, multiple series, area or
+  width sizing, and `bubbleScale` 0–300% with safe handling of malformed values.
+  Stop misclassifying Bubble as Line and preserve Series/X/Y/Size tables.
+- Import anchored XLSX charts through worksheet/drawing relationships in both the
+  editable model and direct HTML; PPTX gains Bubble through the shared parser.
+  Existing image anchors are preserved. Native canvases clip in smaller anchor
+  viewports rather than rescaling; uncached references and 3D styling remain
+  limited. Public SDK API unchanged.
+
 ## [0.125.51] - 2026-12-08
 
 ### Added

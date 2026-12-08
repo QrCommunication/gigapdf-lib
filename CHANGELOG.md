@@ -7,6 +7,25 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.52] - 2026-12-08
+
+### Added
+
+- Parse OOXML Bubble charts as Bubble rather than silently falling back to a
+  false Line chart. Resolve cached X/Y/size values and multiple series; support
+  both area-proportional and width-proportional sizing plus `bubbleScale`
+  (clamped to 0–300%, non-finite input uses the default). Preserve the accessible
+  Series/X/Y/Size table and skip invalid sizes.
+- Resolve anchored XLSX worksheet → drawing → chart relationships in both
+  `xlsx_to_model` and direct XLSX HTML, rendering every chart type already
+  supported by the shared parser, including Bubble. PPTX uses the same new Bubble
+  parser through its existing chart relationships. Existing XLSX image anchors
+  retain their rendering.
+- Charts keep their native canvas inside the anchor viewport (smaller anchors
+  clip rather than rescale). The base maximum Bubble radius remains 12 pt;
+  uncached references stay unresolved and 3D styling remains flattened. Public
+  SDK API unchanged.
+
 ## [0.125.51] - 2026-12-08
 
 ### Added

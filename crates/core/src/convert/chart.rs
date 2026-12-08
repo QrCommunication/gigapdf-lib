@@ -206,6 +206,13 @@ struct Chart {
     val_axis_title: String,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
+    /// `c:sizeRepresents` — `true` when the file maps bubble size to *width*
+    /// (diameter) rather than the default area: the radius then grows
+    /// linearly with the size ratio instead of its square root.
+    size_is_width: bool,
+    /// `c:bubbleScale` percentage (`None` = the default 100) — a diameter
+    /// factor applied to every bubble, clamped to the spec range 0–300.
+    bubble_scale_pct: Option<f64>,
 }
 
 impl Chart {
@@ -675,6 +682,7 @@ fn parse_chart_xml(xml: &str) -> Chart {
         Val,
         XVal,
         YVal,
+        Size,
     }
     let mut field = Field::None;
     // `c:tx` may wrap a `c:strRef/c:v` (series name) — track to avoid treating its
@@ -723,6 +731,22 @@ fn parse_chart_xml(xml: &str) -> Chart {
                     "scatterChart" if !kind_set => {
                         chart.kind = ChartKind::Scatter;
                         kind_set = true;
+                    }
+                    "bubbleChart" if !kind_set => {
+                        chart.kind = ChartKind::Bubble;
+                        kind_set = true;
+                    }
+                    // `c:bubble3D` is accepted and ignored: the engine renders
+                    // every chart 2D (its universal convention — positions and
+                    // sizes stay true, only the 3D styling is dropped).
+                    "sizeRepresents" => {
+                        if let Some(v) = attr(&attrs, "val") {
+                            chart.size_is_width = v.eq_ignore_ascii_case("w");
+                        }
+                    }
+                    "bubbleScale" => {
+                        chart.bubble_scale_pct =
+                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
                     }
                     "radarChart" if !kind_set => {
                         chart.kind = ChartKind::Radar;
@@ -774,6 +798,7 @@ fn parse_chart_xml(xml: &str) -> Chart {
                     "val" if in_ser => field = Field::Val,
                     "xVal" if in_ser => field = Field::XVal,
                     "yVal" if in_ser => field = Field::YVal,
+                    "bubbleSize" if in_ser => field = Field::Size,
                     "v" if !sc => {
                         depth_in_v = true;
                         v_buf.clear();
@@ -853,11 +878,14 @@ fn parse_chart_xml(xml: &str) -> Chart {
                                     ser.values.push(raw.parse::<f64>().unwrap_or(0.0))
                                 }
                                 Field::XVal => ser.x_values.push(raw.parse::<f64>().unwrap_or(0.0)),
+                                Field::Size => ser.sizes.push(raw.parse::<f64>().unwrap_or(0.0)),
                                 Field::None => {}
                             }
                         }
                     }
-                    "tx" | "cat" | "val" | "xVal" | "yVal" => field = Field::None,
+                    "tx" | "cat" | "val" | "xVal" | "yVal" | "bubbleSize" => {
+                        field = Field::None
+                    }
                     "dLbl" if in_dlbl => {
                         in_dlbl = false;
                         if let Some(i) = dlbl_idx.take() {
@@ -2056,6 +2084,16 @@ fn bubble_radius(size: f64, max_size: f64) -> f64 {
     BUBBLE_MAX_RADIUS * (size / max_size).sqrt()
 }
 
+/// Bubble radius under the alternative `sizeRepresents="w"` policy: the
+/// *diameter* is proportional to the size value, so the radius grows linearly
+/// with the ratio. Same degenerate-input guards as [`bubble_radius`].
+fn bubble_radius_width(size: f64, max_size: f64) -> f64 {
+    if !size.is_finite() || !max_size.is_finite() || size <= 0.0 || max_size <= 0.0 {
+        return 0.0;
+    }
+    BUBBLE_MAX_RADIUS * (size / max_size)
+}
+
 /// A circle of radius `r` around `(cx, cy)` as four closed cubic-arc segments
 /// (canvas Y-up).
 fn circle_segments(cx: f64, cy: f64, r: f64) -> Vec<PathSeg> {
@@ -2072,9 +2110,10 @@ fn circle_segments(cx: f64, cy: f64, r: f64) -> Vec<PathSeg> {
 }
 
 /// Bubble renderer: a scatter layout (both axes are value axes) whose point
-/// marks are circles sized by the series' `sizes`, area-proportional per
-/// Excel's default policy. Points with a missing, non-finite or non-positive
-/// size draw no bubble — never an invented one.
+/// marks are circles sized by the series' `sizes` — area-proportional per
+/// Excel's default policy, diameter-proportional under `sizeRepresents="w"`,
+/// all scaled by `bubbleScale`. Points with a missing, non-finite or
+/// non-positive size draw no bubble — never an invented one.
 fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
     let (x0, y0, w, h) = plot_rect();
     let mut xlo = f64::INFINITY;
@@ -2141,11 +2180,23 @@ fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
 
     let n_slot = chart.cat_count().max(1);
     let slot = w / n_slot as f64;
+    // Sizing policy: area (default, √ ratio) or width (`sizeRepresents="w"`,
+    // linear ratio); `bubbleScale` scales the diameter (factor pct/100, spec
+    // range 0–300 %, clamped — a negative scale yields no bubble, never a
+    // negative radius). Non-finite input is malformed and uses the default.
+    let scale = chart
+        .bubble_scale_pct
+        .filter(|pct| pct.is_finite())
+        .map_or(1.0, |pct| pct.clamp(0.0, 300.0) / 100.0);
     for (si, s) in chart.series.iter().enumerate() {
         let color = series_color(si);
         for (i, &y) in s.values.iter().enumerate() {
             let size = s.sizes.get(i).copied().unwrap_or(f64::NAN);
-            let r = bubble_radius(size, max_size);
+            let r = if chart.size_is_width {
+                bubble_radius_width(size, max_size)
+            } else {
+                bubble_radius(size, max_size)
+            } * scale;
             if r <= 0.0 {
                 continue;
             }
@@ -3240,6 +3291,296 @@ mod tests {
         ] {
             assert_eq!(bubble_radius(size, max), 0.0, "size={size} max={max}");
         }
+    }
+
+    #[test]
+    fn bubble_radius_width_scales_diameter_linearly() {
+        // The `sizeRepresents="w"` policy: the diameter follows the size
+        // value, so the radius grows linearly with the ratio.
+        assert_eq!(bubble_radius_width(100.0, 100.0), BUBBLE_MAX_RADIUS);
+        assert!(
+            (bubble_radius_width(25.0, 100.0) - BUBBLE_MAX_RADIUS / 4.0).abs() < 1e-9,
+            "quarter size ⇒ quarter radius"
+        );
+        for (size, max) in [(-1.0, 100.0), (f64::NAN, 100.0), (5.0, 0.0), (5.0, f64::NAN)] {
+            assert_eq!(bubble_radius_width(size, max), 0.0, "size={size} max={max}");
+        }
+    }
+
+    /// `(cx, cy, radius)` of every filled circle (cubic-arc) shape, sorted by
+    /// ascending centre X.
+    fn circles(blocks: &[Block]) -> Vec<(f64, f64, f64)> {
+        let mut out: Vec<(f64, f64, f64)> = shapes(blocks)
+            .into_iter()
+            .filter(|s| {
+                s.fill.is_some()
+                    && s.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..)))
+            })
+            .filter_map(|s| {
+                let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+                for seg in &s.segments {
+                    match seg {
+                        PathSeg::Move(x, _) | PathSeg::Line(x, _) => {
+                            xmin = xmin.min(*x);
+                            xmax = xmax.max(*x);
+                        }
+                        PathSeg::Cubic(_, _, _, _, x, _) => {
+                            xmin = xmin.min(*x);
+                            xmax = xmax.max(*x);
+                        }
+                        PathSeg::Close => {}
+                    }
+                }
+                let r = (xmax - xmin) / 2.0;
+                match s.segments.first() {
+                    Some(PathSeg::Move(x, y)) => Some((x - r, *y, r)),
+                    _ => None,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    /// All table cell texts of the first `Table` block, flattened.
+    fn table_cell_texts(blocks: &[Block]) -> Vec<String> {
+        first_table(blocks)
+            .map(|t| {
+                t.rows
+                    .iter()
+                    .flat_map(|r| r.cells.iter().map(cell_str))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A `c:bubbleChart` with one series: X = 1/2/3, Y = 10/20/30, sizes
+    /// 5/50/95, through numRef caches. `extra` injects plot-level elements
+    /// (sizeRepresents, bubbleScale…).
+    fn bubble_chart_xml(extra: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt>
+        </c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>30</c:v></c:pt>
+        </c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>5</c:v></c:pt><c:pt idx="1"><c:v>50</c:v></c:pt><c:pt idx="2"><c:v>95</c:v></c:pt>
+        </c:numCache></c:numRef></c:bubbleSize>
+      </c:ser>
+      {extra}
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    #[test]
+    fn bubble_chart_renders_area_proportional_bubbles() {
+        // Excel's default policy (size represents area): radii follow
+        // √(size/max); centres sit at the scatter positions of X = 1, 2, 3.
+        let blocks = parse_chart(&bubble_chart_xml(""));
+        let cs = circles(&blocks);
+        assert_eq!(cs.len(), 3, "one bubble per point: {cs:?}");
+        let r_max = cs[2].2;
+        assert!(
+            r_max > 0.0 && (cs[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {cs:?}"
+        );
+        assert!(
+            (cs[1].2 / r_max - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "middle bubble ∝ √(50/95): {cs:?}"
+        );
+        for (c, ex) in cs.iter().zip([46.0, 257.0, 468.0]) {
+            assert!((c.0 - ex).abs() < 0.5, "bubble at its X: {cs:?}");
+        }
+        // No polyline (the old Line misclassification is gone).
+        assert!(
+            !shapes(&blocks)
+                .iter()
+                .any(|s| s.fill.is_none() && s.segments.len() >= 3),
+            "no fake line rendering"
+        );
+        // The accessible table carries Series / X / Y / Size.
+        let cells = table_cell_texts(&blocks);
+        for want in ["Series", "X", "Y", "Size", "S1", "95", "30", "3"] {
+            assert!(cells.iter().any(|c| c == want), "cell {want:?}: {cells:?}");
+        }
+    }
+
+    #[test]
+    fn bubble_chart_multiple_series_share_one_scale() {
+        // Two series, sizes 50/100 and 25/50: the radius scale spans the
+        // chart-wide maximum (100) — ratios √.25, √.5, √.5, 1.
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>A</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>5</c:v></c:pt><c:pt idx="1"><c:v>6</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:numCache><c:pt idx="0"><c:v>50</c:v></c:pt><c:pt idx="1"><c:v>100</c:v></c:pt></c:numCache></c:numRef></c:bubbleSize>
+      </c:ser>
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>B</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>7</c:v></c:pt><c:pt idx="1"><c:v>8</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:numCache><c:pt idx="0"><c:v>25</c:v></c:pt><c:pt idx="1"><c:v>50</c:v></c:pt></c:numCache></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#;
+        let blocks = parse_chart(xml);
+        let cs = circles(&blocks);
+        assert_eq!(cs.len(), 4, "one bubble per point per series: {cs:?}");
+        let r_max = cs.iter().map(|c| c.2).fold(0.0f64, f64::max);
+        let mut ratios: Vec<f64> = cs.iter().map(|c| c.2 / r_max).collect();
+        ratios.sort_by(f64::total_cmp);
+        let expected = [0.5, 0.5f64.sqrt(), 0.5f64.sqrt(), 1.0];
+        for (got, want) in ratios.iter().zip(expected) {
+            assert!(
+                (got - want).abs() < 0.01,
+                "chart-wide scale: {ratios:?} vs {expected:?}"
+            );
+        }
+        // Two series ⇒ two distinct fill colours among the bubbles.
+        let fills: std::collections::BTreeSet<String> = shapes(&blocks)
+            .iter()
+            .filter(|s| {
+                s.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..)))
+            })
+            .filter_map(|s| s.fill.map(|f| format!("{f:?}")))
+            .collect();
+        assert_eq!(fills.len(), 2, "series colours: {fills:?}");
+        let cells = table_cell_texts(&blocks);
+        for want in ["A", "B", "100", "25"] {
+            assert!(cells.iter().any(|c| c == want), "cell {want:?}: {cells:?}");
+        }
+    }
+
+    #[test]
+    fn bubble_chart_width_policy_uses_linear_radii() {
+        // sizeRepresents="w": the *diameter* is proportional to the size, so
+        // the radius grows LINEARLY — r50/r95 = 50/95, r5/r95 = 5/95 (not
+        // the square-root ratios of the area policy).
+        let blocks = parse_chart(&bubble_chart_xml(r#"<c:sizeRepresents val="w"/>"#));
+        let cs = circles(&blocks);
+        assert_eq!(cs.len(), 3, "one bubble per point: {cs:?}");
+        let r_max = cs[2].2;
+        assert!(
+            r_max > 0.0 && (cs[1].2 / r_max - 50.0 / 95.0).abs() < 0.01,
+            "linear ratio 50/95: {cs:?}"
+        );
+        assert!(
+            (cs[0].2 / r_max - 5.0 / 95.0).abs() < 0.01,
+            "linear ratio 5/95: {cs:?}"
+        );
+        for (c, ex) in cs.iter().zip([46.0, 257.0, 468.0]) {
+            assert!((c.0 - ex).abs() < 0.5, "bubble at its X: {cs:?}");
+        }
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "95"), "sizes preserved: {cells:?}");
+    }
+
+    #[test]
+    fn bubble_chart_scale_150_enlarges_every_radius() {
+        // bubbleScale 150 (diameter factor 1.5 on the area policy): the max
+        // radius becomes 12 × 1.5 = 18 pt, ratios unchanged (√(5/95)).
+        let blocks = parse_chart(&bubble_chart_xml(r#"<c:bubbleScale val="150"/>"#));
+        let cs = circles(&blocks);
+        assert_eq!(cs.len(), 3, "one bubble per point: {cs:?}");
+        let r_max = cs[2].2;
+        assert!(
+            (r_max - 18.0).abs() < 0.01,
+            "scale 150 ⇒ max radius 18 pt: {cs:?}"
+        );
+        assert!(
+            (cs[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "area ratios preserved under scaling: {cs:?}"
+        );
+        for (c, ex) in cs.iter().zip([46.0, 257.0, 468.0]) {
+            assert!((c.0 - ex).abs() < 0.5, "centres do not move: {cs:?}");
+        }
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "95"), "sizes preserved: {cells:?}");
+    }
+
+    #[test]
+    fn bubble_chart_scale_is_clamped_to_the_spec_range() {
+        // ST_BubbleScale spans 0–300 %: a negative scale clamps to 0 (no
+        // bubble — valid geometry, never a negative radius); 500 % clamps to
+        // 300 % (max radius 36 pt).
+        let negative = parse_chart(&bubble_chart_xml(r#"<c:bubbleScale val="-50"/>"#));
+        assert!(
+            circles(&negative).is_empty(),
+            "negative scale ⇒ clamp 0 ⇒ no bubble: {:?}",
+            circles(&negative)
+        );
+        let oversized = parse_chart(&bubble_chart_xml(r#"<c:bubbleScale val="500"/>"#));
+        let cs = circles(&oversized);
+        assert_eq!(cs.len(), 3, "clamped, still rendered: {cs:?}");
+        assert!(
+            (cs[2].2 - 36.0).abs() < 0.01,
+            "scale 500 ⇒ clamp 300 ⇒ max radius 36 pt: {cs:?}"
+        );
+        let non_finite = parse_chart(&bubble_chart_xml(r#"<c:bubbleScale val="NaN"/>"#));
+        let cs = circles(&non_finite);
+        assert_eq!(cs.len(), 3, "invalid scale uses the default: {cs:?}");
+        assert!(
+            cs.iter().all(|(x, y, r)| x.is_finite() && y.is_finite() && r.is_finite()),
+            "NaN scale never creates non-finite geometry: {cs:?}"
+        );
+        assert!((cs[2].2 - 12.0).abs() < 0.01, "default max radius: {cs:?}");
+    }
+
+    #[test]
+    fn bubble_chart_skips_invalid_sizes() {
+        // Sizes 0 / −5 / 90: non-positive values draw no bubble (never an
+        // invented one); the single valid point gets the max radius.
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>30</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:numCache><c:pt idx="0"><c:v>0</c:v></c:pt><c:pt idx="1"><c:v>-5</c:v></c:pt><c:pt idx="2"><c:v>90</c:v></c:pt></c:numCache></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#;
+        let blocks = parse_chart(xml);
+        let cs = circles(&blocks);
+        assert_eq!(cs.len(), 1, "invalid sizes skipped: {cs:?}");
+        assert!(cs[0].2 > 0.0, "the valid bubble keeps its radius");
+    }
+
+    #[test]
+    fn bubble_chart_without_size_cache_draws_no_bubbles() {
+        // No c:bubbleSize at all: sizes are unknown — draw no bubble rather
+        // than invent a uniform size; axes and table remain.
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#;
+        let blocks = parse_chart(xml);
+        assert!(circles(&blocks).is_empty(), "no invented bubbles");
+        assert!(!blocks.is_empty(), "axes/table still emitted");
     }
 
     const BAR_CHART: &str = r#"<?xml version="1.0"?>

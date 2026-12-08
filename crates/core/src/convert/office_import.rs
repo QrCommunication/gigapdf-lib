@@ -3588,17 +3588,26 @@ pub fn xlsx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
             true,
         ));
         images.extend(
-            xlsx_drawing_images(zip, *n, xml, &mut resources)
+            xlsx_drawing_parts(zip, *n, xml, &mut resources)
                 .into_iter()
-                .map(|drawing| Block {
-                    frame: Some(model::Rect::new(
-                        drawing.x,
-                        drawing.y,
-                        drawing.image.size_pt.map(|s| s.0).unwrap_or(0.0),
-                        drawing.image.size_pt.map(|s| s.1).unwrap_or(0.0),
-                    )),
-                    kind: BlockKind::Image(drawing.image),
-                    ..Block::default()
+                .flat_map(|drawing| match drawing {
+                    XlsxDrawing::Image(drawing) => vec![Block {
+                        frame: Some(model::Rect::new(
+                            drawing.x,
+                            drawing.y,
+                            drawing.image.size_pt.map(|s| s.0).unwrap_or(0.0),
+                            drawing.image.size_pt.map(|s| s.1).unwrap_or(0.0),
+                        )),
+                        kind: BlockKind::Image(drawing.image),
+                        ..Block::default()
+                    }],
+                    // A chart: anchor the whole block group at the anchor's
+                    // origin (each block keeps the chart canvas's own layout,
+                    // like the PPTX path).
+                    XlsxDrawing::Chart(chart) => place_graphic_blocks(
+                        chart.blocks,
+                        Some(model::Rect::new(chart.x, chart.y, chart.width, chart.height)),
+                    ),
                 }),
         );
     }
@@ -3624,6 +3633,43 @@ struct XlsxDrawingImage {
     image: model::ImageRef,
 }
 
+/// A chart anchored in a worksheet (a `graphicFrame` with a `c:chart`
+/// reference), lowered to model blocks by
+/// [`chart::parse_chart`](crate::convert::chart::parse_chart), with the
+/// anchor's origin and size in points.
+#[derive(Debug, Clone)]
+struct XlsxDrawingChart {
+    row: usize,
+    col: usize,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    blocks: Vec<Block>,
+}
+
+/// A drawing anchored in a worksheet: an image or a chart.
+#[derive(Debug, Clone)]
+enum XlsxDrawing {
+    Image(XlsxDrawingImage),
+    Chart(XlsxDrawingChart),
+}
+
+impl XlsxDrawing {
+    fn row(&self) -> usize {
+        match self {
+            XlsxDrawing::Image(i) => i.row,
+            XlsxDrawing::Chart(c) => c.row,
+        }
+    }
+    fn col(&self) -> usize {
+        match self {
+            XlsxDrawing::Image(i) => i.col,
+            XlsxDrawing::Chart(c) => c.col,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct XlsxAnchorMarker {
     col: usize,
@@ -3632,12 +3678,16 @@ struct XlsxAnchorMarker {
     row_off: f64,
 }
 
-fn xlsx_drawing_images(
+/// Collect the drawings anchored in a worksheet — images and charts — by
+/// resolving worksheet → drawing part → drawing rels. Charts (`graphicFrame`
+/// with a `c:chart` reference) are lowered to model blocks via
+/// [`chart::parse_chart`](crate::convert::chart::parse_chart).
+fn xlsx_drawing_parts(
     zip: &BTreeMap<String, Vec<u8>>,
     sheet_n: usize,
     sheet_xml: &str,
     resources: &mut BTreeMap<u64, model::ImageResource>,
-) -> Vec<XlsxDrawingImage> {
+) -> Vec<XlsxDrawing> {
     let mut sheet = Xml::new(sheet_xml);
     let mut drawing_rid = None;
     while let Some(tok) = sheet.next() {
@@ -3683,7 +3733,7 @@ fn xlsx_drawing_images(
         if !matches!(anchor, "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor") {
             continue;
         }
-        if let Some(image) = xlsx_drawing_anchor(
+        if let Some(drawing) = xlsx_drawing_anchor(
             &mut xml,
             anchor,
             zip,
@@ -3692,7 +3742,7 @@ fn xlsx_drawing_images(
             &drawing_rels,
             resources,
         ) {
-            out.push(image);
+            out.push(drawing);
         }
     }
     out
@@ -3706,7 +3756,7 @@ fn xlsx_drawing_anchor(
     drawing_dir: &str,
     rels: &BTreeMap<String, String>,
     resources: &mut BTreeMap<u64, model::ImageResource>,
-) -> Option<XlsxDrawingImage> {
+) -> Option<XlsxDrawing> {
     let mut from = XlsxAnchorMarker::default();
     let mut to = XlsxAnchorMarker::default();
     let mut marker: Option<bool> = None;
@@ -3714,6 +3764,7 @@ fn xlsx_drawing_anchor(
     let mut extent: Option<(f64, f64)> = None;
     let mut absolute_pos: Option<(f64, f64)> = None;
     let mut rid: Option<String> = None;
+    let mut chart_rid: Option<String> = None;
     let mut alt: Option<String> = None;
     let mut crop: Option<[f64; 4]> = None;
 
@@ -3736,6 +3787,10 @@ fn xlsx_drawing_anchor(
                     rid = attr(&attrs, "embed")
                         .or_else(|| attr(&attrs, "link"))
                         .map(str::to_string);
+                }
+                // `<c:chart r:id="…"/>` inside a graphicFrame's graphicData.
+                "chart" => {
+                    chart_rid = attr(&attrs, "id").map(str::to_string);
                 }
                 "cNvPr" => {
                     alt = attr(&attrs, "descr")
@@ -3793,9 +3848,29 @@ fn xlsx_drawing_anchor(
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
+    // A chart frame wins over an image blip when both appear (a graphicFrame
+    // carries no blip in practice).
+    if let Some(chart_rid) = chart_rid {
+        let target = rels.get(&chart_rid)?;
+        let key = resolve_rel_part(drawing_dir, target);
+        let bytes = zip.get(&key)?;
+        let blocks = crate::convert::chart::parse_chart(&String::from_utf8_lossy(bytes));
+        if blocks.is_empty() {
+            return None;
+        }
+        return Some(XlsxDrawing::Chart(XlsxDrawingChart {
+            row: from.row,
+            col: from.col,
+            x: start_x,
+            y: start_y,
+            width,
+            height,
+            blocks,
+        }));
+    }
     let target = rels.get(&rid?)?;
     let key = resolve_rel_part(drawing_dir, target);
-    Some(XlsxDrawingImage {
+    Some(XlsxDrawing::Image(XlsxDrawingImage {
         row: from.row,
         col: from.col,
         x: start_x,
@@ -3806,7 +3881,7 @@ fn xlsx_drawing_anchor(
             size_pt: Some((width, height)),
             crop,
         },
-    })
+    }))
 }
 
 fn xlsx_anchor_point(sheet_xml: &str, marker: XlsxAnchorMarker) -> (f64, f64) {
@@ -14660,9 +14735,9 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
             .cloned()
             .unwrap_or_else(|| format!("Sheet {n}"));
         body.push_str(&format!("<h2>{}</h2>", escaped(&title)));
-        let images = xlsx_drawing_images(zip, *n, xml, &mut resources);
+        let drawings = xlsx_drawing_parts(zip, *n, xml, &mut resources);
         body.push_str(&xlsx_sheet_table_with_images(
-            xml, &shared, &styles, &images, &resources,
+            xml, &shared, &styles, &drawings, &resources,
         ));
     }
     if sheets.is_empty() {
@@ -14687,7 +14762,7 @@ fn xlsx_sheet_table_with_images(
     xml: &str,
     shared: &[String],
     styles: &XlsxStyles,
-    images: &[XlsxDrawingImage],
+    drawings: &[XlsxDrawing],
     resources: &BTreeMap<u64, model::ImageResource>,
 ) -> String {
     use model::CellValue;
@@ -14746,11 +14821,11 @@ fn xlsx_sheet_table_with_images(
                      row_style: &str,
                      row_cells: &mut Vec<(usize, String, Option<String>, String)>,
                      out: &mut String| {
-        for drawing in images.iter().filter(|image| image.row == row) {
-            if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col) {
+        for drawing in drawings.iter().filter(|d| d.row() == row) {
+            if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col()) {
                 row_cells.push((
-                    drawing.col,
-                    xlsx_drawing_images_html(row, drawing.col, images, resources),
+                    drawing.col(),
+                    xlsx_drawing_html(row, drawing.col(), drawings, resources),
                     None,
                     String::new(),
                 ));
@@ -14870,8 +14945,8 @@ fn xlsx_sheet_table_with_images(
                             }
                         };
                         let mut content = escaped(resolved.trim());
-                        content.push_str(&xlsx_drawing_images_html(
-                            row_idx, cell_col, images, resources,
+                        content.push_str(&xlsx_drawing_html(
+                            row_idx, cell_col, drawings, resources,
                         ));
                         row_cells.push((
                             cell_col,
@@ -14895,9 +14970,9 @@ fn xlsx_sheet_table_with_images(
             },
         }
     }
-    let image_rows: BTreeSet<usize> = images
+    let image_rows: BTreeSet<usize> = drawings
         .iter()
-        .map(|image| image.row)
+        .map(|d| d.row())
         .filter(|row| !rendered_rows.contains(row))
         .collect();
     for row in image_rows {
@@ -14907,36 +14982,56 @@ fn xlsx_sheet_table_with_images(
     out
 }
 
-fn xlsx_drawing_images_html(
+/// HTML for every drawing (image or chart) anchored at (`row`, `col`):
+/// images as embedded data-URI `<img>`, charts as their vector SVG (or the
+/// data-table fallback) inside a relative box of the anchor's size.
+fn xlsx_drawing_html(
     row: usize,
     col: usize,
-    images: &[XlsxDrawingImage],
+    drawings: &[XlsxDrawing],
     resources: &BTreeMap<u64, model::ImageResource>,
 ) -> String {
     let mut out = String::new();
-    for drawing in images
+    for drawing in drawings
         .iter()
-        .filter(|image| image.row == row && image.col == col)
+        .filter(|d| d.row() == row && d.col() == col)
     {
-        let Some(resource) = resources.get(&drawing.image.resource) else {
-            continue;
-        };
-        let Some((width, height)) = drawing.image.size_pt else {
-            continue;
-        };
-        let mime = match resource.format.as_str() {
-            "jpeg" | "jpg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            _ => "image/png",
-        };
-        let alt = escaped(drawing.image.alt.as_deref().unwrap_or(""));
-        out.push_str(&format!(
-            "<img alt=\"{alt}\" width=\"{}\" height=\"{}\" src=\"data:{mime};base64,{}\"/>",
-            fmt_pt(width),
-            fmt_pt(height),
-            super::base64(&resource.bytes),
-        ));
+        match drawing {
+            XlsxDrawing::Image(drawing) => {
+                let Some(resource) = resources.get(&drawing.image.resource) else {
+                    continue;
+                };
+                let Some((width, height)) = drawing.image.size_pt else {
+                    continue;
+                };
+                let mime = match resource.format.as_str() {
+                    "jpeg" | "jpg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "webp" => "image/webp",
+                    _ => "image/png",
+                };
+                let alt = escaped(drawing.image.alt.as_deref().unwrap_or(""));
+                out.push_str(&format!(
+                    "<img alt=\"{alt}\" width=\"{}\" height=\"{}\" src=\"data:{mime};base64,{}\"/>",
+                    fmt_pt(width),
+                    fmt_pt(height),
+                    super::base64(&resource.bytes),
+                ));
+            }
+            XlsxDrawing::Chart(chart) => {
+                let inner = chart_blocks_to_html(&chart.blocks);
+                if !inner.is_empty() {
+                    // Anchor-sized viewport; the chart keeps its canvas size and
+                    // clips, matching the PPTX graphic-frame convention.
+                    out.push_str(&format!(
+                        "<div style=\"position:relative;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
+                        fmt_pt(chart.width),
+                        fmt_pt(chart.height),
+                        inner
+                    ));
+                }
+            }
+        }
     }
     out
 }
@@ -34579,6 +34674,156 @@ mod tests {
         assert!(
             html.contains("data:image/png;base64,"),
             "embedded pixels: {html}"
+        );
+    }
+
+    /// A complete XLSX package: one worksheet whose drawing anchors a
+    /// `graphicFrame`/`c:chart` (via drawing rels) to a Bubble chart part with
+    /// numRef caches (X = 1/2/3, Y = 10/20/30, sizes 5/50/95).
+    fn xlsx_bubble_chart_fixture() -> BTreeMap<String, Vec<u8>> {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            br#"<workbook><sheets><sheet name="Sheet1"/></sheets></workbook>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            br#"<worksheet xmlns:r="r"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Data</t></is></c></row></sheetData><drawing r:id="rIdDrawing"/></worksheet>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/worksheets/_rels/sheet1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdDrawing" Target="../drawings/drawing1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            r#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="r"><xdr:twoCellAnchor>
+              <xdr:from><xdr:col>1</xdr:col><xdr:colOff>12700</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>25400</xdr:rowOff></xdr:from>
+              <xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>4</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>
+              <xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart"/></a:graphicData></a:graphic></xdr:graphicFrame>
+            </xdr:twoCellAnchor></xdr:wsDr>"#.as_bytes().to_vec(),
+        );
+        parts.insert(
+            "xl/drawings/_rels/drawing1.xml.rels".into(),
+            br#"<Relationships><Relationship Id="rIdChart" Target="../charts/chart1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt>
+        </c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>30</c:v></c:pt>
+        </c:numCache></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>5</c:v></c:pt><c:pt idx="1"><c:v>50</c:v></c:pt><c:pt idx="2"><c:v>95</c:v></c:pt>
+        </c:numCache></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#.as_bytes().to_vec(),
+        );
+        parts
+    }
+
+    /// `(cx, cy, radius)` of every filled circle (cubic-arc) shape among the
+    /// page blocks, sorted by ascending centre X (canvas-local segments).
+    fn page_bubble_circles(doc: &Document) -> Vec<(f64, f64, f64)> {
+        let mut out: Vec<(f64, f64, f64)> = doc.sections[0]
+            .pages
+            .iter()
+            .flat_map(|p| &p.blocks)
+            .filter_map(|b| match &b.kind {
+                BlockKind::Shape(s) => Some(s),
+                _ => None,
+            })
+            .filter(|s| {
+                s.fill.is_some()
+                    && s.segments
+                        .iter()
+                        .any(|seg| matches!(seg, crate::content::vector::PathSeg::Cubic(..)))
+            })
+            .filter_map(|s| {
+                let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+                for seg in &s.segments {
+                    match seg {
+                        crate::content::vector::PathSeg::Move(x, _)
+                        | crate::content::vector::PathSeg::Line(x, _)
+                        | crate::content::vector::PathSeg::Cubic(_, _, _, _, x, _) => {
+                            xmin = xmin.min(*x);
+                            xmax = xmax.max(*x);
+                        }
+                        crate::content::vector::PathSeg::Close => {}
+                    }
+                }
+                let r = (xmax - xmin) / 2.0;
+                match s.segments.first() {
+                    Some(crate::content::vector::PathSeg::Move(x, y)) => Some((x - r, *y, r)),
+                    _ => None,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn xlsx_model_renders_anchored_bubble_chart() {
+        let doc = xlsx_to_model(&xlsx_bubble_chart_fixture());
+        let blocks = &doc.sections[0].pages[0].blocks;
+        // Three bubbles, area-proportional (√ ratios), no fake line polyline.
+        let circles = page_bubble_circles(&doc);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        assert!(
+            !blocks.iter().any(|b| matches!(&b.kind, BlockKind::Shape(s)
+                if s.fill.is_none() && s.segments.len() >= 3)),
+            "no fake line rendering"
+        );
+        // The vector figure is anchored at the twoCellAnchor origin
+        // (col 1 + 1 pt, row 2 + 2 pt = x 65, y 32).
+        assert!(
+            blocks.iter().any(|b| matches!(&b.kind, BlockKind::Shape(_))
+                && b.frame.is_some_and(|f| (f.x - 65.0).abs() < 0.01 && (f.y - 32.0).abs() < 0.01)),
+            "chart anchored at (65, 32): {:?}",
+            blocks.iter().map(|b| b.frame).collect::<Vec<_>>()
+        );
+        // The accessible data table carries Series / X / Y / Size.
+        let table = blocks.iter().find_map(|b| match &b.kind {
+            BlockKind::Table(t) => Some(t),
+            _ => None,
+        });
+        assert!(table.is_some(), "bubble data table present");
+        let json = doc.to_json();
+        assert!(json.contains("Size"), "size column: {json}");
+        assert!(json.contains("95"), "sizes preserved: {json}");
+    }
+
+    #[test]
+    fn xlsx_html_renders_anchored_bubble_chart() {
+        let html = xlsx_body_html(&xlsx_bubble_chart_fixture());
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "at least the three filled bubbles: {html}"
+        );
+        assert!(
+            html.contains("width:127pt"),
+            "anchor-sized wrapper: {html}"
+        );
+        assert!(html.contains("S1"), "series name in legend: {html}");
+        // A real figure was drawn: no data-table fallback (its `Size` header).
+        assert!(
+            !html.contains(">Size<"),
+            "no data-table fallback when the plot renders: {html}"
         );
     }
 
