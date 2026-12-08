@@ -7,6 +7,22 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.69] - 2026-12-08
+
+### Added
+
+- Render horizontal OOXML 3D bars natively in every marker shape: box, cylinder,
+  cone, coneToMax, pyramid and pyramidToMax. Reuse the converging geometry
+  through an oriented 3D projection that preserves circular cross-sections,
+  world-space painter ordering and external/internal cap rules.
+- Swap value and category axes correctly, with the first category on top,
+  vertical value grids, left category labels, horizontal value titles and data
+  labels at positive/negative value ends. Clustered, stacked and percentStacked
+  groups, gap width/depth and below/opposite-side cameras are covered. Visible
+  low-end box faces and cylinder caps are mirrored for negative bars, preventing
+  open ends under the default camera. Unknown shapes retain explicit fallbacks.
+  Public SDK API unchanged.
+
 ## [0.125.68] - 2026-12-08
 
 ### Fixed

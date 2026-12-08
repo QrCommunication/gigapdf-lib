@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.69] - 2026-12-08
+
+### Added
+
+- Render horizontal OOXML 3D bars in all six box/cylinder/cone/pyramid shapes,
+  including `ToMax`, negative values and stacked/percent groups. Preserve circular
+  sections, depth order, caps, swapped axes and value-end labels. Negative box
+  and cylinder bars retain their visible low-end caps. Unknown shapes keep
+  explicit fallbacks. Public SDK API unchanged.
+
 ## [0.125.68] - 2026-12-08
 
 ### Fixed

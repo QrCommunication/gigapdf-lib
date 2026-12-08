@@ -109,8 +109,8 @@ pub(crate) enum ChartKind {
     OfPie,
     /// `c:stockChart` — HLC / OHLC candlesticks (rendered by `chart_stock`).
     Stock,
-    /// `c:bar3DChart` — 3D columns (rendered by `chart_3d`). Only the
-    /// vertical (`barDir=col`) form renders natively (all `c:shape` values).
+    /// `c:bar3DChart` — 3D bars (rendered by `chart_3d`). Both directions
+    /// (`barDir=col` and `barDir=bar`) render natively, in every `c:shape`.
     Bar3D,
     /// `c:line3DChart` — per-series line planes in depth (by `chart_3d`).
     Line3D,
@@ -272,6 +272,8 @@ pub(crate) struct Chart {
     pub(crate) view3d: Option<super::chart_3d::View3D>,
     /// `c:shape` of a `c:bar3DChart` (`None` = the schema default `box`).
     pub(crate) bar3d_shape: Option<super::chart_3d::Bar3DShape>,
+    /// `c:barDir` of a `c:bar3DChart` (`None` = the schema default `col`).
+    pub(crate) bar3d_dir: Option<super::chart_3d::Bar3DDir>,
     /// `c:gapDepth` percentage of a 3D chart (`None` = the default 150).
     pub(crate) gap_depth_pct: Option<f64>,
     /// `c:overlap` percentage of a `c:bar3DChart` (`None` = the schema default).
@@ -975,14 +977,14 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "barDir" => {
                         if current_plot == Some(ChartKind::Bar3D) {
-                            // Horizontal 3D bars are a different geometry the
-                            // 3D renderer does not cover: explicit fallback,
-                            // never a rotated fake.
-                            if attr(&attrs, "val").is_some_and(|v| v.eq_ignore_ascii_case("bar")) {
-                                chart.kind = ChartKind::Unsupported;
-                                chart.unsupported_tag =
-                                    Some("bar3DChart (barDir=bar)".to_string());
-                            }
+                            // Both directions render natively; an unrecognized
+                            // value keeps the schema default `col`.
+                            chart.bar3d_dir =
+                                Some(if attr(&attrs, "val").is_some_and(|v| v.eq_ignore_ascii_case("bar")) {
+                                    super::chart_3d::Bar3DDir::Bar
+                                } else {
+                                    super::chart_3d::Bar3DDir::Col
+                                });
                         } else if let Some(v) = attr(&attrs, "val") {
                             let bar_kind = if v.eq_ignore_ascii_case("bar") {
                                 ChartKind::Bar
@@ -3240,8 +3242,8 @@ pub(crate) fn draw_cat_axis_title(chart: &Chart, out: &mut Vec<Block>, vertical:
 }
 
 /// Place the value-axis title centred below the value (X) axis labels — used by
-/// the horizontal-bar chart, whose value axis is the bottom X axis.
-fn draw_val_axis_title_below(chart: &Chart, out: &mut Vec<Block>) {
+/// the horizontal-bar charts (2D and 3D), whose value axis is the bottom X axis.
+pub(crate) fn draw_val_axis_title_below(chart: &Chart, out: &mut Vec<Block>) {
     if chart.val_axis_title.is_empty() {
         return;
     }
