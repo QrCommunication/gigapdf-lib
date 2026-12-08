@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.58] - 2026-12-08
+
+### Added
+
+- Resolve workbook defined names in XLSX and PPTX embedded XLSX chart formulas.
+  Support case-insensitive global names, sheet-qualified local names with local
+  shadowing, definitions containing simple ranges or unions, and bounded aliases
+  (up to 8 hops with cycle detection). Preserve the 100,000-cell budget, cache
+  priority and lazy workbook loading.
+- Reject unknown, external, constant and dynamic definitions without fabricated
+  data. BIFF `NAME` records in embedded XLS, unqualified sheet-local names and
+  dynamic formulas remain unresolved. Public SDK API unchanged.
+
 ## [0.125.57] - 2026-12-08
 
 ### Added

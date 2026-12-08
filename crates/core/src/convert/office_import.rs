@@ -3852,6 +3852,69 @@ fn collect_ref_cells(
     out
 }
 
+/// Workbook defined names (`<definedNames>`), global and sheet-local, keyed
+/// case-insensitively (look-ups lowercase the query).
+#[derive(Default)]
+struct DefinedNames {
+    /// Global names: lowercased name → formula text.
+    global: std::collections::HashMap<String, String>,
+    /// Sheet-local names: `(workbook sheet index, lowercased name)` → formula.
+    local: std::collections::HashMap<(usize, String), String>,
+}
+
+/// Parse the `<definedNames>` block of a workbook part. `localSheetId` is the
+/// 0-based workbook sheet index the name is scoped to.
+fn parse_defined_names(xml: &str) -> DefinedNames {
+    let mut out = DefinedNames::default();
+    let mut x = Xml::new(xml);
+    let mut name: Option<String> = None;
+    let mut sheet_id: Option<usize> = None;
+    let mut buf = String::new();
+    while let Some(tok) = x.next() {
+        match tok {
+            Tok::Open(el, attrs, _) if local(&el) == "definedName" => {
+                name = attr(&attrs, "name").map(str::to_string);
+                sheet_id = attr(&attrs, "localSheetId").and_then(|v| v.parse::<usize>().ok());
+                buf.clear();
+            }
+            Tok::Text(t) => buf.push_str(&t),
+            Tok::Close(el) if local(&el) == "definedName" => {
+                if let Some(name) = name.take() {
+                    let key = name.to_ascii_lowercase();
+                    match sheet_id.take() {
+                        Some(idx) => {
+                            out.local.insert((idx, key), buf.trim().to_string());
+                        }
+                        None => {
+                            out.global.insert(key, buf.trim().to_string());
+                        }
+                    }
+                }
+                buf.clear();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Does `s` look like a defined-name token (letter/`_`/`\` start, then
+/// letters, digits, `.` or `_`)? Cell references and constants never match;
+/// anything containing operators, quotes or parens is rejected, so dynamic
+/// formulas (`OFFSET(…)`, `INDIRECT(…)`) stay unresolved.
+fn is_defined_name_token(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '\\')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+}
+
+/// Deepest defined-name aliasing the resolver follows (`A` → `B` → range);
+/// longer chains and cycles resolve to nothing.
+const MAX_DEFINED_NAME_DEPTH: usize = 8;
+
 /// Lazily resolve chart `c:f` formulas against the workbook's worksheets for
 /// [`chart::parse_chart_with_resolver`](crate::convert::chart::parse_chart_with_resolver).
 /// Each referenced sheet is parsed once (memoized) through `xlsx_sheet_model`
@@ -3865,6 +3928,8 @@ struct XlsxChartRefResolver<'a> {
     /// as `xlsx_to_model`).
     names: Vec<String>,
     sheet_parts: Vec<(usize, String)>,
+    /// Workbook defined names (global + sheet-local), for name references.
+    defined_names: DefinedNames,
     cells: std::collections::HashMap<String, Option<SheetCellMap>>,
 }
 
@@ -3874,9 +3939,12 @@ impl<'a> XlsxChartRefResolver<'a> {
         shared: std::borrow::Cow<'a, [String]>,
         styles: std::borrow::Cow<'a, XlsxStyles>,
     ) -> Self {
-        let names = zip
-            .get("xl/workbook.xml")
+        let workbook = zip.get("xl/workbook.xml");
+        let names = workbook
             .map(|b| parse_sheet_names(&String::from_utf8_lossy(b)))
+            .unwrap_or_default();
+        let defined_names = workbook
+            .map(|b| parse_defined_names(&String::from_utf8_lossy(b)))
             .unwrap_or_default();
         let mut sheet_parts: Vec<(usize, String)> = zip
             .iter()
@@ -3892,18 +3960,70 @@ impl<'a> XlsxChartRefResolver<'a> {
             styles,
             names,
             sheet_parts,
+            defined_names,
             cells: std::collections::HashMap::new(),
         }
     }
 
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
-        let zones = parse_chart_ref(formula)?;
+        let zones = parse_chart_ref(formula).or_else(|| self.defined_name_zones(formula))?;
         let mut out = Vec::new();
         for (sheet, r0, c0, r1, c1) in &zones {
             let cells = self.sheet_cells(sheet)?;
             out.extend(collect_ref_cells(cells, *r0, *c0, *r1, *c1));
         }
         Some(out)
+    }
+
+    /// Resolve a formula that is a defined name — bare global (`MesDonnées`)
+    /// or sheet-qualified (`Data!Vals`, where the LOCAL definition scoped to
+    /// that sheet wins over the global one, per Excel) — to the zones its
+    /// definition expands to (a range or a union, via [`parse_chart_ref`]).
+    /// Aliases chain with a bounded depth and cycle detection; constants,
+    /// dynamic formulas and unknown names yield `None` (no fabrication).
+    fn defined_name_zones(&mut self, formula: &str) -> Option<Vec<ChartRefZone>> {
+        let f = formula.trim();
+        let f = f.strip_prefix('=').unwrap_or(f);
+        if f.contains('[') {
+            return None;
+        }
+        let mut visited: std::collections::HashSet<(Option<String>, String)> =
+            std::collections::HashSet::new();
+        let mut current = f.to_string();
+        for _ in 0..MAX_DEFINED_NAME_DEPTH {
+            // A plain range/union parses: resolution complete.
+            if let Some(zones) = parse_chart_ref(&current) {
+                return Some(zones);
+            }
+            let (sheet, name) = match split_sheet_prefix(&current) {
+                Some((sheet, rest)) if is_defined_name_token(rest) => {
+                    (Some(sheet), rest.to_string())
+                }
+                _ if is_defined_name_token(&current) => (None, current.clone()),
+                _ => return None,
+            };
+            let key = name.to_ascii_lowercase();
+            if !visited.insert((sheet.clone(), key.clone())) {
+                return None; // cycle
+            }
+            current = self.defined_name(sheet.as_deref(), &key)?;
+        }
+        None // depth budget exceeded
+    }
+
+    /// Look up a defined name: the sheet-LOCAL definition first (when the
+    /// reference is sheet-qualified), then the global one.
+    fn defined_name(&self, sheet: Option<&str>, key_lower: &str) -> Option<String> {
+        if let Some(sheet_name) = sheet {
+            let idx = self
+                .names
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(sheet_name))?;
+            if let Some(f) = self.defined_names.local.get(&(idx, key_lower.to_string())) {
+                return Some(f.clone());
+            }
+        }
+        self.defined_names.global.get(key_lower).cloned()
     }
 
     /// The typed cells of one sheet (memoized parse), `None` when the name is
@@ -7949,7 +8069,7 @@ fn pptx_chart_blocks(
     // Uncached `c:f` references resolve against the chart's embedded workbook
     // (`c:externalData` → `ppt/embeddings/*.xlsx`). The workbook is opened
     // LAZILY at the first genuinely uncached field — a fully cached chart
-    // never pays the unzip. Missing/invalid/non-XLSX embeddings resolve to
+    // never pays the unzip. Missing or invalid embeddings resolve to
     // nothing, keeping the plain cache-only behaviour (no fabrication).
     let mut resolver: Option<Option<EmbeddedWorkbook>> = None;
     crate::convert::chart::parse_chart_with_resolver(&chart_xml, &mut |formula| {
@@ -8023,7 +8143,7 @@ impl XlsChartRefResolver {
 /// An embedded workbook opened for chart-reference resolution: a modern
 /// `.xlsx` package or a legacy `.xls` binary.
 enum EmbeddedWorkbook {
-    Xlsx(XlsxChartRefResolver<'static>),
+    Xlsx(Box<XlsxChartRefResolver<'static>>),
     Xls(XlsChartRefResolver),
 }
 
@@ -8070,11 +8190,11 @@ fn pptx_embedded_workbook_resolver(
             .get("xl/styles.xml")
             .map(|b| parse_xlsx_styles(&String::from_utf8_lossy(b), &theme))
             .unwrap_or_default();
-        Some(EmbeddedWorkbook::Xlsx(XlsxChartRefResolver::new(
+        Some(EmbeddedWorkbook::Xlsx(Box::new(XlsxChartRefResolver::new(
             &embedded,
             std::borrow::Cow::Owned(shared),
             std::borrow::Cow::Owned(styles),
-        )))
+        ))))
     } else if lower.ends_with(".xls") {
         XlsChartRefResolver::from_bytes(bytes).map(EmbeddedWorkbook::Xls)
     } else {
@@ -36882,6 +37002,292 @@ mod tests {
     /// Parse the union fixture chart with the union XLSX (shortcut).
     fn xls_friendly_doc(chart_xml: &str) -> Document {
         xlsx_to_model(&xlsx_chart_union_fixture(chart_xml))
+    }
+
+    /// A workbook.xml with one "Data" sheet plus `<definedNames>` (the raw
+    /// XML fragment, inserted verbatim — globals and locals as given).
+    fn workbook_with_defined_names(defs: &str) -> Vec<u8> {
+        format!(
+            r#"<workbook><sheets><sheet name="Data"/></sheets><definedNames>{defs}</definedNames></workbook>"#
+        )
+        .into_bytes()
+    }
+
+    /// The chart XML with the given `c:f` texts per field (no caches).
+    fn ref_chart_xml(tx: &str, xval: &str, yval: &str, sizes: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:tx><c:strRef><c:f>{tx}</c:f></c:strRef></c:tx>
+        <c:xVal><c:numRef><c:f>{xval}</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>{yval}</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>{sizes}</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    #[test]
+    fn xlsx_model_resolves_global_defined_names() {
+        // No caches, no A1 refs: every field is a workbook-level defined name
+        // (SerX/SerY/SerS ranges, SerName a single cell; SerXA is an ALIAS
+        // chain SerXA → SerX).
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            workbook_with_defined_names(
+                r#"<definedName name="SerX">Data!$A$1:$A$3</definedName>
+<definedName name="SerXA">SerX</definedName>
+<definedName name="SerY">Data!$B$1:$B$3</definedName>
+<definedName name="SerS">Data!$C$1:$C$3</definedName>
+<definedName name="SerName">Data!$D$1</definedName>"#,
+            ),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("SerName", "SerXA", "SERY", "sers").into_bytes(), // case-insensitive keys
+        );
+        let doc = xlsx_to_model(&parts);
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            r_max > 0.0 && (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "smallest bubble ∝ √(5/95): {circles:?}"
+        );
+        let json = doc.to_json();
+        assert!(json.contains("Bubbles"), "series name via SerName: {json}");
+    }
+
+    #[test]
+    fn xlsx_model_resolves_defined_name_as_union() {
+        // The defined name's definition IS a union (supported syntax).
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            workbook_with_defined_names(
+                r#"<definedName name="SerY">(Data!$B$1:$B$2,Data!$B$4:$B$5)</definedName>"#,
+            ),
+        );
+        // Extend the sheet with rows 4-5 (union fixture data).
+        let rows = (1..=5)
+            .map(|r| {
+                format!(
+                    "<row r=\"{r}\">{}</row>",
+                    [
+                        num_cell(&format!("A{r}"), r as f64),
+                        num_cell(&format!("B{r}"), (r * 10) as f64),
+                        num_cell(&format!("C{r}"), [5.0, 50.0, 60.0, 95.0, 5.0][r - 1]),
+                    ]
+                    .concat()
+                )
+            })
+            .collect::<String>();
+        parts.insert(
+            "xl/worksheets/sheet1.xml".into(),
+            worksheet_with_cells(&rows).into_bytes(),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml(
+                "Data!$D$1",
+                "Data!$A$1:$A$2",
+                "SerY",
+                "(Data!$C$1:$C$2,Data!$C$4:$C$5)",
+            )
+            .into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        // The union must RESOLVE: 4 points (2 from A1:A2, then the union's
+        // own 4 Y values — x falls back to index 3,4 for the last two).
+        let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
+        assert_eq!(
+            circles.len(),
+            4,
+            "union through a defined name resolves: {circles:?}"
+        );
+        // Radii prove the union's Y values 10/20/40/50 — and the sizes.
+        let json = doc.to_json();
+        let table_start = json.find("\"t\":\"table\"").unwrap_or(json.len());
+        let table_json = &json[table_start..];
+        assert!(
+            table_json.contains("\"text\":\"40\""),
+            "Y from the union's second zone in the chart table: {table_json}"
+        );
+    }
+
+    #[test]
+    fn xlsx_model_local_defined_name_shadows_global() {
+        // Global `Vals` → B1:B3 (10/20/30); LOCAL on Data (index 0) `Vals` →
+        // A1:A3 (1/2/3). `Data!Vals` must use the LOCAL definition (Excel
+        // scoping), while a bare `Vals` uses the global one.
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            workbook_with_defined_names(
+                r#"<definedName name="Vals">Data!$B$1:$B$3</definedName>
+<definedName name="Vals" localSheetId="0">Data!$A$1:$A$3</definedName>"#,
+            ),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("Data!$D$1", "Data!$A$1:$A$3", "Data!Vals", "Data!$C$1:$C$3").into_bytes(),
+        );
+        let doc = xlsx_to_model(&parts);
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "local name resolves: {circles:?}");
+        // The chart's own data table (Series/X/Y/Size header) proves the
+        // LOCAL values 1/2/3 — never the global 10/20/30.
+        let chart_table_text: String = blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| t.rows.iter())
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(chart_table_text.contains("Size"), "chart table: {chart_table_text}");
+        assert!(
+            chart_table_text.contains("3"),
+            "local Vals wins: Y = 1/2/3: {chart_table_text}"
+        );
+        assert!(
+            !chart_table_text.contains("30"),
+            "global B-values must not leak into the chart table: {chart_table_text}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_resolves_defined_names_in_embedding() {
+        // The embedded XLSX workbook defines SerX/SerY/SerS; the chart names
+        // them (no caches).
+        let mut z = ZipWriter::new();
+        z.add_stored(
+            "xl/workbook.xml",
+            &workbook_with_defined_names(
+                r#"<definedName name="SerX">Data!$A$1:$A$2</definedName>
+<definedName name="SerY">Data!$B$1:$B$2</definedName>
+<definedName name="SerS">Data!$C$1:$C$2</definedName>"#,
+            ),
+        );
+        let rows = [
+            format!(
+                "<row r=\"1\">{}</row>",
+                [num_cell("A1", 1.0), num_cell("B1", 10.0), num_cell("C1", 50.0)].concat()
+            ),
+            format!(
+                "<row r=\"2\">{}</row>",
+                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 95.0)].concat()
+            ),
+        ]
+        .concat();
+        z.add_stored(
+            "xl/worksheets/sheet1.xml",
+            format!("<worksheet><sheetData>{rows}</sheetData></worksheet>").as_bytes(),
+        );
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>SerX</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>SerY</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>SerS</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#;
+        let wb = z.finish();
+        let text = pptx_chart_embedding_text_parts(chart, true);
+        let refs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let slide = pptx_model_slide_parts(
+            &refs,
+            &[("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx", wb.as_slice())],
+        );
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 2, "one bubble per point: {circles:?}");
+        let ratio = circles[0].2 / circles[1].2;
+        assert!(
+            (ratio - (50.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "defined-name sizes resolve: {circles:?}"
+        );
+    }
+
+    #[test]
+    fn xlsx_html_resolves_global_defined_names() {
+        let mut parts = xlsx_chart_ref_fixture();
+        parts.insert(
+            "xl/workbook.xml".into(),
+            workbook_with_defined_names(
+                r#"<definedName name="SerX">Data!$A$1:$A$3</definedName>
+<definedName name="SerY">Data!$B$1:$B$3</definedName>
+<definedName name="SerS">Data!$C$1:$C$3</definedName>
+<definedName name="SerName">Data!$D$1</definedName>"#,
+            ),
+        );
+        parts.insert(
+            "xl/charts/chart1.xml".into(),
+            ref_chart_xml("SerName", "SerX", "SerY", "SerS").into_bytes(),
+        );
+        let html = xlsx_body_html(&parts);
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(html.contains("Bubbles"), "series name in legend: {html}");
+    }
+
+    #[test]
+    fn xlsx_chart_defined_name_cycles_unknown_and_over_budget_invent_nothing() {
+        for defs in [
+            // Self-referential cycle.
+            r#"<definedName name="Boucle">Boucle</definedName>"#,
+            // Unknown name (no definition at all).
+            r#"<definedName name="Autre">Data!$A$1</definedName>"#,
+            // Definition over the 100k budget.
+            r#"<definedName name="Enorme">Data!$A$1:$A$100001</definedName>"#,
+        ] {
+            let mut parts = xlsx_chart_ref_fixture();
+            parts.insert("xl/workbook.xml".into(), workbook_with_defined_names(defs));
+            let yref = if defs.contains("Enorme") {
+                "Enorme"
+            } else if defs.contains("Boucle") {
+                "Boucle"
+            } else {
+                "Inconnu"
+            };
+            parts.insert(
+                "xl/charts/chart1.xml".into(),
+                ref_chart_xml("Data!$D$1", "Data!$A$1:$A$3", yref, "Data!$C$1:$C$3").into_bytes(),
+            );
+            let doc = xlsx_to_model(&parts);
+            assert!(
+                blocks_bubble_circles(&doc.sections[0].pages[0].blocks).is_empty(),
+                "no bubbles from {defs}"
+            );
+            assert!(
+                !doc.sections[0].pages[0]
+                    .blocks
+                    .iter()
+                    .any(|b| matches!(b.kind, BlockKind::Table(_))),
+                "no chart table from {defs}"
+            );
+        }
     }
 
     fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {

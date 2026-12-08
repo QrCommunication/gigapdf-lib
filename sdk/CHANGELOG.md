@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.58] - 2026-12-08
+
+### Added
+
+- Resolve XLSX and embedded-XLSX chart defined names: global, sheet-qualified
+  local with shadowing, range/union definitions and bounded aliases with cycle
+  detection. Preserve cell budgets and lazy/cache behavior; reject unknown,
+  external, constant and dynamic definitions safely. BIFF NAME records,
+  unqualified local names and dynamic formulas remain unresolved. Public SDK API
+  unchanged.
+
 ## [0.125.57] - 2026-12-08
 
 ### Added
