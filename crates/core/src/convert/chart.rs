@@ -110,7 +110,7 @@ pub(crate) enum ChartKind {
     /// `c:stockChart` — HLC / OHLC candlesticks (rendered by `chart_stock`).
     Stock,
     /// `c:bar3DChart` — 3D columns (rendered by `chart_3d`). Only the
-    /// vertical (`barDir=col`) `box`/`cylinder` forms render natively.
+    /// vertical (`barDir=col`) form renders natively (all `c:shape` values).
     Bar3D,
     /// `c:line3DChart` — per-series line planes in depth (by `chart_3d`).
     Line3D,
@@ -1430,17 +1430,6 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
             if !canonical {
                 chart.kind = ChartKind::Unsupported;
                 chart.unsupported_tag = Some("stockChart".to_string());
-            }
-        }
-        // Converging-tip bar shapes (cone/pyramid families) would be a
-        // truncated fake: keep the explicit named fallback for them.
-        ChartKind::Bar3D => {
-            if let Some(name) = chart
-                .bar3d_shape
-                .and_then(super::chart_3d::unsupported_shape_name)
-            {
-                chart.kind = ChartKind::Unsupported;
-                chart.unsupported_tag = Some(format!("bar3DChart (shape={name})"));
             }
         }
         _ => {}

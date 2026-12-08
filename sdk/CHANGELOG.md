@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.67] - 2026-12-08
+
+### Added
+
+- Render OOXML `cone`, `coneToMax`, `pyramid` and `pyramidToMax` 3D markers as
+  native projected vectors, including curved caps, straight pyramid faces,
+  negative values and continuous stacked silhouettes. Horizontal 3D bars and
+  unknown shapes keep explicit fallbacks; BIFF bar-shape records remain unread.
+  Public SDK API unchanged.
+
 ## [0.125.66] - 2026-12-08
 
 ### Added

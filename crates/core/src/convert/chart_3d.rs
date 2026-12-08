@@ -6,10 +6,12 @@
 //! **Specified by ECMA-376 (parsed and honoured)**: `c:view3D` — `rotX`
 //! (−90..90, default 15), `rotY` (0..360, default 20), `hPercent` (5..500,
 //! default 100), `depthPercent` (20..2000, default 100), `rAngAx` (default 0),
-//! `perspective` (0..100, default 30); `bar3DChart`'s `barDir`/`grouping`/
-//! `shape` (`box`, `cylinder`)/`gapWidth`/`gapDepth`/`overlap`;
+//! `perspective` (0..100, default 30); `bar3DChart`'s `barDir=col`, `grouping`,
+//! `shape` (`box`, `cylinder`, `cone`, `coneToMax`, `pyramid`,
+//! `pyramidToMax`), `gapWidth` and `gapDepth`;
 //! `line3DChart`/`area3DChart`'s `grouping`/`gapDepth`; `pie3DChart`'s
-//! `firstSliceAng`.
+//! `firstSliceAng`. `barDir=bar` is parsed but retains a named fallback;
+//! `overlap` is parsed but not yet applied.
 //!
 //! **Rendering choices (not published by Excel, calibrated — do not read as
 //! spec)**: the camera distance `d = frontDiag / tan(fov/2)` with
@@ -25,9 +27,6 @@
 //!
 //! # Honest limits (never faked)
 //!
-//! - `cone`/`coneToMax`/`pyramid`/`pyramidToMax` bar shapes: NOT rendered —
-//!   converging-tip geometry would be a rough truncated fake, so these
-//!   variants keep the explicit named fallback (see `chart.rs` validation).
 //! - `barDir=bar` (horizontal 3D bars): named fallback.
 //! - `c:serAx` (series-axis labels), `c:serLines`, and wall `spPr` textures
 //!   are parsed-tolerated but ignored (the walls use flat light greys).
@@ -84,25 +83,17 @@ pub(crate) enum Bar3DShape {
     Box,
     /// `cylinder` — circular cross-section.
     Cylinder,
-    /// `cone` — converging tip: NOT natively rendered (named fallback).
+    /// `cone` — a full cone: base at the baseline, apex at the value.
     Cone,
-    /// `coneToMax` — full-height cone: NOT natively rendered (named fallback).
+    /// `coneToMax` — the cone aimed at the axis maximum, truncated at the
+    /// value (a frustum; the axis-maximum bar is a full cone).
     ConeToMax,
-    /// `pyramid` — converging tip: NOT natively rendered (named fallback).
+    /// `pyramid` — a full pyramid: square base at the baseline, apex at the
+    /// value.
     Pyramid,
-    /// `pyramidToMax` — full-height pyramid: NOT natively rendered (fallback).
+    /// `pyramidToMax` — the pyramid aimed at the axis maximum, truncated at
+    /// the value.
     PyramidToMax,
-}
-
-/// The `c:shape` values this engine refuses to fake, for the fallback signal.
-pub(crate) fn unsupported_shape_name(shape: Bar3DShape) -> Option<&'static str> {
-    match shape {
-        Bar3DShape::Box | Bar3DShape::Cylinder => None,
-        Bar3DShape::Cone => Some("cone"),
-        Bar3DShape::ConeToMax => Some("coneToMax"),
-        Bar3DShape::Pyramid => Some("pyramid"),
-        Bar3DShape::PyramidToMax => Some("pyramidToMax"),
-    }
 }
 
 // ─────────────────────────────── projection ─────────────────────────────────
@@ -540,6 +531,182 @@ fn box_prism_blocks(
         .collect()
 }
 
+/// The cross-section multipliers at the bottom (`y0`) and top (`y1`) of a bar
+/// segment, for the converging shapes (cone/pyramid families): the section
+/// shrinks linearly from full size at the baseline (`y_base`) to a point at
+/// `y_apex` — the height the COMPLETE cone/pyramid would reach (specified
+/// semantics: plain shapes converge at the value; `…ToMax` shapes are the
+/// full shape aimed at the axis maximum, truncated at the value). A
+/// degenerate (zero-height) complete shape degrades to a plain prism section.
+fn taper_factors(y0: f64, y1: f64, y_base: f64, y_apex: f64) -> (f64, f64) {
+    let d = y_apex - y_base;
+    if d.abs() < 1e-9 {
+        return (1.0, 1.0);
+    }
+    (
+        ((y_apex - y0) / d).clamp(0.0, 1.0),
+        ((y_apex - y1) / d).clamp(0.0, 1.0),
+    )
+}
+
+/// The blocks of a pyramid or truncated pyramid: straight-edged tapering
+/// faces (side, flat top, front), in the box prisms' emission order.
+/// `f0`/`f1` are the cross-section multipliers at `y0`/`y1` (0 = the apex);
+/// the section tapers in BOTH x and z, like a box that shrinks to its tip.
+fn pyramid_blocks(
+    proj: &Projection,
+    rect: (f64, f64, f64, f64),
+    z_back: f64,
+    z_front: f64,
+    side_x0: bool,
+    taper: (f64, f64),
+    color: [f64; 3],
+) -> Vec<Block> {
+    let (f0, f1) = taper;
+    let (x0, y0, x1, y1) = rect;
+    let cx = (x0 + x1) / 2.0;
+    let hx = (x1 - x0) / 2.0;
+    let zc = (z_back + z_front) / 2.0;
+    let hz = (z_front - z_back) / 2.0;
+    let p = |x: f64, y: f64, z: f64| proj.project(x, y, z);
+    let s = if side_x0 { -1.0 } else { 1.0 };
+    let mut blocks = Vec::with_capacity(3);
+    // Side face: x = cx + s·hx·f(y), spanning the tapered z extent.
+    blocks.push(poly_block(
+        &[
+            p(cx + s * hx * f0, y0, zc - hz * f0),
+            p(cx + s * hx * f0, y0, zc + hz * f0),
+            p(cx + s * hx * f1, y1, zc + hz * f1),
+            p(cx + s * hx * f1, y1, zc - hz * f1),
+        ],
+        shade(color, 0.25),
+    ));
+    // The flat square at the top end, when it faces the camera: the frustum
+    // plateau of a `pyramidToMax`, or the full base square of a pyramid
+    // hanging below the baseline. A pointed tip (f1 = 0) has none.
+    if f1 > 1e-9 && (proj.oblique || proj.sin_x > 0.0) {
+        blocks.push(poly_block(
+            &[
+                p(cx - hx * f1, y1, zc + hz * f1),
+                p(cx + hx * f1, y1, zc + hz * f1),
+                p(cx + hx * f1, y1, zc - hz * f1),
+                p(cx - hx * f1, y1, zc - hz * f1),
+            ],
+            lighten(color, 0.2),
+        ));
+    }
+    // Front face: z = zc + hz·f(y).
+    blocks.push(poly_block(
+        &[
+            p(cx - hx * f0, y0, zc + hz * f0),
+            p(cx + hx * f0, y0, zc + hz * f0),
+            p(cx + hx * f1, y1, zc + hz * f1),
+            p(cx - hx * f1, y1, zc + hz * f1),
+        ],
+        color,
+    ));
+    blocks
+}
+
+/// The blocks of a cone or truncated cone: the lateral surface (one path) and
+/// the elliptical cap of the end whose face is visible — the frustum plateau
+/// seen from above, or the base disk of a cone hanging below the baseline.
+/// `f0`/`f1` are the radius multipliers at `y0`/`y1` (0 = the apex); the
+/// radius follows the x width, as for the cylinder.
+fn cone_blocks(
+    proj: &Projection,
+    rect: (f64, f64, f64, f64),
+    z_back: f64,
+    z_front: f64,
+    f0: f64,
+    f1: f64,
+    color: [f64; 3],
+) -> Vec<Block> {
+    let (x0, y0, x1, y1) = rect;
+    let cx = (x0 + x1) / 2.0;
+    let r = (x1 - x0) / 2.0;
+    let zc = (z_back + z_front) / 2.0;
+    // The projected ellipse of the section circle at height `y`, via the four
+    // projected axis points (same documented approximation as the cylinder
+    // cap — exact under orthographic projection).
+    let ellipse = |y: f64, f: f64| {
+        let m = proj.project(cx, y, zc);
+        let px0 = proj.project(cx - r * f, y, zc);
+        let px1 = proj.project(cx + r * f, y, zc);
+        let pz0 = proj.project(cx, y, zc - r * f);
+        let pz1 = proj.project(cx, y, zc + r * f);
+        (
+            m,
+            ((px1.0 - px0.0) / 2.0, (px1.1 - px0.1) / 2.0),
+            ((pz1.0 - pz0.0) / 2.0, (pz1.1 - pz0.1) / 2.0),
+        )
+    };
+    let (m0, u0, v0) = ellipse(y0, f0);
+    let (m1, u1, v1) = ellipse(y1, f1);
+    let on = |e: ((f64, f64), (f64, f64), (f64, f64)), a: f64| {
+        let (m, u, v) = e;
+        (
+            m.0 + u.0 * a.cos() + v.0 * a.sin(),
+            m.1 + u.1 * a.cos() + v.1 * a.sin(),
+        )
+    };
+    let (e0, e1) = ((m0, u0, v0), (m1, u1, v1));
+
+    // The silhouette tangency angles, as for the cylinder: θ = t0 and t0+π
+    // (the visible half is θ ∈ (t0, t0+π)).
+    let t0 = if proj.oblique {
+        0.0
+    } else {
+        proj.sin_y.atan2(proj.cos_y)
+    };
+    // The end whose circular face is visible: the top end from an
+    // above-camera, the bottom end from below.
+    let above = proj.oblique || proj.sin_x > 0.0;
+    let (cap_end_visible_bottom, cap_end_visible_top) = (!above, above);
+    // At each end: the FAR half-arc when that end's cap is visible (the tube
+    // then tucks under the cap, as for the cylinder top), else the NEAR
+    // half-arc (the true silhouette of the lateral surface). A pointed apex
+    // (f ≈ 0) collapses to its centre point.
+    let mut tube = Vec::new();
+    let b0 = on(e0, t0);
+    tube.push(PathSeg::Move(b0.0, b0.1));
+    if f0 > 1e-9 {
+        let (a0, a1) = if cap_end_visible_bottom {
+            (t0, t0 - std::f64::consts::PI)
+        } else {
+            (t0, t0 + std::f64::consts::PI)
+        };
+        ellipse_axes_arc(&mut tube, e0.0, e0.1, e0.2, a0, a1);
+    }
+    let t1 = on(e1, t0 + std::f64::consts::PI);
+    tube.push(PathSeg::Line(t1.0, t1.1));
+    if f1 > 1e-9 {
+        let (a0, a1) = if cap_end_visible_top {
+            (t0 + std::f64::consts::PI, t0 + std::f64::consts::TAU)
+        } else {
+            (t0 + std::f64::consts::PI, t0)
+        };
+        ellipse_axes_arc(&mut tube, e1.0, e1.1, e1.2, a0, a1);
+    }
+    tube.push(PathSeg::Close);
+
+    let mut blocks = vec![shape_block(tube, Some(color), None, 0.0)];
+    // The visible cap, drawn over the tube (which reaches under it).
+    let (f_cap, e_cap) = if cap_end_visible_top {
+        (f1, e1)
+    } else {
+        (f0, e0)
+    };
+    if f_cap > 1e-9 {
+        let start = on(e_cap, 0.0);
+        let mut cap = vec![PathSeg::Move(start.0, start.1)];
+        ellipse_axes_arc(&mut cap, e_cap.0, e_cap.1, e_cap.2, 0.0, std::f64::consts::TAU);
+        cap.push(PathSeg::Close);
+        blocks.push(shape_block(cap, Some(lighten(color, 0.2)), None, 0.0));
+    }
+    blocks
+}
+
 /// The blocks of a cylinder prism: the front tube (with the cap's visible
 /// half-arc) and the full projected cap ellipse. The cap circle lives in the
 /// XZ plane at the prism top; its projection is approximated by the ellipse
@@ -625,6 +792,34 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
     let y_base = mapv(0.0_f64.clamp(lo, hi));
     let shape = chart.bar3d_shape.unwrap_or_default();
     let side_x0 = proj.side_x0_visible();
+    let normv = |raw: f64, ci: usize| {
+        if percent {
+            let tot: f64 = chart
+                .series
+                .iter()
+                .map(|s2| s2.values.get(ci).copied().unwrap_or(0.0).abs())
+                .sum();
+            if tot > 0.0 { raw / tot } else { 0.0 }
+        } else {
+            raw
+        }
+    };
+    // Per-category stack totals (positive, negative) in plotted units: plain
+    // cone/pyramid stacks taper toward the top of the WHOLE stack, so the
+    // totals are needed before the segments are drawn.
+    let mut stack_top = vec![(0.0_f64, 0.0_f64); n_cat];
+    if stacked {
+        for (ci, st) in stack_top.iter_mut().enumerate() {
+            for s2 in &chart.series {
+                let v = normv(s2.values.get(ci).copied().unwrap_or(0.0), ci);
+                if v >= 0.0 {
+                    st.0 += v;
+                } else {
+                    st.1 += v;
+                }
+            }
+        }
+    }
 
     // Painter primitives: (depth key, blocks in emission order).
     let mut prims: Vec<(f64, Vec<Block>)> = Vec::new();
@@ -647,16 +842,7 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
         let z_mid = (z_back + z_front) / 2.0;
         for (ci, acc_ci) in acc.iter_mut().enumerate() {
             let raw = s.values.get(ci).copied().unwrap_or(0.0);
-            let v = if percent {
-                let tot: f64 = chart
-                    .series
-                    .iter()
-                    .map(|s2| s2.values.get(ci).copied().unwrap_or(0.0).abs())
-                    .sum();
-                if tot > 0.0 { raw / tot } else { 0.0 }
-            } else {
-                raw
-            };
+            let v = normv(raw, ci);
             let (yb, yt) = if stacked {
                 if v >= 0.0 {
                     let y0 = mapv(acc_ci.0);
@@ -680,8 +866,38 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
             let blocks = match shape {
                 Bar3DShape::Box => box_prism_blocks(&proj, rect, z_back, z_front, side_x0, color),
                 Bar3DShape::Cylinder => cylinder_prism_blocks(&proj, rect, z_back, z_front, color),
-                // chart.rs' validation already routed these to the fallback.
-                _ => Vec::new(),
+                Bar3DShape::Cone
+                | Bar3DShape::ConeToMax
+                | Bar3DShape::Pyramid
+                | Bar3DShape::PyramidToMax => {
+                    // The height the COMPLETE cone/pyramid would reach —
+                    // plain shapes converge at the value itself, while
+                    // `…ToMax` shapes aim at the axis extreme in the value's
+                    // direction and are truncated at the value (ECMA-376).
+                    // For stacked plain shapes, one silhouette converging at
+                    // the whole stack's top is a documented rendering choice.
+                    let y_apex = match shape {
+                        Bar3DShape::Cone | Bar3DShape::Pyramid if stacked => {
+                            if v >= 0.0 {
+                                mapv(stack_top[ci].0)
+                            } else {
+                                mapv(stack_top[ci].1)
+                            }
+                        }
+                        Bar3DShape::Cone | Bar3DShape::Pyramid => {
+                            if v >= 0.0 { yt } else { yb }
+                        }
+                        _ => {
+                            if v >= 0.0 { mapv(hi) } else { mapv(lo) }
+                        }
+                    };
+                    let (f0, f1) = taper_factors(yb, yt, y_base, y_apex);
+                    if matches!(shape, Bar3DShape::Cone | Bar3DShape::ConeToMax) {
+                        cone_blocks(&proj, rect, z_back, z_front, f0, f1, color)
+                    } else {
+                        pyramid_blocks(&proj, rect, z_back, z_front, side_x0, (f0, f1), color)
+                    }
+                }
             };
             prims.push((key, blocks));
             if let Some(text) = data_label(chart, si, ci, raw, &cats) {
@@ -1034,6 +1250,48 @@ mod tests {
             .collect()
     }
 
+    /// Every segment END point of a shape (curve end points included, control
+    /// points excluded) — the outline samples of a curved silhouette.
+    fn all_endpoints(s: &Shape) -> Vec<(f64, f64)> {
+        s.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                PathSeg::Move(x, y) | PathSeg::Line(x, y) => Some((*x, *y)),
+                PathSeg::Cubic(.., x, y) => Some((*x, *y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The x-span of the outline endpoints in a band along the extreme y of
+    /// the shape (`top` = the highest band, else the lowest). The band is
+    /// generous (25 % of the height + 2 pt) so a shallow cap/base arc is
+    /// measured whole, while a converging apex stays isolated.
+    fn band_width(pts: &[(f64, f64)], top: bool) -> f64 {
+        let ymin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let ymax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        let band = (ymax - ymin) * 0.25 + 2.0;
+        let edge = if top { ymax } else { ymin };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(x, y) in pts {
+            if (y - edge).abs() <= band {
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        if lo > hi {
+            return 0.0;
+        }
+        hi - lo
+    }
+
+    /// The x-span of all outline endpoints.
+    fn x_span(pts: &[(f64, f64)]) -> f64 {
+        let lo = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let hi = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    }
+
     fn polygon_area(pts: &[(f64, f64)]) -> f64 {
         let mut a = 0.0;
         for i in 0..pts.len() {
@@ -1061,6 +1319,16 @@ mod tests {
     }
 
     fn bar3d_xml(shape: Option<&str>, grouping: Option<&str>, extras: &str) -> String {
+        bar3d_xml_vals(shape, grouping, (10.0, 30.0), (20.0, 15.0), extras)
+    }
+
+    fn bar3d_xml_vals(
+        shape: Option<&str>,
+        grouping: Option<&str>,
+        v1: (f64, f64),
+        v2: (f64, f64),
+        extras: &str,
+    ) -> String {
         let shape_xml = shape
             .map(|s| format!(r#"<c:shape val="{s}"/>"#))
             .unwrap_or_default();
@@ -1080,8 +1348,8 @@ mod tests {
     </c:bar3DChart>
   </c:plotArea></c:chart>
 </c:chartSpace>"#,
-            s1 = ser("S1", 10.0, 30.0),
-            s2 = ser("S2", 20.0, 15.0),
+            s1 = ser("S1", v1.0, v1.1),
+            s2 = ser("S2", v2.0, v2.1),
         )
     }
 
@@ -1348,20 +1616,323 @@ mod tests {
     }
 
     #[test]
-    fn bar3d_cone_and_pyramid_fall_back() {
-        for shape in ["cone", "coneToMax", "pyramid", "pyramidToMax"] {
-            let blocks = parse_chart(&bar3d_xml(Some(shape), None, ""));
-            let texts = label_texts(&blocks);
+    fn bar3d_cone_converges_to_a_tip() {
+        let blocks = parse_chart(&bar3d_xml(Some("cone"), None, ""));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively, no fallback: {texts:?}"
+        );
+        let (c0, c1) = (series_color(0), series_color(1));
+        for c in [c0, c1] {
+            let fronts = filled_with(&blocks, c);
+            assert_eq!(fronts.len(), 2, "one cone side per category");
+            for f in fronts {
+                let pts = all_endpoints(f);
+                assert!(
+                    pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()),
+                    "no NaN/degenerate points: {pts:?}"
+                );
+                // A true cone: the silhouette collapses to a single apex
+                // point at the top — a cylinder's top edge would span the
+                // full width.
+                let top = band_width(&pts, true);
+                let base = band_width(&pts, false);
+                assert!(top < 0.5, "converging tip (not a cylinder): top width {top}");
+                assert!(base > 1.0, "wide circular base: {base}");
+                // The circular base projects to a curve — a pyramid would be
+                // all straight edges.
+                assert!(
+                    f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    "curved base arc: {:?}",
+                    f.segments
+                );
+            }
+        }
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "30"), "data preserved: {cells:?}");
+    }
+
+    #[test]
+    fn bar3d_cone_to_max_is_a_frustum() {
+        // Axis max = 25 (S2's second value): every S1 bar is strictly below
+        // it, hence a truncated frustum; the axis-max bar is a full cone.
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("coneToMax"),
+            None,
+            (10.0, 20.0),
+            (15.0, 25.0),
+            "",
+        ));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively: {texts:?}"
+        );
+        let c0 = series_color(0);
+        let fronts = filled_with(&blocks, c0);
+        assert_eq!(fronts.len(), 2, "frustum sides");
+        let mut by_height: Vec<(f64, f64)> = fronts
+            .iter()
+            .map(|f| {
+                let pts = all_endpoints(f);
+                let ymin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                let ymax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                (ymax - ymin, band_width(&pts, true))
+            })
+            .collect();
+        by_height.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (i, f) in fronts.iter().enumerate() {
+            let pts = all_endpoints(f);
+            let top = band_width(&pts, true);
+            let base = band_width(&pts, false);
+            assert!(top > 0.5, "truncated tip (a cone would be pointed), front {i}: {top}");
+            assert!(top < base * 0.95, "tapered (not a cylinder), front {i}: {top} vs {base}");
+        }
+        // The truncation tracks the value (the full cone would reach the axis
+        // max): the taller bar has the narrower flat tip.
+        let (_, short_tip) = by_height[0];
+        let (_, tall_tip) = by_height[1];
+        assert!(
+            tall_tip < short_tip - 1.0,
+            "tip width tracks the value: tall {tall_tip} vs short {short_tip}"
+        );
+        // The flat tip shows its elliptical cap from above (curved, lightened).
+        let caps = filled_with(&blocks, lighten(c0, 0.2));
+        assert_eq!(caps.len(), 2, "one tip cap per frustum");
+        assert!(
+            caps.iter()
+                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+            "curved tip caps"
+        );
+        // S2 spans 15 and 25 (= the axis max): one frustum, one full cone.
+        let tips1: Vec<f64> = filled_with(&blocks, series_color(1))
+            .iter()
+            .map(|f| band_width(&all_endpoints(f), true))
+            .collect();
+        assert_eq!(tips1.len(), 2);
+        assert!(
+            tips1.iter().any(|&t| t < 0.5),
+            "the axis-max bar is a full cone: {tips1:?}"
+        );
+        assert!(
+            tips1.iter().any(|&t| t > 0.5),
+            "the shorter bar is truncated: {tips1:?}"
+        );
+    }
+
+    #[test]
+    fn bar3d_pyramid_straight_edges_converge() {
+        let blocks = parse_chart(&bar3d_xml(Some("pyramid"), None, ""));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively: {texts:?}"
+        );
+        let (c0, c1) = (series_color(0), series_color(1));
+        for c in [c0, c1] {
+            let fronts = filled_with(&blocks, c);
+            assert_eq!(fronts.len(), 2, "pyramid front faces");
+            for f in &fronts {
+                // Straight edges only — a cone would carry Béziers.
+                assert!(
+                    !f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    "pyramids have straight edges only: {:?}",
+                    f.segments
+                );
+                let pts = all_endpoints(f);
+                assert!(
+                    pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()),
+                    "no NaN/degenerate points: {pts:?}"
+                );
+                assert!(band_width(&pts, true) < 0.5, "converging apex");
+                assert!(band_width(&pts, false) > 1.0, "wide square base");
+            }
+            // The shaded side face is a straight-edged triangle/trapezoid too.
+            let sides = filled_with(&blocks, shade(c, 0.25));
+            assert_eq!(sides.len(), 2, "pyramid side faces");
             assert!(
-                texts.iter().any(|t| t.contains("bar3DChart") && t.contains(shape)),
-                "explicit signal for shape={shape}: {texts:?}"
+                sides
+                    .iter()
+                    .all(|s| !s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                "straight side faces"
+            );
+        }
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "30"), "data preserved: {cells:?}");
+    }
+
+    #[test]
+    fn bar3d_pyramid_to_max_keeps_a_flat_top() {
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("pyramidToMax"),
+            None,
+            (10.0, 20.0),
+            (15.0, 25.0),
+            "",
+        ));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively: {texts:?}"
+        );
+        let c0 = series_color(0);
+        let fronts = filled_with(&blocks, c0);
+        assert_eq!(fronts.len(), 2, "frustum front faces");
+        for (i, f) in fronts.iter().enumerate() {
+            assert!(
+                !f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                "straight edges, front {i}"
+            );
+            let pts = all_endpoints(f);
+            let top = band_width(&pts, true);
+            let base = band_width(&pts, false);
+            assert!(top > 0.5, "flat top (a full pyramid would be pointed), front {i}: {top}");
+            assert!(top < base * 0.95, "tapered (not a box), front {i}: {top} vs {base}");
+        }
+        // A small flat top face (lightened quad), strictly narrower than the
+        // front base — a box's top face would span the full front width.
+        let tops = filled_with(&blocks, lighten(c0, 0.2));
+        assert_eq!(tops.len(), 2, "flat top faces");
+        for t in &tops {
+            assert!(
+                !t.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                "straight top face"
+            );
+            assert!(x_span(&all_endpoints(t)) > 0.5, "non-degenerate top face");
+        }
+        let max_top = tops
+            .iter()
+            .map(|t| x_span(&all_endpoints(t)))
+            .fold(0.0_f64, f64::max);
+        let max_base = fronts
+            .iter()
+            .map(|f| band_width(&all_endpoints(f), false))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_top < max_base * 0.7,
+            "tapered flat tops (not a box): {max_top} vs {max_base}"
+        );
+    }
+
+    #[test]
+    fn bar3d_cone_negative_points_down() {
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("cone"),
+            None,
+            (-20.0, 10.0),
+            (15.0, 5.0),
+            "",
+        ));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively: {texts:?}"
+        );
+        let c0 = series_color(0);
+        let fronts = filled_with(&blocks, c0);
+        assert_eq!(fronts.len(), 2, "both bars rendered");
+        // The negative bar hangs below the baseline, apex pointing DOWN; the
+        // positive one points up.
+        let (mut up, mut down) = (0, 0);
+        for f in &fronts {
+            let pts = all_endpoints(f);
+            assert!(
+                pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()),
+                "no NaN/degenerate points: {pts:?}"
+            );
+            if band_width(&pts, true) < 0.5 {
+                up += 1;
+            }
+            if band_width(&pts, false) < 0.5 {
+                down += 1;
+            }
+        }
+        assert_eq!((up, down), (1, 1), "one cone up, one cone down");
+        // The hanging cone's base disk sits at the baseline facing up: visible
+        // from the default above-camera as one curved lightened cap. The
+        // upward cone has no cap (pointed tip).
+        let caps = filled_with(&blocks, lighten(c0, 0.2));
+        assert_eq!(caps.len(), 1, "base disk of the hanging cone");
+        assert!(
+            caps[0]
+                .segments
+                .iter()
+                .any(|seg| matches!(seg, PathSeg::Cubic(..))),
+            "curved base disk"
+        );
+    }
+
+    #[test]
+    fn bar3d_cone_stacked_shares_one_silhouette() {
+        let blocks = parse_chart(&bar3d_xml(Some("cone"), Some("stacked"), ""));
+        let texts = label_texts(&blocks);
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "rendered natively: {texts:?}"
+        );
+        let lower = filled_with(&blocks, series_color(0));
+        let upper = filled_with(&blocks, series_color(1));
+        assert_eq!(lower.len(), 2, "lower stack segments");
+        assert_eq!(upper.len(), 2, "upper stack segments");
+        // One cone silhouette per category: the lower segment is a frustum
+        // band (it must NOT be its own little cone)…
+        for f in &lower {
+            let pts = all_endpoints(f);
+            assert!(
+                band_width(&pts, true) > 0.5,
+                "lower segment is a frustum band, not its own cone"
+            );
+        }
+        // …and the upper segment ends in the shared cone's tip.
+        for f in &upper {
+            let pts = all_endpoints(f);
+            assert!(
+                band_width(&pts, true) < 0.5,
+                "the stack ends in one cone tip"
             );
             assert!(
-                filled_with(&blocks, series_color(0)).is_empty(),
-                "no fake truncated prisms for {shape}"
+                band_width(&pts, false) > 0.5,
+                "the upper segment sits on the lower one"
             );
-            let cells = table_cell_texts(&blocks);
-            assert!(cells.iter().any(|c| c == "30"), "data preserved: {cells:?}");
+        }
+        // Silhouette continuity: the lower segment's top width equals the
+        // upper segment's bottom width (the shared edge circle).
+        for f0 in &lower {
+            let w0 = band_width(&all_endpoints(f0), true);
+            assert!(
+                upper
+                    .iter()
+                    .any(|f1| (band_width(&all_endpoints(f1), false) - w0).abs() < 1.0),
+                "a shared edge of width {w0}"
+            );
+        }
+    }
+
+    #[test]
+    fn bar3d_cone_to_max_zero_and_axis_max_no_degeneracy() {
+        // v=0: the bar is skipped; v = the axis max with coneToMax: a full
+        // cone (zero-radius tip). Neither must produce NaN or stray shapes.
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("coneToMax"),
+            None,
+            (0.0, 25.0),
+            (15.0, 25.0),
+            "",
+        ));
+        assert_eq!(
+            filled_with(&blocks, series_color(0)).len(),
+            1,
+            "the zero bar is skipped, the axis-max bar is a full cone"
+        );
+        for s in shapes(&blocks) {
+            for p in all_endpoints(s) {
+                assert!(
+                    p.0.is_finite() && p.1.is_finite(),
+                    "no NaN/degenerate points: {:?}",
+                    s.segments
+                );
+            }
         }
     }
 

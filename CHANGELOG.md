@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.67] - 2026-12-08
+
+### Added
+
+- Render all six OOXML 3D bar marker shapes natively: `cone` and `pyramid`
+  converge at the data value, while `coneToMax` and `pyramidToMax` are truncated
+  toward the axis maximum as specified by ECMA-376. Project circular caps with
+  Bézier arcs, taper pyramids in both horizontal axes, preserve negative values
+  and keep stacked segments on one continuous converging silhouette.
+- Horizontal 3D bars and unknown shapes retain explicit fallbacks. BIFF does not
+  yet read its separate bar-shape record; flat shading, perspective and stacked
+  converging silhouettes remain documented rendering choices. Public SDK API
+  unchanged.
+
 ## [0.125.66] - 2026-12-08
 
 ### Added
