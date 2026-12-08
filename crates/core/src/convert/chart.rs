@@ -81,12 +81,12 @@ const PALETTE: [[f64; 3]; 10] = [
 ];
 
 /// A near-black for axis lines and labels.
-const AXIS_RGB: [f64; 3] = [0.20, 0.20, 0.20];
+pub(crate) const AXIS_RGB: [f64; 3] = [0.20, 0.20, 0.20];
 /// A light grey for the plot grid lines.
-const GRID_RGB: [f64; 3] = [0.80, 0.80, 0.80];
+pub(crate) const GRID_RGB: [f64; 3] = [0.80, 0.80, 0.80];
 
 /// The palette colour for series index `i`.
-fn series_color(i: usize) -> [f64; 3] {
+pub(crate) fn series_color(i: usize) -> [f64; 3] {
     PALETTE[i % PALETTE.len()]
 }
 
@@ -105,6 +105,10 @@ pub(crate) enum ChartKind {
     Line,
     /// `c:pieChart` / `c:doughnutChart` (doughnut sets `inner > 0`).
     Pie,
+    /// `c:ofPieChart` — pie-of-pie / bar-of-pie (rendered by `chart_ofpie`).
+    OfPie,
+    /// `c:stockChart` — HLC / OHLC candlesticks (rendered by `chart_stock`).
+    Stock,
     /// `c:areaChart`.
     Area,
     /// `c:scatterChart`.
@@ -118,8 +122,8 @@ pub(crate) enum ChartKind {
     /// visible fallback names the type (title and data table preserved),
     /// never a fake 2D line chart.
     Surface,
-    /// A plot element this engine does not know (`ofPieChart`, `stockChart`,
-    /// 3D variants, future types): never silently rendered as another type —
+    /// A plot element this engine does not know (`sunburstChart`, 3D
+    /// variants, future types): never silently rendered as another type —
     /// the visible fallback names the element ([`Chart::unsupported_tag`]).
     Unsupported,
     /// Several DIFFERENT recognized plot groups in one chart (a combination
@@ -190,13 +194,13 @@ struct DataLabels {
 
 /// One data series.
 #[derive(Debug, Clone, Default)]
-struct Series {
+pub(crate) struct Series {
     /// Series display name (`c:tx`), if any.
-    name: String,
+    pub(crate) name: String,
     /// Category labels (`c:cat`) — may be empty (then indices are used).
-    categories: Vec<String>,
+    pub(crate) categories: Vec<String>,
     /// Y / value numbers (`c:val` or, for scatter, `c:yVal`).
-    values: Vec<f64>,
+    pub(crate) values: Vec<f64>,
     /// X numbers for a scatter series (`c:xVal`); empty for non-scatter.
     x_values: Vec<f64>,
     /// Bubble size values (`c:bubbleSize`); empty for non-bubble charts.
@@ -212,12 +216,12 @@ struct Series {
 
 /// The fully-parsed chart.
 #[derive(Debug, Clone, Default)]
-struct Chart {
+pub(crate) struct Chart {
     kind: ChartKind,
     grouping: Grouping,
     /// Doughnut inner-radius fraction (`0.0` = a solid pie).
     inner_fraction: f64,
-    series: Vec<Series>,
+    pub(crate) series: Vec<Series>,
     /// Optional chart title text.
     title: String,
     /// Whether a `c:legend` element was present.
@@ -235,6 +239,26 @@ struct Chart {
     /// `c:bubbleScale` percentage (`None` = the default 100) — a diameter
     /// factor applied to every bubble, clamped to the spec range 0–300.
     bubble_scale_pct: Option<f64>,
+    /// `c:ofPieType` of an of-pie chart (`None` = the schema default `pie`).
+    pub(crate) of_pie_type: Option<super::chart_ofpie::OfPieKind>,
+    /// `c:splitType` of an of-pie chart (`None` = the schema default `auto`).
+    pub(crate) split_type: Option<super::chart_ofpie::SplitType>,
+    /// `c:splitPos` of an of-pie chart (`None` = the Excel default: 3 points).
+    pub(crate) split_pos: Option<f64>,
+    /// `c:secondPieSize` percentage of an of-pie chart (`None` = 75).
+    pub(crate) second_pie_size: Option<f64>,
+    /// `c:custSplit/c:secondPiePt@idx` point indices of an of-pie chart.
+    pub(crate) cust_split: Vec<usize>,
+    /// Presence of `c:serLines` (connectors between the two of-pie plots).
+    pub(crate) has_ser_lines: bool,
+    /// Presence of `c:hiLowLines` (stock charts).
+    pub(crate) has_hi_low_lines: bool,
+    /// Presence of `c:upDownBars` (OHLC candle bodies).
+    pub(crate) has_up_down_bars: bool,
+    /// Presence of `c:dropLines` (stock charts).
+    pub(crate) has_drop_lines: bool,
+    /// `c:gapWidth` of a stock chart (`None` = the Excel default 150 %).
+    pub(crate) gap_width_pct: Option<f64>,
     /// The local name of an unrecognized `*Chart` plot element
     /// (`ofPieChart`, `bar3DChart`, …), carried into the fallback signal when
     /// `kind` is [`ChartKind::Unsupported`].
@@ -244,7 +268,7 @@ struct Chart {
 impl Chart {
     /// Category labels for the chart: the longest series' categories, falling back
     /// to `1..=n` strings when none are cached.
-    fn categories(&self) -> Vec<String> {
+    pub(crate) fn categories(&self) -> Vec<String> {
         let cats = self
             .series
             .iter()
@@ -769,6 +793,8 @@ fn known_plot_kind(ln: &str) -> Option<ChartKind> {
         "barChart" => ChartKind::Column,
         "lineChart" => ChartKind::Line,
         "pieChart" | "doughnutChart" => ChartKind::Pie,
+        "ofPieChart" => ChartKind::OfPie,
+        "stockChart" => ChartKind::Stock,
         "areaChart" => ChartKind::Area,
         "scatterChart" => ChartKind::Scatter,
         "bubbleChart" => ChartKind::Bubble,
@@ -909,6 +935,62 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "holeSize" => {
                         if let Some(v) = attr(&attrs, "val").and_then(|s| s.parse::<f64>().ok()) {
                             chart.inner_fraction = (v / 100.0).clamp(0.0, 0.95);
+                        }
+                    }
+                    // ── of-pie group settings (`c:ofPieChart`) ─────────────
+                    "ofPieType" => {
+                        if current_plot == Some(ChartKind::OfPie) {
+                            chart.of_pie_type = Some(match attr(&attrs, "val") {
+                                Some(v) if v.eq_ignore_ascii_case("bar") => {
+                                    super::chart_ofpie::OfPieKind::Bar
+                                }
+                                _ => super::chart_ofpie::OfPieKind::Pie,
+                            });
+                        }
+                    }
+                    "splitType" => {
+                        if current_plot == Some(ChartKind::OfPie) {
+                            chart.split_type = attr(&attrs, "val").map(|v| match v {
+                                "cust" => super::chart_ofpie::SplitType::Cust,
+                                "percent" => super::chart_ofpie::SplitType::Percent,
+                                "pos" => super::chart_ofpie::SplitType::Pos,
+                                "val" => super::chart_ofpie::SplitType::Val,
+                                _ => super::chart_ofpie::SplitType::Auto,
+                            });
+                        }
+                    }
+                    "splitPos" => {
+                        if current_plot == Some(ChartKind::OfPie) {
+                            chart.split_pos =
+                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    "secondPieSize" => {
+                        if current_plot == Some(ChartKind::OfPie) {
+                            chart.second_pie_size =
+                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                        }
+                    }
+                    "secondPiePt" => {
+                        if current_plot == Some(ChartKind::OfPie) {
+                            if let Some(i) =
+                                attr(&attrs, "idx").and_then(|v| v.parse::<usize>().ok())
+                            {
+                                chart.cust_split.push(i);
+                            }
+                        }
+                    }
+                    // ── of-pie / stock group decorations ───────────────────
+                    "serLines" => chart.has_ser_lines = true,
+                    "hiLowLines" => chart.has_hi_low_lines = true,
+                    "upDownBars" => chart.has_up_down_bars = true,
+                    "dropLines" => chart.has_drop_lines = true,
+                    // `c:gapWidth` is only honoured for stock charts (the bar
+                    // charts' own gapWidth stays ignored, as before).
+                    "gapWidth" => {
+                        if current_plot == Some(ChartKind::Stock) {
+                            chart.gap_width_pct =
+                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
                         }
                     }
                     "legend" => chart.has_legend = true,
@@ -1146,6 +1228,27 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
             chart.kind = ChartKind::Combination;
         }
     }
+    // Of-pie and stock charts only render natively in their canonical forms
+    // (one series for of-pie; 3/4 equal-length series for stock — the Volume-*
+    // variants would need a second plot). Anything else keeps the honest
+    // named fallback instead of invented geometry.
+    match chart.kind {
+        ChartKind::OfPie if chart.series.len() != 1 => {
+            chart.kind = ChartKind::Unsupported;
+            chart.unsupported_tag = Some("ofPieChart".to_string());
+        }
+        ChartKind::Stock => {
+            let n = chart.series.first().map(|s| s.values.len()).unwrap_or(0);
+            let canonical = matches!(chart.series.len(), 3 | 4)
+                && n > 0
+                && chart.series.iter().all(|s| s.values.len() == n);
+            if !canonical {
+                chart.kind = ChartKind::Unsupported;
+                chart.unsupported_tag = Some("stockChart".to_string());
+            }
+        }
+        _ => {}
+    }
     chart
 }
 
@@ -1330,7 +1433,7 @@ fn fmt_with_code(v: f64, code: Option<&str>) -> String {
 
 /// A `Shape` block spanning the chart canvas, with `segments` in canvas-local
 /// Y-up space, an optional `fill`, and an optional `stroke`/`width`.
-fn shape_block(
+pub(crate) fn shape_block(
     segments: Vec<PathSeg>,
     fill: Option<[f64; 3]>,
     stroke: Option<[f64; 3]>,
@@ -1351,7 +1454,7 @@ fn shape_block(
 
 /// A filled rectangle `Shape` block in **canvas Y-up** coordinates: `(x, y)` is
 /// the lower-left corner, `w`×`h` the size. An optional `stroke` outlines it.
-fn rect_shape(
+pub(crate) fn rect_shape(
     x: f64,
     y: f64,
     w: f64,
@@ -1371,7 +1474,7 @@ fn rect_shape(
 }
 
 /// A straight line `Shape` block from `(x1, y1)` to `(x2, y2)` (canvas Y-up).
-fn line_shape(x1: f64, y1: f64, x2: f64, y2: f64, stroke: [f64; 3], w: f64) -> Block {
+pub(crate) fn line_shape(x1: f64, y1: f64, x2: f64, y2: f64, stroke: [f64; 3], w: f64) -> Block {
     shape_block(
         vec![PathSeg::Move(x1, y1), PathSeg::Line(x2, y2)],
         None,
@@ -1410,7 +1513,7 @@ fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, align: Alig
 
 /// Font size (points) of the per-point data-value labels (`c:dLbls`) — a step
 /// smaller than the 8 pt axis/legend text, as Office draws them.
-const DATA_LABEL_SIZE: f64 = 7.0;
+pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 
 /// The finished label text for point `ci` of series `si` (raw value `v`), or
 /// `None` when the chart's `c:dLbls` settings show nothing there. Parts join
@@ -1418,7 +1521,7 @@ const DATA_LABEL_SIZE: f64 = 7.0;
 /// The percentage is the point's share of the series' positive total (the pie
 /// convention), formatted by the label's `numFmt` when that is a `%` code,
 /// else as a rounded integer + `%`.
-fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
+pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
     let (flags, format) = chart.point_label(si, ci)?;
     let mut parts: Vec<String> = Vec::new();
     if flags.show_ser_name {
@@ -1460,7 +1563,7 @@ fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> O
 /// chart by more than half a label height. A best-effort de-collision only —
 /// labels hop above the blocker, never sideways, and give up after a few hops
 /// (no full avoidance engine).
-fn push_data_label(
+pub(crate) fn push_data_label(
     out: &mut Vec<Block>,
     placed: &mut Vec<Rect>,
     text: &str,
@@ -1870,6 +1973,8 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
             render_unsupported_fallback(chart, out)
         }
         ChartKind::Pie => render_pie(chart, out),
+        ChartKind::OfPie => super::chart_ofpie::render_of_pie(chart, out),
+        ChartKind::Stock => super::chart_stock::render_stock(chart, out),
     }
 }
 
@@ -1916,7 +2021,7 @@ fn render_unsupported_fallback(chart: &Chart, out: &mut Vec<Block>) {
 
 /// The plot rectangle (where data is drawn) in **canvas Y-up** coordinates:
 /// returns `(x0, y0, w, h)` with `(x0, y0)` the lower-left corner.
-fn plot_rect() -> (f64, f64, f64, f64) {
+pub(crate) fn plot_rect() -> (f64, f64, f64, f64) {
     let x0 = MARGIN_LEFT;
     let y0 = MARGIN_BOTTOM;
     let w = CHART_W - MARGIN_LEFT - MARGIN_RIGHT;
@@ -1926,7 +2031,7 @@ fn plot_rect() -> (f64, f64, f64, f64) {
 
 /// Map a value `v` to a Y-up canvas coordinate within the plot's vertical extent,
 /// given the value range `(lo, hi)`.
-fn map_value_y(v: f64, lo: f64, hi: f64, y0: f64, h: f64) -> f64 {
+pub(crate) fn map_value_y(v: f64, lo: f64, hi: f64, y0: f64, h: f64) -> f64 {
     let span = (hi - lo).max(f64::MIN_POSITIVE);
     y0 + (v - lo) / span * h
 }
@@ -1934,7 +2039,7 @@ fn map_value_y(v: f64, lo: f64, hi: f64, y0: f64, h: f64) -> f64 {
 /// Draw the value-axis grid lines + tick labels and the two axis lines, for a
 /// vertically-scaled plot (column/line/area). Returns the baseline Y (where
 /// `value == 0`, clamped into the plot) in canvas Y-up coordinates.
-fn draw_value_axis(chart: &Chart, out: &mut Vec<Block>, lo: f64, hi: f64) -> f64 {
+pub(crate) fn draw_value_axis(chart: &Chart, out: &mut Vec<Block>, lo: f64, hi: f64) -> f64 {
     let (x0, y0, w, h) = plot_rect();
     let step = nice_step(hi - lo, 5);
     // First tick at or below `lo`, last at or above `hi`.
@@ -1988,7 +2093,7 @@ fn draw_value_axis(chart: &Chart, out: &mut Vec<Block>, lo: f64, hi: f64) -> f64
 
 /// Place the category labels under the plot, one per category slot, centred in
 /// each slot. Used by column/line/area/radar.
-fn draw_category_labels(cats: &[String], out: &mut Vec<Block>) {
+pub(crate) fn draw_category_labels(cats: &[String], out: &mut Vec<Block>) {
     let (x0, _y0, w, _h) = plot_rect();
     let n = cats.len().max(1);
     let slot = w / n as f64;
@@ -2848,7 +2953,7 @@ fn render_pie(chart: &Chart, out: &mut Vec<Block>) {
 /// canvas Y-up coordinates: from `a0` to `a1` (radians, sweeping the short way as
 /// given), outer radius `r`, inner radius `inner` (`0` ⇒ a solid pie wedge from
 /// the centre). Arcs are approximated with cubic Béziers (≤ 90° each).
-fn wedge_segments(cx: f64, cy: f64, r: f64, inner: f64, a0: f64, a1: f64) -> Vec<PathSeg> {
+pub(crate) fn wedge_segments(cx: f64, cy: f64, r: f64, inner: f64, a0: f64, a1: f64) -> Vec<PathSeg> {
     let mut segs = Vec::new();
     let p = |rad: f64, ang: f64| (cx + rad * ang.cos(), cy + rad * ang.sin());
 
@@ -2913,7 +3018,7 @@ fn lighten(color: [f64; 3], t: f64) -> [f64; 3] {
 /// the title is then a text path rotated −90° along the left margin. Otherwise
 /// the category axis is the bottom X axis and the title is centred below the
 /// category labels (column / line / area).
-fn draw_cat_axis_title(chart: &Chart, out: &mut Vec<Block>, vertical: bool) {
+pub(crate) fn draw_cat_axis_title(chart: &Chart, out: &mut Vec<Block>, vertical: bool) {
     if chart.cat_axis_title.is_empty() {
         return;
     }
@@ -2957,7 +3062,7 @@ fn draw_val_axis_title_below(chart: &Chart, out: &mut Vec<Block>) {
 /// Draw the legend strip along the bottom of the canvas: a colour swatch + the
 /// series name for each series. Skipped when there is only one unnamed series and
 /// the chart declared no legend.
-fn draw_legend(chart: &Chart, out: &mut Vec<Block>, _cats: &[String]) {
+pub(crate) fn draw_legend(chart: &Chart, out: &mut Vec<Block>, _cats: &[String]) {
     if chart.series.is_empty() {
         return;
     }
@@ -2991,7 +3096,7 @@ const LEGEND_ROW_PITCH: f64 = 12.0;
 /// [`LEGEND_MIN_CELL`], the strip **wraps onto multiple rows** (the first row at
 /// the bottom, later rows stacked above it), growing the legend's height so the
 /// labels stay legible. `color_of(i)` gives entry `i`'s swatch colour.
-fn draw_legend_items(
+pub(crate) fn draw_legend_items(
     labels: &[String],
     out: &mut Vec<Block>,
     color_of: impl Fn(usize) -> [f64; 3],
@@ -4089,12 +4194,12 @@ mod tests {
 
     #[test]
     fn unknown_chart_types_are_named_and_never_faked() {
-        // Plot elements this engine does NOT know (ofPie, stock, the 3D
-        // variants, future types) must NOT fall back to a fake line/column
-        // chart: a visible signal names the element; title and data survive.
+        // Plot elements this engine does NOT know (the 3D variants, sunburst,
+        // future types) must NOT fall back to a fake line/column chart: a
+        // visible signal names the element; title and data survive. (`ofPie`
+        // and `stock` have native renderers now — see `chart_ofpie` /
+        // `chart_stock`; their non-canonical variants still fall back.)
         for tag in [
-            "ofPieChart",
-            "stockChart",
             "bar3DChart",
             "line3DChart",
             "area3DChart",

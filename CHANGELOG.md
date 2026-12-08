@@ -7,6 +7,21 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.64] - 2026-12-08
+
+### Added
+
+- Render OOXML `ofPieChart` natively as pie-of-pie or bar-of-pie vector geometry.
+  Resolve auto/position/value/percentage/custom splits, clamp secondary size,
+  aggregate the primary Other wedge, draw the secondary pie or stacked bar,
+  optional series-line connectors, original-category legends, labels and the
+  accessible data table.
+- Render OOXML `stockChart` natively for canonical three-series HLC and
+  four-series OHLC data: true non-zero value ranges, high-low lines, close ticks,
+  up/down candlesticks, doji lines, drop lines, gap width, axes, legends and data
+  tables. Invalid arities/lengths and Volume-* variants keep explicit fallbacks;
+  mixed plot groups remain Combination. Public SDK API unchanged.
+
 ## [0.125.63] - 2026-12-08
 
 ### Added

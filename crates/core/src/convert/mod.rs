@@ -14,6 +14,8 @@
 pub mod build;
 pub mod cfb;
 pub mod chart;
+pub(crate) mod chart_ofpie;
+pub(crate) mod chart_stock;
 pub mod csv_import;
 mod escher;
 pub mod export_model;

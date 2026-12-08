@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.64] - 2026-12-08
+
+### Added
+
+- Render OOXML of-pie and bar-of-pie charts with all standard split modes,
+  secondary plots, connectors, labels, legends and accessible data.
+- Render canonical HLC/OHLC stock charts with non-zero scales, high-low/close
+  marks, up/down candles, doji/drop lines and gap widths. Volume-* and malformed
+  variants retain explicit fallbacks; mixed groups remain Combination. Public SDK
+  API unchanged.
+
 ## [0.125.63] - 2026-12-08
 
 ### Added
