@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.53] - 2026-12-08
+
+### Fixed
+
+- Fit PPTX/XLSX chart canvases uniformly into their anchors with centred
+  letterboxing. Scale vectors, labels, strokes and dashes together while leaving
+  accessible data tables and SmartArt unchanged. Direct HTML emits the final
+  geometry rather than unsupported CSS transforms; degenerate anchors keep the
+  translation fallback. Public SDK API unchanged.
+
 ## [0.125.52] - 2026-12-08
 
 ### Added

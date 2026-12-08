@@ -3601,10 +3601,9 @@ pub fn xlsx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
                         kind: BlockKind::Image(drawing.image),
                         ..Block::default()
                     }],
-                    // A chart: anchor the whole block group at the anchor's
-                    // origin (each block keeps the chart canvas's own layout,
-                    // like the PPTX path).
-                    XlsxDrawing::Chart(chart) => place_graphic_blocks(
+                    // A chart: uniformly fit the whole block group into the
+                    // anchor box (scaled + centred, like the PPTX path).
+                    XlsxDrawing::Chart(chart) => fit_chart_blocks(
                         chart.blocks,
                         Some(model::Rect::new(chart.x, chart.y, chart.width, chart.height)),
                     ),
@@ -7446,6 +7445,9 @@ fn pptx_graphic_frame_model(
     // `single` still needs the frame applied from the graphicFrame's `p:xfrm`.
     let mut single: Option<Block> = None;
     let mut placed: Option<Vec<Block>> = None;
+    // Charts are uniformly FIT into the frame (scaled + centred); SmartArt
+    // keeps the plain translation.
+    let mut placed_is_chart = false;
 
     while let Some(tok) = x.next() {
         match &tok {
@@ -7467,6 +7469,7 @@ fn pptx_graphic_frame_model(
                         let blocks = pptx_chart_blocks(zip, rels, rid);
                         if !blocks.is_empty() {
                             placed = Some(blocks);
+                            placed_is_chart = true;
                         }
                     }
                 }
@@ -7489,9 +7492,14 @@ fn pptx_graphic_frame_model(
 
     let (frame, rotation) = xfrm_to_frame(&xfrm, g, geom.h);
     if let Some(blocks) = placed {
-        // Chart/SmartArt: anchor the whole block group at the graphicFrame's box
-        // (each block keeps the chart canvas's own internal layout).
-        for block in place_graphic_blocks(blocks, frame) {
+        // Chart: uniform fit into the graphicFrame box. SmartArt: plain
+        // translation (unchanged).
+        let blocks = if placed_is_chart {
+            fit_chart_blocks(blocks, frame)
+        } else {
+            place_graphic_blocks(blocks, frame)
+        };
+        for block in blocks {
             acc.shapes.push(block);
         }
     } else if let Some(mut block) = single {
@@ -7541,6 +7549,102 @@ fn place_graphic_blocks(blocks: Vec<Block>, frame: Option<model::Rect>) -> Vec<B
             b
         })
         .collect()
+}
+
+/// The uniform chart-fit factor for an anchor of `w`×`h` points:
+/// `min(w / canvas_w, h / canvas_h)` — `None` when the anchor is degenerate
+/// (non-positive or non-finite), meaning "no usable fit" and the callers fall
+/// back to the plain translation.
+fn chart_fit_scale(w: f64, h: f64) -> Option<f64> {
+    let s = (w / crate::convert::chart::CHART_W).min(h / crate::convert::chart::CHART_H);
+    (s.is_finite() && s > 0.0).then_some(s)
+}
+
+/// Fit chart blocks (authored on the chart module's shared canvas) into the
+/// anchor rect with a UNIFORM scale centred in the anchor — the whole figure
+/// shrinks/grows proportionally (circles stay circles, letterboxed when the
+/// aspect ratios differ) instead of the translate-only placement that
+/// overflowed or clipped. Segments, block frames, stroke widths/dashes and
+/// label font sizes are scaled consistently; the frameless data `Table`
+/// passes through untouched. Falls back to [`place_graphic_blocks`] when the
+/// anchor is missing or degenerate. SmartArt keeps the translation path.
+fn fit_chart_blocks(blocks: Vec<Block>, frame: Option<model::Rect>) -> Vec<Block> {
+    let Some(f) = frame else {
+        return blocks;
+    };
+    let Some(s) = chart_fit_scale(f.w, f.h) else {
+        return place_graphic_blocks(blocks, frame);
+    };
+    let ox = f.x + (f.w - crate::convert::chart::CHART_W * s) / 2.0;
+    let oy = f.y + (f.h - crate::convert::chart::CHART_H * s) / 2.0;
+    blocks
+        .into_iter()
+        .map(|mut b| {
+            match &mut b.kind {
+                BlockKind::Shape(shape) => {
+                    for seg in &mut shape.segments {
+                        scale_path_seg(seg, s);
+                    }
+                    shape.stroke_width *= s;
+                    for d in &mut shape.dash {
+                        *d *= s;
+                    }
+                    if let Some(phase) = &mut shape.dash_phase {
+                        *phase *= s;
+                    }
+                }
+                BlockKind::Paragraph(p) => {
+                    for run in &mut p.runs {
+                        if let model::Inline::Run(r) = run {
+                            r.style.size_pt *= s;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(r) = b.frame {
+                b.frame = Some(model::Rect::new(
+                    ox + r.x * s,
+                    oy + r.y * s,
+                    r.w * s,
+                    r.h * s,
+                ));
+            }
+            b
+        })
+        .collect()
+}
+
+/// Scale every coordinate of one path segment by `s`.
+fn scale_path_seg(seg: &mut crate::content::vector::PathSeg, s: f64) {
+    use crate::content::vector::PathSeg;
+    match seg {
+        PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
+            *x *= s;
+            *y *= s;
+        }
+        PathSeg::Cubic(x1, y1, x2, y2, x, y) => {
+            *x1 *= s;
+            *y1 *= s;
+            *x2 *= s;
+            *y2 *= s;
+            *x *= s;
+            *y *= s;
+        }
+        PathSeg::Close => {}
+    }
+}
+
+/// Render a chart's raw (canvas-sized) blocks as HTML uniformly fitted into
+/// an anchor of `w`×`h` points: the blocks are cloned, really scaled and
+/// centred by [`fit_chart_blocks`] (segments, frames, strokes, fonts), then
+/// serialized by [`chart_blocks_to_html`]. The SVG and label `<div>`s
+/// therefore carry the final coordinates directly — no CSS transform (the
+/// HTML engine ignores those). Shared by the XLSX and PPTX direct-HTML paths;
+/// the model path fits its own block copies, so nothing is scaled twice.
+fn chart_fit_html_blocks(blocks: &[Block], w: f64, h: f64) -> String {
+    let fitted = fit_chart_blocks(blocks.to_vec(), Some(model::Rect::new(0.0, 0.0, w, h)));
+    chart_blocks_to_html(&fitted)
 }
 
 /// Resolve and lower a chart part referenced by `rid` (slide rels →
@@ -15019,10 +15123,10 @@ fn xlsx_drawing_html(
                 ));
             }
             XlsxDrawing::Chart(chart) => {
-                let inner = chart_blocks_to_html(&chart.blocks);
+                let inner = chart_fit_html_blocks(&chart.blocks, chart.width, chart.height);
                 if !inner.is_empty() {
-                    // Anchor-sized viewport; the chart keeps its canvas size and
-                    // clips, matching the PPTX graphic-frame convention.
+                    // Anchor-sized viewport; the chart's real geometry is
+                    // fitted (scaled + centred) into it, not clipped.
                     out.push_str(&format!(
                         "<div style=\"position:relative;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
                         fmt_pt(chart.width),
@@ -16901,7 +17005,13 @@ fn pptx_shape(
     if let Some(rid) = &chart_rid {
         let blocks = pptx_chart_blocks(zip, rels, rid);
         if !blocks.is_empty() {
-            body = chart_blocks_to_html(&blocks);
+            body = if have_xfrm && xfrm.is_placed() {
+                // Uniform fit into the graphic frame box: the blocks are really
+                // scaled + centred before serialization (no CSS transform).
+                chart_fit_html_blocks(&blocks, xfrm.w, xfrm.h)
+            } else {
+                chart_blocks_to_html(&blocks)
+            };
         }
     }
 
@@ -34788,12 +34898,18 @@ mod tests {
                 if s.fill.is_none() && s.segments.len() >= 3)),
             "no fake line rendering"
         );
-        // The vector figure is anchored at the twoCellAnchor origin
-        // (col 1 + 1 pt, row 2 + 2 pt = x 65, y 32).
+        // The vector figure is uniformly FIT into the twoCellAnchor box
+        // (col 1 + 1 pt, row 2 + 2 pt = origin (65, 32), size 127×28 ⇒ scale
+        // 28/300, content 44.8×28 centred at x = 65 + (127 − 44.8)/2 = 106.1).
         assert!(
             blocks.iter().any(|b| matches!(&b.kind, BlockKind::Shape(_))
-                && b.frame.is_some_and(|f| (f.x - 65.0).abs() < 0.01 && (f.y - 32.0).abs() < 0.01)),
-            "chart anchored at (65, 32): {:?}",
+                && b.frame.is_some_and(|f| {
+                    (f.x - 106.1).abs() < 0.01
+                        && (f.y - 32.0).abs() < 0.01
+                        && (f.w - 44.8).abs() < 0.01
+                        && (f.h - 28.0).abs() < 0.01
+                })),
+            "chart fitted+centred in the anchor: {:?}",
             blocks.iter().map(|b| b.frame).collect::<Vec<_>>()
         );
         // The accessible data table carries Series / X / Y / Size.
@@ -34824,6 +34940,385 @@ mod tests {
         assert!(
             !html.contains(">Size<"),
             "no data-table fallback when the plot renders: {html}"
+        );
+    }
+
+    /// Like [`xlsx_bubble_chart_fixture`] but with a `oneCellAnchor` whose
+    /// extent is exactly `w_pt`×`h_pt` points (from col 1, row 2 → x 64, y 30).
+    fn xlsx_bubble_chart_fixture_sized(w_pt: f64, h_pt: f64) -> BTreeMap<String, Vec<u8>> {
+        let mut parts = xlsx_bubble_chart_fixture();
+        let w_emu = (w_pt * 12700.0) as u64;
+        let h_emu = (h_pt * 12700.0) as u64;
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            format!(
+                r#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="r"><xdr:oneCellAnchor>
+              <xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
+              <xdr:ext cx="{w_emu}" cy="{h_emu}"/>
+              <xdr:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdChart"/></a:graphicData></a:graphic></xdr:graphicFrame>
+            </xdr:oneCellAnchor></xdr:wsDr>"#
+            )
+            .into_bytes(),
+        );
+        parts
+    }
+
+    /// `(cx, cy, radius)` of every filled circle (cubic-arc) shape among
+    /// `blocks`, sorted by ascending centre X. `cx` is absolute (the shape's
+    /// frame offset included); `cy` stays canvas-local (Y-up) — the radius
+    /// and X position are what the fit assertions need.
+    fn blocks_bubble_circles(blocks: &[Block]) -> Vec<(f64, f64, f64)> {
+        let mut out: Vec<(f64, f64, f64)> = blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Shape(s) => Some((s, b.frame)),
+                _ => None,
+            })
+            .filter(|(s, _)| {
+                s.fill.is_some()
+                    && s.segments
+                        .iter()
+                        .any(|seg| matches!(seg, crate::content::vector::PathSeg::Cubic(..)))
+            })
+            .filter_map(|(s, frame)| {
+                let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+                for seg in &s.segments {
+                    match seg {
+                        crate::content::vector::PathSeg::Move(x, _)
+                        | crate::content::vector::PathSeg::Line(x, _)
+                        | crate::content::vector::PathSeg::Cubic(_, _, _, _, x, _) => {
+                            xmin = xmin.min(*x);
+                            xmax = xmax.max(*x);
+                        }
+                        crate::content::vector::PathSeg::Close => {}
+                    }
+                }
+                let r = (xmax - xmin) / 2.0;
+                let dx = frame.map(|f| f.x).unwrap_or(0.0);
+                match s.segments.first() {
+                    Some(crate::content::vector::PathSeg::Move(x, y)) => {
+                        Some((dx + x - r, *y, r))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
+    /// The smallest run font size found in `blocks` (chart labels), if any.
+    fn min_run_font(blocks: &[Block]) -> Option<f64> {
+        blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.style.size_pt),
+                _ => None,
+            })
+            .filter(|s| *s > 0.0)
+            .reduce(f64::min)
+    }
+
+    #[test]
+    fn xlsx_model_fits_chart_uniformly_into_a_240x150_anchor() {
+        // Anchor 240×150 pt (canvas 480×300 ⇒ uniform scale 0.5, no
+        // letterbox): radii, positions, frames, strokes and fonts all halve;
+        // the data Table keeps its frameless flow.
+        let doc = xlsx_to_model(&xlsx_bubble_chart_fixture_sized(240.0, 150.0));
+        let blocks = &doc.sections[0].pages[0].blocks;
+
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            (r_max - 6.0).abs() < 0.01,
+            "max radius 12 × 0.5 = 6: {circles:?}"
+        );
+        // Centres: anchor x 64 + canvas X (46/257/468) × 0.5; ratios intact.
+        for (c, ex) in circles.iter().zip([87.0, 192.5, 298.0]) {
+            assert!((c.0 - ex).abs() < 0.5, "scaled centre: {circles:?}");
+        }
+        assert!(
+            (circles[0].2 / r_max - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
+            "area ratios survive the fit: {circles:?}"
+        );
+
+        // The vector canvas frame is the anchor itself.
+        assert!(
+            blocks.iter().any(|b| matches!(&b.kind, BlockKind::Shape(_))
+                && b.frame.is_some_and(|f| {
+                    (f.x - 64.0).abs() < 0.01
+                        && (f.y - 30.0).abs() < 0.01
+                        && (f.w - 240.0).abs() < 0.01
+                        && (f.h - 150.0).abs() < 0.01
+                })),
+            "canvas frame = anchor box: {:?}",
+            blocks.iter().map(|b| b.frame).collect::<Vec<_>>()
+        );
+        // Strokes and fonts halve consistently.
+        let bubble_stroke = blocks
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Shape(s) if s.fill.is_some() => Some(s.stroke_width),
+                _ => None,
+            })
+            .next();
+        assert_eq!(bubble_stroke, Some(0.5), "bubble stroke halved");
+        let min_font = min_run_font(blocks).expect("labels present");
+        assert!(
+            min_font <= 4.0,
+            "label fonts halved (8 → 4 or 7 → 3.5): {min_font}"
+        );
+        // Everything stays inside the anchor box.
+        let (ax0, ay0, ax1, ay1) = (64.0, 30.0, 304.0, 180.0);
+        for (cx, _cy, r) in &circles {
+            assert!(
+                cx - r >= ax0 - 0.01 && cx + r <= ax1 + 0.01,
+                "bubble inside anchor X span: {circles:?}"
+            );
+        }
+        for b in blocks {
+            if let Some(f) = b.frame {
+                assert!(
+                    f.y >= ay0 - 1.0 && f.y + f.h <= ay1 + 1.0,
+                    "block frame within anchor Y span: {f:?}"
+                );
+            }
+        }
+        // The accessible data Table stays frameless and exact.
+        let table = blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("data table");
+        let json = doc.to_json();
+        assert!(json.contains("95"), "sizes preserved: {json}");
+        let _ = table;
+    }
+
+    #[test]
+    fn xlsx_model_chart_fit_letterboxes_a_wide_anchor() {
+        // Anchor 480×150 (scale min(1, 0.5) = 0.5): the 240×150 content is
+        // centred — a 120 pt left margin inside the anchor.
+        let doc = xlsx_to_model(&xlsx_bubble_chart_fixture_sized(480.0, 150.0));
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let frame = blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Shape(_) => b.frame,
+                _ => None,
+            })
+            .expect("canvas frame");
+        assert!(
+            (frame.x - 184.0).abs() < 0.01,
+            "centred: anchor x 64 + 120 letterbox: {frame:?}"
+        );
+        assert!(
+            (frame.y - 30.0).abs() < 0.01 && (frame.w - 240.0).abs() < 0.01,
+            "content size preserved (uniform scale): {frame:?}"
+        );
+        // Aspect preserved ⇒ circles stay circles (equal w/h extents).
+        let circles = blocks_bubble_circles(blocks);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+    }
+
+    #[test]
+    fn xlsx_html_fits_chart_geometry_to_anchor() {
+        // Anchor 240×150 (scale 0.5): the HTML carries the REAL fitted
+        // geometry — a 240×150 SVG, halved path coordinates and fonts — no
+        // CSS transform (the HTML engine ignores them).
+        let html = xlsx_body_html(&xlsx_bubble_chart_fixture_sized(240.0, 150.0));
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(html.contains("width:240pt"), "anchor viewport: {html}");
+        assert!(
+            !html.contains("transform:scale"),
+            "no CSS scaling — real geometry instead: {html}"
+        );
+        // The smallest bubble's Move: canvas (46 + 12·√(5/95)) = 48.75 → 24.38.
+        assert!(
+            html.contains("M24.38"),
+            "bubble coordinates really halved: {html}"
+        );
+        // Axis/legend label fonts: 8 pt → 4 pt.
+        assert!(
+            html.contains("font-size:4pt"),
+            "label fonts really halved: {html}"
+        );
+    }
+
+    #[test]
+    fn xlsx_html_chart_fit_letterboxes_wide_anchor() {
+        // Anchor 480×150 (scale 0.5, 120 pt left letterbox): the same bubble's
+        // Move lands at 120 + 24.38 = 144.38 — centred geometry, no transform.
+        let html = xlsx_body_html(&xlsx_bubble_chart_fixture_sized(480.0, 150.0));
+        assert!(html.contains("width:480pt"), "anchor viewport: {html}");
+        assert!(
+            !html.contains("transform:scale"),
+            "no CSS scaling — real geometry instead: {html}"
+        );
+        assert!(
+            html.contains("M144.38"),
+            "letterboxed (centred) coordinates: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_fits_chart_uniformly_into_a_240x150_frame() {
+        let chart = r#"<c:chartSpace xmlns:c="c" xmlns:a="a">
+          <c:chart><c:plotArea>
+            <c:bubbleChart>
+              <c:ser>
+                <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx>
+                <c:xVal><c:numRef><c:numCache>
+                  <c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt><c:pt idx="2"><c:v>3</c:v></c:pt>
+                </c:numCache></c:numRef></c:xVal>
+                <c:yVal><c:numRef><c:numCache>
+                  <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>30</c:v></c:pt>
+                </c:numCache></c:numRef></c:yVal>
+                <c:bubbleSize><c:numRef><c:numCache>
+                  <c:pt idx="0"><c:v>5</c:v></c:pt><c:pt idx="1"><c:v>50</c:v></c:pt><c:pt idx="2"><c:v>95</c:v></c:pt>
+                </c:numCache></c:numRef></c:bubbleSize>
+              </c:ser>
+            </c:bubbleChart>
+          </c:plotArea></c:chart>
+        </c:chartSpace>"#;
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p" xmlns:r="r"><p:cSld><p:spTree>
+                      <p:graphicFrame>
+                        <p:xfrm><a:off x="635000" y="635000"/><a:ext cx="3048000" cy="1905000"/></p:xfrm>
+                        <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+                          <c:chart xmlns:c="c" r:id="rId1"/>
+                        </a:graphicData></a:graphic>
+                      </p:graphicFrame>
+                    </p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>
+                    </Relationships>"#,
+                ),
+                ("ppt/charts/chart1.xml", chart),
+            ],
+            &[],
+        );
+        // Uniform fit at 240×150 (scale 0.5): radii, centres, frames, strokes
+        // and fonts halve; content stays inside the graphicFrame box.
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
+        let r_max = circles[2].2;
+        assert!(
+            (r_max - 6.0).abs() < 0.01,
+            "max radius 12 × 0.5 = 6: {circles:?}"
+        );
+        for (c, ex) in circles.iter().zip([73.0, 178.5, 284.0]) {
+            assert!((c.0 - ex).abs() < 0.5, "scaled centre: {circles:?}");
+        }
+        assert!(
+            slide.shapes.iter().any(|b| matches!(&b.kind, BlockKind::Shape(_))
+                && b.frame.is_some_and(|f| {
+                    (f.x - 50.0).abs() < 0.01
+                        && (f.y - 50.0).abs() < 0.01
+                        && (f.w - 240.0).abs() < 0.01
+                        && (f.h - 150.0).abs() < 0.01
+                })),
+            "canvas frame = graphicFrame box: {:?}",
+            slide.shapes.iter().map(|b| b.frame).collect::<Vec<_>>()
+        );
+        let bubble_stroke = slide
+            .shapes
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Shape(s) if s.fill.is_some() => Some(s.stroke_width),
+                _ => None,
+            })
+            .next();
+        assert_eq!(bubble_stroke, Some(0.5), "bubble stroke halved");
+        let min_font = min_run_font(&slide.shapes).expect("labels present");
+        assert!(min_font <= 4.0, "label fonts halved: {min_font}");
+        // The data Table survives with its numbers.
+        let table = slide
+            .shapes
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("data table");
+        let text: String = table
+            .rows
+            .iter()
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("95"), "sizes preserved: {text}");
+    }
+
+    #[test]
+    fn pptx_html_scales_chart_to_frame() {
+        let mut parts = BTreeMap::new();
+        parts.insert(
+            "ppt/slides/slide1.xml".into(),
+            r#"<p:sld xmlns:a="a" xmlns:p="p" xmlns:r="r"><p:cSld><p:spTree>
+              <p:graphicFrame>
+                <p:xfrm><a:off x="635000" y="635000"/><a:ext cx="3048000" cy="1905000"/></p:xfrm>
+                <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">
+                  <c:chart xmlns:c="c" r:id="rId1"/>
+                </a:graphicData></a:graphic>
+              </p:graphicFrame>
+            </p:spTree></p:cSld></p:sld>"#.as_bytes().to_vec(),
+        );
+        parts.insert(
+            "ppt/slides/_rels/slide1.xml.rels".into(),
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>"#.to_vec(),
+        );
+        parts.insert(
+            "ppt/charts/chart1.xml".into(),
+            r#"<c:chartSpace xmlns:c="c" xmlns:a="a">
+              <c:chart><c:plotArea>
+                <c:bubbleChart>
+                  <c:ser>
+                    <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+                    <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+                    <c:bubbleSize><c:numRef><c:numCache><c:pt idx="0"><c:v>50</c:v></c:pt><c:pt idx="1"><c:v>95</c:v></c:pt></c:numCache></c:numRef></c:bubbleSize>
+                  </c:ser>
+                </c:bubbleChart>
+              </c:plotArea></c:chart>
+            </c:chartSpace>"#.as_bytes().to_vec(),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(html.contains("<svg"), "vector chart SVG: {html}");
+        assert!(
+            !html.contains("transform:scale"),
+            "no CSS scaling — real geometry instead: {html}"
+        );
+        // The smallest bubble's Move: canvas (46 + 12·√(50/95)) ≈ 54.71 → 27.35.
+        assert!(
+            html.contains("M27.35"),
+            "bubble coordinates really halved: {html}"
+        );
+        assert!(
+            html.contains("font-size:4pt"),
+            "label fonts really halved: {html}"
         );
     }
 

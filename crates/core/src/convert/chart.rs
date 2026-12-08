@@ -47,9 +47,11 @@ use crate::model::{
 // ─────────────────────────────── canvas geometry ──────────────────────────────
 
 /// Overall chart canvas width in points (a sensible default figure size).
-const CHART_W: f64 = 480.0;
+/// Shared with the Office importers so anchored charts can be uniformly
+/// scaled to their graphic frame.
+pub(crate) const CHART_W: f64 = 480.0;
 /// Overall chart canvas height in points.
-const CHART_H: f64 = 300.0;
+pub(crate) const CHART_H: f64 = 300.0;
 
 /// Left margin of the plot area (room for the value-axis tick labels).
 const MARGIN_LEFT: f64 = 46.0;

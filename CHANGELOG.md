@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.53] - 2026-12-08
+
+### Fixed
+
+- Uniformly scale and centre native OOXML chart canvases inside their PPTX and
+  XLSX anchors instead of overflowing or clipping at 480×300 pt. Preserve circles
+  and aspect ratio with letterboxing, scaling vector segments, block frames,
+  label fonts, stroke widths and dash patterns together. Frameless accessible
+  data tables remain unchanged; SmartArt keeps its existing translation path.
+- Direct XLSX/PPTX HTML now serializes the final scaled geometry and font sizes,
+  with no reliance on unsupported CSS transforms. Degenerate anchors retain the
+  historical translation fallback. Public SDK API unchanged.
+
 ## [0.125.52] - 2026-12-08
 
 ### Added
