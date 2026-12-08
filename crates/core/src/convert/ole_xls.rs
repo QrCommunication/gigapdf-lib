@@ -12,12 +12,13 @@
 //! shared strings, per-cell font styling and number format, merge ranges and
 //! per-column widths — not a rasterised page. BIFF chart substreams resolve their
 //! `AI` cell ranges into the shared vector chart renderer and an accessible data
-//! table; column, bar, line, area, scatter, radar, pie and bubble charts
-//! render (a bubble is a scatter group whose series carry a size link), while
-//! any other declared plot type (surface, radar-area, combinations, truncated
-//! records, bubbles without a single readable size) is signalled explicitly
-//! with its data preserved, never silently drawn as columns. Pivot caches are
-//! not editable objects; their computed result cells are imported like other
+//! table; column, bar, line, area, scatter, radar, radar-area (filled),
+//! pie and bubble charts render (a bubble is a scatter group whose series
+//! carry a size link), while any other declared plot type (surface,
+//! combinations, truncated records, bubbles without a single readable size)
+//! is signalled explicitly with its data preserved, never silently drawn as
+//! columns. Pivot caches are not editable objects; their computed result
+//! cells are imported like other
 //! worksheet values.
 //!
 //! Every read is length-bounded: a truncated or garbage stream yields whatever
@@ -1044,6 +1045,8 @@ enum LegacyPlotKind {
     Scatter,
     /// Radar chart (0x1036).
     Radar,
+    /// Filled radar (0x1038, the BIFF `RadarArea` record).
+    RadarArea,
     /// A declared plot type the engine cannot render from cells: surface,
     /// radar-area, a combination of plot groups, or an unreadable (truncated)
     /// plot-type record. The `&'static str` is the lowercase type label used
@@ -1075,7 +1078,7 @@ fn plot_kind_from_record(typ: u16, data: &[u8]) -> Option<LegacyPlotKind> {
         REC_CHART_SCATTER => LegacyPlotKind::Scatter,
         REC_CHART_RADAR => LegacyPlotKind::Radar,
         REC_CHART_SURF => LegacyPlotKind::Unsupported("surface"),
-        REC_CHART_RADARAREA => LegacyPlotKind::Unsupported("radar area"),
+        REC_CHART_RADARAREA => LegacyPlotKind::RadarArea,
         _ => return None,
     })
 }
@@ -1326,6 +1329,7 @@ fn chart_kind_of(kind: LegacyPlotKind) -> Option<crate::convert::chart::ChartKin
         LegacyPlotKind::Area => K::Area,
         LegacyPlotKind::Scatter => K::Scatter,
         LegacyPlotKind::Radar => K::Radar,
+        LegacyPlotKind::RadarArea => K::RadarArea,
         LegacyPlotKind::Unsupported(_) => return None,
     })
 }
@@ -2988,8 +2992,8 @@ mod tests {
     #[test]
     fn plot_kind_mapping_covers_biff_plot_records() {
         // Bar with fTranspose=0 ⇒ columns; fTranspose=1 ⇒ horizontal bars;
-        // Line/Pie/Area/Scatter/Radar map to their renderable kinds; Surface,
-        // RadarArea and a truncated record stay explicitly unsupported;
+        // Line/Pie/Area/Scatter/Radar/RadarArea map to their renderable kinds;
+        // Surface and a truncated record stay explicitly unsupported;
         // non-plot records yield None.
         assert_eq!(
             plot_kind_from_record(REC_CHART_BAR, &bar_record(0)),
@@ -3025,7 +3029,7 @@ mod tests {
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_RADARAREA, &[]),
-            Some(LegacyPlotKind::Unsupported("radar area"))
+            Some(LegacyPlotKind::RadarArea)
         );
         assert_eq!(
             plot_kind_from_record(REC_CHART_BAR, &[0, 0]),
@@ -3243,6 +3247,18 @@ mod tests {
         assert!(spokes, "≥3 spokes from a common centre: {origins:?}");
         assert!(
             shapes.iter().any(|s| {
+                s.fill.is_none()
+                    && s.stroke.is_some()
+                    && s.segments.len() == 4
+                    && matches!(
+                        s.segments.last(),
+                        Some(crate::content::vector::PathSeg::Close)
+                    )
+            }),
+            "standard radar: closed series OUTLINE, no fill"
+        );
+        assert!(
+            !shapes.iter().any(|s| {
                 s.fill.is_some()
                     && s.segments.len() == 4
                     && matches!(
@@ -3250,7 +3266,53 @@ mod tests {
                         Some(crate::content::vector::PathSeg::Close)
                     )
             }),
-            "filled closed series polygon"
+            "standard radar: NO filled series polygon"
+        );
+    }
+
+    #[test]
+    fn radar_area_chart_renders_filled_polygon() {
+        // RadarArea (0x1038): same radar scaffold, but the series polygon is
+        // FILLED (lightened series colour) and outlined.
+        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_RADARAREA, Vec::new())]))
+            .expect("chart workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
+        let shapes = shapes_of(blocks);
+        // The series polygon: filled, closed (grid rings are unfilled).
+        let polygon = shapes
+            .iter()
+            .find(|s| {
+                s.fill.is_some()
+                    && s.segments.len() == 4
+                    && matches!(
+                        s.segments.last(),
+                        Some(crate::content::vector::PathSeg::Close)
+                    )
+            })
+            .expect("series polygon");
+        assert!(polygon.fill.is_some(), "RadarArea fills the series polygon");
+        // Spokes still radiate from a common centre (3 categories).
+        let mut origins: Vec<(f64, f64)> = Vec::new();
+        for s in &shapes {
+            if s.segments.len() == 2 {
+                if let crate::content::vector::PathSeg::Move(x, y) = s.segments[0] {
+                    origins.push((x, y));
+                }
+            }
+        }
+        let spokes = origins.iter().any(|origin| {
+            origins
+                .iter()
+                .filter(|o| (o.0 - origin.0).abs() < 0.01 && (o.1 - origin.1).abs() < 0.01)
+                .count()
+                >= 3
+        });
+        assert!(spokes, "≥3 spokes from a common centre: {origins:?}");
+        // The accessible data table is preserved.
+        assert!(
+            blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
+            "data table preserved"
         );
     }
 
@@ -3296,21 +3358,6 @@ mod tests {
             blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
             "data preserved as a table"
         );
-    }
-
-    #[test]
-    fn radar_area_chart_keeps_explicit_fallback() {
-        // RadarArea (0x1038) stays on the explicit fallback.
-        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_RADARAREA, Vec::new())]))
-            .expect("chart workbook");
-        let blocks = &doc.sections[0].pages[0].blocks;
-        assert!(!blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))));
-        let text = blocks_paragraph_text(blocks);
-        assert!(
-            text.contains("Radar area chart"),
-            "signal names the type: {text}"
-        );
-        assert!(text.contains("not rendered"), "explicit signal: {text}");
     }
 
     #[test]

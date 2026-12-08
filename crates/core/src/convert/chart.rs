@@ -111,6 +111,13 @@ pub(crate) enum ChartKind {
     Scatter,
     /// `c:radarChart`.
     Radar,
+    /// `c:radarChart` with `c:radarStyle val="filled"` (BIFF `RadarArea`):
+    /// same radar scaffold, but the series polygons are filled.
+    RadarArea,
+    /// `c:surfaceChart` / `c:surface3DChart` — no 3D renderer here; the
+    /// visible fallback names the type (title and data table preserved),
+    /// never a fake 2D line chart.
+    Surface,
     /// `c:bubbleChart` — a scatter layout with per-point size values.
     Bubble,
 }
@@ -838,6 +845,19 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "radarChart" if !kind_set => {
                         chart.kind = ChartKind::Radar;
+                        kind_set = true;
+                    }
+                    // `c:radarStyle val="filled"` upgrades the radar to a
+                    // filled RadarArea; "standard"/"marker" keep plain Radar.
+                    "radarStyle" => {
+                        if chart.kind == ChartKind::Radar
+                            && attr(&attrs, "val").is_some_and(|v| v.eq_ignore_ascii_case("filled"))
+                        {
+                            chart.kind = ChartKind::RadarArea;
+                        }
+                    }
+                    "surfaceChart" | "surface3DChart" if !kind_set => {
+                        chart.kind = ChartKind::Surface;
                         kind_set = true;
                     }
                     "barDir" => {
@@ -1772,9 +1792,27 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
         ChartKind::Area => render_line_or_area(chart, out, true),
         ChartKind::Scatter => render_scatter(chart, out),
         ChartKind::Bubble => render_bubble(chart, out),
-        ChartKind::Radar => render_radar(chart, out),
+        ChartKind::Radar => render_radar(chart, out, false),
+        ChartKind::RadarArea => render_radar(chart, out, true),
+        ChartKind::Surface => render_surface_fallback(chart, out),
         ChartKind::Pie => render_pie(chart, out),
     }
+}
+
+/// Honest stand-in for `surfaceChart`/`surface3DChart`: no 3D geometry is
+/// rendered (never a fake 2D line chart) — a visible signal paragraph names
+/// the type; the title (drawn by [`render_chart`]) and the accessible data
+/// table carry the rest.
+fn render_surface_fallback(chart: &Chart, out: &mut Vec<Block>) {
+    let _ = chart;
+    out.push(label_block(
+        "Surface chart (3D): not rendered by this engine — the series data is preserved as a table.",
+        MARGIN_LEFT,
+        CHART_H / 2.0,
+        CHART_W - MARGIN_LEFT - MARGIN_RIGHT,
+        8.0,
+        Align::Center,
+    ));
 }
 
 /// The plot rectangle (where data is drawn) in **canvas Y-up** coordinates:
@@ -2445,7 +2483,12 @@ fn render_scatter(chart: &Chart, out: &mut Vec<Block>) {
 
 /// Radar renderer: each category is an axis radiating from the centre; each
 /// series becomes a closed polygon connecting its per-category values.
-fn render_radar(chart: &Chart, out: &mut Vec<Block>) {
+/// Radar renderer: spokes + concentric rings + one polygon per series.
+/// `filled` (`RadarArea`, BIFF `RadarArea` record, OOXML
+/// `radarStyle="filled"`) fills the series polygon with the lightened series
+/// colour; the standard/marker styles draw the outline only — Excel's own
+/// distinction, so a standard radar is never silently filled.
+fn render_radar(chart: &Chart, out: &mut Vec<Block>, filled: bool) {
     let (x0, y0, w, h) = plot_rect();
     let cx = x0 + w / 2.0;
     let cy = y0 + h / 2.0;
@@ -2534,7 +2577,7 @@ fn render_radar(chart: &Chart, out: &mut Vec<Block>) {
             segs.push(PathSeg::Close);
             out.push(shape_block(
                 segs,
-                Some(lighten(color, 0.55)),
+                filled.then(|| lighten(color, 0.55)),
                 Some(color),
                 1.5,
             ));
@@ -3717,6 +3760,135 @@ mod tests {
         let blocks = parse_chart(xml);
         assert!(circles(&blocks).is_empty(), "no invented bubbles");
         assert!(!blocks.is_empty(), "axes/table still emitted");
+    }
+
+    /// A `c:radarChart` with `style` ("standard" | "marker" | "filled"), one
+    /// series of 3 categories (10/20/30) and a title.
+    fn radar_chart_xml(style: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:title><c:tx><c:rich><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Ventes</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea>
+    <c:radarChart>
+      <c:radarStyle val="{style}"/>
+      <c:ser>
+        <c:tx><c:strRef><c:strCache><c:pt idx="0"><c:v>S1</c:v></c:pt></c:strCache></c:strRef></c:tx>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt><c:pt idx="2"><c:v>C</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt><c:pt idx="2"><c:v>30</c:v></c:pt>
+        </c:numCache></c:numRef></c:val>
+      </c:ser>
+    </c:radarChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    /// The series polygons of a radar rendering: closed shapes with ≥ 3
+    /// segments (spokes have 2, rings are unfilled with Close too but stroke
+    /// is the grid grey — the caller filters by fill/stroke colour).
+    fn radar_series_polygon(blocks: &[Block]) -> Option<Shape> {
+        shapes(blocks)
+            .into_iter()
+            .find(|s| {
+                s.segments.len() >= 4
+                    && matches!(s.segments.last(), Some(PathSeg::Close))
+                    && s.stroke == Some(PALETTE[0])
+            })
+            .cloned()
+    }
+
+    #[test]
+    fn radar_area_filled_renders_filled_series_polygon() {
+        // radarStyle="filled" ⇒ the series polygon is FILLED (lightened) and
+        // outlined, with vertices at the radar positions: the max point (30)
+        // of the first category sits at the top of the plot (cx, cy + R),
+        // R = min(w,h)/2 × 0.85 = 92.65 over the 218-high plot.
+        let blocks = parse_chart(&radar_chart_xml("filled"));
+        let polygon = radar_series_polygon(&blocks).expect("series polygon");
+        assert!(polygon.fill.is_some(), "RadarArea fills the series polygon");
+        // Vertices at the radar positions: category 0 (top spoke, value 10 →
+        // r = R/3), and the max value (30 → r = R) at angle −5π/6.
+        let radius = 218.0 / 2.0 * 0.85;
+        let (cx, cy) = (46.0 + 422.0 / 2.0, 54.0 + 218.0 / 2.0);
+        let top_vertex = polygon.segments.iter().any(|seg| match seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
+                (*x - cx).abs() < 0.6 && (*y - (cy + radius / 3.0)).abs() < 0.6
+            }
+            _ => false,
+        });
+        assert!(top_vertex, "category-0 vertex at (cx, cy + R/3): {polygon:?}");
+        let max_vertex = polygon.segments.iter().any(|seg| match seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
+                (*x - (cx - radius * 0.866)).abs() < 1.0
+                    && (*y - (cy - radius * 0.5)).abs() < 0.6
+            }
+            _ => false,
+        });
+        assert!(max_vertex, "max value at r = R, angle −5π/6: {polygon:?}");
+        let cells = table_cell_texts(&blocks);
+        assert!(cells.iter().any(|c| c == "30"), "data table preserved");
+        let texts = label_texts(&blocks);
+        assert!(texts.iter().any(|t| t == "Ventes"), "title preserved");
+    }
+
+    #[test]
+    fn radar_standard_and_marker_have_no_series_fill() {
+        // Standard (and marker) radar: outline only — NO series fill (the
+        // Excel meaning of the non-filled styles).
+        for style in ["standard", "marker"] {
+            let blocks = parse_chart(&radar_chart_xml(style));
+            let polygon = radar_series_polygon(&blocks).expect("series polygon");
+            assert!(
+                polygon.fill.is_none(),
+                "standard/marker radar must not fill the series ({style})"
+            );
+            assert_eq!(polygon.stroke, Some(PALETTE[0]), "outline kept");
+        }
+    }
+
+    /// A `c:surfaceChart` / `c:surface3DChart` with one series and a title.
+    fn surface_chart_xml(tag: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:title><c:tx><c:rich><a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:r><a:t>Relief</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea>
+    <c:{tag}>
+      <c:ser>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:val><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>50</c:v></c:pt><c:pt idx="1"><c:v>95</c:v></c:pt>
+        </c:numCache></c:numRef></c:val>
+      </c:ser>
+    </c:{tag}>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    #[test]
+    fn surface_chart_is_not_a_fake_line_chart() {
+        // surfaceChart: no 3D here — the honest fallback names the type and
+        // keeps title + data; NO fake 2D polyline.
+        for tag in ["surfaceChart", "surface3DChart"] {
+            let blocks = parse_chart(&surface_chart_xml(tag));
+            assert!(
+                !shapes(&blocks)
+                    .iter()
+                    .any(|s| s.fill.is_none() && s.stroke.is_some() && s.segments.len() >= 3),
+                "no fake polyline for {tag}"
+            );
+            let texts = label_texts(&blocks);
+            assert!(
+                texts.iter().any(|t| t.contains("Surface")),
+                "explicit type signal for {tag}: {texts:?}"
+            );
+            assert!(texts.iter().any(|t| t == "Relief"), "title preserved");
+            let cells = table_cell_texts(&blocks);
+            assert!(cells.iter().any(|c| c == "95"), "data preserved: {cells:?}");
+        }
     }
 
     const BAR_CHART: &str = r#"<?xml version="1.0"?>

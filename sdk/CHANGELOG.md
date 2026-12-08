@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.61] - 2026-12-08
+
+### Added
+
+- Render BIFF and OOXML filled RadarArea charts with filled series polygons,
+  shared radar geometry and accessible data; standard Radar stays outline-only.
+- Detect OOXML Surface charts and keep explicit title/type/data fallbacks rather
+  than false Line plots. Actual Surface 3D mesh/projection remains unrendered.
+  Public SDK API unchanged.
+
 ## [0.125.60] - 2026-12-08
 
 ### Added

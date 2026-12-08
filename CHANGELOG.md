@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.61] - 2026-12-08
+
+### Added
+
+- Render filled RadarArea charts natively from BIFF `RadarArea` records and OOXML
+  `radarStyle="filled"`. Reuse the radar spokes/rings/categories/legend and add
+  filled series polygons with series-colour outlines and accessible data tables;
+  standard/marker Radar charts remain outline-only.
+- Detect OOXML `surfaceChart` and `surface3DChart`, including wireframe variants,
+  and preserve title/type plus an accessible data table instead of silently
+  drawing false Line polylines. Surface 3D mesh/projection remains unrendered;
+  BIFF Surface keeps its existing explicit fallback. Public SDK API unchanged.
+
 ## [0.125.60] - 2026-12-08
 
 ### Added
