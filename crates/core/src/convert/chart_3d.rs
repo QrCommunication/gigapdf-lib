@@ -549,25 +549,37 @@ fn taper_factors(y0: f64, y1: f64, y_base: f64, y_apex: f64) -> (f64, f64) {
     )
 }
 
-/// The blocks of a pyramid or truncated pyramid: straight-edged tapering
-/// faces (side, flat top, front), in the box prisms' emission order.
-/// `f0`/`f1` are the cross-section multipliers at `y0`/`y1` (0 = the apex);
-/// the section tapers in BOTH x and z, like a box that shrinks to its tip.
-fn pyramid_blocks(
-    proj: &Projection,
+/// One tapered bar segment (cone/pyramid families): its geometry plus which
+/// end caps are EXTERNAL. Internal stack junctions suppress the cap — it
+/// would leak a lightened crescent past the next segment's tube — while the
+/// outer base (at the baseline end) and the terminal plateau of a `…ToMax`
+/// shape are kept. A pointed apex (f ≈ 0) never gets a cap either way.
+struct TaperedSeg {
+    /// Front rect in local units `(x0, y0, x1, y1)`.
     rect: (f64, f64, f64, f64),
     z_back: f64,
     z_front: f64,
-    side_x0: bool,
+    /// Cross-section multipliers at `y0`/`y1` (0 = the apex).
     taper: (f64, f64),
+    /// Cap permissions `(bottom, top)` — see `render_bar3d`.
+    caps: (bool, bool),
+}
+
+/// The blocks of a pyramid or truncated pyramid: straight-edged tapering
+/// faces (side, end caps, front), in the box prisms' emission order. The
+/// section tapers in BOTH x and z, like a box that shrinks to its tip.
+fn pyramid_blocks(
+    proj: &Projection,
+    seg: &TaperedSeg,
+    side_x0: bool,
     color: [f64; 3],
 ) -> Vec<Block> {
-    let (f0, f1) = taper;
-    let (x0, y0, x1, y1) = rect;
+    let (x0, y0, x1, y1) = seg.rect;
+    let (f0, f1) = seg.taper;
     let cx = (x0 + x1) / 2.0;
     let hx = (x1 - x0) / 2.0;
-    let zc = (z_back + z_front) / 2.0;
-    let hz = (z_front - z_back) / 2.0;
+    let zc = (seg.z_back + seg.z_front) / 2.0;
+    let hz = (seg.z_front - seg.z_back) / 2.0;
     let p = |x: f64, y: f64, z: f64| proj.project(x, y, z);
     let s = if side_x0 { -1.0 } else { 1.0 };
     let mut blocks = Vec::with_capacity(3);
@@ -581,16 +593,29 @@ fn pyramid_blocks(
         ],
         shade(color, 0.25),
     ));
-    // The flat square at the top end, when it faces the camera: the frustum
-    // plateau of a `pyramidToMax`, or the full base square of a pyramid
-    // hanging below the baseline. A pointed tip (f1 = 0) has none.
-    if f1 > 1e-9 && (proj.oblique || proj.sin_x > 0.0) {
+    // The horizontal end faces, at the EXTERNAL end(s) facing the camera: the
+    // top end from above (frustum plateau, or the base square of a pyramid
+    // hanging below the baseline), the bottom end from below (the standing
+    // base square). A pointed tip (f ≈ 0) has none.
+    let above = proj.oblique || proj.sin_x > 0.0;
+    if seg.caps.1 && f1 > 1e-9 && above {
         blocks.push(poly_block(
             &[
                 p(cx - hx * f1, y1, zc + hz * f1),
                 p(cx + hx * f1, y1, zc + hz * f1),
                 p(cx + hx * f1, y1, zc - hz * f1),
                 p(cx - hx * f1, y1, zc - hz * f1),
+            ],
+            lighten(color, 0.2),
+        ));
+    }
+    if seg.caps.0 && f0 > 1e-9 && !above {
+        blocks.push(poly_block(
+            &[
+                p(cx - hx * f0, y0, zc + hz * f0),
+                p(cx + hx * f0, y0, zc + hz * f0),
+                p(cx + hx * f0, y0, zc - hz * f0),
+                p(cx - hx * f0, y0, zc - hz * f0),
             ],
             lighten(color, 0.2),
         ));
@@ -609,23 +634,16 @@ fn pyramid_blocks(
 }
 
 /// The blocks of a cone or truncated cone: the lateral surface (one path) and
-/// the elliptical cap of the end whose face is visible — the frustum plateau
-/// seen from above, or the base disk of a cone hanging below the baseline.
-/// `f0`/`f1` are the radius multipliers at `y0`/`y1` (0 = the apex); the
-/// radius follows the x width, as for the cylinder.
-fn cone_blocks(
-    proj: &Projection,
-    rect: (f64, f64, f64, f64),
-    z_back: f64,
-    z_front: f64,
-    f0: f64,
-    f1: f64,
-    color: [f64; 3],
-) -> Vec<Block> {
-    let (x0, y0, x1, y1) = rect;
+/// the elliptical cap of the EXTERNAL end whose face is visible — the frustum
+/// plateau seen from above, the standing base disk seen from below, or the
+/// base disk of a cone hanging below the baseline. The radius follows the x
+/// width, as for the cylinder.
+fn cone_blocks(proj: &Projection, seg: &TaperedSeg, color: [f64; 3]) -> Vec<Block> {
+    let (x0, y0, x1, y1) = seg.rect;
+    let (f0, f1) = seg.taper;
     let cx = (x0 + x1) / 2.0;
     let r = (x1 - x0) / 2.0;
-    let zc = (z_back + z_front) / 2.0;
+    let zc = (seg.z_back + seg.z_front) / 2.0;
     // The projected ellipse of the section circle at height `y`, via the four
     // projected axis points (same documented approximation as the cylinder
     // cap — exact under orthographic projection).
@@ -641,8 +659,7 @@ fn cone_blocks(
             ((pz1.0 - pz0.0) / 2.0, (pz1.1 - pz0.1) / 2.0),
         )
     };
-    let (m0, u0, v0) = ellipse(y0, f0);
-    let (m1, u1, v1) = ellipse(y1, f1);
+    let (e0, e1) = (ellipse(y0, f0), ellipse(y1, f1));
     let on = |e: ((f64, f64), (f64, f64), (f64, f64)), a: f64| {
         let (m, u, v) = e;
         (
@@ -650,7 +667,6 @@ fn cone_blocks(
             m.1 + u.1 * a.cos() + v.1 * a.sin(),
         )
     };
-    let (e0, e1) = ((m0, u0, v0), (m1, u1, v1));
 
     // The silhouette tangency angles, as for the cylinder: θ = t0 and t0+π
     // (the visible half is θ ∈ (t0, t0+π)).
@@ -659,11 +675,12 @@ fn cone_blocks(
     } else {
         proj.sin_y.atan2(proj.cos_y)
     };
-    // The end whose circular face is visible: the top end from an
-    // above-camera, the bottom end from below.
+    // A cap is drawn only at an EXTERNAL end facing the camera: the top end
+    // from an above-camera, the bottom end from below.
     let above = proj.oblique || proj.sin_x > 0.0;
-    let (cap_end_visible_bottom, cap_end_visible_top) = (!above, above);
-    // At each end: the FAR half-arc when that end's cap is visible (the tube
+    let draw_top = seg.caps.1 && above && f1 > 1e-9;
+    let draw_bottom = seg.caps.0 && !above && f0 > 1e-9;
+    // At each end: the FAR half-arc when that end's cap is drawn (the tube
     // then tucks under the cap, as for the cylinder top), else the NEAR
     // half-arc (the true silhouette of the lateral surface). A pointed apex
     // (f ≈ 0) collapses to its centre point.
@@ -671,7 +688,7 @@ fn cone_blocks(
     let b0 = on(e0, t0);
     tube.push(PathSeg::Move(b0.0, b0.1));
     if f0 > 1e-9 {
-        let (a0, a1) = if cap_end_visible_bottom {
+        let (a0, a1) = if draw_bottom {
             (t0, t0 - std::f64::consts::PI)
         } else {
             (t0, t0 + std::f64::consts::PI)
@@ -681,7 +698,7 @@ fn cone_blocks(
     let t1 = on(e1, t0 + std::f64::consts::PI);
     tube.push(PathSeg::Line(t1.0, t1.1));
     if f1 > 1e-9 {
-        let (a0, a1) = if cap_end_visible_top {
+        let (a0, a1) = if draw_top {
             (t0 + std::f64::consts::PI, t0 + std::f64::consts::TAU)
         } else {
             (t0 + std::f64::consts::PI, t0)
@@ -691,18 +708,15 @@ fn cone_blocks(
     tube.push(PathSeg::Close);
 
     let mut blocks = vec![shape_block(tube, Some(color), None, 0.0)];
-    // The visible cap, drawn over the tube (which reaches under it).
-    let (f_cap, e_cap) = if cap_end_visible_top {
-        (f1, e1)
-    } else {
-        (f0, e0)
-    };
-    if f_cap > 1e-9 {
-        let start = on(e_cap, 0.0);
-        let mut cap = vec![PathSeg::Move(start.0, start.1)];
-        ellipse_axes_arc(&mut cap, e_cap.0, e_cap.1, e_cap.2, 0.0, std::f64::consts::TAU);
-        cap.push(PathSeg::Close);
-        blocks.push(shape_block(cap, Some(lighten(color, 0.2)), None, 0.0));
+    // The visible cap(s), drawn over the tube (which reaches under them).
+    for (draw, e) in [(draw_bottom, e0), (draw_top, e1)] {
+        if draw {
+            let start = on(e, 0.0);
+            let mut cap = vec![PathSeg::Move(start.0, start.1)];
+            ellipse_axes_arc(&mut cap, e.0, e.1, e.2, 0.0, std::f64::consts::TAU);
+            cap.push(PathSeg::Close);
+            blocks.push(shape_block(cap, Some(lighten(color, 0.2)), None, 0.0));
+        }
     }
     blocks
 }
@@ -808,14 +822,30 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
     // cone/pyramid stacks taper toward the top of the WHOLE stack, so the
     // totals are needed before the segments are drawn.
     let mut stack_top = vec![(0.0_f64, 0.0_f64); n_cat];
+    // First/last NON-ZERO segment indices per sign, per category —
+    // [first_pos, last_pos, first_neg, last_neg]. A stacked segment's end is
+    // EXTERNAL (baseline base or terminal plateau) only at these positions;
+    // internal junction caps are suppressed.
+    let mut seg_ends = vec![[usize::MAX; 4]; n_cat];
     if stacked {
-        for (ci, st) in stack_top.iter_mut().enumerate() {
-            for s2 in &chart.series {
+        for (ci, (st, ends)) in stack_top.iter_mut().zip(seg_ends.iter_mut()).enumerate() {
+            for (si, s2) in chart.series.iter().enumerate() {
                 let v = normv(s2.values.get(ci).copied().unwrap_or(0.0), ci);
                 if v >= 0.0 {
                     st.0 += v;
                 } else {
                     st.1 += v;
+                }
+                if v > 0.0 {
+                    if ends[0] == usize::MAX {
+                        ends[0] = si;
+                    }
+                    ends[1] = si;
+                } else if v < 0.0 {
+                    if ends[2] == usize::MAX {
+                        ends[2] = si;
+                    }
+                    ends[3] = si;
                 }
             }
         }
@@ -892,10 +922,29 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
                         }
                     };
                     let (f0, f1) = taper_factors(yb, yt, y_base, y_apex);
-                    if matches!(shape, Bar3DShape::Cone | Bar3DShape::ConeToMax) {
-                        cone_blocks(&proj, rect, z_back, z_front, f0, f1, color)
+                    // Which end caps are EXTERNAL. Clustered: both (each bar
+                    // stands alone). Stacked: an end at an internal junction
+                    // gets no cap; the baseline base and the terminal
+                    // plateau stay — for a hanging (negative) stack the
+                    // baseline base is the FIRST segment's TOP end.
+                    let caps = if !stacked {
+                        (true, true)
+                    } else if v >= 0.0 {
+                        (si == seg_ends[ci][0], si == seg_ends[ci][1])
                     } else {
-                        pyramid_blocks(&proj, rect, z_back, z_front, side_x0, (f0, f1), color)
+                        (si == seg_ends[ci][3], si == seg_ends[ci][2])
+                    };
+                    let seg = TaperedSeg {
+                        rect,
+                        z_back,
+                        z_front,
+                        taper: (f0, f1),
+                        caps,
+                    };
+                    if matches!(shape, Bar3DShape::Cone | Bar3DShape::ConeToMax) {
+                        cone_blocks(&proj, &seg, color)
+                    } else {
+                        pyramid_blocks(&proj, &seg, side_x0, color)
                     }
                 }
             };
@@ -1319,7 +1368,7 @@ mod tests {
     }
 
     fn bar3d_xml(shape: Option<&str>, grouping: Option<&str>, extras: &str) -> String {
-        bar3d_xml_vals(shape, grouping, (10.0, 30.0), (20.0, 15.0), extras)
+        bar3d_xml_vals(shape, grouping, (10.0, 30.0), (20.0, 15.0), "", extras)
     }
 
     fn bar3d_xml_vals(
@@ -1327,6 +1376,7 @@ mod tests {
         grouping: Option<&str>,
         v1: (f64, f64),
         v2: (f64, f64),
+        view3d: &str,
         extras: &str,
     ) -> String {
         let shape_xml = shape
@@ -1346,7 +1396,7 @@ mod tests {
       {shape_xml}
       {extras}
     </c:bar3DChart>
-  </c:plotArea></c:chart>
+  </c:plotArea>{view3d}</c:chart>
 </c:chartSpace>"#,
             s1 = ser("S1", v1.0, v1.1),
             s2 = ser("S2", v2.0, v2.1),
@@ -1663,6 +1713,7 @@ mod tests {
             (10.0, 20.0),
             (15.0, 25.0),
             "",
+            "",
         ));
         let texts = label_texts(&blocks);
         assert!(
@@ -1770,6 +1821,7 @@ mod tests {
             (10.0, 20.0),
             (15.0, 25.0),
             "",
+            "",
         ));
         let texts = label_texts(&blocks);
         assert!(
@@ -1822,6 +1874,7 @@ mod tests {
             None,
             (-20.0, 10.0),
             (15.0, 5.0),
+            "",
             "",
         ));
         let texts = label_texts(&blocks);
@@ -1919,6 +1972,7 @@ mod tests {
             (0.0, 25.0),
             (15.0, 25.0),
             "",
+            "",
         ));
         assert_eq!(
             filled_with(&blocks, series_color(0)).len(),
@@ -1934,6 +1988,216 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bar3d_cone_stacked_suppresses_internal_caps() {
+        // Review repro: big lower segment, tiny junction — the lower
+        // segment's lightened tip cap must NOT leak a crescent past the upper
+        // tube. Internal stack junctions draw no cap at all; both stacks end
+        // in a pointed tip here, so NO lightened cap may remain.
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("cone"),
+            Some("stacked"),
+            (100.0, 1.0),
+            (50.0, 1.0),
+            "",
+            "",
+        ));
+        for c in [series_color(0), series_color(1)] {
+            assert!(
+                filled_with(&blocks, lighten(c, 0.2)).is_empty(),
+                "no cap at internal stack junctions"
+            );
+        }
+        // The bars themselves are still rendered (tubes in the series colour).
+        assert_eq!(filled_with(&blocks, series_color(0)).len(), 2);
+        assert_eq!(filled_with(&blocks, series_color(1)).len(), 2);
+    }
+
+    #[test]
+    fn bar3d_pyramid_stacked_suppresses_internal_caps() {
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("pyramid"),
+            Some("stacked"),
+            (100.0, 1.0),
+            (50.0, 1.0),
+            "",
+            "",
+        ));
+        for c in [series_color(0), series_color(1)] {
+            assert!(
+                filled_with(&blocks, lighten(c, 0.2)).is_empty(),
+                "no flat top face at internal stack junctions"
+            );
+        }
+        assert_eq!(filled_with(&blocks, series_color(0)).len(), 2);
+        assert_eq!(filled_with(&blocks, series_color(1)).len(), 2);
+    }
+
+    #[test]
+    fn bar3d_cone_to_max_stacked_keeps_terminal_plateau() {
+        // coneToMax stacked: the axis max (150) exceeds category B's stack
+        // (2), so B's LAST segment keeps its legitimate terminal plateau —
+        // while series 0's junction caps stay suppressed.
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("coneToMax"),
+            Some("stacked"),
+            (100.0, 1.0),
+            (50.0, 1.0),
+            "",
+            "",
+        ));
+        assert_eq!(
+            filled_with(&blocks, lighten(series_color(0), 0.2)).len(),
+            0,
+            "junction caps suppressed"
+        );
+        let caps1 = filled_with(&blocks, lighten(series_color(1), 0.2));
+        assert_eq!(caps1.len(), 1, "one terminal plateau (category B)");
+        assert!(
+            caps1[0]
+                .segments
+                .iter()
+                .any(|seg| matches!(seg, PathSeg::Cubic(..))),
+            "curved plateau cap"
+        );
+    }
+
+    #[test]
+    fn bar3d_cone_stacked_negative_keeps_baseline_disk() {
+        // A hanging stack: the FIRST (baseline-adjacent) segment's top end is
+        // an OUTER base facing up — its disk stays visible from the default
+        // above-camera. The later segment's junction cap is internal and
+        // goes away; the pointed bottom tip invents no cap either.
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("cone"),
+            Some("stacked"),
+            (-100.0, -1.0),
+            (-50.0, -1.0),
+            "",
+            "",
+        ));
+        let caps0 = filled_with(&blocks, lighten(series_color(0), 0.2));
+        assert_eq!(caps0.len(), 2, "baseline disks of the first hanging segment");
+        assert!(
+            caps0
+                .iter()
+                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+            "curved baseline disks"
+        );
+        assert_eq!(
+            filled_with(&blocks, lighten(series_color(1), 0.2)).len(),
+            0,
+            "junction cap suppressed, no cap invented at the apex"
+        );
+    }
+
+    #[test]
+    fn bar3d_cone_percent_stacked_suppresses_internal_caps() {
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("cone"),
+            Some("percentStacked"),
+            (100.0, 1.0),
+            (50.0, 1.0),
+            "",
+            "",
+        ));
+        for c in [series_color(0), series_color(1)] {
+            assert!(
+                filled_with(&blocks, lighten(c, 0.2)).is_empty(),
+                "no cap at internal stack junctions (percentStacked)"
+            );
+        }
+        assert_eq!(filled_with(&blocks, series_color(0)).len(), 2);
+    }
+
+    #[test]
+    fn bar3d_pyramid_from_below_shows_its_base() {
+        // rotX = −60° (camera below): the square BASE (y0) of every full
+        // pyramid faces the camera and must be drawn, like the cone's disk.
+        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("pyramid"),
+            None,
+            (10.0, 30.0),
+            (20.0, 15.0),
+            view,
+            "",
+        ));
+        let c0 = series_color(0);
+        let bases = filled_with(&blocks, lighten(c0, 0.2));
+        assert_eq!(bases.len(), 2, "base squares visible from below");
+        for b in &bases {
+            assert!(
+                !b.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                "straight-edged base"
+            );
+            let pts = poly_points(b);
+            assert!(polygon_area(&pts) > 1.0, "non-degenerate base: {pts:?}");
+        }
+        assert_eq!(filled_with(&blocks, c0).len(), 2, "front faces still rendered");
+        for s in shapes(&blocks) {
+            for p in all_endpoints(s) {
+                assert!(p.0.is_finite() && p.1.is_finite(), "no NaN: {:?}", s.segments);
+            }
+        }
+    }
+
+    #[test]
+    fn bar3d_pyramid_to_max_from_below_shows_base_not_plateau() {
+        // From below: exactly one horizontal face per bar — the wide BASE.
+        // The plateau faces up and stays hidden.
+        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("pyramidToMax"),
+            None,
+            (10.0, 20.0),
+            (15.0, 25.0),
+            view,
+            "",
+        ));
+        let c0 = series_color(0);
+        let flats = filled_with(&blocks, lighten(c0, 0.2));
+        assert_eq!(flats.len(), 2, "base squares only — no plateau from below");
+        for fl in &flats {
+            let pts = poly_points(fl);
+            assert!(polygon_area(&pts) > 1.0, "non-degenerate base: {pts:?}");
+            assert!(pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()));
+        }
+        // Each base spans at least its front face's bottom edge (full width).
+        for f in filled_with(&blocks, c0) {
+            let w_bottom = band_width(&all_endpoints(f), false);
+            assert!(
+                flats
+                    .iter()
+                    .any(|fl| x_span(&all_endpoints(fl)) >= w_bottom - 1e-6),
+                "base spans the full section (width {w_bottom})"
+            );
+        }
+    }
+
+    #[test]
+    fn bar3d_cone_to_max_from_below_shows_base_disk() {
+        // The cone's existing below-camera behaviour (kept in parity): the
+        // base disk shows, the plateau stays hidden.
+        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let blocks = parse_chart(&bar3d_xml_vals(
+            Some("coneToMax"),
+            None,
+            (10.0, 20.0),
+            (15.0, 25.0),
+            view,
+            "",
+        ));
+        let caps = filled_with(&blocks, lighten(series_color(0), 0.2));
+        assert_eq!(caps.len(), 2, "base disks from below — plateau hidden");
+        assert!(
+            caps
+                .iter()
+                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+            "curved base disks"
+        );
     }
 
     #[test]

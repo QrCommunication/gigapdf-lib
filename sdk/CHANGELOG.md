@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.68] - 2026-12-08
+
+### Fixed
+
+- Suppress internal stacked cone/pyramid cap faces while preserving outer bases
+  and terminal `ToMax` plateaus; render pyramid bases when viewed from below.
+  Public SDK API unchanged.
+
 ## [0.125.67] - 2026-12-08
 
 ### Added

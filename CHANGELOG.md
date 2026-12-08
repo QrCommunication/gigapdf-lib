@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.68] - 2026-12-08
+
+### Fixed
+
+- Remove internal cap faces at stacked cone/pyramid joins so high-magnitude
+  differences no longer expose lightened crescents through neighbouring
+  segments. Preserve outer base faces and legitimate terminal `ToMax` plateaus,
+  including negative and percent-stacked piles.
+- Render the square base of pyramids viewed from below, matching the existing
+  cone behaviour and avoiding see-through silhouettes. Public SDK API unchanged.
+
 ## [0.125.67] - 2026-12-08
 
 ### Added
