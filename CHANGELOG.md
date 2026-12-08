@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.50] - 2026-12-08
+
+### Fixed
+
+- Interpret BIFF `BRAI` links according to their chart group: Scatter uses id 1
+  for horizontal X values and id 2 for vertical Y values, including cross-sheet
+  references. A Scatter size link (id 3) now identifies a Bubble chart and keeps
+  an explicit, accessible fallback instead of silently discarding bubble sizes
+  and drawing a false Scatter plot. Bubble geometry, and X/size columns in that
+  fallback table, remain unsupported. Public SDK API unchanged.
+
 ## [0.125.49] - 2026-12-08
 
 ### Added

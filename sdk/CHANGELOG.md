@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.50] - 2026-12-08
+
+### Fixed
+
+- Apply the MS-XLS `BRAI` link roles for Scatter charts (id 1 = X, id 2 = Y),
+  including cross-sheet references. Detect Scatter size links (id 3) as Bubble
+  charts and retain an explicit accessible fallback rather than a false Scatter
+  plot that drops the size dimension. Bubble geometry and fallback X/size columns
+  remain unsupported; public API unchanged.
+
 ## [0.125.49] - 2026-12-08
 
 ### Added

@@ -13,10 +13,11 @@
 //! per-column widths — not a rasterised page. BIFF chart substreams resolve their
 //! `AI` cell ranges into the shared vector chart renderer and an accessible data
 //! table; column, bar, line, area, scatter, radar and pie charts render, while
-//! any other declared plot type (surface, radar-area, combinations, truncated
-//! records) is signalled explicitly with its data preserved, never silently
-//! drawn as columns. Pivot caches are not editable objects; their computed
-//! result cells are imported like other worksheet values.
+//! any other declared plot type (bubble — a scatter group with a size link,
+//! surface, radar-area, combinations, truncated records) is signalled
+//! explicitly with its data preserved, never silently drawn as columns. Pivot
+//! caches are not editable objects; their computed result cells are imported
+//! like other worksheet values.
 //!
 //! Every read is length-bounded: a truncated or garbage stream yields whatever
 //! parsed so far (or `None` when nothing did), never a panic or an infinite
@@ -820,9 +821,16 @@ struct LegacyChartSeries {
     name: String,
     categories: Vec<String>,
     values: Vec<f64>,
-    /// Explicit X values (scatter `xVal`, from an `AI` record with rt = 3);
-    /// empty ⇒ the renderer's index-1..n fallback.
+    /// Explicit X values (scatter/bubble *horizontal* values, `AI` id = 1 on a
+    /// scatter group); empty ⇒ the renderer's index-1..n fallback.
     x_values: Vec<f64>,
+    /// Bubble size values (`AI` id = 3); only meaningful on a scatter group
+    /// (a scatter group with a size link IS a bubble chart — there is no
+    /// dedicated Bubble record in BIFF).
+    sizes: Vec<f64>,
+    /// Whether the series declared a size link (id = 3) at all — structural
+    /// bubble detection, independent of whether the sizes resolve.
+    has_size_link: bool,
 }
 
 /// Which sheet a chart formula range points at.
@@ -966,12 +974,29 @@ fn finish_legacy_chart(
         .map(|series| series.categories.clone())
         .max_by_key(Vec::len)
         .unwrap_or_default();
+    let title = texts.last().cloned().unwrap_or_default();
+    // A scatter group whose series carry a bubble-size link (BRAI id = 3) is a
+    // bubble chart — BIFF has no dedicated Bubble record. The engine has no
+    // bubble renderer, and drawing a plain scatter would silently drop the
+    // size dimension, so the chart goes to the explicit fallback with its
+    // data preserved.
+    if kind == LegacyPlotKind::Scatter && series.iter().any(|s| s.has_size_link) {
+        return explicit_chart_fallback(
+            "bubble",
+            title,
+            categories,
+            series
+                .into_iter()
+                .filter(|series| !series.values.is_empty())
+                .map(|series| (series.name, series.values))
+                .collect(),
+        );
+    }
     let series: Vec<(String, Vec<f64>, Vec<f64>)> = series
         .into_iter()
         .filter(|series| !series.values.is_empty())
         .map(|series| (series.name, series.values, series.x_values))
         .collect();
-    let title = texts.last().cloned().unwrap_or_default();
     match chart_kind_of(kind) {
         // Columns keep their historical constructor and rendering path exactly.
         Some(crate::convert::chart::ChartKind::Column) => {
@@ -1124,15 +1149,16 @@ fn explicit_chart_fallback(
     blocks
 }
 
-/// One chart series' cell references before they are resolved against the
-/// parsed data sheets: a chart stores *ranges*, not values.
+/// One chart series' data links before they are resolved against the parsed
+/// data sheets: a chart stores *ranges*, not values. The links stay raw
+/// (`id`, range) because their roles depend on the chart group's plot kind,
+/// which the record order does not guarantee: on scatter/bubble groups an
+/// `AI` id of 1/2/3 means horizontal values (X) / vertical values (Y) /
+/// bubble sizes, while everywhere else 1/2 mean values / categories (MS-XLS,
+/// record `BRAI`).
 #[derive(Default)]
 struct RawChartSeries {
-    name: Option<ChartCellRange>,
-    values: Option<ChartCellRange>,
-    categories: Option<ChartCellRange>,
-    /// Scatter x-values reference (`AI` record, rt = 3).
-    x_values: Option<ChartCellRange>,
+    links: Vec<(u8, ChartCellRange)>,
 }
 
 /// Read one chart substream (the records after its `BOF` — already consumed —
@@ -1162,13 +1188,10 @@ fn read_chart_substream(
                 let Some(range) = chart_cell_range(&record.data, extern_data) else {
                     continue;
                 };
-                match record.data.first().copied() {
-                    Some(0) => current.name = Some(range),
-                    Some(1) => current.values = Some(range),
-                    Some(2) => current.categories = Some(range),
-                    // rt = 3: x values (scatter/bubble), same range encoding.
-                    Some(3) => current.x_values = Some(range),
-                    _ => {}
+                // The link id (BRAI `id` byte); roles are assigned later, once
+                // the chart group's plot kind is final.
+                if let Some(id) = record.data.first().copied() {
+                    current.links.push((id, range));
                 }
             }
             REC_CHART_TEXT => {
@@ -1193,42 +1216,55 @@ fn read_chart_substream(
     (texts, series, plot.unwrap_or(LegacyPlotKind::Column))
 }
 
-/// Resolve raw series references against the parsed data sheets. A series
-/// whose values reference is unresolvable keeps no values and is dropped by
+/// Resolve raw series references against the parsed data sheets, assigning
+/// each link its role per the chart group's plot `kind` (MS-XLS `BRAI`: on
+/// scatter/bubble groups id 1/2/3 = horizontal values / vertical values /
+/// bubble sizes; elsewhere id 1/2 = values / categories). A series whose
+/// values reference is unresolvable keeps no values and is dropped by
 /// [`finish_legacy_chart`] — better an absent series than invented numbers.
-fn resolve_chart_series(raw: Vec<RawChartSeries>, sheets: &[Sheet]) -> Vec<LegacyChartSeries> {
+fn resolve_chart_series(
+    raw: Vec<RawChartSeries>,
+    sheets: &[Sheet],
+    kind: LegacyPlotKind,
+) -> Vec<LegacyChartSeries> {
+    let scatter_group = kind == LegacyPlotKind::Scatter;
+    let numbers = |sheets: &[Sheet], range: &ChartCellRange| -> Vec<f64> {
+        chart_cells_for(sheets, range)
+            .into_iter()
+            .map(|cell| match cell.map(|cell| &cell.value) {
+                Some(CellValue::Number(number)) => *number,
+                _ => 0.0,
+            })
+            .collect()
+    };
     raw.into_iter()
         .map(|raw| {
             let mut series = LegacyChartSeries::default();
-            if let Some(range) = raw.name {
-                series.name = chart_cells_for(sheets, &range)
-                    .first()
-                    .and_then(|cell| cell.map(chart_cell_text))
-                    .unwrap_or_default();
-            }
-            if let Some(range) = raw.values {
-                series.values = chart_cells_for(sheets, &range)
-                    .into_iter()
-                    .map(|cell| match cell.map(|cell| &cell.value) {
-                        Some(CellValue::Number(number)) => *number,
-                        _ => 0.0,
-                    })
-                    .collect();
-            }
-            if let Some(range) = raw.categories {
-                series.categories = chart_cells_for(sheets, &range)
-                    .into_iter()
-                    .map(|cell| cell.map(chart_cell_text).unwrap_or_default())
-                    .collect();
-            }
-            if let Some(range) = raw.x_values {
-                series.x_values = chart_cells_for(sheets, &range)
-                    .into_iter()
-                    .map(|cell| match cell.map(|cell| &cell.value) {
-                        Some(CellValue::Number(number)) => *number,
-                        _ => 0.0,
-                    })
-                    .collect();
+            for (id, range) in &raw.links {
+                match (id, scatter_group) {
+                    (0, _) => {
+                        series.name = chart_cells_for(sheets, range)
+                            .first()
+                            .and_then(|cell| cell.map(chart_cell_text))
+                            .unwrap_or_default();
+                    }
+                    (1, true) => series.x_values = numbers(sheets, range),
+                    (1, false) => series.values = numbers(sheets, range),
+                    (2, true) => series.values = numbers(sheets, range),
+                    (2, false) => {
+                        series.categories = chart_cells_for(sheets, range)
+                            .into_iter()
+                            .map(|cell| cell.map(chart_cell_text).unwrap_or_default())
+                            .collect();
+                    }
+                    (3, true) => {
+                        series.has_size_link = true;
+                        series.sizes = numbers(sheets, range);
+                    }
+                    // A size link is only meaningful on a scatter/bubble group.
+                    (3, false) => {}
+                    _ => {}
+                }
             }
             series
         })
@@ -1257,7 +1293,7 @@ fn legacy_chart_blocks(
             let (texts, raw, plot) = read_chart_substream(&mut records, extern_data);
             out.extend(finish_legacy_chart(
                 &texts,
-                resolve_chart_series(raw, sheets),
+                resolve_chart_series(raw, sheets, plot),
                 plot,
             ));
         }
@@ -1309,7 +1345,7 @@ fn parse_chart_sheet(
     let (texts, raw, plot) = read_chart_substream(&mut rr, extern_data);
     blocks.extend(finish_legacy_chart(
         &texts,
-        resolve_chart_series(raw, sheets),
+        resolve_chart_series(raw, sheets, plot),
         plot,
     ));
     blocks
@@ -3007,10 +3043,12 @@ mod tests {
         assert!(text.contains("not rendered"), "explicit signal: {text}");
     }
 
-    /// Workbook with one "Data" worksheet (A1:A3 = Y values 10/20/30,
-    /// B1:B3 = categories 1/2/3, C1:C3 = X values 1/2/10 — deliberately
-    /// non-linear) and an embedded scatter chart. `with_x` adds the AI
-    /// x-values record (rt = 3) pointing at column C.
+    /// Workbook with one "Data" worksheet (A1:A3 = X values 1/2/10 —
+    /// deliberately non-linear, B1:B3 = Y values 10/20/30) and an embedded
+    /// scatter chart, following the MS-XLS BRAI id semantics on scatter
+    /// groups: id = 1 is the *horizontal* values link, id = 2 the *vertical*
+    /// values link. `with_x` writes the id=1 link; without it the chart falls
+    /// back to index X positions.
     fn scatter_workbook(with_x: bool) -> Vec<u8> {
         let mut b = Biff::new();
         b.bof(BOF_GLOBALS);
@@ -3018,23 +3056,19 @@ mod tests {
         b.eof();
         b.patch_boundsheet_bof(bs);
         b.bof(BOF_WORKSHEET);
-        for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
-            b.rec(REC_NUMBER, &number_cell(row, 0, value));
-        }
-        for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 3.0)] {
-            b.rec(REC_NUMBER, &number_cell(row, 1, value));
-        }
         for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 10.0)] {
-            b.rec(REC_NUMBER, &number_cell(row, 2, value));
+            b.rec(REC_NUMBER, &number_cell(row, 0, value)); // X (horizontal)
+        }
+        for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value)); // Y (vertical)
         }
         b.eof();
         b.bof(BOF_CHART);
         b.rec(REC_CHART_SCATTER, &[]);
-        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 0)); // values (Y): A1:A3
-        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 1)); // categories: B1:B3
         if with_x {
-            b.rec(REC_CHART_AI, &chart_ai_area2d(3, 0, 2, 2)); // x values: C1:C3
+            b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 0)); // horizontal: A1:A3
         }
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 1)); // vertical: B1:B3
         b.eof();
         build_cfb("Workbook", &b.buf)
     }
@@ -3096,15 +3130,13 @@ mod tests {
 
     #[test]
     fn scatter_chart_x_values_resolve_across_sheets() {
-        // Y on S1, X on S2 (ixti 1 → bound sheet 1): the xVal reference follows
-        // EXTERNSHEET like every other reference. X = 2, 8 over [2, 8].
+        // Y (id = 2) on S1, X (id = 1) on S2 (ixti 1 → bound sheet 1): the
+        // horizontal-values reference follows EXTERNSHEET like every other.
+        // X = 2, 8 over [2, 8].
         let s1 = |b: &mut Biff| {
             b.bof(BOF_WORKSHEET);
             for (row, value) in [(0u16, 10.0f64), (1, 20.0)] {
                 b.rec(REC_NUMBER, &number_cell(row, 0, value));
-            }
-            for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
-                b.rec(REC_NUMBER, &number_cell(row, 1, value));
             }
             b.eof();
         };
@@ -3118,9 +3150,8 @@ mod tests {
         let chart = |b: &mut Biff| {
             b.bof(BOF_CHART);
             b.rec(REC_CHART_SCATTER, &[]);
-            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 0, 0, 1, 0)); // values: S1!A1:A2
-            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 1, 1)); // categories: S1!B1:B2
-            b.rec(REC_CHART_AI, &chart_ai_area3d(3, 1, 0, 1, 0)); // x values: S2!A1:A2
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 1, 0, 1, 0)); // horizontal: S2!A1:A2
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 1, 0)); // vertical: S1!A1:A2
             b.eof();
         };
         let xls = build_xls_parts(
@@ -3136,6 +3167,114 @@ mod tests {
         assert_eq!(xs.len(), 2, "one marker per point: {xs:?}");
         assert!((xs[0] - 46.0).abs() < 0.5, "x=2 at plot left: {xs:?}");
         assert!((xs[1] - 468.0).abs() < 0.5, "x=8 at plot right: {xs:?}");
+    }
+
+    /// Workbook ("Data": A1:A3 = X 1/2/3, B1:B3 = Y 10/20/30, C1:C3 = bubble
+    /// sizes 5/50/95 — deliberately distinct) with an embedded chart: a
+    /// Scatter group whose series carries a size link (id = 3) — i.e. a BIFF
+    /// bubble chart (there is no dedicated Bubble record).
+    fn bubble_workbook() -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+        b.eof();
+        b.patch_boundsheet_bof(bs);
+        b.bof(BOF_WORKSHEET);
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 3.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 0, value));
+        }
+        for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value));
+        }
+        for (row, value) in [(0u16, 5.0f64), (1, 50.0), (2, 95.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 2, value));
+        }
+        b.eof();
+        b.bof(BOF_CHART);
+        b.rec(REC_CHART_SCATTER, &[]);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 0)); // horizontal: A1:A3
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 1)); // vertical: B1:B3
+        b.rec(REC_CHART_AI, &chart_ai_area2d(3, 0, 2, 2)); // bubble sizes: C1:C3
+        b.eof();
+        build_cfb("Workbook", &b.buf)
+    }
+
+    #[test]
+    fn bubble_chart_is_explicit_not_faked_as_scatter() {
+        // A size-linked scatter group is a bubble chart. The engine has no
+        // bubble renderer: dropping the size dimension to draw a plain scatter
+        // would be a silent approximation — the explicit fallback wins.
+        let doc = xls_to_model(&bubble_workbook()).expect("bubble workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        assert!(
+            !blocks.iter().any(|b| matches!(b.kind, BlockKind::Shape(_))),
+            "no fake scatter rendering"
+        );
+        let text = blocks_paragraph_text(blocks);
+        assert!(text.contains("Bubble chart"), "signal names the type: {text}");
+        assert!(text.contains("not rendered"), "explicit signal: {text}");
+        let table = blocks
+            .iter()
+            .find_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .expect("data preserved as a table");
+        let data = table_text(table);
+        assert!(
+            data.contains("10") && data.contains("20") && data.contains("30"),
+            "vertical values preserved: {data}"
+        );
+    }
+
+    #[test]
+    fn bubble_size_link_across_sheets_still_detects_bubble() {
+        // Sizes on S2 via ixti 1: bubble detection is structural (the link
+        // exists), independent of where the sizes live or whether they resolve.
+        let s1 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value)); // X
+            }
+            for (row, value) in [(0u16, 10.0f64), (1, 20.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 1, value)); // Y
+            }
+            b.eof();
+        };
+        let s2 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 5.0f64), (1, 95.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value)); // sizes
+            }
+            b.eof();
+        };
+        let chart = |b: &mut Biff| {
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_SCATTER, &[]);
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 0, 0, 1, 0)); // horizontal: S1!A1:A2
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 1, 1)); // vertical: S1!B1:B2
+            b.rec(REC_CHART_AI, &chart_ai_area3d(3, 1, 0, 1, 0)); // sizes: S2!A1:A2
+            b.eof();
+        };
+        let xls = build_xls_parts(
+            |b| {
+                b.rec(REC_SUPBOOK, &supbook_internal(3));
+                b.rec(REC_EXTERNSHEET, &externsheet_to_tabs(&[0, 1]));
+            },
+            &[("S1", &s1), ("S2", &s2), ("C", &chart)],
+        );
+        let doc = xls_to_model(&xls).expect("multi-sheet bubble");
+        let chart_page = &doc.sections[0].pages[1];
+        assert!(
+            !chart_page
+                .blocks
+                .iter()
+                .any(|b| matches!(b.kind, BlockKind::Shape(_))),
+            "no fake scatter rendering"
+        );
+        let text = blocks_paragraph_text(&chart_page.blocks);
+        assert!(text.contains("Bubble chart"), "signal names the type: {text}");
+        assert!(text.contains("not rendered"), "explicit signal: {text}");
     }
 
     #[test]
