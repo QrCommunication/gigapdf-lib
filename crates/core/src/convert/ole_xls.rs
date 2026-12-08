@@ -64,6 +64,7 @@ const REC_PALETTE: u16 = 0x0092;
 const REC_BOUNDSHEET: u16 = 0x0085;
 const REC_SUPBOOK: u16 = 0x01AE;
 const REC_EXTERNSHEET: u16 = 0x0017;
+const REC_NAME: u16 = 0x0018;
 const REC_MERGEDCELLS: u16 = 0x00E5;
 const REC_FORMAT: u16 = 0x041E;
 const REC_XF: u16 = 0x00E0;
@@ -407,6 +408,11 @@ struct Globals {
     /// it points inside this workbook, `None` for external workbooks or
     /// deleted references. Chart 3D formula tokens resolve through this.
     extern_sheets: Vec<Option<usize>>,
+    /// `NAME` records (defined names), raw: (display name, `itab` scope —
+    /// 0 = global, else the 1-based bound-sheet index, the RPN token bytes).
+    /// Resolved to A1 text after the full globals pass, when the externsheet
+    /// table and every bound sheet are known.
+    names_raw: Vec<(String, u16, Vec<u8>)>,
 }
 
 /// Parse a FONT record body into a [`FontRec`].
@@ -504,6 +510,212 @@ fn parse_boundsheet(d: &[u8]) -> Option<BoundSheet> {
 /// it index this workbook's own bound sheets.
 fn parse_supbook(d: &[u8]) -> bool {
     u16_at(d, 2) == Some(0x0401)
+}
+
+/// Parse a BIFF8 `NAME` record body (MS-XLS, record `NAME` 0x0018): the fixed
+/// 14-byte header (grbit flags, `chKey`, `cch`, `cce`, `reserved3`, `itab`,
+/// `reserved4..7`), then the `XLUnicodeStringNoCch` name, then the `rgce`
+/// RPN token stream. Returns `(name, itab, rgce)`; built-in names
+/// (`fBuiltin`, bit 5 of grbit) are skipped — their Name field is an index,
+/// not a display name. `itab` is 0 for a workbook-global name, else the
+/// 1-based bound-sheet index of the local scope.
+fn parse_name_record(d: &[u8]) -> Option<(String, u16, Vec<u8>)> {
+    let grbit = u16_at(d, 0)?;
+    if grbit & 0x0020 != 0 {
+        return None; // built-in name: an index byte, not a display name
+    }
+    let cch = *d.get(3)? as usize;
+    let cce = u16_at(d, 4)? as usize;
+    let itab = u16_at(d, 8)?;
+    let name_off = 14usize;
+    let flags = *d.get(name_off)?;
+    let wide = flags & 0x01 != 0;
+    let name = read_short_string(d.get(name_off + 1..)?, cch, wide);
+    if name.is_empty() {
+        return None;
+    }
+    let rgce_off = name_off.checked_add(1 + cch.checked_mul(if wide { 2 } else { 1 })?)?;
+    let rgce = d.get(rgce_off..rgce_off.checked_add(cce)?)?.to_vec();
+    Some((name, itab, rgce))
+}
+
+/// One parsed BIFF `NAME` record reduced for chart-reference resolution:
+/// display name, local scope (0-based **data-sheet** index, `None` =
+/// workbook-global), and the A1 text of its formula resolved from the simple
+/// Ref/Area/Ref3d/Area3d/Union/Name tokens.
+#[derive(Debug, Clone)]
+pub(crate) struct BiffDefinedName {
+    pub name: String,
+    pub local_sheet: Option<usize>,
+    pub formula_a1: String,
+}
+
+/// The column word of a Ref/Area token: bits 0–13 = 0-based column, bit 14 =
+/// `fRwRel` (row is relative), bit 15 = `fColRel` (column is relative).
+/// Returns `(col, col_rel, row_rel)`.
+fn col_bits(w: u16) -> (usize, bool, bool) {
+    (
+        (w & 0x3FFF) as usize,
+        w & 0x8000 != 0,
+        w & 0x4000 != 0,
+    )
+}
+
+/// A 0-based column index as A1 letters (`A`…`XFD`).
+fn col_letter(mut col: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'A' + (col % 26) as u8);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Quote a sheet name for A1 text when it is not a bare identifier
+/// (`O'Brien` → `'O''Brien'`).
+fn quote_sheet_name(name: &str) -> String {
+    if name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        name.to_string()
+    } else {
+        format!("'{}'", name.replace('\'', "''"))
+    }
+}
+
+/// One cell as A1 text, honouring the token's relative bits (`$A$1`, `A$1`,
+/// `$A1`, `A1`), optionally sheet-qualified.
+fn cell_text(sheet: Option<&str>, rw: u16, col: usize, col_rel: bool, row_rel: bool) -> String {
+    let sheet_prefix = sheet
+        .map(|s| format!("{}!", quote_sheet_name(s)))
+        .unwrap_or_default();
+    format!(
+        "{sheet_prefix}{}{}{}{}",
+        if col_rel { "" } else { "$" },
+        col_letter(col),
+        if row_rel { "" } else { "$" },
+        rw + 1
+    )
+}
+
+/// One area as A1 text — the sheet qualifies the whole range once
+/// (`Data!$B$1:$B$3`, never `Data!$B$1:Data!$B$3`); collapses to a single
+/// cell when degenerate. Each corner is `(row, col, col_rel, row_rel)` as
+/// decoded by [`col_bits`].
+type RelCell = (u16, usize, bool, bool);
+
+fn area_text(sheet: Option<&str>, first: RelCell, last: RelCell) -> String {
+    let sheet_prefix = sheet
+        .map(|s| format!("{}!", quote_sheet_name(s)))
+        .unwrap_or_default();
+    let cell = |(rw, col, col_rel, row_rel): RelCell| {
+        format!(
+            "{}{}{}{}",
+            if col_rel { "" } else { "$" },
+            col_letter(col),
+            if row_rel { "" } else { "$" },
+            rw + 1
+        )
+    };
+    let first = cell(first);
+    let last = cell(last);
+    if first == last {
+        format!("{sheet_prefix}{first}")
+    } else {
+        format!("{sheet_prefix}{first}:{last}")
+    }
+}
+
+/// Convert an RPN token stream (a NAME record's `rgce`) into A1 formula text.
+/// Supported tokens, base class only: `PtgRef`/`PtgArea` (2D),
+/// `PtgRef3d`/`PtgArea3d` (via EXTERNSHEET), `PtgUnion`, and `PtgName`
+/// (a 1-based alias into the NAME collection). Anything else — constants,
+/// functions, dynamic names, error tokens, V/A-class variants — rejects the
+/// whole formula (`None`); nothing is fabricated from a partial parse.
+/// `default_sheet` qualifies 2D references (Excel evaluates them against the
+/// name's scope; the caller passes the local sheet or the first sheet).
+fn rpn_to_a1(
+    rgce: &[u8],
+    extern_sheets: &[Option<usize>],
+    bound_names: &[String],
+    name_names: &[String],
+    default_sheet: Option<&str>,
+) -> Option<String> {
+    let mut stack: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while pos < rgce.len() {
+        let token = rgce[pos];
+        pos += 1;
+        match token {
+            0x24 => {
+                // PtgRef: rw(2), col(2 with rel bits).
+                let rw = u16_at(rgce, pos)?;
+                let (col, col_rel, row_rel) = col_bits(u16_at(rgce, pos + 2)?);
+                stack.push(cell_text(default_sheet, rw, col, col_rel, row_rel));
+                pos += 4;
+            }
+            0x25 => {
+                // PtgArea: rwFirst, rwLast, colFirst, colLast (all rel-bit words).
+                let r0 = u16_at(rgce, pos)?;
+                let r1 = u16_at(rgce, pos + 2)?;
+                let (c0, c0_rel, r0_rel) = col_bits(u16_at(rgce, pos + 4)?);
+                let (c1, c1_rel, r1_rel) = col_bits(u16_at(rgce, pos + 6)?);
+                stack.push(area_text(
+                    default_sheet,
+                    (r0, c0, c0_rel, r0_rel),
+                    (r1, c1, c1_rel, r1_rel),
+                ));
+                pos += 8;
+            }
+            0x3A => {
+                // PtgRef3d: ixti(2), rw, col.
+                let bound = extern_sheets.get(u16_at(rgce, pos)? as usize).copied().flatten()?;
+                let sheet = bound_names.get(bound)?;
+                let rw = u16_at(rgce, pos + 2)?;
+                let (col, col_rel, row_rel) = col_bits(u16_at(rgce, pos + 4)?);
+                stack.push(cell_text(Some(sheet), rw, col, col_rel, row_rel));
+                pos += 6;
+            }
+            0x3B => {
+                // PtgArea3d: ixti(2), rwFirst, rwLast, colFirst, colLast.
+                let bound = extern_sheets.get(u16_at(rgce, pos)? as usize).copied().flatten()?;
+                let sheet = bound_names.get(bound)?;
+                let r0 = u16_at(rgce, pos + 2)?;
+                let r1 = u16_at(rgce, pos + 4)?;
+                let (c0, c0_rel, r0_rel) = col_bits(u16_at(rgce, pos + 6)?);
+                let (c1, c1_rel, r1_rel) = col_bits(u16_at(rgce, pos + 8)?);
+                stack.push(area_text(
+                    Some(sheet),
+                    (r0, c0, c0_rel, r0_rel),
+                    (r1, c1, c1_rel, r1_rel),
+                ));
+                pos += 10;
+            }
+            0x23 => {
+                // PtgName: 1-based index into the NAME collection (alias).
+                let idx = u32_at(rgce, pos)? as usize;
+                pos += 4;
+                let name = name_names.get(idx.checked_sub(1)?)?;
+                stack.push(name.clone());
+            }
+            0x10 => {
+                // PtgUnion: pop two, join with a comma.
+                let b = stack.pop()?;
+                let a = stack.pop()?;
+                stack.push(format!("{a},{b}"));
+            }
+            _ => return None,
+        }
+    }
+    match stack.as_slice() {
+        [text] => Some(text.clone()),
+        _ => None,
+    }
 }
 
 /// An EXTERNSHEET record: one entry per `ixti`, resolved to a bound-sheet
@@ -626,6 +838,15 @@ fn builtin_format(id: u16) -> Option<&'static str> {
 /// editable [`Document`] model. Returns `None` when `bytes` is not a usable
 /// `.xls` (not a compound file, no workbook stream, or no parseable globals).
 pub fn xls_to_model(bytes: &[u8]) -> Option<Document> {
+    xls_to_model_with_names(bytes).map(|(doc, _)| doc)
+}
+
+/// Parse a legacy `.xls` like [`xls_to_model`], additionally returning the
+/// workbook's defined names ([`BiffDefinedName`]) resolved to A1 text — a
+/// single CFB/BIFF pass for importers that resolve chart references against
+/// the embedded workbook. Names whose formula uses anything beyond the
+/// simple Ref/Area/Union/Name tokens are dropped, never fabricated.
+pub(crate) fn xls_to_model_with_names(bytes: &[u8]) -> Option<(Document, Vec<BiffDefinedName>)> {
     let cfb = crate::convert::cfb::Cfb::open(bytes)?;
     // BIFF8 names the workbook stream "Workbook"; BIFF5/7 used "Book".
     let stream = cfb
@@ -676,7 +897,49 @@ pub fn xls_to_model(bytes: &[u8]) -> Option<Document> {
         .map(|bs| parse_chart_sheet(&stream, bs, &sheets, &extern_data))
         .collect();
 
-    Some(build_document(sheets, images, resources, chart_pages))
+    let data_sheet_names: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
+    let document = build_document(sheets, images, resources, chart_pages);
+
+    // Defined names: resolve the RPN formulas to A1 text now that the whole
+    // globals pass (externsheet table, every bound sheet) is known. 2D
+    // references qualify against the name's scope sheet (Excel evaluates
+    // them against the active sheet — for chart refs, the first data sheet).
+    let bound_names: Vec<String> = globals.bound_sheets.iter().map(|b| b.name.clone()).collect();
+    let name_names: Vec<String> = globals
+        .names_raw
+        .iter()
+        .map(|(name, _, _)| name.clone())
+        .collect();
+    let defined_names = globals
+        .names_raw
+        .iter()
+        .filter_map(|(name, itab, rgce)| {
+            let local_sheet = if *itab == 0 {
+                None
+            } else {
+                let idx = (*itab as usize).checked_sub(1)?;
+                Some(bound_to_data.get(idx).copied().flatten()?)
+            };
+            let default_sheet = match local_sheet {
+                Some(idx) => data_sheet_names.get(idx).map(String::as_str),
+                None => data_sheet_names.first().map(String::as_str),
+            };
+            let formula_a1 = rpn_to_a1(
+                rgce,
+                &globals.extern_sheets,
+                &bound_names,
+                &name_names,
+                default_sheet,
+            )?;
+            Some(BiffDefinedName {
+                name: name.clone(),
+                local_sheet,
+                formula_a1,
+            })
+        })
+        .collect();
+
+    Some((document, defined_names))
 }
 
 fn legacy_drawing_images(
@@ -1434,7 +1697,12 @@ fn parse_globals(stream: &[u8]) -> Option<Globals> {
             REC_EXTERNSHEET => {
                 g.extern_sheets = parse_externsheet(&rec.data, &g.supbooks_internal)
             }
-            _ => {} // charts, drawings, defined names, etc.: skipped
+            REC_NAME => {
+                if let Some(name) = parse_name_record(&rec.data) {
+                    g.names_raw.push(name);
+                }
+            }
+            _ => {} // charts, drawings, etc.: skipped
         }
     }
     Some(g)

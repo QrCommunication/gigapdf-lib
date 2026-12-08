@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.60] - 2026-12-08
+
+### Added
+
+- Decode BIFF `NAME` records for uncached PPTX charts backed by embedded XLS.
+  Support Unicode global and sheet-local names, local shadowing, base-class
+  `PtgRef`/`PtgArea` 2D and `PtgRef3d`/`PtgArea3d` references, `PtgUnion`, and
+  bounded `PtgName` aliases with cycle detection. Reuse the same A1 range/union
+  resolver, cell budgets and lazy/cache behavior as XLSX.
+- Convert model and defined names in one CFB/BIFF pass. Built-in names,
+  constants, functions, dynamic expressions, V/A token classes, `PtgNameX` and
+  unsupported relative token forms remain unresolved without fabrication.
+  Public SDK API unchanged.
+
 ## [0.125.59] - 2026-12-08
 
 ### Added

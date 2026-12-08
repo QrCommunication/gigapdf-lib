@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.60] - 2026-12-08
+
+### Added
+
+- Resolve BIFF NAME records in embedded XLS chart workbooks: Unicode global/local
+  names, 2D/3D cell areas, unions and bounded aliases with cycle detection, using
+  one CFB/BIFF parse and the shared bounded A1 resolver. Built-ins, constants,
+  functions, dynamic expressions and unsupported token classes/forms remain
+  unresolved without fabrication. Public SDK API unchanged.
+
 ## [0.125.59] - 2026-12-08
 
 ### Added

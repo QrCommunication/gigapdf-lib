@@ -3925,6 +3925,62 @@ fn unquote_sheet_name(s: &str) -> Option<String> {
 /// The typed cells of one worksheet, keyed by 0-based (row, col).
 type SheetCellMap = BTreeMap<(usize, usize), model::CellValue>;
 
+/// Resolve a defined-name formula against a scope of sheet `names` and the
+/// global/local `defined_names` maps — shared by the XLSX resolver and the
+/// legacy-XLS resolver (BIFF `NAME` records lowered to the same shape). A
+/// bare name hits the global map; a sheet-qualified name hits the LOCAL
+/// definition scoped to that sheet first, per Excel. Aliases chain with a
+/// bounded depth and cycle detection; constants, dynamic formulas and
+/// unknown names yield `None` (no fabrication).
+fn defined_name_zones(
+    names: &[String],
+    defined_names: &DefinedNames,
+    formula: &str,
+) -> Option<Vec<ChartRefZone>> {
+    let f = formula.trim();
+    let f = f.strip_prefix('=').unwrap_or(f);
+    if f.contains('[') {
+        return None;
+    }
+    let mut visited: std::collections::HashSet<(Option<String>, String)> =
+        std::collections::HashSet::new();
+    let mut current = f.to_string();
+    for _ in 0..MAX_DEFINED_NAME_DEPTH {
+        // A plain range/union parses: resolution complete.
+        if let Some(zones) = parse_chart_ref(&current) {
+            return Some(zones);
+        }
+        let (sheet, name) = match split_sheet_prefix(&current) {
+            Some((sheet, rest)) if is_defined_name_token(rest) => (Some(sheet), rest.to_string()),
+            _ if is_defined_name_token(&current) => (None, current.clone()),
+            _ => return None,
+        };
+        let key = name.to_ascii_lowercase();
+        if !visited.insert((sheet.clone(), key.clone())) {
+            return None; // cycle
+        }
+        current = defined_name(names, defined_names, sheet.as_deref(), &key)?;
+    }
+    None // depth budget exceeded
+}
+
+/// Look up a defined name: the sheet-LOCAL definition first (when the
+/// reference is sheet-qualified), then the global one.
+fn defined_name(
+    names: &[String],
+    defined_names: &DefinedNames,
+    sheet: Option<&str>,
+    key_lower: &str,
+) -> Option<String> {
+    if let Some(sheet_name) = sheet {
+        let idx = names.iter().position(|n| n.eq_ignore_ascii_case(sheet_name))?;
+        if let Some(f) = defined_names.local.get(&(idx, key_lower.to_string())) {
+            return Some(f.clone());
+        }
+    }
+    defined_names.global.get(key_lower).cloned()
+}
+
 /// Collect one zone out of a sheet's typed cells, row-major, `Empty` for
 /// missing cells — the shared tail of every embedded-workbook resolver (XLSX
 /// parts and legacy `.xls` alike). Whole-column/row bounds (`None`) are
@@ -4127,48 +4183,7 @@ impl<'a> XlsxChartRefResolver<'a> {
     /// Aliases chain with a bounded depth and cycle detection; constants,
     /// dynamic formulas and unknown names yield `None` (no fabrication).
     fn defined_name_zones(&mut self, formula: &str) -> Option<Vec<ChartRefZone>> {
-        let f = formula.trim();
-        let f = f.strip_prefix('=').unwrap_or(f);
-        if f.contains('[') {
-            return None;
-        }
-        let mut visited: std::collections::HashSet<(Option<String>, String)> =
-            std::collections::HashSet::new();
-        let mut current = f.to_string();
-        for _ in 0..MAX_DEFINED_NAME_DEPTH {
-            // A plain range/union parses: resolution complete.
-            if let Some(zones) = parse_chart_ref(&current) {
-                return Some(zones);
-            }
-            let (sheet, name) = match split_sheet_prefix(&current) {
-                Some((sheet, rest)) if is_defined_name_token(rest) => {
-                    (Some(sheet), rest.to_string())
-                }
-                _ if is_defined_name_token(&current) => (None, current.clone()),
-                _ => return None,
-            };
-            let key = name.to_ascii_lowercase();
-            if !visited.insert((sheet.clone(), key.clone())) {
-                return None; // cycle
-            }
-            current = self.defined_name(sheet.as_deref(), &key)?;
-        }
-        None // depth budget exceeded
-    }
-
-    /// Look up a defined name: the sheet-LOCAL definition first (when the
-    /// reference is sheet-qualified), then the global one.
-    fn defined_name(&self, sheet: Option<&str>, key_lower: &str) -> Option<String> {
-        if let Some(sheet_name) = sheet {
-            let idx = self
-                .names
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(sheet_name))?;
-            if let Some(f) = self.defined_names.local.get(&(idx, key_lower.to_string())) {
-                return Some(f.clone());
-            }
-        }
-        self.defined_names.global.get(key_lower).cloned()
+        defined_name_zones(&self.names, &self.defined_names, formula)
     }
 
     /// The typed cells of one sheet (memoized parse), `None` when the name is
@@ -8240,22 +8255,28 @@ fn chart_external_data_rid(chart_xml: &str) -> Option<String> {
 
 /// The legacy-`.xls` counterpart of [`XlsxChartRefResolver`]: the whole
 /// workbook is parsed once from package bytes through
-/// [`xls_to_model`](crate::convert::ole_xls::xls_to_model) (never the
-/// network), and each named sheet's typed cells are held as a
+/// [`xls_to_model_with_names`](crate::convert::ole_xls::xls_to_model_with_names)
+/// (never the network), and each named sheet's typed cells are held as a
 /// [`SheetCellMap`]. `resolve` applies the same [`parse_chart_ref`] grammar,
-/// budget and row-major order as the XLSX path.
+/// budget and row-major order as the XLSX path, plus BIFF `NAME` defined
+/// names lowered to the shared [`defined_name_zones`] logic.
 struct XlsChartRefResolver {
     sheets: std::collections::HashMap<String, SheetCellMap>,
+    /// Sheet names in model order (for local defined-name scoping).
+    names: Vec<String>,
+    /// BIFF `NAME` records resolved to A1 text, as a global/local map.
+    defined_names: DefinedNames,
 }
 
 impl XlsChartRefResolver {
     fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let doc = crate::convert::ole_xls::xls_to_model(bytes)?;
+        let (doc, biff_names) = crate::convert::ole_xls::xls_to_model_with_names(bytes)?;
         let page = doc.sections.first()?.pages.first()?;
         let BlockKind::Sheet(sheet_block) = &page.blocks.first()?.kind else {
             return None;
         };
         let mut sheets = std::collections::HashMap::new();
+        let mut names = Vec::new();
         for sheet in &sheet_block.sheets {
             let mut map = BTreeMap::new();
             for (r, row) in sheet.rows.iter().enumerate() {
@@ -8266,12 +8287,30 @@ impl XlsChartRefResolver {
                 }
             }
             sheets.insert(sheet.name.clone(), map);
+            names.push(sheet.name.clone());
         }
-        Some(XlsChartRefResolver { sheets })
+        let mut defined_names = DefinedNames::default();
+        for n in biff_names {
+            let key = n.name.to_ascii_lowercase();
+            match n.local_sheet {
+                Some(idx) => {
+                    defined_names.local.insert((idx, key), n.formula_a1);
+                }
+                None => {
+                    defined_names.global.insert(key, n.formula_a1);
+                }
+            }
+        }
+        Some(XlsChartRefResolver {
+            sheets,
+            names,
+            defined_names,
+        })
     }
 
     fn resolve(&mut self, formula: &str) -> Option<Vec<model::CellValue>> {
-        let zones = parse_chart_ref(formula)?;
+        let zones = parse_chart_ref(formula)
+            .or_else(|| defined_name_zones(&self.names, &self.defined_names, formula))?;
         let mut out = Vec::new();
         let mut spent = 0usize;
         for zone in &zones {
@@ -37759,6 +37798,288 @@ mod tests {
         assert_eq!(zones.len(), 2);
         // Columns-only span: A:C is valid whole-column span.
         assert_eq!(parse_chart_ref("Data!A:C").unwrap().len(), 1);
+    }
+
+    /// Emit a BIFF NAME record (0x0018) for `name` (ASCII), scope `itab`
+    /// (0 = global, 1-based local), and RPN tokens `rgce`.
+    fn biff_name_record(name: &str, itab: u16, rgce: &[u8]) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&0u16.to_le_bytes()); // grbit (no flags)
+        d.push(0); // chKey
+        d.push(name.len() as u8); // cch
+        d.extend_from_slice(&(rgce.len() as u16).to_le_bytes()); // cce
+        d.extend_from_slice(&0u16.to_le_bytes()); // reserved3
+        d.extend_from_slice(&itab.to_le_bytes());
+        d.extend_from_slice(&[0, 0, 0, 0]); // reserved4..7
+        d.push(0x00); // Name grbit: compressed (8-bit)
+        d.extend_from_slice(name.as_bytes());
+        d.extend_from_slice(rgce);
+        d
+    }
+
+    /// PtgArea3d (0x3B) token bytes: ixti + rwFirst/rwLast/colFirst/colLast.
+    fn ptg_area3d(ixti: u16, r0: u16, r1: u16, c0: u16, c1: u16) -> Vec<u8> {
+        let mut d = vec![0x3B];
+        d.extend_from_slice(&ixti.to_le_bytes());
+        d.extend_from_slice(&r0.to_le_bytes());
+        d.extend_from_slice(&r1.to_le_bytes());
+        d.extend_from_slice(&c0.to_le_bytes());
+        d.extend_from_slice(&c1.to_le_bytes());
+        d
+    }
+
+    /// PtgUnion (0x10) operator byte.
+    const PTG_UNION: u8 = 0x10;
+
+    /// PtgName (0x23) token bytes: 1-based NAME collection index (u32).
+    fn ptg_name(index: u32) -> Vec<u8> {
+        let mut d = vec![0x23];
+        d.extend_from_slice(&index.to_le_bytes());
+        d
+    }
+
+    /// A BIFF workbook stream variant of [`biff_workbook`] with SUPBOOK +
+    /// EXTERNSHEET globals and extra records emitted after BOUNDSHEET (NAME
+    /// records live there).
+    fn biff_workbook_with_names(
+        name: &str,
+        cells: &[(u16, u16, f64)],
+        extra_globals: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut b = Vec::new();
+        let rec = |b: &mut Vec<u8>, typ: u16, data: &[u8]| -> usize {
+            let off = b.len();
+            b.extend_from_slice(&typ.to_le_bytes());
+            b.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            b.extend_from_slice(data);
+            off
+        };
+        let bof = |b: &mut Vec<u8>, dt: u16| -> usize {
+            let mut d = vec![0u8; 16];
+            d[0..2].copy_from_slice(&0x0600u16.to_le_bytes());
+            d[2..4].copy_from_slice(&dt.to_le_bytes());
+            rec(b, 0x0809, &d)
+        };
+        bof(&mut b, 0x0005);
+        // SUPBOOK: internal reference, 1 sheet; EXTERNSHEET: XTI 0 → tab 0.
+        let mut supbook = Vec::new();
+        supbook.extend_from_slice(&1u16.to_le_bytes());
+        supbook.extend_from_slice(&0x0401u16.to_le_bytes());
+        rec(&mut b, 0x01AE, &supbook);
+        let mut xs = Vec::new();
+        xs.extend_from_slice(&1u16.to_le_bytes()); // count
+        xs.extend_from_slice(&0u16.to_le_bytes()); // iSupBook
+        xs.extend_from_slice(&0u16.to_le_bytes()); // iTabFirst
+        xs.extend_from_slice(&0u16.to_le_bytes()); // iTabLast
+        rec(&mut b, 0x0017, &xs);
+        // BOUNDSHEET (offset patched below).
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&0u32.to_le_bytes());
+        bs.push(0x00);
+        bs.push(0x00);
+        bs.push(name.len() as u8);
+        bs.push(0x00);
+        bs.extend_from_slice(name.as_bytes());
+        let bs_off = rec(&mut b, 0x0085, &bs);
+        for extra in extra_globals {
+            rec(&mut b, 0x0018, extra); // NAME record
+        }
+        rec(&mut b, 0x000A, &[]); // EOF
+        let here = b.len() as u32;
+        bs[0..4].copy_from_slice(&here.to_le_bytes());
+        b[bs_off + 4..bs_off + 8].copy_from_slice(&here.to_le_bytes());
+        bof(&mut b, 0x0010);
+        for &(row, col, v) in cells {
+            let mut d = Vec::new();
+            d.extend_from_slice(&row.to_le_bytes());
+            d.extend_from_slice(&col.to_le_bytes());
+            d.extend_from_slice(&0u16.to_le_bytes());
+            d.extend_from_slice(&v.to_le_bytes());
+            rec(&mut b, 0x0203, &d);
+        }
+        rec(&mut b, 0x000A, &[]); // EOF
+        b
+    }
+
+    /// A legacy `.xls` with the given NAME records embedded.
+    fn xls_workbook_with_names(
+        sheet: &str,
+        cells: &[(u16, u16, f64)],
+        names: &[Vec<u8>],
+    ) -> Vec<u8> {
+        cfb_single_stream("Workbook", &biff_workbook_with_names(sheet, cells, names))
+    }
+
+    /// Chart XML (uncached bubble refs) for the given field formulas.
+    fn biff_name_chart_xml(xval: &str, yval: &str, sizes: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <c:chart><c:plotArea>
+    <c:bubbleChart>
+      <c:ser>
+        <c:xVal><c:numRef><c:f>{xval}</c:f></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:f>{yval}</c:f></c:numRef></c:yVal>
+        <c:bubbleSize><c:numRef><c:f>{sizes}</c:f></c:numRef></c:bubbleSize>
+      </c:ser>
+    </c:bubbleChart>
+  </c:plotArea>
+  <c:externalData r:id="rId9"><c:autoUpdate val="0"/></c:externalData>
+  </c:chart>
+</c:chartSpace>"#
+        )
+    }
+
+    #[test]
+    fn pptx_model_resolves_biff_defined_name_global() {
+        // A BIFF NAME "SerY" → Area3d(Data!B1:B3) — resolved from RPN tokens
+        // into an A1 formula, then into cell values.
+        let names = [biff_name_record("SerY", 0, &ptg_area3d(0, 0, 2, 1, 1))];
+        let wb = xls_workbook_with_names("Data", &xls_data_cells(), &names);
+        let parts = pptx_embedding_parts_xls(
+            &biff_name_chart_xml("Data!$A$1:$A$3", "SerY", "Data!$C$1:$C$3"),
+            Some(wb),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(
+            html.matches("fill=\"#").count() >= 3,
+            "three bubbles from the BIFF defined name: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_biff_defined_name_local_shadows_global() {
+        // Global "Vals" → B1:B3 (10/20/30); LOCAL (itab 1) "Vals" → A1:A3
+        // (1/2/3). `Data!Vals` must use the LOCAL definition.
+        let names = [
+            biff_name_record("Vals", 0, &ptg_area3d(0, 0, 2, 1, 1)),
+            biff_name_record("Vals", 1, &ptg_area3d(0, 0, 2, 0, 0)),
+        ];
+        let wb = xls_workbook_with_names("Data", &xls_data_cells(), &names);
+        let text = pptx_chart_embedding_text_parts(
+            &biff_name_chart_xml("Data!$A$1:$A$3", "Data!Vals", "Data!$C$1:$C$3"),
+            false,
+        );
+        let mut refs: Vec<(&str, &str)> =
+            text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let xls_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet.xls"/></Relationships>"#;
+        refs.retain(|(k, _)| *k != "ppt/charts/_rels/chart1.xml.rels");
+        refs.push(("ppt/charts/_rels/chart1.xml.rels", xls_rels));
+        let slide = pptx_model_slide_parts(
+            &refs,
+            &[("ppt/embeddings/Microsoft_Excel_Worksheet.xls", wb.as_slice())],
+        );
+        let circles = blocks_bubble_circles(&slide.shapes);
+        assert_eq!(circles.len(), 3, "local BIFF name resolves: {circles:?}");
+        let table_text: String = slide
+            .shapes
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BlockKind::Table(t) => Some(t),
+                _ => None,
+            })
+            .flat_map(|t| t.rows.iter())
+            .flat_map(|r| r.cells.iter())
+            .flat_map(|c| c.blocks.iter())
+            .filter_map(|b| match &b.kind {
+                BlockKind::Paragraph(p) => Some(p),
+                _ => None,
+            })
+            .flat_map(|p| &p.runs)
+            .filter_map(|i| match i {
+                model::Inline::Run(r) => Some(r.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            table_text.contains('3'),
+            "local Vals wins: Y = 1/2/3: {table_text}"
+        );
+        assert!(
+            !table_text.contains("30"),
+            "global B-values must not leak: {table_text}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_resolves_biff_defined_name_union_and_alias() {
+        // "Alias" → PtgName 2 (the second NAME), "Deux" → Area3d B1:B2 ∪
+        // Area3d B4:B5 — alias chain and union in one.
+        let union_tokens = [
+            ptg_area3d(0, 0, 2, 1, 1), // B1:B3
+            ptg_area3d(0, 3, 4, 1, 1), // B4:B5
+            vec![PTG_UNION],
+        ]
+        .concat();
+        let names = [
+            biff_name_record("Alias", 0, &ptg_name(2)),
+            biff_name_record("Deux", 0, &union_tokens),
+        ];
+        let mut cells = xls_data_cells();
+        cells.extend_from_slice(&[
+            (3, 0, 4.0), (4, 0, 5.0), // A4, A5 for xVal A1:A5
+            (3, 1, 40.0), (4, 1, 50.0), // B4, B5 for the union's second zone
+            (3, 2, 60.0), (4, 2, 70.0), // C4, C5 for sizes C1:C5
+        ]);
+        let wb = xls_workbook_with_names("Data", &cells, &names);
+        let parts = pptx_embedding_parts_xls(
+            &biff_name_chart_xml("Data!$A$1:$A$5", "Alias", "Data!$C$1:$C$5"),
+            Some(wb),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(
+            html.matches("fill=\"#").count() >= 5,
+            "five bubbles through alias → union: {html}"
+        );
+    }
+
+    #[test]
+    fn pptx_model_biff_defined_name_cycle_and_constant_invent_nothing() {
+        // "Boucle" → PtgName 1 (itself): a cycle — refused. "Const" → PtgInt
+        // (a constant token): refused. No fabrication either way.
+        for names in [
+            vec![biff_name_record("Boucle", 0, &ptg_name(1))],
+            vec![{
+                let mut t = vec![0x1E]; // PtgInt
+                t.extend_from_slice(&42u16.to_le_bytes());
+                biff_name_record("Const", 0, &t)
+            }],
+        ] {
+            let wb = xls_workbook_with_names("Data", &xls_data_cells(), &names);
+            let parts = pptx_embedding_parts_xls(
+                &biff_name_chart_xml("Data!$A$1:$A$3", "Boucle", "Data!$C$1:$C$3"),
+                Some(wb),
+            );
+            let html = pptx_body_html(&parts);
+            assert!(
+                !html.contains("Boucle") && html.matches("fill=\"#").count() < 3,
+                "no fabrication from cycle/constant: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_model_biff_defined_name_quoted_sheet() {
+        // A name on a sheet needing quotes: O'Brien → Area3d →
+        // 'O''Brien'!$A$1:$A$2 in the resolved formula text.
+        let names = [biff_name_record("SerY", 0, &ptg_area3d(0, 0, 1, 1, 1))];
+        let wb = xls_workbook_with_names(
+            "O'Brien",
+            &[(0, 0, 1.0), (1, 0, 2.0), (0, 1, 10.0), (1, 1, 20.0), (0, 2, 50.0), (1, 2, 95.0)],
+            &names,
+        );
+        let parts = pptx_embedding_parts_xls(
+            &biff_name_chart_xml(
+                "'O''Brien'!$A$1:$A$2",
+                "SerY",
+                "'O''Brien'!$C$1:$C$2",
+            ),
+            Some(wb),
+        );
+        let html = pptx_body_html(&parts);
+        assert!(
+            html.matches("fill=\"#").count() >= 2,
+            "two bubbles from the quoted-sheet name: {html}"
+        );
     }
 
     fn ods_drawing_fixture() -> BTreeMap<String, Vec<u8>> {
