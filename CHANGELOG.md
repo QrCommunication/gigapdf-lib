@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.49] - 2026-12-08
+
+### Added
+
+- Preserve BIFF Scatter `AI rt=3` X-value ranges, including EXTERNSHEET references
+  across worksheets. Marker positions now use the real non-linear X scale through
+  an internal XY chart constructor; missing X ranges retain historical 1..n index
+  spacing. Bubble sizes and fallback-table X columns remain unsupported.
+
 ## [0.125.48] - 2026-12-08
 
 ### Added

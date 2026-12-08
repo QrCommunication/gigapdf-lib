@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.49] - 2026-12-08
+
+### Added
+
+- Render XLS Scatter charts with real cell-based X values and cross-sheet ranges;
+  retain index spacing only when X values are absent. Public API unchanged.
+
 ## [0.125.48] - 2026-12-08
 
 ### Added

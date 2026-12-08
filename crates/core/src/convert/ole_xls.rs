@@ -820,6 +820,9 @@ struct LegacyChartSeries {
     name: String,
     categories: Vec<String>,
     values: Vec<f64>,
+    /// Explicit X values (scatter `xVal`, from an `AI` record with rt = 3);
+    /// empty ⇒ the renderer's index-1..n fallback.
+    x_values: Vec<f64>,
 }
 
 /// Which sheet a chart formula range points at.
@@ -963,25 +966,40 @@ fn finish_legacy_chart(
         .map(|series| series.categories.clone())
         .max_by_key(Vec::len)
         .unwrap_or_default();
-    let series: Vec<(String, Vec<f64>)> = series
+    let series: Vec<(String, Vec<f64>, Vec<f64>)> = series
         .into_iter()
         .filter(|series| !series.values.is_empty())
-        .map(|series| (series.name, series.values))
+        .map(|series| (series.name, series.values, series.x_values))
         .collect();
     let title = texts.last().cloned().unwrap_or_default();
     match chart_kind_of(kind) {
         // Columns keep their historical constructor and rendering path exactly.
         Some(crate::convert::chart::ChartKind::Column) => {
-            crate::convert::chart::column_chart_from_cells(title, categories, series)
+            crate::convert::chart::column_chart_from_cells(
+                title,
+                categories,
+                series
+                    .into_iter()
+                    .map(|(name, values, _)| (name, values))
+                    .collect(),
+            )
         }
         Some(engine_kind) => {
-            crate::convert::chart::chart_from_cells(engine_kind, title, categories, series)
+            crate::convert::chart::chart_from_cells_xy(engine_kind, title, categories, series)
         }
         None => {
             let LegacyPlotKind::Unsupported(label) = kind else {
                 unreachable!("only Unsupported kinds map to None")
             };
-            explicit_chart_fallback(label, title, categories, series)
+            explicit_chart_fallback(
+                label,
+                title,
+                categories,
+                series
+                    .into_iter()
+                    .map(|(name, values, _)| (name, values))
+                    .collect(),
+            )
         }
     }
 }
@@ -1113,6 +1131,8 @@ struct RawChartSeries {
     name: Option<ChartCellRange>,
     values: Option<ChartCellRange>,
     categories: Option<ChartCellRange>,
+    /// Scatter x-values reference (`AI` record, rt = 3).
+    x_values: Option<ChartCellRange>,
 }
 
 /// Read one chart substream (the records after its `BOF` — already consumed —
@@ -1146,6 +1166,8 @@ fn read_chart_substream(
                     Some(0) => current.name = Some(range),
                     Some(1) => current.values = Some(range),
                     Some(2) => current.categories = Some(range),
+                    // rt = 3: x values (scatter/bubble), same range encoding.
+                    Some(3) => current.x_values = Some(range),
                     _ => {}
                 }
             }
@@ -1197,6 +1219,15 @@ fn resolve_chart_series(raw: Vec<RawChartSeries>, sheets: &[Sheet]) -> Vec<Legac
                 series.categories = chart_cells_for(sheets, &range)
                     .into_iter()
                     .map(|cell| cell.map(chart_cell_text).unwrap_or_default())
+                    .collect();
+            }
+            if let Some(range) = raw.x_values {
+                series.x_values = chart_cells_for(sheets, &range)
+                    .into_iter()
+                    .map(|cell| match cell.map(|cell| &cell.value) {
+                        Some(CellValue::Number(number)) => *number,
+                        _ => 0.0,
+                    })
                     .collect();
             }
             series
@@ -2974,6 +3005,137 @@ mod tests {
             "signal names the type: {text}"
         );
         assert!(text.contains("not rendered"), "explicit signal: {text}");
+    }
+
+    /// Workbook with one "Data" worksheet (A1:A3 = Y values 10/20/30,
+    /// B1:B3 = categories 1/2/3, C1:C3 = X values 1/2/10 — deliberately
+    /// non-linear) and an embedded scatter chart. `with_x` adds the AI
+    /// x-values record (rt = 3) pointing at column C.
+    fn scatter_workbook(with_x: bool) -> Vec<u8> {
+        let mut b = Biff::new();
+        b.bof(BOF_GLOBALS);
+        let bs = b.rec(REC_BOUNDSHEET, &boundsheet(0, "Data"));
+        b.eof();
+        b.patch_boundsheet_bof(bs);
+        b.bof(BOF_WORKSHEET);
+        for (row, value) in [(0u16, 10.0f64), (1, 20.0), (2, 30.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 0, value));
+        }
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 3.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 1, value));
+        }
+        for (row, value) in [(0u16, 1.0f64), (1, 2.0), (2, 10.0)] {
+            b.rec(REC_NUMBER, &number_cell(row, 2, value));
+        }
+        b.eof();
+        b.bof(BOF_CHART);
+        b.rec(REC_CHART_SCATTER, &[]);
+        b.rec(REC_CHART_AI, &chart_ai_area2d(1, 0, 2, 0)); // values (Y): A1:A3
+        b.rec(REC_CHART_AI, &chart_ai_area2d(2, 0, 2, 1)); // categories: B1:B3
+        if with_x {
+            b.rec(REC_CHART_AI, &chart_ai_area2d(3, 0, 2, 2)); // x values: C1:C3
+        }
+        b.eof();
+        build_cfb("Workbook", &b.buf)
+    }
+
+    /// X-centres of the scatter markers (the 5×5 squares), sorted ascending.
+    fn scatter_marker_xs(blocks: &[Block]) -> Vec<f64> {
+        let mut xs: Vec<f64> = shapes_of(blocks)
+            .iter()
+            .filter(|s| s.fill.is_some())
+            .filter_map(|s| {
+                let (w, h) = shape_extent(s)?;
+                if (w - 5.0).abs() > 0.01 || (h - 5.0).abs() > 0.01 {
+                    return None;
+                }
+                match s.segments.first() {
+                    Some(crate::content::vector::PathSeg::Move(x, _)) => Some(*x + 2.5),
+                    _ => None,
+                }
+            })
+            .collect();
+        xs.sort_by(f64::total_cmp);
+        xs
+    }
+
+    #[test]
+    fn scatter_chart_uses_real_x_values_from_cells() {
+        // The AI record with rt = 3 carries the X series (BIFF encodes scatter
+        // xVal exactly like values/categories). X = 1, 2, 10 over [1, 10]:
+        // markers must sit at x0, x0 + w/9 and x0 + w — NOT evenly spaced.
+        let doc = xls_to_model(&scatter_workbook(true)).expect("scatter workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let xs = scatter_marker_xs(blocks);
+        assert_eq!(xs.len(), 3, "one marker per point: {xs:?}");
+        let (x0, w) = (46.0, 422.0);
+        assert!((xs[0] - x0).abs() < 0.5, "x=1 at plot left: {xs:?}");
+        assert!(
+            (xs[1] - (x0 + w / 9.0)).abs() < 0.5,
+            "x=2 at 1/9 of the width (non-linear X): {xs:?}"
+        );
+        assert!((xs[2] - (x0 + w)).abs() < 0.5, "x=10 at plot right: {xs:?}");
+    }
+
+    #[test]
+    fn scatter_chart_without_x_values_keeps_index_spacing() {
+        // No AI rt=3 record: the historical fallback — points at indices 1..=n,
+        // evenly spaced at category-slot centres.
+        let doc = xls_to_model(&scatter_workbook(false)).expect("scatter workbook");
+        let blocks = &doc.sections[0].pages[0].blocks;
+        let xs = scatter_marker_xs(blocks);
+        assert_eq!(xs.len(), 3, "one marker per point: {xs:?}");
+        let slot = 422.0 / 3.0;
+        for (i, x) in xs.iter().enumerate() {
+            assert!(
+                (*x - (46.0 + slot * (i as f64 + 0.5))).abs() < 0.5,
+                "index fallback: slot-centred markers: {xs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scatter_chart_x_values_resolve_across_sheets() {
+        // Y on S1, X on S2 (ixti 1 → bound sheet 1): the xVal reference follows
+        // EXTERNSHEET like every other reference. X = 2, 8 over [2, 8].
+        let s1 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 10.0f64), (1, 20.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value));
+            }
+            for (row, value) in [(0u16, 1.0f64), (1, 2.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 1, value));
+            }
+            b.eof();
+        };
+        let s2 = |b: &mut Biff| {
+            b.bof(BOF_WORKSHEET);
+            for (row, value) in [(0u16, 2.0f64), (1, 8.0)] {
+                b.rec(REC_NUMBER, &number_cell(row, 0, value));
+            }
+            b.eof();
+        };
+        let chart = |b: &mut Biff| {
+            b.bof(BOF_CHART);
+            b.rec(REC_CHART_SCATTER, &[]);
+            b.rec(REC_CHART_AI, &chart_ai_area3d(1, 0, 0, 1, 0)); // values: S1!A1:A2
+            b.rec(REC_CHART_AI, &chart_ai_area3d(2, 0, 0, 1, 1)); // categories: S1!B1:B2
+            b.rec(REC_CHART_AI, &chart_ai_area3d(3, 1, 0, 1, 0)); // x values: S2!A1:A2
+            b.eof();
+        };
+        let xls = build_xls_parts(
+            |b| {
+                b.rec(REC_SUPBOOK, &supbook_internal(3));
+                b.rec(REC_EXTERNSHEET, &externsheet_to_tabs(&[0, 1]));
+            },
+            &[("S1", &s1), ("S2", &s2), ("C", &chart)],
+        );
+        let doc = xls_to_model(&xls).expect("multi-sheet scatter");
+        let chart_page = &doc.sections[0].pages[1];
+        let xs = scatter_marker_xs(&chart_page.blocks);
+        assert_eq!(xs.len(), 2, "one marker per point: {xs:?}");
+        assert!((xs[0] - 46.0).abs() < 0.5, "x=2 at plot left: {xs:?}");
+        assert!((xs[1] - 468.0).abs() < 0.5, "x=8 at plot right: {xs:?}");
     }
 
     #[test]

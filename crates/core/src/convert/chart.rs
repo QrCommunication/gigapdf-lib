@@ -289,22 +289,45 @@ pub(crate) fn column_chart_from_cells(
 /// categories plus named series of values — the from-cells counterpart of
 /// [`parse_chart`], used by legacy (BIFF) importers that read cell ranges
 /// rather than DrawingML. Scatter series fall back to index X positions (this
-/// input carries no `xVal`); pies render their first series, as usual.
+/// input carries no `xVal`; see [`chart_from_cells_xy`] when it does); pies
+/// render their first series, as usual.
 pub(crate) fn chart_from_cells(
     kind: ChartKind,
     title: String,
     categories: Vec<String>,
     series: Vec<(String, Vec<f64>)>,
 ) -> Vec<Block> {
+    chart_from_cells_xy(
+        kind,
+        title,
+        categories,
+        series
+            .into_iter()
+            .map(|(name, values)| (name, values, Vec::new()))
+            .collect(),
+    )
+}
+
+/// [`chart_from_cells`] with explicit per-series X values (scatter `xVal`):
+/// each series is `(name, values, x_values)`; an empty `x_values` keeps the
+/// index-1..n fallback. Renderers other than scatter ignore the X values, so
+/// the shared structure stays safe for line/area/etc.
+pub(crate) fn chart_from_cells_xy(
+    kind: ChartKind,
+    title: String,
+    categories: Vec<String>,
+    series: Vec<(String, Vec<f64>, Vec<f64>)>,
+) -> Vec<Block> {
     let chart = Chart {
         kind,
         title,
         series: series
             .into_iter()
-            .map(|(name, values)| Series {
+            .map(|(name, values, x_values)| Series {
                 name,
                 categories: categories.clone(),
                 values,
+                x_values,
                 ..Series::default()
             })
             .collect(),
