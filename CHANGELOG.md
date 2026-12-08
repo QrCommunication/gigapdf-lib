@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.125.45] - 2026-12-08
+
+### Fixed
+
+- Preserve text-less PPTX `bevel` presets as independently filled vector surfaces
+  instead of a plain bounding rectangle, retaining their frame, literal adjustment
+  and lightened/darkened face colours without changing the model JSON format.
+  Band shading uses a documented fixed top-left 50% tint/shade convention; a
+  text-bearing TextBox keeps its single outer paint silhouette.
+
 ## [0.125.44] - 2026-12-08
 
 ### Added

@@ -5424,6 +5424,10 @@ enum PptxGeom {
     },
     /// A plaque with four concave quarter-circle corners.
     Plaque { adj: f64 },
+    /// A bevel (`adj` default 12500): an outer ring of four trapezoid bands plus
+    /// an inset inner face — lowered to several single-fill [`model::Shape`]
+    /// surfaces at emission time (see [`pptx_bevel_shapes`]).
+    Bevel { adj: f64 },
     /// An adjustable parallelogram, trapezoid, homePlate, or chevron.
     AdjustablePolygon { name: String, adj: f64 },
     /// A custom outline: the parsed path commands plus the path's `@w`/`@h` guide
@@ -5455,6 +5459,7 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
                 adj2,
             }
         }
+        "bevel" => PptxGeom::Bevel { adj },
         "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "diagStripe" | "hexagon" | "octagon"
         | "pentagon" | "star4" | "star5" | "star6" | "star7" | "star8" | "mathPlus" | "mathMinus"
         | "mathMultiply" => {
@@ -5607,6 +5612,7 @@ fn pptx_parse_sp_pr(
                         };
                         preset_adj2 = 50_000.0;
                         preset_adj = match preset_name.as_str() {
+                            "bevel" => 12_500.0,
                             "parallelogram" | "trapezoid" | "hexagon" => 25_000.0,
                             "octagon" => 29_289.0,
                             "star4" => 12_500.0,
@@ -5928,6 +5934,10 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
             pptx_snipped_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
         }
         PptxGeom::Plaque { adj } => pptx_plaque_segments(w_pt, h_pt, *adj),
+        // A bevel's single-path silhouette is its outer rectangle; the banded
+        // surfaces are only emitted by the text-less shape paths (model + direct
+        // HTML) via [`pptx_bevel_shapes`].
+        PptxGeom::Bevel { .. } => pptx_rect_segments(w_pt, h_pt),
         PptxGeom::AdjustablePolygon { name, adj } => {
             pptx_adjustable_polygon_segments(name, w_pt, h_pt, *adj)
         }
@@ -5945,6 +5955,100 @@ fn pptx_rect_segments(w: f64, h: f64) -> Vec<PathSeg> {
         PathSeg::Line(0.0, h),
         PathSeg::Close,
     ]
+}
+
+/// Lower a `bevel` preset to its component surfaces — four trapezoid bands
+/// around an inset inner rectangle, one single-fill model [`Shape`] each (the
+/// model has no multi-fill shape). The bands emulate PowerPoint's top-left
+/// light source: top/left lightened (`tint 50%`), bottom/right darkened
+/// (`shade 50%`) through [`apply_color_mods`] — a fixed approximation, ECMA-376
+/// specifying the bevel's geometry only, not its band shading. The shape's own
+/// stroke (and outer shadow) ride on an extra unfilled outer-rectangle outline
+/// so the bands stay seam-free. `adj` is the bevel width in 1/100000 of the
+/// shorter side. A fill-less or degenerate (`adj ≤ 0`) bevel falls back to the
+/// single bounding-rectangle shape.
+fn pptx_bevel_shapes(adj: f64, w: f64, h: f64, style: &PptxShapeStyle) -> Vec<model::Shape> {
+    let plain = || model::Shape {
+        segments: pptx_rect_segments(w, h),
+        fill: style.fill,
+        stroke: style.stroke,
+        stroke_width: style.stroke_width,
+        dash: style.dash.clone(),
+        dash_phase: None,
+        line_cap: None,
+        line_join: None,
+        miter_limit: None,
+        fill_alpha: style.fill_alpha,
+        stroke_alpha: style.stroke_alpha,
+        fill_gradient: style.fill_gradient.clone(),
+        shadow: style.shadow,
+    };
+    let Some(base) = style.fill else {
+        return vec![plain()];
+    };
+    let bd = w.min(h) * adj.clamp(0.0, 50_000.0) / 100_000.0;
+    if bd <= 0.0 {
+        return vec![plain()];
+    }
+    let base_hex = rgb_to_hex6(base);
+    let mod_rgb = |shade: Option<f64>, tint: Option<f64>| {
+        apply_color_mods(&base_hex, None, None, shade, tint)
+            .as_deref()
+            .and_then(hex_to_rgb_f64)
+    };
+    let light = mod_rgb(None, Some(0.5));
+    let dark = mod_rgb(Some(0.5), None);
+    let band = |points: [(f64, f64); 4], fill: Option<[f64; 3]>| model::Shape {
+        segments: vec![
+            PathSeg::Move(points[0].0, points[0].1),
+            PathSeg::Line(points[1].0, points[1].1),
+            PathSeg::Line(points[2].0, points[2].1),
+            PathSeg::Line(points[3].0, points[3].1),
+            PathSeg::Close,
+        ],
+        fill,
+        stroke: None,
+        stroke_width: 0.0,
+        dash: Vec::new(),
+        dash_phase: None,
+        line_cap: None,
+        line_join: None,
+        miter_limit: None,
+        fill_alpha: style.fill_alpha,
+        stroke_alpha: None,
+        fill_gradient: None,
+        shadow: None,
+    };
+    let mut out = vec![
+        band([(0.0, 0.0), (w, 0.0), (w - bd, bd), (bd, bd)], light),
+        band([(w, 0.0), (w, h), (w - bd, h - bd), (w - bd, bd)], dark),
+        band([(0.0, h), (w, h), (w - bd, h - bd), (bd, h - bd)], dark),
+        band([(0.0, 0.0), (0.0, h), (bd, h - bd), (bd, bd)], light),
+    ];
+    let mut inner = band(
+        [(bd, bd), (w - bd, bd), (w - bd, h - bd), (bd, h - bd)],
+        style.fill,
+    );
+    inner.fill_gradient = style.fill_gradient.clone();
+    out.push(inner);
+    if style.stroke.is_some() || style.shadow.is_some() {
+        out.push(model::Shape {
+            segments: pptx_rect_segments(w, h),
+            fill: None,
+            stroke: style.stroke,
+            stroke_width: style.stroke_width,
+            dash: style.dash.clone(),
+            dash_phase: None,
+            line_cap: None,
+            line_join: None,
+            miter_limit: None,
+            fill_alpha: None,
+            stroke_alpha: style.stroke_alpha,
+            fill_gradient: None,
+            shadow: style.shadow,
+        });
+    }
+    out
 }
 
 /// ECMA-376 `plaque`: four concave quarter-circle corners with the shorter-side
@@ -7105,27 +7209,40 @@ fn pptx_shape_or_textbox(
         // from the shape box, so it needs a placed `a:xfrm`.
         if pptx_shape_style_has_paint(&style) {
             if let Some(rect) = frame {
-                let segments = pptx_geom_segments(&style.geom, rect.w, rect.h);
-                acc.shapes.push(Block {
-                    frame: Some(rect),
-                    rotation,
-                    kind: BlockKind::Shape(model::Shape {
-                        segments,
-                        fill: style.fill,
-                        stroke: style.stroke,
-                        stroke_width: style.stroke_width,
-                        dash: style.dash,
+                // A bevel needs one single-fill Shape per surface (bands +
+                // inner face); every other geometry is a single Shape.
+                if let PptxGeom::Bevel { adj } = &style.geom {
+                    for shape in pptx_bevel_shapes(*adj, rect.w, rect.h, &style) {
+                        acc.shapes.push(Block {
+                            frame: Some(rect),
+                            rotation,
+                            kind: BlockKind::Shape(shape),
+                            ..Block::default()
+                        });
+                    }
+                } else {
+                    let segments = pptx_geom_segments(&style.geom, rect.w, rect.h);
+                    acc.shapes.push(Block {
+                        frame: Some(rect),
+                        rotation,
+                        kind: BlockKind::Shape(model::Shape {
+                            segments,
+                            fill: style.fill,
+                            stroke: style.stroke,
+                            stroke_width: style.stroke_width,
+                            dash: style.dash,
             dash_phase: None,
             line_cap: None,
             line_join: None,
             miter_limit: None,
-                        fill_alpha: style.fill_alpha,
-                        stroke_alpha: style.stroke_alpha,
-                        fill_gradient: style.fill_gradient,
-                        shadow: style.shadow,
-                    }),
-                    ..Block::default()
-                });
+                            fill_alpha: style.fill_alpha,
+                            stroke_alpha: style.stroke_alpha,
+                            fill_gradient: style.fill_gradient,
+                            shadow: style.shadow,
+                        }),
+                        ..Block::default()
+                    });
+                }
             }
         }
         return;
@@ -16704,23 +16821,31 @@ fn pptx_shape(
     }
     let mut body = format!("{imgs}{body}");
     if !has_text && have_xfrm && xfrm.is_placed() && pptx_shape_style_has_paint(&shape_style) {
-        let shape = model::Shape {
-            segments: pptx_geom_segments(&shape_style.geom, xfrm.w, xfrm.h),
-            fill: shape_style.fill,
-            stroke: shape_style.stroke,
-            stroke_width: shape_style.stroke_width,
-            dash: shape_style.dash.clone(),
-            dash_phase: None,
-            line_cap: None,
-            line_join: None,
-            miter_limit: None,
-            fill_alpha: shape_style.fill_alpha,
-            stroke_alpha: shape_style.stroke_alpha,
-            fill_gradient: shape_style.fill_gradient.clone(),
-            shadow: shape_style.shadow,
-        };
         let mut svg = String::new();
-        super::web::html_shape(&shape, &mut svg);
+        // A bevel needs one single-fill Shape per surface (bands + inner face);
+        // every other geometry is a single Shape.
+        if let PptxGeom::Bevel { adj } = &shape_style.geom {
+            for shape in pptx_bevel_shapes(*adj, xfrm.w, xfrm.h, &shape_style) {
+                super::web::html_shape(&shape, &mut svg);
+            }
+        } else {
+            let shape = model::Shape {
+                segments: pptx_geom_segments(&shape_style.geom, xfrm.w, xfrm.h),
+                fill: shape_style.fill,
+                stroke: shape_style.stroke,
+                stroke_width: shape_style.stroke_width,
+                dash: shape_style.dash.clone(),
+                dash_phase: None,
+                line_cap: None,
+                line_join: None,
+                miter_limit: None,
+                fill_alpha: shape_style.fill_alpha,
+                stroke_alpha: shape_style.stroke_alpha,
+                fill_gradient: shape_style.fill_gradient.clone(),
+                shadow: shape_style.shadow,
+            };
+            super::web::html_shape(&shape, &mut svg);
+        }
         body = format!("{svg}{body}");
     }
 
@@ -30383,6 +30508,218 @@ mod tests {
                 PathSeg::Close,
             ]
         );
+    }
+
+    #[test]
+    fn pptx_model_bevel_preset_emits_bands_and_inner_surface() {
+        // Default bevel: bd = min(w,h) × 12500/100000 = 10pt on 100×80 → four
+        // trapezoid bands (top/left lightened, bottom/right darkened) plus the
+        // inner surface, all on the same frame.
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp>
+                <p:spPr>
+                  <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                  <a:prstGeom prst="bevel"><a:avLst/></a:prstGeom>
+                  <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                </p:spPr>
+                <p:txBody><a:p/></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        assert_eq!(slide.shapes.len(), 5, "four bands + inner surface");
+        let shapes: Vec<&model::Shape> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(s) = &b.kind else {
+                    panic!("expected Shape, got {:?}", b.kind);
+                };
+                s
+            })
+            .collect();
+        let (light, dark, base) = (
+            Some([1.0, 128.0 / 255.0, 128.0 / 255.0]),
+            Some([128.0 / 255.0, 0.0, 0.0]),
+            Some([1.0, 0.0, 0.0]),
+        );
+        // Top band (light).
+        assert_eq!(shapes[0].fill, light, "top band lightened");
+        assert_eq!(
+            shapes[0].segments,
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(90.0, 10.0),
+                PathSeg::Line(10.0, 10.0),
+                PathSeg::Close,
+            ]
+        );
+        // Right + bottom bands (dark).
+        assert_eq!(shapes[1].fill, dark, "right band darkened");
+        assert_eq!(
+            shapes[1].segments,
+            vec![
+                PathSeg::Move(100.0, 0.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Line(90.0, 70.0),
+                PathSeg::Line(90.0, 10.0),
+                PathSeg::Close,
+            ]
+        );
+        assert_eq!(shapes[2].fill, dark, "bottom band darkened");
+        assert_eq!(
+            shapes[2].segments,
+            vec![
+                PathSeg::Move(0.0, 80.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Line(90.0, 70.0),
+                PathSeg::Line(10.0, 70.0),
+                PathSeg::Close,
+            ]
+        );
+        // Left band (light).
+        assert_eq!(shapes[3].fill, light, "left band lightened");
+        assert_eq!(
+            shapes[3].segments,
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Line(10.0, 70.0),
+                PathSeg::Line(10.0, 10.0),
+                PathSeg::Close,
+            ]
+        );
+        // Inner surface keeps the shape's fill.
+        assert_eq!(shapes[4].fill, base, "inner surface keeps the base fill");
+        assert_eq!(
+            shapes[4].segments,
+            vec![
+                PathSeg::Move(10.0, 10.0),
+                PathSeg::Line(90.0, 10.0),
+                PathSeg::Line(90.0, 70.0),
+                PathSeg::Line(10.0, 70.0),
+                PathSeg::Close,
+            ]
+        );
+        // Every band shares the slide frame (100×80 at the origin).
+        for b in &slide.shapes {
+            let f = b.frame.expect("bevel band frame");
+            assert!(
+                f.x.abs() < 1e-9 && f.y.abs() < 1e-9 && (f.w - 100.0).abs() < 1e-9 && (f.h - 80.0).abs() < 1e-9,
+                "band frame: {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pptx_model_bevel_adjustment_overrides_default() {
+        // Literal adj 25000: bd = min(100,80) × 0.25 = 20pt.
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp>
+                <p:spPr>
+                  <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                  <a:prstGeom prst="bevel"><a:avLst><a:gd name="adj" fmla="val 25000"/></a:avLst></a:prstGeom>
+                  <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                </p:spPr>
+                <p:txBody><a:p/></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        assert_eq!(slide.shapes.len(), 5, "four bands + inner surface");
+        let BlockKind::Shape(inner) = &slide.shapes[4].kind else {
+            panic!("expected inner Shape");
+        };
+        assert_eq!(
+            inner.segments,
+            vec![
+                PathSeg::Move(20.0, 20.0),
+                PathSeg::Line(80.0, 20.0),
+                PathSeg::Line(80.0, 60.0),
+                PathSeg::Line(20.0, 60.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_model_bevel_with_stroke_keeps_outer_outline() {
+        // A stroked bevel adds an unfilled outer-rect outline carrying the stroke
+        // (and its width) — the bands/inner surface stay stroke-less.
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp>
+                <p:spPr>
+                  <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                  <a:prstGeom prst="bevel"><a:avLst/></a:prstGeom>
+                  <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                  <a:ln w="12700"><a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:ln>
+                </p:spPr>
+                <p:txBody><a:p/></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        assert_eq!(slide.shapes.len(), 6, "bands + inner + outer outline");
+        for b in &slide.shapes[..5] {
+            let BlockKind::Shape(s) = &b.kind else {
+                panic!("expected Shape");
+            };
+            assert!(s.stroke.is_none(), "bands/inner stay stroke-less");
+        }
+        let BlockKind::Shape(outline) = &slide.shapes[5].kind else {
+            panic!("expected outline Shape");
+        };
+        assert_eq!(outline.fill, None, "outline is unfilled");
+        assert_eq!(outline.stroke, Some([0.0, 0.0, 0.0]));
+        assert!((outline.stroke_width - 1.0).abs() < 1e-6, "1pt stroke");
+        assert_eq!(
+            outline.segments,
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+    }
+
+    #[test]
+    fn pptx_direct_bevel_renders_bands_in_html() {
+        // The direct PPTX→HTML path lowers a text-less bevel to the same band +
+        // inner surfaces (lightened/darkened fills), not a single flat rectangle.
+        let mut z = ZipWriter::new();
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/_rels/presentation.xml.rels",
+            br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            br#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp>
+                <p:spPr>
+                  <a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="1016000"/></a:xfrm>
+                  <a:prstGeom prst="bevel"><a:avLst/></a:prstGeom>
+                  <a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>
+                </p:spPr>
+                <p:txBody><a:p/></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(
+            body.matches("<svg ").count() >= 5,
+            "bands + inner surfaces as separate svgs: {body}"
+        );
+        assert!(body.contains("#FF8080"), "lightened band: {body}");
+        assert!(body.contains("#800000"), "darkened band: {body}");
+        assert!(body.contains("#FF0000"), "inner surface keeps the fill: {body}");
     }
 
     #[test]

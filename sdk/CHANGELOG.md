@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.125.45] - 2026-12-08
+
+### Fixed
+
+- Import text-less PPTX bevels with their separate filled vector faces, frame,
+  adjustment and fixed top-left shaded colours rather than a bounding box.
+  Text-bearing shapes retain the single outer paint silhouette.
+
 ## [0.125.44] - 2026-12-08
 
 ### Added
