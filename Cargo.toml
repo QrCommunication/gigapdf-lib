@@ -6,7 +6,7 @@ members = ["crates/core", "crates/wasm", "crates/ocr-rten"]
 # Single source of truth for the whole workspace — the core + wasm crates
 # inherit this via `version.workspace = true`, kept in lock-step with the npm
 # SDK (`sdk/package.json`) so the lib, the WASM blob and the SDK never drift.
-version = "0.125.71"
+version = "0.126.1"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 authors = ["Rony Licha / QR Communication"]
@@ -18,7 +18,7 @@ repository = "https://github.com/qrcommunication/gigapdf-lib"
 # crypto/signatures and Boa for the JavaScript engine.
 
 [profile.release]
-opt-level = "z"   # optimize for size — matters for the WASM bundle
+opt-level = 3     # optimize for speed — image decoding/rendering dominates editor latency
 lto = true
 codegen-units = 1
 panic = "abort"

@@ -4,6 +4,19 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.1] - 2026-12-12
+
+### Fixed
+
+- Restore the real engine + SDK package after `0.126.0` accidentally published
+  the application's `pdf-engine` wrapper under this name.
+- Page rendering decodes only images painted by that page, not every image in
+  inherited/shared resource dictionaries. Image-only multi-page PDFs open much
+  faster.
+- JPEG inverse-DCT cosines are computed once and reused, and release artifacts
+  are optimized for speed, with byte-identical decoded pixels. Public SDK API
+  unchanged.
+
 ## [0.125.71] - 2026-12-08
 
 ### Added

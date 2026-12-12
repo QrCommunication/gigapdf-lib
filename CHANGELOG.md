@@ -7,6 +7,23 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.1] - 2026-12-12
+
+### Fixed
+
+- Restore the published `@qrcommunication/gigapdf-lib` package after `0.126.0`
+  accidentally shipped the application's `pdf-engine` wrapper (workspace
+  dependencies, no engine WASM). `0.126.1` is the real Rust→WASM engine + SDK.
+- Render only image XObjects actually invoked by a page's `Do` operators.
+  Inherited or shared resource dictionaries no longer force every unused page
+  image to be decoded before painting; a 13-page image-only document no longer
+  decodes all 13 scans to display its first page.
+- Cache the 64 inverse-DCT cosine values instead of evaluating them inside every
+  8×8 block's inner loops, and build release artifacts with speed optimization
+  (`opt-level = 3`) instead of size optimization. JPEG decoding is substantially
+  faster while producing byte-identical RGBA output, verified against a
+  2016×2841 scanned page.
+
 ## [0.125.71] - 2026-12-08
 
 ### Added

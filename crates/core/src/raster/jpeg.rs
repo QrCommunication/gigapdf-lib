@@ -146,11 +146,17 @@ fn dct_ii(inp: &[f32; 8]) -> [f32; 8] {
 }
 
 fn dct_iii(inp: &[f32; 8]) -> [f32; 8] {
+    static COSINES: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
+    let cosines = COSINES.get_or_init(|| {
+        std::array::from_fn(|x| {
+            std::array::from_fn(|u| (((2 * x + 1) as f32) * (u as f32) * PI / 16.0).cos())
+        })
+    });
     let mut out = [0f32; 8];
     for (x, o) in out.iter_mut().enumerate() {
         let mut s = 0.0;
         for (u, &v) in inp.iter().enumerate() {
-            s += alpha(u) * v * (((2 * x + 1) as f32) * (u as f32) * PI / 16.0).cos();
+            s += alpha(u) * v * cosines[x][u];
         }
         *o = s;
     }
@@ -2821,5 +2827,25 @@ mod tests {
         let mut baseline = progressive_header_jpeg(8193, 8192);
         baseline[3] = 0xC0;
         assert!(decode_jpeg(&baseline).is_none());
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn inverse_dct_handles_photo_sized_workload_quickly() {
+        let started = std::time::Instant::now();
+        let mut checksum = 0.0f32;
+        for i in 0..65536u32 {
+            let mut block = [0.0f32; 64];
+            block[0] = (i % 257) as f32;
+            block[(i as usize % 63) + 1] = (i % 31) as f32;
+            transform_2d(&mut block, dct_iii);
+            checksum += block.iter().sum::<f32>();
+        }
+        assert!(checksum.is_finite());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "65536 inverse DCT blocks took {:?}",
+            started.elapsed()
+        );
     }
 }

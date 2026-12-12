@@ -7851,7 +7851,7 @@ impl Document {
             content::PageMatrix::new(scale, 0.0, 0.0, -scale, -x0 * scale, (y0 + h_pts) * scale);
         let content = self.page_content(page_no)?;
         let fonts = self.page_render_fonts(page_no);
-        let images = self.page_images(page_no);
+        let images = self.page_images_painted(page_no);
         let resources = self.page_resources(page_no);
         // Build the per-operation exclusion mask from the requested element
         // indices (each element occupies `op_start..=op_end` of the top-level
@@ -10166,7 +10166,7 @@ impl Document {
             content::PageMatrix::new(SCALE, 0.0, 0.0, -SCALE, -x0 * SCALE, (y0 + h_pts) * SCALE);
         let resources = self.page_resources(page_no);
         let fonts = self.page_render_fonts(page_no);
-        let images = self.page_images(page_no);
+        let images = self.page_images_painted(page_no);
         let ctx = PageResourceCtx::new(self, resources, width, height, base);
 
         let mut black = crate::raster::Canvas {
@@ -10256,7 +10256,7 @@ impl Document {
             content::PageMatrix::new(SCALE, 0.0, 0.0, -SCALE, -x0 * SCALE, (y0 + h_pts) * SCALE);
         let resources = self.page_resources(page_no);
         let fonts = self.page_render_fonts(page_no);
-        let images = self.page_images(page_no);
+        let images = self.page_images_painted(page_no);
         let ctx = PageResourceCtx::new(self, resources, width, height, base);
         let mut black = crate::raster::Canvas {
             width,
@@ -11423,16 +11423,45 @@ impl Document {
     }
 
     /// Decode the page's image XObjects (Flate/raw sample grids, baseline JPEG
-    /// via `/DCTDecode`, and JPEG 2000 via `/JPXDecode`) into RGBA buffers for
-    /// the rasterizer.
+    /// via `/DCTDecode`, and JPEG 2000 via `/JPXDecode`) into RGBA buffers.
+    /// Reconstruction/export callers need the full resource map, including
+    /// images reached through forms that inherit the page resources.
     pub(crate) fn page_images(&self, page_no: u32) -> crate::raster::render::RenderImages {
+        self.page_images_matching(page_no, None)
+    }
+
+    /// Like [`page_images`](Self::page_images), but only decodes image XObjects
+    /// invoked by the page's own `Do` operators. Raster callers use this so an
+    /// inherited/shared resource dictionary does not force every unused page
+    /// image to be decoded before painting.
+    pub(crate) fn page_images_painted(&self, page_no: u32) -> crate::raster::render::RenderImages {
+        let painted = self
+            .page_content(page_no)
+            .ok()
+            .and_then(|content| content::parse_content(&content).ok())
+            .map(|operations| {
+                operations
+                    .iter()
+                    .filter(|op| op.operator == b"Do")
+                    .filter_map(|op| op.operands.first().and_then(Object::as_name))
+                    .map(ToOwned::to_owned)
+                    .collect::<BTreeSet<Vec<u8>>>()
+            });
+        self.page_images_matching(page_no, painted)
+    }
+
+    fn page_images_matching(
+        &self,
+        page_no: u32,
+        painted: Option<BTreeSet<Vec<u8>>>,
+    ) -> crate::raster::render::RenderImages {
         match self.page_dict(page_no).ok().and_then(|page| {
             page.get(b"Resources")
                 .map(|o| self.resolve(o))
                 .and_then(Object::as_dict)
                 .cloned()
         }) {
-            Some(res) => self.images_for(&res),
+            Some(res) => self.images_for_painted(&res, painted.as_ref()),
             None => crate::raster::render::RenderImages::new(),
         }
     }
@@ -11442,6 +11471,14 @@ impl Document {
     /// resources *and* an annotation appearance's own `/Resources`, so an
     /// appearance that draws images rasterizes them too.
     fn images_for(&self, resources: &Dictionary) -> crate::raster::render::RenderImages {
+        self.images_for_painted(resources, None)
+    }
+
+    fn images_for_painted(
+        &self,
+        resources: &Dictionary,
+        painted: Option<&BTreeSet<Vec<u8>>>,
+    ) -> crate::raster::render::RenderImages {
         let mut out = crate::raster::render::RenderImages::new();
         let xobjects = resources
             .get(b"XObject")
@@ -11451,6 +11488,9 @@ impl Document {
             return out;
         };
         for (name, value) in &xobjects.0 {
+            if painted.is_some_and(|names| !names.contains(name)) {
+                continue;
+            }
             let Some(stream) = self.resolve(value).as_stream() else {
                 continue;
             };
@@ -34982,6 +35022,75 @@ mod tests {
             doc.image_decode_calls.get(),
             0,
             "a direct opaque JPEG must not be decoded just to rebuild the model"
+        );
+    }
+
+    #[test]
+    fn page_render_decodes_only_images_painted_by_the_page() {
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] \
+                 /Resources << /XObject << /Used 4 0 R /Unused 5 0 R >> >> \
+                 /Contents 6 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nA\nendstream"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nB\nendstream"
+                    .to_vec(),
+            ),
+            (6, b"<< /Length 9 >> stream\n/Used Do\nendstream".to_vec()),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        doc.render_page(1, 1.0).expect("page renders");
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            1,
+            "an unused image in a shared resource dictionary must not be decoded"
+        );
+    }
+
+    #[test]
+    fn page_images_keeps_registered_resources_for_reconstruction() {
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] \
+                 /Resources << /XObject << /Used 4 0 R /Unused 5 0 R >> >> \
+                 /Contents 6 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nA\nendstream"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nB\nendstream"
+                    .to_vec(),
+            ),
+            (6, b"<< /Length 9 >> stream\n/Used Do\nendstream".to_vec()),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        assert_eq!(
+            doc.page_images(1).len(),
+            2,
+            "reconstruction/export callers still see registered resources not painted at top level"
         );
     }
 
