@@ -7,6 +7,24 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.5] - 2026-12-12
+
+### Improved
+
+- Faster PNG encoding for scanned/image-heavy pages. The from-scratch DEFLATE
+  encoder reduces its LZ77 match search from 128 to 16 probes per position,
+  compares match candidates in 8-byte blocks instead of byte-by-byte, and defers
+  the Adler-32 modulo to 5552-byte blocks (zlib NMAX). On a full-page A4 scan the
+  DEFLATE stage is ~4.6× faster and a full text-free page render ~3× faster.
+  Output is **bit-identical** (PNG is lossless — only the IDAT stream changes,
+  +6.4 % bytes); the filtered residue stream and decoded pixels are unchanged.
+  No third-party dependency added; public API unchanged.
+
+### Fixed
+
+- Corrected the `crypto` module documentation: AES/MD5/SHA-256/RSA wrap audited
+  RustCrypto crates (RC4 remains from scratch), not "zero dependencies".
+
 ## [0.126.4] - 2026-12-12
 
 ### Fixed

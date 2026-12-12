@@ -3,7 +3,7 @@
 State-of-the-art multilingual OCR using **PaddleOCR PP-OCR** models run through
 **RTen** (pure-Rust ONNX engine, no C++ dependency — the engine behind `ocrs`).
 Replaces the legacy hand-trained CRNN. Heavy ML deps live here, host-side; the
-lean pure-std `core`/`wasm` crates stay dependency-free and call this via an endpoint.
+lean `core`/`wasm` crates (pure `std` + RustCrypto/Boa, no ML deps) call this via an endpoint.
 
 See [`../../docs/OCR_ARCHITECTURE.md`](../../docs/OCR_ARCHITECTURE.md) for the full design (pipeline,
 input profiles, CTC, RTL, auto script selection, handwriting opt-in, API).
@@ -27,7 +27,7 @@ the models dir + an entry in `REC_MODELS` (`src/lib.rs`).
 
 ## Validated
 - `rec_probe`: Chinese line `深度学习模型测试2026` decoded **100% correct** (conf 0.999).
-- `ocr_auto` (det + auto script selection, 13 printed recognizers): KR→`ko`, JA→`ja`, FR→`zh`,
+- `ocr_auto` (det + auto script selection, 13 printed recognizers): KR→`ko`, JA→`ja`, FR→`latin`,
   RU→`cyrillic` — all routed correctly; Korean & Latin perfect, Cyrillic ~90%.
 ## Probes / tools
 `rec_probe` (single rec), `ocr_probe` (det+rec, one model), `ocr_auto` (load all + auto-select, or

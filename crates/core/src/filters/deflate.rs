@@ -135,10 +135,16 @@ fn litlen_code(sym: u16) -> (u32, u32) {
 
 fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
+    // Largest block where a/b stay below 2^32 without per-byte modulo (zlib NMAX).
+    const NMOD: usize = 5552;
     let (mut a, mut b) = (1u32, 0u32);
-    for &byte in data {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
+    for chunk in data.chunks(NMOD) {
+        for &byte in chunk {
+            a += byte as u32;
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
     }
     (b << 16) | a
 }
@@ -174,7 +180,7 @@ fn emit_match(bw: &mut BitWriter, length: usize, distance: usize) {
 
 const HASH_BITS: usize = 15;
 const HASH_SIZE: usize = 1 << HASH_BITS;
-const MAX_PROBES: usize = 128;
+const MAX_PROBES: usize = 16;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 const WINDOW: usize = 32768;
@@ -182,6 +188,25 @@ const WINDOW: usize = 32768;
 fn hash3(data: &[u8], i: usize) -> usize {
     ((data[i] as usize) << 10 ^ (data[i + 1] as usize) << 5 ^ data[i + 2] as usize)
         & (HASH_SIZE - 1)
+}
+
+/// Length of the common prefix of `a` and `b`, capped at `max`, comparing
+/// 8 bytes at a time; identical result to a byte-by-byte loop.
+fn match_len(a: &[u8], b: &[u8], max: usize) -> usize {
+    let max = max.min(a.len()).min(b.len());
+    let mut len = 0;
+    while len + 8 <= max {
+        let x = u64::from_le_bytes(a[len..len + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(b[len..len + 8].try_into().unwrap());
+        if x != y {
+            return len + ((x ^ y).trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < max && a[len] == b[len] {
+        len += 1;
+    }
+    len
 }
 
 /// Raw DEFLATE stream (single fixed-Huffman block) for `data`.
@@ -207,10 +232,8 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
                 if dist > WINDOW {
                     break;
                 }
-                let mut len = 0;
-                while len < MAX_MATCH && i + len < data.len() && data[jp + len] == data[i + len] {
-                    len += 1;
-                }
+                let max = MAX_MATCH.min(data.len() - i);
+                let len = match_len(&data[jp..], &data[i..], max);
                 if len > best_len {
                     best_len = len;
                     best_dist = dist;
@@ -306,5 +329,83 @@ mod tests {
         bw.write_bits(0xDEAD_BEEF, 32);
         let out = bw.finish();
         assert_eq!(out, vec![0xEF, 0xBE, 0xAD, 0xDE]);
+    }
+
+    fn lcg_bytes(seed: u64, n: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adler32_deferred_matches_naive() {
+        fn naive(data: &[u8]) -> u32 {
+            const MOD: u32 = 65521;
+            let (mut a, mut b) = (1u32, 0u32);
+            for &byte in data {
+                a = (a + byte as u32) % MOD;
+                b = (b + a) % MOD;
+            }
+            (b << 16) | a
+        }
+        let mut cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            vec![0xFF],
+            vec![0xFF; 5552],
+            vec![0xFF; 5553],
+            vec![0xFF; 100_000],
+            lcg_bytes(42, 5552),
+            lcg_bytes(42, 5553),
+            lcg_bytes(7, 100_000),
+        ];
+        cases.push(lcg_bytes(99, 8_000_000));
+        for data in &cases {
+            assert_eq!(adler32(data), naive(data), "len {}", data.len());
+        }
+    }
+
+    #[test]
+    fn match_len_u64_matches_naive() {
+        fn naive(a: &[u8], b: &[u8], max: usize) -> usize {
+            let mut len = 0;
+            while len < max && len < a.len() && len < b.len() && a[len] == b[len] {
+                len += 1;
+            }
+            len
+        }
+        let a = lcg_bytes(1, 4096);
+        let mut b = a.clone();
+        // Plant a divergence mid-block and a long exact repeat.
+        b[100] ^= 0xFF;
+        b[2000..2300].copy_from_slice(&a[500..800]);
+        for max in [0, 1, 7, 8, 9, 16, 100, 101, 258, 300, 4096] {
+            for off in [0usize, 3, 8, 99, 100, 500, 2000] {
+                assert_eq!(
+                    match_len(&a[off..], &b[off..], max),
+                    naive(&a[off..], &b[off..], max),
+                    "max {max} off {off}"
+                );
+            }
+        }
+        assert_eq!(match_len(&a, &a, 258), 258);
+        assert_eq!(match_len(&a, &a, 4096), 4096);
+    }
+
+    #[test]
+    fn round_trips_photo_like_noise() {
+        // Photo residuals: mostly incompressible noise with a few repeated runs.
+        let mut data = lcg_bytes(2024, 300_000);
+        let pattern = data[1000..1512].to_vec();
+        for k in 0..20 {
+            let start = k * 14_000;
+            data[start..start + 512].copy_from_slice(&pattern);
+        }
+        assert_eq!(flate_decode(&flate_encode(&data)).unwrap(), data);
+        assert_eq!(inflate(&deflate(&data)).unwrap(), data);
     }
 }

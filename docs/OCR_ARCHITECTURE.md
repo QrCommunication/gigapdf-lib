@@ -2,9 +2,9 @@
 
 gigapdf-lib's OCR is a **host-side** engine in the **`gigapdf-ocr-rten`** crate. It runs
 **PaddleOCR PP-OCR** models through **RTen** — a pure-Rust ONNX inference runtime (the engine
-behind `ocrs`), with **no C++ and no Tesseract dependency**. The lean pure-`std` `core`/`wasm`
-crates stay dependency-free; the heavy ML weights live in this native crate and the host exposes
-OCR as a service/endpoint.
+behind `ocrs`), with **no C++ and no Tesseract dependency**. The lean `core`/`wasm`
+crates stay free of ML dependencies (pure `std` plus RustCrypto + Boa); the heavy ML weights live
+in this native crate and the host exposes OCR as a service/endpoint.
 
 > Historical note: earlier versions shipped a from-scratch, hand-trained int8 CRNN/CTC recognizer
 > embedded in the pure-`std` core. It was retired — per-tensor int8 quantization collapsed recurrent
@@ -154,8 +154,12 @@ models/
 
 The OCR engine is **native only** (RTen + the models are far heavier than the WASM
 core, and run server-side). The WASM SDK keeps the text-layer/extraction/search APIs
-(`extractText`, `structuredText`, `search`, `addTextLayer`) — to make a scan searchable, OCR it
+(`toText`, `structuredText`, `search`, `addTextLayer`) — to make a scan searchable, OCR it
 host-side with `ocr_pdf_page` and stamp the words back with `addTextLayer`.
+Rasterising a scan now decodes only the image XObjects actually painted by the page's `Do`
+operators (`page_images_painted` in `crates/core/src/document.rs`), so `ocr_pdf_page` no longer
+decodes every page of a multi-page scan to rasterise one — see the *Image-only / scanned PDFs*
+paragraph in [`SDK.md`](SDK.md).
 
 ## 8. Quality
 

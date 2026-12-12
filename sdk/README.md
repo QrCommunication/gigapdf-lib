@@ -1,6 +1,7 @@
 # @qrcommunication/gigapdf-lib
 
-TypeScript SDK for **gigapdf-lib** — a zero-dependency Rust→WASM PDF engine.
+TypeScript SDK for **gigapdf-lib** — a near-zero-dependency Rust→WASM PDF engine
+(only third-party crates: RustCrypto + Boa).
 Read, edit, render, search, **sign** (self-signed · PKCS#12 · PAdES-B-T timestamped
 · PAdES-LTV), encrypt, fill & build forms, annotate, redact, and convert PDFs ↔
 Office/HTML/RTF/Markdown/CSV — plus a native HTML/CSS→PDF renderer with a built-in
@@ -110,8 +111,10 @@ example `≠`) instead of silently substituting a base-14 face. The direct
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
-them back as real gradients. Radial and mesh shadings currently retain a flat
-representative colour. Soft-masked vector paints are baked into cropped RGBA
+them back as real gradients. Radial shadings (type-3, both radii + `/Extend`)
+round-trip as real gradients too; function/mesh/tiling patterns are preserved as
+cropped RGBA raster fidelity fallbacks alongside a flat representative colour.
+Soft-masked vector paints are baked into cropped RGBA
 images so their appearance survives; those regions are no longer editable vector
 shapes. Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
@@ -385,7 +388,7 @@ Or call `GigaPdfEngine.load(bytes)` with bytes you read yourself.
   properties, units, colours and selectors in
   [`docs/HTML-CSS.md`](https://github.com/QrCommunication/gigapdf-lib/blob/main/docs/HTML-CSS.md).**
 - **JavaScript** — a document's inline `<script>`s run **before layout** through
-  a built-in zero-dependency JS engine (no Chromium/Playwright), so script-driven
+  a built-in Boa JS engine (no Chromium/Playwright), so script-driven
   content is rendered. It covers classes + `super`, closures, destructuring,
   `RegExp`, `Map`/`Set`, `Symbol`, `eval`/`Function`, and DOM bindings
   (`document.getElementById`, `querySelector(All)` with `>`/`+`/`~`/`[attr]`,
@@ -398,6 +401,25 @@ Or call `GigaPdfEngine.load(bytes)` with bytes you read yourself.
 
 Every method is fully typed. Always `close()` a document when done to free the
 WASM handle.
+
+## Publishing
+
+The npm package `@qrcommunication/gigapdf-lib` is published **from `sdk/`**,
+after the WASM + SDK build (`pnpm run build:wasm && pnpm build` — CI runs both
+steps before publishing):
+
+```bash
+npm publish --ignore-scripts --access public
+```
+
+`--ignore-scripts` is required: `sdk/package.json` has a `prepublishOnly` hook
+(`pnpm run build:wasm && pnpm build`) that would otherwise rebuild during
+publish.
+
+**Never publish the application wrapper `@giga-pdf/pdf-engine` under the name
+`@qrcommunication/gigapdf-lib`.** Incident `0.126.0`: the wrapper (workspace
+dependencies, no engine WASM) was shipped by mistake and deprecated; `0.126.1`
+restored the real Rust→WASM engine + SDK.
 
 ## License
 

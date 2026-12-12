@@ -1,8 +1,9 @@
 # Install & build
 
-The engine has **no third-party crates** and **no native libraries**. You need
-only a Rust toolchain; the WebAssembly target is the standard `wasm32` (no
-`wasm-pack`, no `wasm-bindgen`).
+The engine has **no third-party PDF/Office/image crate** (only RustCrypto +
+Boa) and **no native libraries**. You need only a Rust toolchain (plus the
+crates.io dependencies fetched by cargo); the WebAssembly target is the
+standard `wasm32` (no `wasm-pack`, no `wasm-bindgen`).
 
 ## Prerequisites
 

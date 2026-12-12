@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.5] - 2026-12-12
+
+### Improved
+
+- Faster PNG encoding for scanned/image-heavy pages: the DEFLATE encoder uses 16
+  LZ77 probes per position (was 128), 8-byte block match comparison, and a
+  deferred Adler-32 modulo. ~4.6× faster DEFLATE, ~3× faster full text-free page
+  render on a full-page A4 scan. Pixels bit-identical (lossless; IDAT +6.4 %
+  bytes). Public SDK API unchanged.
+
 ## [0.126.4] - 2026-12-12
 
 ### Fixed

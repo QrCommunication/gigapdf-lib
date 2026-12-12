@@ -1,5 +1,6 @@
 //! Cryptographic primitives for the PDF standard security handler and digital
-//! signatures — all implemented from scratch, zero dependencies.
+//! signatures — AES/MD5/SHA-256/RSA wrap audited RustCrypto crates; RC4 is
+//! implemented from scratch. No third-party PDF/Office/image code.
 //!
 //! - [`md5`] / [`rc4`] — legacy RC4 handler (R2–R4) key derivation & cipher.
 //! - [`aes`] — AES-128/256 CBC for the AESV2 (R4) and AESV3 (R5/R6) handlers.
