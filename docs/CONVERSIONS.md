@@ -170,6 +170,13 @@ accessible. The renderer covers every type:
 | `c:pieChart` / `c:doughnutChart` | arc wedges of the first series (Bézier-approx arcs; doughnut cuts an inner radius from `c:holeSize`) |
 | `c:scatterChart` | point marks at each `(c:xVal, c:yVal)`, both axes value-scaled; when categories exist but `c:xVal` is absent the points are evenly spaced and the X axis shows the **category labels** (not a bare integer index) |
 | `c:radarChart` | a closed polygon per series over per-category spokes + **"nice"-stepped grid rings** (the ring count/values follow the data range, one spoke labelled with the ring levels) |
+| `c:radarAreaChart` | filled radar polygons per series over the same spokes/grid rings |
+| `c:bubbleChart` | area- or width-proportional circles at `(c:xVal, c:yVal)` with `c:bubbleSize` / `c:bubbleScale`, multiple series and a Series/X/Y/Size data table; invalid sizes draw no bubble |
+| `c:ofPieChart` / `c:barOfPieChart` | primary pie/bar plus secondary plot with split-by-position/value/percent/custom connectors |
+| `c:stockChart` | canonical HLC/OHLC candles, doji, high-low/drop lines and labels with non-zero value scales |
+| `c:stockChart` + sibling `c:barChart` | canonical Volume-HLC/OHLC combinations: aligned volume and price panes with independent scales and shared categories |
+| `c:surfaceChart` / `c:surface3DChart` | filled or wireframe projected mesh with signed depths, stable painter ordering, axes and Z legend; bounded quad count with safe omission of incomplete cells |
+| `c:line3DChart` / `c:area3DChart` / `c:pie3DChart` | projected vector geometry with documented camera and flat-shading choices |
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
