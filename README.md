@@ -218,9 +218,10 @@ node test/wasm-smoke.mjs     # end-to-end WASM smoke test
 `cargo wasm` is a repo alias for the full target build, so you never type the
 target triple by hand (`cargo wasm-dev` for a debug build).
 
-The release `.wasm` is ~5.6 MB (the hand-written PDF/Office/image/HTML engine is
-~0.5 MB; the rest is the bundled **Boa** JS engine), versus ~14 MB for MuPDF —
-and it carries **no native libraries**.
+The release `.wasm` is ~18 MB raw (~5.5 MB gzip) since 0.126.1: the release
+profile optimizes for speed (`opt-level = 3`) because image decoding/rendering
+dominates editor latency. It bundles the hand-written PDF/Office/image/HTML
+engine plus the **Boa** JS engine, and carries **no native libraries**.
 
 ## License & provenance
 

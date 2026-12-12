@@ -492,7 +492,7 @@ use the renderer's normal fallback faces.
 
 **OCR is not in this WASM SDK** — it's a separate **native** crate, **`gigapdf-ocr-rten`**, because
 it runs **PaddleOCR PP-OCR** models through **RTen** (a pure-Rust ONNX runtime, no C++/Tesseract)
-whose weights are far heavier than the lean ~540 KB WASM core. Run it host-side (a service/binary)
+whose weights are far heavier than the WASM core. Run it host-side (a service/binary)
 and expose it as an endpoint; this WASM SDK provides the **text-layer** side (`addTextLayer`) so a
 host can stamp recognized words back onto the PDF to make a scan searchable. For PDFs that already
 carry text, prefer the SDK's `toText` / `structuredText` / `search` (exact, no OCR needed).

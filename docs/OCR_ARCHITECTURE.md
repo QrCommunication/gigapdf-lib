@@ -152,7 +152,7 @@ models/
 
 ## 7. WASM boundary
 
-The OCR engine is **native only** (RTen + the models are far heavier than the lean ~540 KB WASM
+The OCR engine is **native only** (RTen + the models are far heavier than the WASM
 core, and run server-side). The WASM SDK keeps the text-layer/extraction/search APIs
 (`extractText`, `structuredText`, `search`, `addTextLayer`) — to make a scan searchable, OCR it
 host-side with `ocr_pdf_page` and stamp the words back with `addTextLayer`.

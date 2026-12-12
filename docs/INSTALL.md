@@ -30,7 +30,7 @@ Use this for server-side conversion/rendering directly from Rust.
 
 ```bash
 cargo wasm   # alias for the release target build (see .cargo/config.toml)
-# → target/wasm32-unknown-unknown/release/gigapdf_wasm.wasm  (~540 KB)
+# → target/wasm32-unknown-unknown/release/gigapdf_wasm.wasm  (~18 MB, speed-optimized)
 ```
 
 The `.wasm` is `wasm-bindgen`-free: it imports a single host function for
@@ -54,8 +54,9 @@ ex = instance.exports;
 
 ### Optional size trimming
 
-The module is already small. If you want it smaller, run `wasm-opt -Oz`
-(from binaryen) as a post-step — it is *not* required and not a dependency:
+The release profile optimizes for speed. If you want a smaller artifact, run
+`wasm-opt -Oz` (from binaryen) as a post-step — it is *not* required and not a
+dependency, and may trade away some decoding speed:
 
 ```bash
 wasm-opt -Oz gigapdf_wasm.wasm -o gigapdf_wasm.min.wasm
