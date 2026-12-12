@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.4] - 2026-12-12
+
+### Fixed
+
+- Opaque image blits in Normal compositing copy texels directly instead of
+  running the floating-point blend path per pixel. Output is pixel-identical;
+  scanned-page rasterisation is faster.
+
 ## [0.126.2] - 2026-12-12
 
 ### Fixed

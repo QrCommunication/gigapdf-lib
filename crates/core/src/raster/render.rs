@@ -401,7 +401,15 @@ fn blit_image_clipped(
             if let Some(cmask) = clip {
                 alpha *= cmask.at(px, py);
             }
-            canvas.blend_mode(px, py, color, alpha, blend);
+            if alpha >= 1.0 && blend == BlendMode::Normal && !image.stencil {
+                let di = ((py as usize) * (canvas.width as usize) + px as usize) * 4;
+                canvas.pixels[di] = color[0];
+                canvas.pixels[di + 1] = color[1];
+                canvas.pixels[di + 2] = color[2];
+                canvas.pixels[di + 3] = 0xFF;
+            } else {
+                canvas.blend_mode(px, py, color, alpha, blend);
+            }
         }
     }
 }

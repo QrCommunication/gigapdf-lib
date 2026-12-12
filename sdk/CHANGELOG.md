@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.4] - 2026-12-12
+
+### Fixed
+
+- Opaque Normal-mode image blits use a direct copy fast path with identical
+  pixels. Public SDK API unchanged.
+
 ## [0.126.2] - 2026-12-12
 
 ### Fixed
