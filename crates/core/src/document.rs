@@ -35095,6 +35095,39 @@ mod tests {
     }
 
     #[test]
+    fn reconstructs_form_image_inheriting_page_resources() {
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] \
+                 /Resources << /XObject << /Fm0 4 0 R /Im0 5 0 R >> >> \
+                 /Contents 6 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Length 9 >> stream\n/Im0 Do\nendstream"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nA\nendstream"
+                    .to_vec(),
+            ),
+            (6, b"<< /Length 9 >> stream\n/Fm0 Do\nendstream".to_vec()),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        let model = doc.reconstruct_model();
+        assert!(
+            !model.resources.images.is_empty(),
+            "a non-JPEG image painted by a form inheriting page resources must survive reconstruction"
+        );
+    }
+
+    #[test]
     fn repeated_identical_images_share_one_xobject() {
         let mut doc = blank_doc();
         let rgba = [
