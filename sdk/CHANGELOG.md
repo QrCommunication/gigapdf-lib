@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.6] - 2026-12-12
+
+### Improved
+
+- Cached image decoding for repeated renders (zoom, page navigation, re-render):
+  a content-addressed, LRU-bounded decode cache avoids re-decoding the same image
+  XObject. ~34 % faster repeated full render on a full-page A4 scan; pixels
+  bit-identical. Public SDK API unchanged.
+
 ## [0.126.5] - 2026-12-12
 
 ### Improved

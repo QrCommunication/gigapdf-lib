@@ -9,6 +9,7 @@
 //! to any `/Type /Catalog` object.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use crate::action::Action;
 use crate::annot::{self, Annotation};
@@ -27,6 +28,177 @@ use crate::outline::OutlineItem;
 use crate::parser::Parser;
 
 type ReconstructedImageCache = BTreeMap<Vec<u8>, Vec<(u32, u32, u64)>>;
+
+/// Cumulative RGBA + raw-byte budget of the image decode cache. A full-page
+/// scan decodes to ~23 MiB of RGBA, so this holds two to three pages — enough
+/// for zoom/navigation re-renders of the pages being viewed, without growing
+/// with the document's page count (WASM memory is limited).
+const IMAGE_CACHE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Content-addressed LRU cache of decoded image pixels. The key hashes the raw
+/// (still-encoded) stream bytes together with the full image dictionary; each
+/// entry keeps both and re-verifies them on hit, so a hash collision can only
+/// cost a re-decode, never return the wrong pixels. Only streams whose
+/// dictionary holds no indirect reference are cached: their decode depends on
+/// the keyed bytes alone, so document edits can never make an entry stale.
+#[derive(Debug)]
+struct ImageDecodeCache {
+    entries: BTreeMap<u64, CachedImage>,
+    /// Cumulative `rgba.len() + raw.len()` over the entries.
+    bytes: usize,
+    /// Monotonic access counter driving LRU eviction.
+    clock: u64,
+    /// Byte budget (shrunk by tests to exercise eviction).
+    limit: usize,
+}
+
+/// One cached decode: the exact inputs it was produced from (for collision
+/// verification), the pixels, and the last-access tick for LRU ordering.
+#[derive(Debug)]
+struct CachedImage {
+    raw: Vec<u8>,
+    dict: Dictionary,
+    image: crate::raster::render::RenderImage,
+    last_used: u64,
+}
+
+impl Default for ImageDecodeCache {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            bytes: 0,
+            clock: 0,
+            limit: IMAGE_CACHE_LIMIT,
+        }
+    }
+}
+
+impl ImageDecodeCache {
+    /// The cached pixels for `key`, when the entry's inputs match `stream`
+    /// byte-for-byte. Refreshes the entry's LRU position.
+    fn get(&mut self, key: u64, stream: &Stream) -> Option<crate::raster::render::RenderImage> {
+        let entry = self.entries.get_mut(&key)?;
+        if entry.raw != stream.raw || entry.dict != stream.dict {
+            return None;
+        }
+        self.clock += 1;
+        entry.last_used = self.clock;
+        Some(entry.image.clone())
+    }
+
+    /// Store a fresh decode, evicting least-recently-used entries until the
+    /// cumulative size fits the budget. An image larger than the whole budget
+    /// is not cached at all.
+    fn insert(&mut self, key: u64, stream: &Stream, image: crate::raster::render::RenderImage) {
+        let cost = image.rgba.len() + stream.raw.len();
+        if cost > self.limit {
+            return;
+        }
+        self.clock += 1;
+        if let Some(old) = self.entries.insert(
+            key,
+            CachedImage {
+                raw: stream.raw.clone(),
+                dict: stream.dict.clone(),
+                image,
+                last_used: self.clock,
+            },
+        ) {
+            self.bytes -= old.image.rgba.len() + old.raw.len();
+        }
+        self.bytes += cost;
+        while self.bytes > self.limit {
+            let Some((&lru_key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used) else {
+                break;
+            };
+            let evicted = self.entries.remove(&lru_key).expect("key just listed");
+            self.bytes -= evicted.image.rgba.len() + evicted.raw.len();
+        }
+    }
+}
+
+/// Whether an image dictionary points at other objects (`/ColorSpace`,
+/// `/SMask`, `/Mask`, `/DecodeParms`, `/JBIG2Globals` … as indirect
+/// references). Such streams are not cached: their decode depends on objects
+/// the content key does not cover.
+fn dict_has_reference(dict: &Dictionary) -> bool {
+    dict.0.values().any(object_has_reference)
+}
+
+fn object_has_reference(obj: &Object) -> bool {
+    match obj {
+        Object::Reference(_) => true,
+        Object::Array(items) => items.iter().any(object_has_reference),
+        Object::Dictionary(d) => dict_has_reference(d),
+        Object::Stream(s) => dict_has_reference(&s.dict),
+        _ => false,
+    }
+}
+
+/// Content address of an image stream: the raw bytes hashed together with the
+/// whole dictionary (geometry, filters, colour space, masks, `/Decode`), so
+/// the same bytes under a different geometry or colour space get a different
+/// key. Collisions are harmless — [`ImageDecodeCache::get`] verifies equality.
+fn image_cache_key(stream: &Stream) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    stream.raw.hash(&mut hasher);
+    hash_dictionary(&mut hasher, &stream.dict);
+    hasher.finish()
+}
+
+fn hash_dictionary(hasher: &mut std::collections::hash_map::DefaultHasher, dict: &Dictionary) {
+    dict.0.len().hash(hasher);
+    for (key, value) in &dict.0 {
+        key.hash(hasher);
+        hash_object(hasher, value);
+    }
+}
+
+fn hash_object(hasher: &mut std::collections::hash_map::DefaultHasher, obj: &Object) {
+    match obj {
+        Object::Null => 0u8.hash(hasher),
+        Object::Boolean(b) => {
+            1u8.hash(hasher);
+            b.hash(hasher);
+        }
+        Object::Integer(i) => {
+            2u8.hash(hasher);
+            i.hash(hasher);
+        }
+        Object::Real(r) => {
+            3u8.hash(hasher);
+            r.to_bits().hash(hasher);
+        }
+        Object::Name(n) => {
+            4u8.hash(hasher);
+            n.hash(hasher);
+        }
+        Object::String(s, kind) => {
+            5u8.hash(hasher);
+            s.hash(hasher);
+            (*kind as u8).hash(hasher);
+        }
+        Object::Array(items) => {
+            6u8.hash(hasher);
+            for item in items {
+                hash_object(hasher, item);
+            }
+        }
+        Object::Dictionary(d) => {
+            7u8.hash(hasher);
+            hash_dictionary(hasher, d);
+        }
+        Object::Stream(s) => {
+            8u8.hash(hasher);
+            hash_dictionary(hasher, &s.dict);
+            s.raw.hash(hasher);
+        }
+        Object::Reference(id) => {
+            9u8.hash(hasher);
+            id.hash(hasher);
+        }
+    }
+}
 
 /// A parsed PDF document held in memory.
 #[derive(Debug, Clone)]
@@ -72,6 +244,12 @@ pub struct Document {
     /// Prepared raster identity → shared image XObject, reused across pages.
     image_xobjects: BTreeMap<[u8; 32], ObjectId>,
     content_stream_sharing: BTreeMap<ObjectId, bool>,
+    /// Content-addressed LRU of decoded image pixels, so repeated renders of
+    /// the same page (zoom, navigation, re-render) skip the image decode.
+    /// Shared across `Document` clones — entries are keyed by (and verified
+    /// against) the exact stream bytes + dictionary, which fully determine the
+    /// pixels for the reference-free streams that are cached.
+    image_cache: std::rc::Rc<std::cell::RefCell<ImageDecodeCache>>,
     #[cfg(test)]
     image_decode_calls: std::cell::Cell<usize>,
 }
@@ -3193,6 +3371,7 @@ impl Document {
             figure_alt: BTreeMap::new(),
             image_xobjects: BTreeMap::new(),
             content_stream_sharing: BTreeMap::new(),
+            image_cache: Default::default(),
             #[cfg(test)]
             image_decode_calls: std::cell::Cell::new(0),
         })
@@ -3222,6 +3401,7 @@ impl Document {
             figure_alt: BTreeMap::new(),
             image_xobjects: BTreeMap::new(),
             content_stream_sharing: BTreeMap::new(),
+            image_cache: Default::default(),
             #[cfg(test)]
             image_decode_calls: std::cell::Cell::new(0),
         })
@@ -11506,15 +11686,37 @@ impl Document {
 
     /// Decode an image stream (a `/Subtype /Image` XObject **or** a synthetic
     /// stream built from an inline image, [`InlineImage::to_stream`]) into a
-    /// [`RenderImage`]. Shared by `Do`-reached XObjects and inline images
-    /// (`BI`/`ID`/`EI`) so both go through identical colour-space, filter, mask
-    /// and `/Decode` handling. `None` when the geometry is invalid, the colour
-    /// space/filter is one the engine does not decode (CCITT, progressive
-    /// JPEG …), or the data is too short.
+    /// [`RenderImage`], reusing a content-addressed cache of prior decodes:
+    /// repeated renders of an immutable page return byte-identical pixels
+    /// without re-running the (expensive) JPEG/sample decode.
     fn decode_image_stream(&self, stream: &Stream) -> Option<crate::raster::render::RenderImage> {
+        let key = (!dict_has_reference(&stream.dict)).then(|| image_cache_key(stream));
+        if let Some(key) = key {
+            if let Some(image) = self.image_cache.borrow_mut().get(key, stream) {
+                return Some(image);
+            }
+        }
         #[cfg(test)]
         self.image_decode_calls
             .set(self.image_decode_calls.get().saturating_add(1));
+        let image = self.decode_image_stream_uncached(stream)?;
+        if let Some(key) = key {
+            self.image_cache
+                .borrow_mut()
+                .insert(key, stream, image.clone());
+        }
+        Some(image)
+    }
+
+    /// The actual decode behind [`decode_image_stream`]. Shared by `Do`-reached
+    /// XObjects and inline images (`BI`/`ID`/`EI`) so both go through identical
+    /// colour-space, filter, mask and `/Decode` handling. `None` when the
+    /// geometry is invalid, the colour space/filter is one the engine does not
+    /// decode (CCITT, progressive JPEG …), or the data is too short.
+    fn decode_image_stream_uncached(
+        &self,
+        stream: &Stream,
+    ) -> Option<crate::raster::render::RenderImage> {
         let dict = &stream.dict;
         let width = dict.get(b"Width").and_then(Object::as_i64).unwrap_or(0);
         let height = dict.get(b"Height").and_then(Object::as_i64).unwrap_or(0);
@@ -35057,6 +35259,229 @@ mod tests {
             doc.image_decode_calls.get(),
             1,
             "an unused image in a shared resource dictionary must not be decoded"
+        );
+    }
+
+    #[test]
+    fn repeated_render_reuses_cached_image_decode() {
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2 2] \
+                 /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 \
+                 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 12 >> stream\n\
+                 \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\nendstream"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Length 26 >> stream\nq 2 0 0 2 0 0 cm /Im Do Q\nendstream".to_vec(),
+            ),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        let first = doc.render_page(1, 1.0).expect("first render");
+        assert_eq!(doc.image_decode_calls.get(), 1);
+        let again = doc.render_page(1, 1.0).expect("repeated render");
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            1,
+            "a repeated render must hit the decode cache, not re-decode"
+        );
+        assert_eq!(first, again, "cached pixels are byte-identical");
+        doc.render_page(1, 2.0).expect("zoom re-render");
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            1,
+            "zooming re-renders the same decoded image"
+        );
+    }
+
+    #[test]
+    fn image_cache_evicts_least_recently_used_beyond_budget() {
+        // Three 1×1 gray images (5 bytes of cache cost each: 4 RGBA + 1 raw);
+        // a budget of 10 holds two. Page 1 paints A, B, C; page 2 paints A.
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] \
+                 /Resources << /XObject << /A 4 0 R /B 5 0 R /C 9 0 R >> >> \
+                 /Contents 7 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nA\nendstream"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nB\nendstream"
+                    .to_vec(),
+            ),
+            (
+                6,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] \
+                 /Resources << /XObject << /A 4 0 R >> >> /Contents 8 0 R >>"
+                    .into(),
+            ),
+            (
+                7,
+                b"<< /Length 18 >> stream\n/A Do /B Do /C Do\nendstream".to_vec(),
+            ),
+            (8, b"<< /Length 6 >> stream\n/A Do\nendstream".to_vec()),
+            (
+                9,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >> stream\nC\nendstream"
+                    .to_vec(),
+            ),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        doc.image_cache.borrow_mut().limit = 10;
+        doc.render_page(1, 1.0).expect("page 1 renders");
+        assert_eq!(doc.image_decode_calls.get(), 3);
+        assert_eq!(
+            doc.image_cache.borrow().entries.len(),
+            2,
+            "the budget holds two of the three images"
+        );
+        // A was the least recently used when C arrived, so it was evicted:
+        // page 2 must decode it again (and evict B in turn).
+        let p2 = doc.render_page(2, 1.0).expect("page 2 renders");
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            4,
+            "the evicted image is decoded again"
+        );
+        let p2_again = doc.render_page(2, 1.0).expect("page 2 re-renders");
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            4,
+            "the freshly cached image now hits"
+        );
+        assert_eq!(p2, p2_again, "eviction never changes pixels");
+        assert!(doc.image_cache.borrow().bytes <= 10, "memory stays bounded");
+    }
+
+    #[test]
+    fn image_cache_key_separates_geometry_and_color_space() {
+        // /Tall and /Wide share the exact raw bytes but differ in geometry;
+        // /Idx shares /Tall's bytes and geometry but maps them through an
+        // Indexed colour space. None may collide in the cache.
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (
+                2,
+                "<< /Type /Pages /Kids [3 0 R 6 0 R 9 0 R] /Count 3 >>".into(),
+            ),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 2] \
+                 /Resources << /XObject << /Tall 4 0 R >> >> /Contents 5 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 2 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 2 >> stream\n\
+                 \x00\xff\nendstream"
+                    .to_vec(),
+            ),
+            (
+                5,
+                b"<< /Length 28 >> stream\nq 1 0 0 2 0 0 cm /Tall Do Q\nendstream".to_vec(),
+            ),
+            (
+                6,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 2] \
+                 /Resources << /XObject << /Wide 7 0 R >> >> /Contents 8 0 R >>"
+                    .into(),
+            ),
+            (
+                7,
+                b"<< /Type /XObject /Subtype /Image /Width 2 /Height 1 \
+                 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 2 >> stream\n\
+                 \x00\xff\nendstream"
+                    .to_vec(),
+            ),
+            (
+                8,
+                b"<< /Length 28 >> stream\nq 1 0 0 2 0 0 cm /Wide Do Q\nendstream".to_vec(),
+            ),
+            (
+                9,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 2] \
+                 /Resources << /XObject << /Idx 10 0 R >> >> /Contents 11 0 R >>"
+                    .into(),
+            ),
+            (
+                10,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 2 \
+                 /ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF00>] \
+                 /BitsPerComponent 8 /Length 2 >> stream\n\x00\xff\nendstream"
+                    .to_vec(),
+            ),
+            (
+                11,
+                b"<< /Length 27 >> stream\nq 1 0 0 2 0 0 cm /Idx Do Q\nendstream".to_vec(),
+            ),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        let tall = doc.render_page(1, 1.0).expect("tall renders");
+        let wide = doc.render_page(2, 1.0).expect("wide renders");
+        let indexed = doc.render_page(3, 1.0).expect("indexed renders");
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            3,
+            "same bytes under different geometry/colour space must not collide"
+        );
+        assert_ne!(tall, wide, "different geometry paints differently");
+        assert_ne!(tall, indexed, "different colour space paints differently");
+        doc.render_page(1, 1.0).expect("tall re-renders");
+        assert_eq!(doc.image_decode_calls.get(), 3, "the re-render hits");
+    }
+
+    #[test]
+    fn image_with_indirect_color_space_bypasses_the_cache() {
+        // A /ColorSpace given as an indirect reference depends on an object
+        // outside the content key, so the stream is decoded every time.
+        let pdf = raw_pdf_binary(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1 1] \
+                 /Resources << /XObject << /Im 4 0 R >> >> /Contents 5 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                 /ColorSpace 6 0 R /BitsPerComponent 8 /Length 1 >> stream\nA\nendstream"
+                    .to_vec(),
+            ),
+            (5, b"<< /Length 7 >> stream\n/Im Do\nendstream".to_vec()),
+            (6, "/DeviceGray".into()),
+        ]);
+        let doc = Document::open(&pdf).expect("valid PDF");
+        let first = doc.render_page(1, 1.0).expect("first render");
+        let second = doc.render_page(1, 1.0).expect("second render");
+        assert_eq!(first, second);
+        assert_eq!(
+            doc.image_decode_calls.get(),
+            2,
+            "reference-dependent streams are not cached"
         );
     }
 

@@ -7,6 +7,23 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.6] - 2026-12-12
+
+### Improved
+
+- Cached image decoding for repeated renders. `Document` now keeps a
+  content-addressed, LRU-bounded (64 MiB) decode cache: zooming, navigating back
+  to a page, or re-rendering no longer re-decodes the same image XObject. On a
+  full-page A4 scan the repeated full render drops ~34 % (the ~260-500 ms JPEG
+  decode disappears from repeat renders). The cache key hashes the raw stream
+  bytes plus the full image dictionary and re-verifies equality on every hit, so
+  a hash collision can never return wrong pixels; only streams whose dictionary
+  has no indirect references are cached, so an edited document can never serve a
+  stale image. Output is **bit-identical** (verified byte-for-byte on repeated
+  renders). No new dependency; public API unchanged. `Document` is now
+  `!Send`/`!Sync` (interior mutability via `Rc<RefCell>`); the workspace crates
+  (core, wasm, ocr-rten) do not move it across threads.
+
 ## [0.126.5] - 2026-12-12
 
 ### Improved
