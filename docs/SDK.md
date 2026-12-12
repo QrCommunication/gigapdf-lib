@@ -488,6 +488,14 @@ use the renderer's normal fallback faces.
 | `decodeGif(bytes)` | `DecodedImage \| null` | *(engine-level)* Decode the **first frame** of a GIF (LZW, interlace, transparency) to RGBA. `null` if unsupported. |
 | `decodeAvif(bytes)` | `DecodedImage \| null` | *(engine-level)* Decode an AVIF still — pure-Rust AV1 intra decoder (lossy + lossless transforms, deblock §7.14, CDEF §7.15, palette §5.11.46-50, reduced + full headers), bit-exact vs dav1d. `null` for animated / film-grain / loop-restoration streams. |
 
+**Image-only / scanned PDFs.** Page rasterisation decodes only the image
+XObjects actually painted by that page's `Do` operators, not every image in an
+inherited or shared `/Resources` dictionary — a 13-page scan no longer decodes
+all 13 pages to display page 1. JPEG decoding uses canonical Huffman tables and
+a cached IDCT cosine table; the release WASM is speed-optimized (`opt-level=3`).
+Rendering is still synchronous WASM: hosts should render visible pages first and
+keep a loading indicator for large scans.
+
 ### OCR & text intelligence
 
 **OCR is not in this WASM SDK** — it's a separate **native** crate, **`gigapdf-ocr-rten`**, because
