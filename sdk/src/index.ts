@@ -4551,6 +4551,46 @@ export class GigaPdfDoc {
   }
 
   /**
+   * Like {@link renderPageNoText} but returns the **raw RGBA pixels** instead of
+   * an encoded PNG: `{ width, height, rgba }` with `width*height*4` bytes,
+   * row-major, non-premultiplied — ready for `ctx.putImageData(new
+   * ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0)` with no PNG
+   * encoding, base64 or browser-side decode. The pixels are exactly those of the
+   * {@link renderPageNoText} PNG (same render, no lossy round-trip);
+   * {@link GigaPdfEngine.rgbaToPng} on them reproduces that PNG byte-for-byte.
+   * Returns `{ width: 0, height: 0, rgba: [] }` on error.
+   */
+  renderPageNoTextRgba(
+    page: number,
+    scale = 1
+  ): { width: number; height: number; rgba: Uint8Array } {
+    const ex = this.ex();
+    // Out block: [width u32][height u32][len u32] (usize is 4 bytes on wasm32).
+    const outPtr = ex.gp_alloc(12);
+    try {
+      const dataPtr = ex.gp_render_page_no_text_rgba(
+        this.h,
+        page,
+        scale,
+        outPtr,
+        outPtr + 4,
+        outPtr + 8
+      );
+      if (dataPtr === 0) return { width: 0, height: 0, rgba: new Uint8Array(0) };
+      // Read after the call: the render may have grown (and detached) memory.
+      const dv = new DataView(ex.memory.buffer);
+      const width = dv.getUint32(outPtr, true);
+      const height = dv.getUint32(outPtr + 4, true);
+      const len = dv.getUint32(outPtr + 8, true);
+      const rgba = new Uint8Array(ex.memory.buffer).slice(dataPtr, dataPtr + len);
+      ex.gp_free(dataPtr, len);
+      return { width, height, rgba };
+    } finally {
+      ex.gp_free(outPtr, 12);
+    }
+  }
+
+  /**
    * Rasterize a page to a PNG while **omitting** the given top-level element
    * `indices` (from {@link GigaPdfDoc.elements}). Each excluded element paints nothing
    * — fills, strokes, shadings, images and text alike — while everything else

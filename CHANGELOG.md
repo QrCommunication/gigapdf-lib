@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.7] - 2026-12-12
+
+### Added
+
+- Raw RGBA raster output for host-side display. `render_page_no_text_rgba`
+  (core), `gp_render_page_no_text_rgba` (WASM) and `renderPageNoTextRgba` (SDK)
+  return the page's decoded pixels (`width`, `height`, non-premultiplied RGBA)
+  directly, using the exact same render pass as `render_page_no_text` — so a
+  host can paint the background with `putImageData` without paying the PNG
+  encode, base64 and browser PNG decode. Pixels are **bit-identical** to the
+  PNG path (verified byte-for-byte: raw RGBA == decoded `render_page_no_text`
+  PNG, and `encode_png(rgba)` reproduces the same PNG bytes). Purely additive;
+  existing exports/methods unchanged.
+
 ## [0.126.6] - 2026-12-12
 
 ### Improved

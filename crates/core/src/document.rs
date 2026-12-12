@@ -7851,6 +7851,17 @@ impl Document {
             .to_png())
     }
 
+    /// Like [`render_page_no_text`](Self::render_page_no_text) but returns the
+    /// raw RGBA framebuffer — `(width, height, pixels)` with `width*height*4`
+    /// bytes, row-major, non-premultiplied — instead of an encoded PNG. The
+    /// pixels are exactly the canvas the PNG path encodes (same render options,
+    /// no encode/decode round-trip), so a host can blit them straight into an
+    /// `ImageData` without paying PNG encoding or browser-side decoding.
+    pub fn render_page_no_text_rgba(&self, page_no: u32, scale: f64) -> Result<(u32, u32, Vec<u8>)> {
+        let canvas = self.render_page_canvas_ex(page_no, scale, true, &[], false, None)?;
+        Ok((canvas.width, canvas.height, canvas.pixels))
+    }
+
     /// Rasterize a page to a PNG at `scale`, **excluding the ops inside a baked
     /// marked-content span** named `marker` — and, when `skip_text` is true, the
     /// page's content-stream text too — in a **single** raster pass.
@@ -32859,6 +32870,66 @@ mod tests {
             n_without < n_with,
             "no-text render has fewer non-white pixels ({n_without}) than with text ({n_with})"
         );
+    }
+
+    /// The raw-RGBA background path must return exactly the pixels the PNG path
+    /// encodes — same canvas, no encode/decode round-trip. Byte-for-byte against
+    /// the crate's own PNG decoder, on an image fixture, a strictly image-only
+    /// page and a vector page; and re-encoding the RGBA reproduces the PNG bytes.
+    #[test]
+    fn render_page_no_text_rgba_matches_decoded_png_pixels() {
+        let check = |doc: &Document, label: &str| {
+            let (w, h, rgba) = doc.render_page_no_text_rgba(1, 2.0).unwrap();
+            let png = doc.render_page_no_text(1, 2.0).unwrap();
+            let img = crate::raster::decode_png(&png).expect("valid PNG");
+            assert_eq!((img.width, img.height), (w, h), "{label}: dimensions");
+            assert_eq!(
+                rgba.len(),
+                (w as usize) * (h as usize) * 4,
+                "{label}: buffer size"
+            );
+            assert_eq!(rgba, img.rgba, "{label}: raw RGBA == decoded PNG pixels");
+            assert_eq!(
+                crate::raster::encode_png(w, h, &rgba),
+                png,
+                "{label}: RGBA → PNG round-trip is byte-identical"
+            );
+            assert!(
+                rgba.chunks_exact(4)
+                    .any(|px| px[0] != 255 || px[1] != 255 || px[2] != 255),
+                "{label}: page paints ink (comparison is not blank-vs-blank)"
+            );
+        };
+
+        // Image-background fixture.
+        let doc = Document::open(&fixture("with-images.pdf")).unwrap();
+        check(&doc, "with-images.pdf");
+
+        // A strictly image-only page: one painted image, no text, no vectors.
+        let mut b = crate::convert::build::PdfBuilder::new();
+        b.add_page(200.0, 200.0);
+        let mut doc = Document::open(&b.finish()).unwrap();
+        let mut src = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                src.extend_from_slice(&[(x * 32) as u8, (y * 32) as u8, 128, 255]);
+            }
+        }
+        let img_png = crate::raster::encode_png(8, 8, &src);
+        doc.add_image(1, &img_png, 20.0, 20.0, 160.0, 160.0, 1.0)
+            .unwrap();
+        check(&doc, "image-only page");
+
+        // A vector page: filled and stroked rectangles, no text, no images.
+        let mut b = crate::convert::build::PdfBuilder::new();
+        b.add_page(200.0, 200.0);
+        let mut doc = Document::open(&b.finish()).unwrap();
+        doc.set_page_content(
+            1,
+            b"1 0 0 rg 20 20 100 80 re f\n0 0 1 RG 5 w 40 120 120 60 re S\n".to_vec(),
+        )
+        .unwrap();
+        check(&doc, "vector page");
     }
 
     /// A document whose page 1 carries the given `/MediaBox` — including

@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.7] - 2026-12-12
+
+### Added
+
+- `renderPageNoTextRgba(page, scale?)` returns `{ width, height, rgba }` — the
+  page's decoded non-premultiplied RGBA pixels directly (same render pass as
+  `renderPageNoText`), for hosts that paint with `putImageData` and want to skip
+  the PNG encode/base64/decode round-trip. Pixels bit-identical to the PNG path.
+  Additive; existing methods unchanged.
+
 ## [0.126.6] - 2026-12-12
 
 ### Improved

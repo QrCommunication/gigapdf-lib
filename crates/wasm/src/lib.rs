@@ -3789,6 +3789,41 @@ pub extern "C" fn gp_render_page_no_text(
     }
 }
 
+/// Like [`gp_render_page_no_text`] but returns the **raw RGBA framebuffer**
+/// instead of an encoded PNG: `width*height*4` bytes, row-major,
+/// non-premultiplied (the [`gp_rgba_to_png`] convention), writing the device
+/// dimensions to `*out_width`/`*out_height`. The pixels are exactly the canvas
+/// the PNG path encodes — same render, no encode/decode round-trip — so the host
+/// can blit them straight into an `ImageData` via `putImageData`. Buffer-returning
+/// (host frees); null on error (out params untouched).
+#[no_mangle]
+pub extern "C" fn gp_render_page_no_text_rgba(
+    handle: *const Document,
+    page: u32,
+    scale: f64,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    match unsafe { handle.as_ref() } {
+        Some(doc) => match doc.render_page_no_text_rgba(page, scale) {
+            Ok((w, h, rgba)) => {
+                unsafe {
+                    if !out_width.is_null() {
+                        *out_width = w;
+                    }
+                    if !out_height.is_null() {
+                        *out_height = h;
+                    }
+                    bytes_into_host(rgba, out_len)
+                }
+            }
+            Err(_) => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Rasterize `page` to a PNG at `scale` while **omitting** the top-level element
 /// indices in `indices_ptr`/`indices_len` (a `u32` array). Each excluded element
 /// paints nothing (fills/strokes/shadings/images/text); everything else renders

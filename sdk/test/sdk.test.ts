@@ -1295,6 +1295,33 @@ describe("@qrcommunication/gigapdf-lib", () => {
     doc.close();
   });
 
+  it("renderPageNoTextRgba returns raw pixels identical to the renderPageNoText PNG", () => {
+    const doc = giga.open(EMBEDDED_FONTS_PDF);
+    const { width, height, rgba } = doc.renderPageNoTextRgba(1, 2);
+    expect(width).toBeGreaterThan(0);
+    expect(height).toBeGreaterThan(0);
+    expect(rgba.length).toBe(width * height * 4);
+
+    // Raw RGBA == the decoded renderPageNoText PNG, byte for byte.
+    const png = doc.renderPageNoText(1, 2);
+    const decoded = giga.decodePng(png);
+    expect(decoded).not.toBeNull();
+    expect(decoded!.width).toBe(width);
+    expect(decoded!.height).toBe(height);
+    expect(Buffer.from(rgba).equals(Buffer.from(decoded!.rgba))).toBe(true);
+
+    // Round-trip: re-encoding the RGBA reproduces the very same PNG bytes.
+    const reencoded = giga.rgbaToPng(rgba, width, height);
+    expect(Buffer.from(reencoded).equals(Buffer.from(png))).toBe(true);
+
+    // Error path: an out-of-range page yields the empty result, not a throw.
+    const bad = doc.renderPageNoTextRgba(99);
+    expect(bad.width).toBe(0);
+    expect(bad.height).toBe(0);
+    expect(bad.rgba.length).toBe(0);
+    doc.close();
+  });
+
   it("pageBlocks exposes the recognised structure as a typed, narrowable tree", () => {
     // A document with a heading, bold body run, and a small table — rendered to a
     // real PDF, then reconstructed. The point of this test is that the SDK types
