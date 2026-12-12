@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.2] - 2026-12-12
+
+### Fixed
+
+- Decode JPEG Huffman symbols with canonical per-length code bounds instead of
+  per-bit hash lookups. Native decode of the verified 2016×2841 scanned page
+  drops from ~1.27 s to ~0.36 s with byte-identical RGBA output.
+
 ## [0.126.1] - 2026-12-12
 
 ### Fixed

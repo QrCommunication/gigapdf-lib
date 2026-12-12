@@ -95,21 +95,38 @@ fn build_codes(bits: &[u8; 16], vals: &[u8]) -> HashMap<u8, (u16, u8)> {
     map
 }
 
-/// Reverse of [`build_codes`] for decoding: `(bit length, code) -> value`.
-fn build_decode(bits: &[u8; 16], vals: &[u8]) -> HashMap<(u8, u16), u8> {
-    let mut map = HashMap::new();
-    let mut code: u16 = 0;
-    let mut k = 0;
+/// Canonical Huffman decoder table (JPEG Annex C): per-length code bounds and
+/// a flat value array, so decoding is a branch per bit instead of a hash lookup.
+#[derive(Clone, Default)]
+struct HuffTable {
+    min_code: [i32; 17],
+    max_code: [i32; 17],
+    val_ptr: [usize; 17],
+    vals: Vec<u8>,
+}
+
+/// Reverse of [`build_codes`] for decoding.
+fn build_decode(bits: &[u8; 16], vals: &[u8]) -> HuffTable {
+    let mut table = HuffTable {
+        min_code: [0; 17],
+        max_code: [-1; 17],
+        val_ptr: [0; 17],
+        vals: vals.to_vec(),
+    };
+    let mut code: i32 = 0;
+    let mut k = 0usize;
     for (len_minus1, &count) in bits.iter().enumerate() {
-        let len = len_minus1 as u8 + 1;
+        let len = len_minus1 + 1;
+        table.val_ptr[len] = k;
+        table.min_code[len] = code;
         for _ in 0..count {
-            map.insert((len, code), vals[k]);
             code += 1;
             k += 1;
         }
+        table.max_code[len] = if count == 0 { -1 } else { code - 1 };
         code <<= 1;
     }
-    map
+    table
 }
 
 /// Scale a base quantization table by `quality` (1..=100; 75 ≈ the common default).
@@ -473,12 +490,13 @@ impl<'a> BitReader<'a> {
             v
         }
     }
-    fn decode_huff(&mut self, table: &HashMap<(u8, u16), u8>) -> Option<u8> {
-        let mut code: u16 = 0;
-        for len in 1..=16u8 {
-            code = (code << 1) | self.bit() as u16;
-            if let Some(&v) = table.get(&(len, code)) {
-                return Some(v);
+    fn decode_huff(&mut self, table: &HuffTable) -> Option<u8> {
+        let mut code: i32 = 0;
+        for len in 1..=16usize {
+            code = (code << 1) | self.bit() as i32;
+            if table.max_code[len] >= 0 && code <= table.max_code[len] {
+                let idx = table.val_ptr[len] + (code - table.min_code[len]) as usize;
+                return table.vals.get(idx).copied();
             }
         }
         None
@@ -505,8 +523,8 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     let mut pos = 2;
     let mut quant: [[u16; 64]; 4] = [[0; 64]; 4];
-    let mut dc_tabs: Vec<HashMap<(u8, u16), u8>> = vec![HashMap::new(); 4];
-    let mut ac_tabs: Vec<HashMap<(u8, u16), u8>> = vec![HashMap::new(); 4];
+    let mut dc_tabs: Vec<HuffTable> = vec![HuffTable::default(); 4];
+    let mut ac_tabs: Vec<HuffTable> = vec![HuffTable::default(); 4];
     let mut width = 0u32;
     let mut height = 0u32;
     let mut comps: Vec<Component> = Vec::new();
@@ -815,8 +833,8 @@ fn decode_scan(
     height: u32,
     comps: &mut [Component],
     quant: &[[u16; 64]; 4],
-    dc_tabs: &[HashMap<(u8, u16), u8>],
-    ac_tabs: &[HashMap<(u8, u16), u8>],
+    dc_tabs: &[HuffTable],
+    ac_tabs: &[HuffTable],
 ) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || height == 0 || comps.is_empty() {
         return None;
@@ -864,8 +882,8 @@ fn decode_block(
     br: &mut BitReader,
     c: &mut Component,
     quant: &[[u16; 64]; 4],
-    dc_tabs: &[HashMap<(u8, u16), u8>],
-    ac_tabs: &[HashMap<(u8, u16), u8>],
+    dc_tabs: &[HuffTable],
+    ac_tabs: &[HuffTable],
     block: &mut [f32; 64],
 ) -> Option<()> {
     let q = &quant[c.quant.min(3)];
@@ -978,12 +996,13 @@ impl<'a> ProgReader<'a> {
         }
     }
 
-    fn decode_huff(&mut self, table: &HashMap<(u8, u16), u8>) -> Option<u8> {
-        let mut code: u16 = 0;
-        for len in 1..=16u8 {
-            code = (code << 1) | self.bit() as u16;
-            if let Some(&v) = table.get(&(len, code)) {
-                return Some(v);
+    fn decode_huff(&mut self, table: &HuffTable) -> Option<u8> {
+        let mut code: i32 = 0;
+        for len in 1..=16usize {
+            code = (code << 1) | self.bit() as i32;
+            if table.max_code[len] >= 0 && code <= table.max_code[len] {
+                let idx = table.val_ptr[len] + (code - table.min_code[len]) as usize;
+                return table.vals.get(idx).copied();
             }
         }
         None
@@ -1112,8 +1131,8 @@ impl Progressive {
         data: &[u8],
         start: usize,
         comps: &[Component],
-        dc_tabs: &[HashMap<(u8, u16), u8>],
-        ac_tabs: &[HashMap<(u8, u16), u8>],
+        dc_tabs: &[HuffTable],
+        ac_tabs: &[HuffTable],
         scan_comps: &[usize],
         ss: u8,
         se: u8,
@@ -1453,7 +1472,7 @@ impl Progressive {
         &mut self,
         rd: &mut ProgReader,
         comps: &[Component],
-        dc_tabs: &[HashMap<(u8, u16), u8>],
+        dc_tabs: &[HuffTable],
         ci: usize,
         bi: usize,
         ah: u8,
@@ -1480,7 +1499,7 @@ impl Progressive {
         &mut self,
         rd: &mut ProgReader,
         comps: &[Component],
-        ac_tabs: &[HashMap<(u8, u16), u8>],
+        ac_tabs: &[HuffTable],
         ci: usize,
         bi: usize,
         ss: u8,
@@ -1528,7 +1547,7 @@ impl Progressive {
         &mut self,
         rd: &mut ProgReader,
         comps: &[Component],
-        ac_tabs: &[HashMap<(u8, u16), u8>],
+        ac_tabs: &[HuffTable],
         ci: usize,
         bi: usize,
         ss: u8,

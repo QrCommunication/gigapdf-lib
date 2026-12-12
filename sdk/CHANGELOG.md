@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.2] - 2026-12-12
+
+### Fixed
+
+- JPEG Huffman decoding uses canonical code bounds instead of per-bit hash
+  lookups, with byte-identical decoded pixels. Public SDK API unchanged.
+
 ## [0.126.1] - 2026-12-12
 
 ### Fixed
