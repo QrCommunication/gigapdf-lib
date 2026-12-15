@@ -2747,7 +2747,10 @@ fn paint_pattern_coverage(
                     let bbox_mask =
                         ClipMask::from_edges(canvas.width, canvas.height, &bbox_edges, false);
                     let tile_clip = clip.intersect(&bbox_mask);
-                    render_content_into_ctx(
+                    let mut tile_state = GState::new(Matrix::IDENTITY);
+                    tile_state.blend = state.blend;
+                    tile_state.clip = Some(tile_clip.clone());
+                    render_content_inherited_into_ctx(
                         canvas,
                         &content,
                         tile_base,
@@ -2756,9 +2759,10 @@ fn paint_pattern_coverage(
                         alpha,
                         form.ctx.as_ref(),
                         depth + 1,
-                        Some(&tile_clip),
+                        None,
                         skip_text,
                         &[],
+                        Some(&tile_state),
                     );
                 }
             }
@@ -3629,9 +3633,14 @@ mod tests {
                 to_device: Matrix::IDENTITY,
             })
         }
-        fn tiling_pattern(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+        fn tiling_pattern(&self, name: &[u8]) -> Option<FormXObject<'_>> {
+            let content = if name == b"PBlend" {
+                b"0 0 1 rg 0 0 200 200 re f 0 0 200 200 re f".to_vec()
+            } else {
+                b"0 0 1 rg /GS0 gs 0 0 200 200 re f 1 0 0 rg 0 0 20 20 re f".to_vec()
+            };
             Some(FormXObject {
-                content: b"0 0 1 rg /GS0 gs 0 0 200 200 re f 1 0 0 rg 0 0 20 20 re f".to_vec(),
+                content,
                 matrix: Matrix::IDENTITY,
                 bbox: [0.0, 0.0, 200.0, 200.0],
                 x_step: 200.0,
@@ -3645,12 +3654,43 @@ mod tests {
         fn ext_gstate(&self, _name: &[u8]) -> Option<ExtGStateParams> {
             Some(ExtGStateParams {
                 fill_alpha: Some(0.5),
+                blend: BlendMode::Multiply,
                 ..ExtGStateParams::default()
             })
         }
         fn resolve_color(&self, _name: &[u8], _comps: &[f64]) -> Option<[u8; 3]> {
             None
         }
+    }
+
+    #[test]
+    fn tiling_pattern_honours_outer_blend_mode() {
+        let render = |content: &[u8]| {
+            let mut canvas = Canvas::new(160, 160);
+            render_content_into_ctx(
+                &mut canvas,
+                content,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+                &RenderFonts::new(),
+                &RenderImages::new(),
+                1.0,
+                &PatternAlphaCtx,
+                0,
+                None,
+                false,
+                &[],
+            );
+            canvas
+        };
+        let direct = render(
+            b"1 0 0 rg 20 20 120 120 re f /GS0 gs 0 0 1 rg 20 20 120 120 re f 20 20 120 120 re f",
+        );
+        let pattern = render(
+            b"1 0 0 rg 20 20 120 120 re f /GS0 gs /Pattern cs /PBlend scn 20 20 120 120 re f",
+        );
+        assert_eq!(px(&direct, 80, 80), [64, 0, 0]);
+        assert_eq!(px(&pattern, 80, 80), px(&direct, 80, 80));
+        assert!(pattern.pixels == direct.pixels);
     }
 
     fn render_type3_pattern(char_proc: &[u8]) -> Canvas {

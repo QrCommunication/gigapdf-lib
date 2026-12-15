@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.20] - 2026-12-15
+
+### Fixed
+
+- Honour the invoking graphics state's blend mode when painting tiling patterns,
+  instead of resetting every tile to `Normal`. Each tile starts from a fresh
+  graphics state seeded only with the active blend mode and its already computed
+  clip; tile-local colours and other parameters remain independent, while outer
+  alpha continues through the existing global-alpha path. Public SDK API
+  unchanged.
+
 ## [0.126.19] - 2026-12-15
 
 ### Fixed

@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.20] - 2026-12-15
+
+### Fixed
+
+- Apply the active external blend mode to tiling-pattern primitives instead of
+  resetting each tile to `Normal`, without leaking other external graphics-state
+  parameters. Public SDK API unchanged.
+
 ## [0.126.19] - 2026-12-15
 
 ### Fixed
