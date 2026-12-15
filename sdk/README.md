@@ -124,7 +124,10 @@ charproc, while all other modes paint like mode 0 and add no text clip. Type 3
 charprocs inherit the text-show graphics state apart from the CTM. `d0` preserves
 its own colour overrides; `d1` ignores internal colour operators and ExtGStates,
 paints `/ImageMask` stencils with the current text colour and composites
-translucent overlapping marks through a single coverage mask.
+translucent overlapping marks through a single coverage mask. When a Type 3 font
+has no `/Resources`, charprocs resolve fonts and images from the page; only the
+names used by `Tf` and `Do` are materialized, so unrelated page resources are not
+copied into each glyph payload.
 
 Font programs transported in `toModel().resources.fonts` are embedded as the exact
 supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times

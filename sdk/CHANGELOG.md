@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.16] - 2026-12-15
+
+### Fixed
+
+- Resolve Type 3 charproc fonts and image-mask stencils from the page resources
+  when the font has no `/Resources`. Only `Tf`/`Do` references are materialized,
+  not the entire page resource set. Public SDK API unchanged.
+
 ## [0.126.15] - 2026-12-15
 
 ### Fixed

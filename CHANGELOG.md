@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.16] - 2026-12-15
+
+### Fixed
+
+- Type 3 fonts without their own `/Resources` now use the page's font and image
+  resources as required by ISO 32000-1 §9.6.5. Charprocs can therefore resolve
+  `/ImageMask` stencils and nested text fonts instead of painting nothing. The
+  fallback is filtered to the names actually referenced by `Tf` and `Do`, avoiding
+  copies of unrelated page fonts and decoded image buffers. Public SDK API
+  unchanged.
+
 ## [0.126.15] - 2026-12-15
 
 ### Fixed

@@ -12436,7 +12436,7 @@ impl Document {
                 .and_then(Object::as_dict)
                 .cloned()
         }) {
-            Some(res) => self.render_fonts_for(&res),
+            Some(res) => self.render_fonts_for_with_type3_fallback(&res, Some(&res)),
             None => crate::raster::render::RenderFonts::new(),
         }
     }
@@ -12446,6 +12446,14 @@ impl Document {
     /// resources *and* an annotation appearance's own `/Resources` so an
     /// appearance's text (e.g. a FreeText box) rasterizes with the right faces.
     fn render_fonts_for(&self, resources: &Dictionary) -> crate::raster::render::RenderFonts {
+        self.render_fonts_for_with_type3_fallback(resources, None)
+    }
+
+    fn render_fonts_for_with_type3_fallback(
+        &self,
+        resources: &Dictionary,
+        page_resources: Option<&Dictionary>,
+    ) -> crate::raster::render::RenderFonts {
         let mut out = crate::raster::render::RenderFonts::new();
         let font_dict = resources
             .get(b"Font")
@@ -12462,7 +12470,7 @@ impl Document {
             // content stream in `/CharProcs`, drawn under `/FontMatrix`. Build its
             // dedicated render payload and skip the outline-font logic below.
             if font.get(b"Subtype").and_then(Object::as_name) == Some(b"Type3".as_slice()) {
-                if let Some(rf) = self.build_type3_render_font(font) {
+                if let Some(rf) = self.build_type3_render_font(font, page_resources) {
                     out.insert(name.clone(), rf);
                 }
                 continue;
@@ -12591,13 +12599,15 @@ impl Document {
     /// Build the [`raster::RenderFont`] for a `/Type3` font (ISO 32000-1 §9.6.5):
     /// its `/FontMatrix`, the per-code decoded `/CharProcs` content streams
     /// (selected through `/Encoding` `/Differences`), and the font's own
-    /// `/Resources` fonts/images (a glyph proc may set `Tf` or `Do` an image).
+    /// `/Resources` fonts/images, falling back to the page resources when that
+    /// entry is absent (a glyph proc may set `Tf` or `Do` an image).
     /// `/Widths` holds raw glyph-space advances; the rasterizer transforms them
     /// through `/FontMatrix`, so they are stored unscaled. Returns `None` when the
     /// font has no usable `/CharProcs`.
     fn build_type3_render_font(
         &self,
         font: &Dictionary,
+        page_resources: Option<&Dictionary>,
     ) -> Option<crate::raster::render::RenderFont> {
         // `/FontMatrix` maps glyph space → text space (typically [0.001 …]).
         // Default to the 1000-unit em if absent, matching the common case.
@@ -12631,12 +12641,17 @@ impl Document {
         }
 
         // The font's `/Resources` (glyph procs reference fonts/images here).
-        let resources = font
+        let own_resources = font
             .get(b"Resources")
             .map(|o| self.resolve(o))
             .and_then(Object::as_dict)
-            .cloned()
-            .unwrap_or_default();
+            .cloned();
+        let resources = match own_resources {
+            Some(resources) => resources,
+            None => page_resources
+                .map(|resources| self.type3_fallback_resources(resources, &char_procs))
+                .unwrap_or_default(),
+        };
         let fonts = self.render_fonts_for(&resources);
         let images = self.images_for(&resources);
 
@@ -12670,6 +12685,51 @@ impl Document {
                 images,
             }),
         })
+    }
+
+    fn type3_fallback_resources(
+        &self,
+        resources: &Dictionary,
+        char_procs: &BTreeMap<u32, Vec<u8>>,
+    ) -> Dictionary {
+        let mut font_names = BTreeSet::new();
+        let mut xobject_names = BTreeSet::new();
+        for content in char_procs.values() {
+            let Ok(operations) = content::parse_content(content) else {
+                continue;
+            };
+            for operation in operations {
+                let Some(name) = operation.operands.first().and_then(Object::as_name) else {
+                    continue;
+                };
+                match operation.operator.as_slice() {
+                    b"Tf" => {
+                        font_names.insert(name.to_vec());
+                    }
+                    b"Do" => {
+                        xobject_names.insert(name.to_vec());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut filtered = Dictionary::default();
+        for (key, names) in [(b"Font".as_slice(), font_names), (b"XObject".as_slice(), xobject_names)] {
+            if let Some(entries) = resources
+                .get(key)
+                .map(|object| self.resolve(object))
+                .and_then(Object::as_dict)
+                .cloned()
+            {
+                let selected = entries
+                    .0
+                    .into_iter()
+                    .filter(|(name, _)| names.contains(name))
+                    .collect();
+                filtered.set(key.to_vec(), Object::Dictionary(Dictionary(selected)));
+            }
+        }
+        filtered
     }
 
     /// Read a `/Type3` font's `/FontMatrix` `[a b c d e f]`, defaulting to the
@@ -37915,6 +37975,60 @@ mod tests {
             below[0] > 200 && below[1] > 200 && below[2] > 200,
             "no ink outside the glyph square, got {below:?}"
         );
+    }
+
+    #[test]
+    fn type3_without_resources_uses_page_image_resources() {
+        let page_stream = "1 0 0 rg BT /F3 10 Tf 50 50 Td (A) Tj ET";
+        let glyph_proc =
+            "1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm /Im0 Do Q";
+        let pdf = raw_pdf_binary(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                  /Resources << /Font << /F3 5 0 R >> /XObject << /Im0 8 0 R >> >> \
+                  /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >> stream\n{page_stream}\nendstream",
+                    page_stream.len()
+                )
+                .into_bytes(),
+            ),
+            (
+                5,
+                b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] \
+                  /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs 6 0 R \
+                  /Encoding << /Type /Encoding /Differences [65 /sq] >> \
+                  /FirstChar 65 /LastChar 65 /Widths [1000] >>"
+                    .to_vec(),
+            ),
+            (6, b"<< /sq 7 0 R >>".to_vec()),
+            (
+                7,
+                format!(
+                    "<< /Length {} >> stream\n{glyph_proc}\nendstream",
+                    glyph_proc.len()
+                )
+                .into_bytes(),
+            ),
+            (
+                8,
+                image_obj(
+                    "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
+                     /ImageMask true /BitsPerComponent 1",
+                    &[0x00],
+                ),
+            ),
+        ]);
+        let document = Document::open(&pdf).unwrap();
+        let canvas = document.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&canvas, 55, 45), [255, 0, 0]);
     }
 
     #[test]
