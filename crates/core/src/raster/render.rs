@@ -2099,11 +2099,10 @@ fn show_text_type3(
                 .then(&state.ctm)
                 .then(base);
             if depth < crate::content::MAX_FORM_DEPTH {
-                let coverage_bounds = if state.fill_pattern.is_none()
-                    && (global_alpha * state.fill_alpha < 1.0
-                        || state.blend != BlendMode::Normal
-                        || state.clip.is_some()
-                        || state.soft_mask.is_some())
+                let coverage_bounds = if global_alpha * state.fill_alpha < 1.0
+                    || state.blend != BlendMode::Normal
+                    || state.clip.is_some()
+                    || state.soft_mask.is_some()
                 {
                     type3_d1_device_bounds(content, &glyph_base, canvas)
                 } else {
@@ -2143,27 +2142,69 @@ fn show_text_type3(
                             &[],
                             Some(&mask_state),
                         );
-                        let clip = state.paint_clip();
-                        let alpha = (global_alpha * state.fill_alpha).clamp(0.0, 1.0);
-                        for local_y in 0..mask.height as i32 {
-                            for local_x in 0..mask.width as i32 {
-                                let index = ((local_y as usize) * mask.width as usize
-                                    + local_x as usize)
-                                    * 4;
-                                let darkest = mask.pixels[index]
-                                    .min(mask.pixels[index + 1])
-                                    .min(mask.pixels[index + 2]);
-                                let coverage = 1.0 - f64::from(darkest) / 255.0;
-                                if coverage <= 0.0 {
-                                    continue;
+                        if let Some(pattern) = state.fill_pattern.clone() {
+                            let mut coverage_mask = ClipMask {
+                                width: canvas.width,
+                                height: canvas.height,
+                                cover: vec![
+                                    0.0;
+                                    (canvas.width as usize) * (canvas.height as usize)
+                                ],
+                            };
+                            for local_y in 0..mask.height as i32 {
+                                for local_x in 0..mask.width as i32 {
+                                    let index = ((local_y as usize) * mask.width as usize
+                                        + local_x as usize)
+                                        * 4;
+                                    let darkest = mask.pixels[index]
+                                        .min(mask.pixels[index + 1])
+                                        .min(mask.pixels[index + 2]);
+                                    let px = min_x + local_x;
+                                    let py = min_y + local_y;
+                                    let output = (py as usize) * canvas.width as usize + px as usize;
+                                    coverage_mask.cover[output] =
+                                        1.0 - f32::from(darkest) / 255.0;
                                 }
-                                let px = min_x + local_x;
-                                let py = min_y + local_y;
-                                let mut alpha = coverage * alpha;
-                                if let Some(clip) = &clip {
-                                    alpha *= clip.at(px, py);
+                            }
+                            let pattern_clip = match state.paint_clip() {
+                                Some(active) => active.intersect(&coverage_mask),
+                                None => coverage_mask,
+                            };
+                            paint_pattern_coverage(
+                                canvas,
+                                &pattern_clip,
+                                false,
+                                &pattern,
+                                state,
+                                base,
+                                global_alpha,
+                                ctx,
+                                depth + 1,
+                                false,
+                            );
+                        } else {
+                            let clip = state.paint_clip();
+                            let alpha = (global_alpha * state.fill_alpha).clamp(0.0, 1.0);
+                            for local_y in 0..mask.height as i32 {
+                                for local_x in 0..mask.width as i32 {
+                                    let index = ((local_y as usize) * mask.width as usize
+                                        + local_x as usize)
+                                        * 4;
+                                    let darkest = mask.pixels[index]
+                                        .min(mask.pixels[index + 1])
+                                        .min(mask.pixels[index + 2]);
+                                    let coverage = 1.0 - f64::from(darkest) / 255.0;
+                                    if coverage <= 0.0 {
+                                        continue;
+                                    }
+                                    let px = min_x + local_x;
+                                    let py = min_y + local_y;
+                                    let mut alpha = coverage * alpha;
+                                    if let Some(clip) = &clip {
+                                        alpha *= clip.at(px, py);
+                                    }
+                                    canvas.blend_mode(px, py, state.fill, alpha, state.blend);
                                 }
-                                canvas.blend_mode(px, py, state.fill, alpha, state.blend);
                             }
                         }
                     }
@@ -2586,6 +2627,33 @@ fn paint_pattern_fill(
         None => path_mask,
     };
 
+    paint_pattern_coverage(
+        canvas,
+        &clip,
+        stroke,
+        name,
+        state,
+        base,
+        global_alpha,
+        ctx,
+        depth,
+        skip_text,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_pattern_coverage(
+    canvas: &mut Canvas,
+    clip: &ClipMask,
+    stroke: bool,
+    name: &[u8],
+    state: &GState,
+    base: &Matrix,
+    global_alpha: f64,
+    ctx: &dyn ResourceCtx,
+    depth: usize,
+    skip_text: bool,
+) {
     let alpha = if stroke {
         global_alpha * state.stroke_alpha
     } else {
@@ -2595,7 +2663,7 @@ fn paint_pattern_fill(
         // The pattern's matrix (already in `to_device` relative to the page base)
         // composes with `base`: shading space → page user space → device.
         shading.to_device = shading.to_device.then(base);
-        paint_shading(canvas, &shading, Some(&clip), alpha, state.blend);
+        paint_shading(canvas, &shading, Some(clip), alpha, state.blend);
         return;
     }
     if depth < crate::content::MAX_FORM_DEPTH {
@@ -3532,6 +3600,72 @@ mod tests {
             &[],
         );
         assert_eq!(overlapping.pixels, one.pixels);
+    }
+
+    struct PatternAlphaCtx;
+
+    impl ResourceCtx for PatternAlphaCtx {
+        fn form_xobject(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+            None
+        }
+        fn shading(&self, _name: &[u8]) -> Option<Shading> {
+            None
+        }
+        fn pattern_shading(&self, _name: &[u8]) -> Option<Shading> {
+            Some(Shading {
+                kind: ShadingKind::Axial {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 100.0,
+                    y1: 0.0,
+                },
+                ramp: vec![[0, 0, 255]],
+                func_grid: Vec::new(),
+                extend: [true, true],
+                to_device: Matrix::IDENTITY,
+            })
+        }
+        fn tiling_pattern(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+            None
+        }
+        fn ext_gstate(&self, _name: &[u8]) -> Option<ExtGStateParams> {
+            Some(ExtGStateParams {
+                fill_alpha: Some(0.5),
+                ..ExtGStateParams::default()
+            })
+        }
+        fn resolve_color(&self, _name: &[u8], _comps: &[f64]) -> Option<[u8; 3]> {
+            None
+        }
+    }
+
+    fn render_type3_pattern(char_proc: &[u8]) -> Canvas {
+        let mut canvas = Canvas::new(160, 160);
+        render_content_into_ctx(
+            &mut canvas,
+            b"/GS0 gs /Pattern cs /P0 scn BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET",
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            &type3_fonts(char_proc, RenderImages::new()),
+            &RenderImages::new(),
+            1.0,
+            &PatternAlphaCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        canvas
+    }
+
+    #[test]
+    fn type3_d1_pattern_applies_outer_alpha_once_to_overlapping_marks() {
+        let one = render_type3_pattern(b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
+        let overlapping = render_type3_pattern(
+            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f",
+        );
+        assert_eq!(overlapping.pixels, one.pixels);
+        let pixel = px(&one, 40, 80);
+        assert!(pixel[2] > 200 && pixel[0] < 160 && pixel[0] == pixel[1]);
     }
 
     #[test]

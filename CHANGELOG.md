@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.18] - 2026-12-15
+
+### Fixed
+
+- Apply Type 3 `d1` shading and tiling patterns through the glyph coverage mask
+  when outer transparency, blending or clipping requires compositing. Overlapping
+  charproc marks no longer apply the pattern and outer alpha multiple times. The
+  ordinary path-pattern renderer now shares the same precomputed-coverage entry
+  point, preserving its existing behavior. Public SDK API unchanged.
+
 ## [0.126.17] - 2026-12-15
 
 ### Fixed

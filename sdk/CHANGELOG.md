@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.18] - 2026-12-15
+
+### Fixed
+
+- Composite translucent Type 3 `d1` shading/tiling patterns once through the
+  glyph coverage mask, including overlapping marks. Public SDK API unchanged.
+
 ## [0.126.17] - 2026-12-15
 
 ### Fixed
