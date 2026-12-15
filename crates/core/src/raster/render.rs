@@ -1684,8 +1684,11 @@ fn draw_form(
         Some(active) => active.intersect(&bbox_mask),
         None => bbox_mask,
     };
+    let mut form_state = GState::new(Matrix::IDENTITY);
+    form_state.blend = state.blend;
+    form_state.clip = Some(clip.clone());
 
-    render_content_into_ctx(
+    render_content_inherited_into_ctx(
         canvas,
         &form.content,
         form_base,
@@ -1694,11 +1697,12 @@ fn draw_form(
         global_alpha * state.fill_alpha,
         form.ctx.as_ref(),
         depth + 1,
-        Some(&clip),
+        None,
         skip_text,
         // Exclusion masks address top-level element op ranges only; nested form
         // content carries no such index, so it always paints.
         &[],
+        Some(&form_state),
     );
 }
 
@@ -3611,7 +3615,17 @@ mod tests {
 
     impl ResourceCtx for PatternAlphaCtx {
         fn form_xobject(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
-            None
+            Some(FormXObject {
+                content: b"0 0 1 rg 20 20 120 120 re f 20 20 120 120 re f".to_vec(),
+                matrix: Matrix::IDENTITY,
+                bbox: [0.0, 0.0, 160.0, 160.0],
+                x_step: 0.0,
+                y_step: 0.0,
+                uncoloured: false,
+                fonts: RenderFonts::new(),
+                images: RenderImages::new(),
+                ctx: Box::new(PatternAlphaCtx),
+            })
         }
         fn shading(&self, _name: &[u8]) -> Option<Shading> {
             None
@@ -3691,6 +3705,34 @@ mod tests {
         assert_eq!(px(&direct, 80, 80), [64, 0, 0]);
         assert_eq!(px(&pattern, 80, 80), px(&direct, 80, 80));
         assert!(pattern.pixels == direct.pixels);
+    }
+
+    #[test]
+    fn form_xobject_honours_outer_blend_mode() {
+        let render = |content: &[u8]| {
+            let mut canvas = Canvas::new(160, 160);
+            render_content_into_ctx(
+                &mut canvas,
+                content,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+                &RenderFonts::new(),
+                &RenderImages::new(),
+                1.0,
+                &PatternAlphaCtx,
+                0,
+                None,
+                false,
+                &[],
+            );
+            canvas
+        };
+        let direct = render(
+            b"1 0 0 rg 20 20 120 120 re f /GS0 gs 0 0 1 rg 20 20 120 120 re f 20 20 120 120 re f",
+        );
+        let form = render(b"1 0 0 rg 20 20 120 120 re f /GS0 gs /Fm0 Do");
+        assert_eq!(px(&direct, 80, 80), [64, 0, 0]);
+        assert_eq!(px(&form, 80, 80), px(&direct, 80, 80));
+        assert!(form.pixels == direct.pixels);
     }
 
     fn render_type3_pattern(char_proc: &[u8]) -> Canvas {

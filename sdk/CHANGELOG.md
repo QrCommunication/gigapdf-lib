@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.22] - 2026-12-16
+
+### Fixed
+
+- Apply the active external blend mode to form-XObject primitives instead of
+  resetting them to `Normal`, without leaking unrelated graphics-state
+  parameters. Public SDK API unchanged.
+
 ## [0.126.21] - 2026-12-15
 
 ### Fixed

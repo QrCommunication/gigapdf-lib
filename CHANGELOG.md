@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.22] - 2026-12-16
+
+### Fixed
+
+- Honour the invoking graphics state's blend mode when painting form XObjects,
+  instead of resetting their content to `Normal`. The nested renderer starts
+  from a fresh state seeded only with the active blend mode and the form's
+  already computed clip; form-local colours and other parameters, resources and
+  outer alpha remain unchanged. Public SDK API unchanged.
+
 ## [0.126.21] - 2026-12-15
 
 ### Fixed
