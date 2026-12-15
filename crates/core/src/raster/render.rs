@@ -3274,16 +3274,25 @@ mod tests {
                 }),
             },
         );
-        let visible = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
+        let visible = render_tr(
+            b"0 0 1 RG 12 w BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET",
+            &fonts,
+        );
         assert!(!is_blank(&visible), "a Type3 charproc must still paint in Tr 0");
         assert!(
             is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj ET", &fonts)),
             "Type3 Tr 3 must be invisible"
         );
-        assert!(
-            !is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET", &fonts)),
-            "Type3 Tr 7 behaves like mode 0; only mode 3 suppresses a charproc"
-        );
+        for mode in [1, 2, 4, 5, 6, 7] {
+            let content = format!(
+                "0 0 1 RG 12 w BT /F3 40 Tf 1 0 0 1 20 60 Tm {mode} Tr (A) Tj ET"
+            );
+            let rendered = render_tr(content.as_bytes(), &fonts);
+            assert!(
+                rendered.pixels == visible.pixels,
+                "Type3 Tr {mode} must preserve the charproc's own paint and ignore external stroke state"
+            );
+        }
         let two = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (A) Tj ET", &fonts);
         let one = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
         assert!(
