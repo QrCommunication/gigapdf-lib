@@ -20,6 +20,30 @@ const EMBEDDED_FONTS_PDF = new Uint8Array(
   readFileSync(new URL("../../fixtures/embedded-fonts.pdf", import.meta.url))
 );
 
+function invisibleStatePdf(state = "3 Tr"): Uint8Array {
+  const stream = `BT /F1 12 Tf ${state} 72 700 Td (invisible) Tj ET`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) {
+    pdf += `${offset.toString().padStart(10, "0")} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return new TextEncoder().encode(pdf);
+}
+
 // ── tiny DER helpers for the timestamp test (build a mock TimeStampResp) ──────
 function derLen(len: number): number[] {
   if (len < 0x80) return [len];
@@ -105,6 +129,85 @@ describe("@qrcommunication/gigapdf-lib", () => {
     // index is the text-run index that replaceText accepts.
     expect(Number.isInteger(e.index)).toBe(true);
     doc.close();
+  });
+
+  it("resets an inherited invisible Tr state when adding embedded-font text", () => {
+    const fontDoc = giga.open(EMBEDDED_FONTS_PDF);
+    const fontInfo = fontDoc.embeddedFonts()[0]!;
+    const program = fontDoc.extractFont(fontInfo.baseFont)!;
+    fontDoc.close();
+
+    const doc = giga.open(invisibleStatePdf());
+    const font = doc.embedFont("VisibleFace", program.bytes);
+    expect(doc.addText(1, 72, 600, 12, "visible", font)).toBe(true);
+    const bytes = doc.save();
+    doc.close();
+
+    const reopened = giga.open(bytes);
+    const runs = reopened.textElements(1);
+    reopened.close();
+    expect(runs.find((run) => run.text === "invisible")?.renderingMode).toBe(3);
+    const added = runs.at(-1);
+    expect(added?.renderingMode, JSON.stringify(runs.map((run) => ({ text: run.text, mode: run.renderingMode })))).toBe(0);
+  });
+
+  it("resets an inherited invisible Tr state when adding base-14 text", () => {
+    const fontDoc = giga.open(EMBEDDED_FONTS_PDF);
+    const fontInfo = fontDoc.embeddedFonts()[0]!;
+    const program = fontDoc.extractFont(fontInfo.baseFont)!;
+    fontDoc.close();
+
+    const doc = giga.open(invisibleStatePdf());
+    const font = doc.embedFont("Helvetica", program.bytes);
+    expect(doc.addText(1, 72, 600, 12, "visible base14", font)).toBe(true);
+    const bytes = doc.save();
+    doc.close();
+
+    const reopened = giga.open(bytes);
+    const runs = reopened.textElements(1);
+    reopened.close();
+    const added = runs.find((run) => run.text === "visible base14");
+    expect(added?.renderingMode, JSON.stringify(runs.map((run) => ({ text: run.text, mode: run.renderingMode })))).toBe(0);
+  });
+
+  // QDF v2: the OCR stream ends with `15 Tz` (plus spacing/rise) still active.
+  // Resetting only Tr leaves the added run at 15 % width (88.02 → 13.203 pt)
+  // and riding the inherited rise. Parity against a clean-state document.
+  const SCALED_STATE = "3 Tr 15 Tz 2 Tc 1.5 Tw 4 Ts";
+  function measureAdded(state: string, family: string): { width: number; y: number; renderingMode: number } {
+    const fontDoc = giga.open(EMBEDDED_FONTS_PDF);
+    const program = fontDoc.extractFont(fontDoc.embeddedFonts()[0]!.baseFont)!;
+    fontDoc.close();
+    const doc = giga.open(invisibleStatePdf(state));
+    const font = doc.embedFont(family, program.bytes);
+    expect(doc.addText(1, 72, 600, 12, "VISIBLE WIDTH", font)).toBe(true);
+    const bytes = doc.save();
+    doc.close();
+    const reopened = giga.open(bytes);
+    const runs = reopened.textElements(1);
+    reopened.close();
+    // The added run is appended last (the embedded subset extracts with empty
+    // text on this fixture, so identify it by position, as the Tr test above).
+    const added = runs.at(-1);
+    expect(added, JSON.stringify(runs.map((run) => run.text))).toBeDefined();
+    return { width: added!.width, y: added!.y, renderingMode: added!.renderingMode };
+  }
+
+  it("resets inherited Tz/Tc/Tw/Ts when adding base-14 text", () => {
+    const clean = measureAdded("0 Tr", "Helvetica");
+    const scaled = measureAdded(SCALED_STATE, "Helvetica");
+    expect(scaled.renderingMode).toBe(0);
+    expect(clean.width).toBeGreaterThan(50);
+    expect(Math.abs(scaled.width - clean.width)).toBeLessThan(0.01);
+    expect(Math.abs(scaled.y - clean.y)).toBeLessThan(0.01);
+  });
+
+  it("resets inherited Tz/Tc/Tw/Ts when adding embedded-font text", () => {
+    const clean = measureAdded("0 Tr", "VisibleFace");
+    const scaled = measureAdded(SCALED_STATE, "VisibleFace");
+    expect(scaled.renderingMode).toBe(0);
+    expect(Math.abs(scaled.width - clean.width)).toBeLessThan(0.01);
+    expect(Math.abs(scaled.y - clean.y)).toBeLessThan(0.01);
   });
 
   it("extracts image elements (placement + bytes + format)", () => {

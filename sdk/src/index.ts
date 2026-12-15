@@ -3734,7 +3734,7 @@ export class GigaPdfDoc {
 
   /**
    * Draw a base-14 text run in **any** colour space — the press-ready
-   * counterpart of {@link addTextStandard}. `font` is a base-14 family
+   * counterpart of {@link addStandardText}. `font` is a base-14 family
    * (`Helvetica`, `Times-Roman`, `Courier`, …).
    */
   addTextColor(
@@ -4671,7 +4671,11 @@ export class GigaPdfDoc {
    * Pass `opts` to bake **text decorations** into the run: `{ underline: true }`
    * draws a rule just below the baseline, `{ strikethrough: true }` a rule near
    * the x-height — both span the run's advance and are filled in the text colour.
-   * Omitting `opts` is fully backward-compatible (no decoration).
+   * Omitting `opts` is fully backward-compatible (no decoration). Normal runs
+   * explicitly write `0 Tr` and reset the inherited text state (`100 Tz`,
+   * `0 Tc`, `0 Tw`, `0 Ts`), so they remain visible at full width even when
+   * appended after an invisible OCR content stream; faux-bold keeps its
+   * explicit `2 Tr`.
    */
   addText(
     page: number,
@@ -4717,7 +4721,9 @@ export class GigaPdfDoc {
    *
    * Pass `opts` to bake **text decorations** into the run: `{ underline: true }`
    * and/or `{ strikethrough: true }` draw filled rules in the text colour.
-   * Omitting `opts` is fully backward-compatible (no decoration).
+   * Omitting `opts` is fully backward-compatible (no decoration). Runs explicitly
+   * write `0 Tr` and reset the inherited text state (`100 Tz`, `0 Tc`, `0 Tw`,
+   * `0 Ts`), so they stay visible at full width after an invisible OCR stream.
    */
   addStandardText(
     page: number,

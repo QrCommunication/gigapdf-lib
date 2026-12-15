@@ -2500,7 +2500,7 @@ fn indic_ra(u: u32) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Build a tiny GSUB table with one ligature substitution (gids A,B → L) and
@@ -2605,7 +2605,8 @@ mod tests {
     }
 
     // GPOS with a single PairPos format-1 subtable: (left,right) → xAdvance adj.
-    fn gpos_with_kern(left: u16, right: u16, adj: i16) -> Vec<u8> {
+    // Also reused by the `document` tests to give a real face layout tables.
+    pub(crate) fn gpos_with_kern(left: u16, right: u16, adj: i16) -> Vec<u8> {
         let mut b = Vec::new();
         let script_list_off = 10u16;
         let script_table_off = script_list_off + 2 + 6;

@@ -4,6 +4,21 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.12] - 2026-12-15
+
+### Fixed
+
+- `addText` with embedded or base-14 fonts, shaped native text runs, and baked
+  `setHeader`/`setFooter` lines explicitly write `0 Tr`, so visible text no
+  longer disappears when appended after an invisible OCR content stream. The
+  original Tr3 runs remain untouched. Faux-bold keeps `2 Tr` on every path,
+  including base-14 reference fonts (fill+stroke with a 3%-of-size stroke width
+  in the text colour, as on embedded faces). Public SDK API unchanged.
+- The same writers also reset the text state an OCR stream can leave active:
+  `100 Tz`, `0 Tc`, `0 Tw`, `0 Ts`. Text added after a QDF v2 layer ending with
+  `15 Tz` keeps its natural width and baseline instead of rendering at 15 %
+  scale with the inherited character/word spacing and rise.
+
 ## [0.126.11] - 2026-12-15
 
 ### Fixed

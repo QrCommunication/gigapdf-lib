@@ -103,6 +103,15 @@ if (face) {
 }
 ```
 
+Normal `addText` runs explicitly use PDF text rendering mode 0 (`0 Tr`) for both
+embedded and base-14 fonts, so a visible replacement stays visible even after an
+invisible OCR (`3 Tr`) content stream. Shaped native text runs and baked
+`setHeader`/`setFooter` lines do the same. The run does not inherit that earlier
+OCR state. The same writers also reset the horizontal scale, character/word
+spacing and rise (`100 Tz`, `0 Tc`, `0 Tw`, `0 Ts`), so an OCR layer ending with
+e.g. `15 Tz` no longer shrinks the added run or shifts its baseline. Faux-bold
+runs keep fill+stroke (`2 Tr`) on base-14 fonts exactly as on embedded faces.
+
 Font programs transported in `toModel().resources.fonts` are embedded as the exact
 supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times
 or Courier. This preserves every glyph covered by the original program (for

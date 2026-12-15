@@ -7452,7 +7452,10 @@ impl Document {
     /// standard-Helvetica `BT … (text) Tj … ET` run as
     /// [`add_text_standard`](Self::add_text_standard), wrapped in
     /// `/GPHF <</T (subtype)>> BDC … EMC` so it carries the stable removal marker.
-    /// Registers the Helvetica font resource on the page.
+    /// Writes `0 Tr` and the [`TEXT_STATE_RESET`](Self::TEXT_STATE_RESET) ops
+    /// explicitly so the run stays visible at full width even after an invisible
+    /// OCR (`3 Tr`, possibly `15 Tz`) content stream. Registers the Helvetica
+    /// font resource on the page.
     #[allow(clippy::too_many_arguments)]
     fn header_footer_ops(
         &mut self,
@@ -7473,10 +7476,11 @@ impl Document {
         ops.extend_from_slice(b"q\n");
         ops.extend_from_slice(
             format!(
-                "{} {} {} rg\nBT\n/",
+                "{} {} {} rg\nBT\n0 Tr\n{reset}/",
                 content::num(color[0]),
                 content::num(color[1]),
                 content::num(color[2]),
+                reset = Self::TEXT_STATE_RESET,
             )
             .as_bytes(),
         );
@@ -16798,6 +16802,14 @@ impl Document {
         )
     }
 
+    /// Run-independent text state every standalone text writer must reset
+    /// inside its `BT` block, alongside the explicit `Tr`: an external OCR
+    /// stream can leave horizontal scale (`Tz`), character/word spacing
+    /// (`Tc`/`Tw`) and rise (`Ts`) active past `ET` (QDF v2 ends with `15 Tz`),
+    /// which would otherwise shrink the added run to that scale and shift its
+    /// baseline. `Tf`/`Tm` are already set per run by each writer.
+    const TEXT_STATE_RESET: &'static str = "0 Tc\n0 Tw\n100 Tz\n0 Ts\n";
+
     #[allow(clippy::too_many_arguments)]
     fn add_text_with_effects(
         &mut self,
@@ -16839,6 +16851,7 @@ impl Document {
                 rotation_deg,
                 underline,
                 strikethrough,
+                if faux_bold { Some(color) } else { None },
             );
         }
         let ttf = self.embedded_truetype(font_obj).ok_or_else(|| {
@@ -16863,14 +16876,15 @@ impl Document {
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
         let effects = if faux_bold {
             format!(
-                "2 Tr\n{} w\n{} {} {} RG\n",
+                "2 Tr\n{} w\n{} {} {} RG\n{}",
                 content::num(size * 0.03),
                 content::num(color[0]),
                 content::num(color[1]),
                 content::num(color[2]),
+                Self::TEXT_STATE_RESET,
             )
         } else {
-            String::new()
+            format!("0 Tr\n{}", Self::TEXT_STATE_RESET)
         };
         let mut inner = format!(
             "q\n{r} {g} {b} rg\nBT\n/{res} {size} Tf\n{effects}{ma} {mb} {mc} {md} {x} {y} Tm\n<{hex}> Tj\nET\nQ\n",
@@ -16994,9 +17008,10 @@ impl Document {
         faux_bold: bool,
     ) -> Result<()> {
         // A base-14 reference handle carries no embedded program to shape with —
-        // draw the plain simple-font run (identical to `add_text`).
+        // draw the plain simple-font run (identical to `add_text`), keeping the
+        // faux-bold mode on the base-14 branch exactly as on embedded faces.
         if self.base14_refs.contains_key(&font_obj) {
-            return self.add_text(
+            return self.add_text_with_effects(
                 page_no,
                 x,
                 y,
@@ -17006,6 +17021,9 @@ impl Document {
                 color,
                 opacity,
                 rotation_deg,
+                false,
+                false,
+                faux_bold,
             );
         }
         let ttf = self.embedded_truetype(font_obj).ok_or_else(|| {
@@ -17086,14 +17104,15 @@ impl Document {
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
         let effects = if faux_bold {
             format!(
-                "2 Tr\n{} w\n{} {} {} RG\n",
+                "2 Tr\n{} w\n{} {} {} RG\n{}",
                 content::num(size * 0.03),
                 content::num(color[0]),
                 content::num(color[1]),
                 content::num(color[2]),
+                Self::TEXT_STATE_RESET,
             )
         } else {
-            String::new()
+            format!("0 Tr\n{}", Self::TEXT_STATE_RESET)
         };
         let inner = format!(
             "q\n{r} {g} {b} rg\nBT\n/{res} {size} Tf\n{effects}{ma} {mb} {mc} {md} {x} {y} Tm\n{tj}\nET\nQ\n",
@@ -17335,6 +17354,7 @@ impl Document {
             rotation_deg,
             underline,
             strikethrough,
+            None,
         )
     }
 
@@ -17374,6 +17394,7 @@ impl Document {
             rotation_deg,
             underline,
             strikethrough,
+            None,
         )
     }
 
@@ -17384,6 +17405,11 @@ impl Document {
     /// and the base-14-reference branch of [`add_text_styled`](Self::add_text_styled).
     /// Rotation rides on the text matrix; decorations use the Helvetica AFM
     /// advance for their length; `opacity < 1` is wrapped in an ExtGState.
+    /// `faux_bold_stroke` carries the RGB stroke colour for a faux-bold run
+    /// (`2 Tr` + 3%-of-size line width, exactly as on embedded faces); `None`
+    /// writes an explicit `0 Tr`. Either way the
+    /// [`TEXT_STATE_RESET`](Self::TEXT_STATE_RESET) ops follow, so the run never
+    /// inherits an invisible OCR mode or its scale/spacing/rise.
     #[allow(clippy::too_many_arguments)]
     fn draw_simple_text_run(
         &mut self,
@@ -17398,13 +17424,29 @@ impl Document {
         rotation_deg: f64,
         underline: bool,
         strikethrough: bool,
+        faux_bold_stroke: Option<[f64; 3]>,
     ) -> Result<()> {
         let (sin, cos) = rotation_deg.to_radians().sin_cos();
 
         let mut inner: Vec<u8> = Vec::new();
         inner.extend_from_slice(b"q\n");
         inner.extend_from_slice(color_ops);
-        inner.extend_from_slice(b"BT\n/");
+        inner.extend_from_slice(b"BT\n");
+        match faux_bold_stroke {
+            Some([r, g, b]) => inner.extend_from_slice(
+                format!(
+                    "2 Tr\n{} w\n{} {} {} RG\n",
+                    content::num(size * 0.03),
+                    content::num(r),
+                    content::num(g),
+                    content::num(b),
+                )
+                .as_bytes(),
+            ),
+            None => inner.extend_from_slice(b"0 Tr\n"),
+        }
+        inner.extend_from_slice(Self::TEXT_STATE_RESET.as_bytes());
+        inner.push(b'/');
         inner.extend_from_slice(res_name);
         inner.extend_from_slice(format!(" {} Tf\n", content::num(size)).as_bytes());
         // Text matrix carries the rotation: [cos sin -sin cos x y].
@@ -31071,6 +31113,388 @@ mod tests {
         .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         assert!(content[before..].contains("Tj"), "run still drawn");
+        assert!(
+            content[before..].contains("0 Tr"),
+            "normal shaped run must not inherit an invisible OCR text mode"
+        );
+    }
+
+    /// Leave an OCR-style invisible text state (`3 Tr`, no `q`/`Q` envelope) on
+    /// `page_no`, as an external OCR content stream would: `Tr` is graphics
+    /// state, so it persists past `ET` until a later run explicitly resets it.
+    fn leave_invisible_text_state(doc: &mut Document, page_no: u32) {
+        let res = doc.ensure_helvetica_font(page_no).unwrap();
+        let res = String::from_utf8_lossy(&res);
+        let stream = format!("BT\n/{res} 12 Tf\n3 Tr\n72 700 Td\n(invisible) Tj\nET\n");
+        doc.set_page_content(page_no, stream.into_bytes()).unwrap();
+    }
+
+    /// Re-assemble the bundled face with an extra GPOS `kern` table (reusing the
+    /// shape-module test builder) so `add_text_shaped` has real layout to apply —
+    /// the bundled face itself ships no GSUB/GPOS.
+    fn bundled_ttf_with_kern(left: u16, right: u16, adj: i16) -> Vec<u8> {
+        let src = crate::font::bundled::FALLBACK_TTF;
+        let version = u32::from_be_bytes(src[0..4].try_into().unwrap());
+        let n = u16::from_be_bytes(src[4..6].try_into().unwrap()) as usize;
+        let mut owned: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let rec = 12 + i * 16;
+            let tag: [u8; 4] = src[rec..rec + 4].try_into().unwrap();
+            let off = u32::from_be_bytes(src[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(src[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            let mut data = src[off..off + len].to_vec();
+            if &tag == b"head" {
+                // checkSumAdjustment is recomputed by `assemble_sfnt`.
+                data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+            }
+            owned.push((tag, data));
+        }
+        owned.push((
+            *b"GPOS",
+            crate::font::shape::tests::gpos_with_kern(left, right, adj),
+        ));
+        owned.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> =
+            owned.iter().map(|(t, d)| (t, d.clone())).collect();
+        crate::font::cff_to_otf::assemble_sfnt(version, &mut tables)
+    }
+
+    #[test]
+    fn add_text_shaped_layout_font_writes_mode_zero_after_invisible_ocr() {
+        // Regression for the shaped-with-effects block itself (not the no-layout
+        // fallback): a face WITH a GPOS kern table takes the `TJ` path, and its
+        // run must explicitly write `0 Tr` so it stays visible after an OCR
+        // `3 Tr` stream — and read back as rendering mode 0 after save/open.
+        let ttf = crate::font::truetype::TrueTypeFont::parse_metrics(
+            crate::font::bundled::FALLBACK_TTF,
+        )
+        .unwrap();
+        let a = ttf.gid_for_unicode('A' as u32).unwrap();
+        let v = ttf.gid_for_unicode('V' as u32).unwrap();
+        let program = bundled_ttf_with_kern(a, v, -80);
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        leave_invisible_text_state(&mut doc, 1);
+        let font = doc.embed_truetype_font("Kerned Face", &program).unwrap();
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_shaped(1, 80.0, 650.0, 24.0, "AV", font, [0.0, 0.0, 0.0], 1.0, 0.0)
+            .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(
+            added.contains("TJ"),
+            "layout face must take the shaped TJ path: {added}"
+        );
+        assert!(
+            added.contains("> "),
+            "GPOS kern adjustment must be emitted inside the TJ array: {added}"
+        );
+        assert!(
+            added.contains("0 Tr"),
+            "shaped run must not inherit the invisible OCR mode: {added}"
+        );
+        let reopened = Document::open(&doc.save()).unwrap();
+        let els = reopened.page_text_elements(1);
+        let invisible = els.iter().find(|e| e.text == "invisible").unwrap();
+        assert_eq!(invisible.rendering_mode, 3, "OCR run stays invisible");
+        let shaped = els.iter().find(|e| e.text == "AV").unwrap();
+        assert_eq!(
+            shaped.rendering_mode,
+            0,
+            "shaped run reads back visible: {:?}",
+            els.iter()
+                .map(|e| (&e.text, e.rendering_mode))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn base14_faux_bold_keeps_fill_stroke_mode() {
+        // `embed_font` on a standard family returns a base-14 reference handle;
+        // the faux-bold mode must survive that branch exactly as on embedded
+        // faces (`2 Tr` + 3%-of-size stroke width + fill-coloured stroke), while
+        // normal runs stay explicit `0 Tr`.
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let font = doc
+            .embed_font("Helvetica", crate::font::bundled::FALLBACK_TTF)
+            .unwrap();
+
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text(1, 80.0, 650.0, 20.0, "normal", font, [0.0, 0.0, 0.0], 1.0, 0.0)
+            .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(
+            added.contains("0 Tr"),
+            "normal base-14 run stays fill mode: {added}"
+        );
+        assert!(
+            !added.contains("2 Tr"),
+            "normal base-14 run must not stroke: {added}"
+        );
+
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_faux_bold(1, 80.0, 600.0, 20.0, "bold", font, [0.0, 0.0, 0.0], 1.0, 0.0)
+            .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(
+            added.contains("2 Tr"),
+            "base-14 faux bold must keep fill+stroke: {added}"
+        );
+        assert!(
+            added.contains("0.6 w"),
+            "stroke width is 3% of size: {added}"
+        );
+        assert!(
+            added.contains("0 0 0 RG"),
+            "stroke colour matches the fill: {added}"
+        );
+
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_shaped_faux_bold(
+            1,
+            80.0,
+            550.0,
+            20.0,
+            "shaped bold",
+            font,
+            [0.0, 0.0, 0.0],
+            1.0,
+            0.0,
+        )
+        .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(
+            added.contains("2 Tr"),
+            "shaped base-14 faux bold must keep fill+stroke: {added}"
+        );
+
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_shaped(
+            1,
+            80.0,
+            500.0,
+            20.0,
+            "shaped normal",
+            font,
+            [0.0, 0.0, 0.0],
+            1.0,
+            0.0,
+        )
+        .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(
+            added.contains("0 Tr"),
+            "shaped base-14 normal stays fill mode: {added}"
+        );
+        assert!(
+            !added.contains("2 Tr"),
+            "shaped base-14 normal must not stroke: {added}"
+        );
+
+        // Read back: the faux-bold run is mode 2 with a stroke colour, normal 0.
+        let reopened = Document::open(&doc.save()).unwrap();
+        let els = reopened.page_text_elements(1);
+        let bold = els.iter().find(|e| e.text == "bold").unwrap();
+        assert_eq!(bold.rendering_mode, 2);
+        assert_eq!(bold.stroke_color, Some([0.0, 0.0, 0.0]));
+        let normal = els.iter().find(|e| e.text == "normal").unwrap();
+        assert_eq!(normal.rendering_mode, 0);
+    }
+
+    /// Leave an OCR-style state that also carries horizontal scale, character/
+    /// word spacing and rise (`3 Tr 15 Tz 2 Tc 1.5 Tw 4 Ts`), as the QDF v2 OCR
+    /// stream does after its last invisible run. All of these persist past `ET`.
+    fn leave_scaled_invisible_text_state(doc: &mut Document, page_no: u32) {
+        let res = doc.ensure_helvetica_font(page_no).unwrap();
+        let res = String::from_utf8_lossy(&res);
+        let stream = format!(
+            "BT\n/{res} 12 Tf\n3 Tr\n15 Tz\n2 Tc\n1.5 Tw\n4 Ts\n72 700 Td\n(invisible) Tj\nET\n"
+        );
+        doc.set_page_content(page_no, stream.into_bytes()).unwrap();
+    }
+
+    /// The bundled face with a real GPOS `kern` table on the 'A'/'V' pair.
+    fn kerned_fallback_program() -> Vec<u8> {
+        let ttf = crate::font::truetype::TrueTypeFont::parse_metrics(
+            crate::font::bundled::FALLBACK_TTF,
+        )
+        .unwrap();
+        let a = ttf.gid_for_unicode('A' as u32).unwrap();
+        let v = ttf.gid_for_unicode('V' as u32).unwrap();
+        bundled_ttf_with_kern(a, v, -80)
+    }
+
+    #[test]
+    fn standalone_runs_reset_inherited_tz_tc_tw_ts() {
+        // QDF v2: the OCR stream ends with `15 Tz` (plus spacing/rise) still
+        // active. Resetting only `Tr` leaves the added run rendered at 15 %
+        // width (88.02 pt → 13.203 pt) and riding the inherited rise. Every
+        // standalone writer must reset the run-independent text state:
+        // `100 Tz`, `0 Tc`, `0 Tw`, `0 Ts` alongside `0 Tr`.
+        const TEXT: &str = "VISIBLE WIDTH";
+        const X: f64 = 72.0;
+        const Y: f64 = 600.0;
+        const SIZE: f64 = 12.0;
+        type EmbedFn = fn(&mut Document) -> u32;
+        type AddFn = fn(&mut Document, u32);
+        let cases: Vec<(&str, EmbedFn, AddFn)> = vec![
+            (
+                "embedded",
+                |d| {
+                    d.embed_truetype_font("VisibleFace", crate::font::bundled::FALLBACK_TTF)
+                        .unwrap()
+                },
+                |d, f| {
+                    d.add_text(1, X, Y, SIZE, TEXT, f, [0.0, 0.0, 0.0], 1.0, 0.0)
+                        .unwrap()
+                },
+            ),
+            (
+                "base14",
+                |d| {
+                    d.embed_font("Helvetica", crate::font::bundled::FALLBACK_TTF)
+                        .unwrap()
+                },
+                |d, f| {
+                    d.add_text(1, X, Y, SIZE, TEXT, f, [0.0, 0.0, 0.0], 1.0, 0.0)
+                        .unwrap()
+                },
+            ),
+            (
+                "shaped-layout",
+                |d| d.embed_truetype_font("Kerned Face", &kerned_fallback_program()).unwrap(),
+                |d, f| {
+                    d.add_text_shaped(1, X, Y, SIZE, TEXT, f, [0.0, 0.0, 0.0], 1.0, 0.0)
+                        .unwrap()
+                },
+            ),
+        ];
+        for (name, embed, add) in cases {
+            let mut bad = Document::open(&fixture("simple-text.pdf")).unwrap();
+            leave_scaled_invisible_text_state(&mut bad, 1);
+            let mut clean = Document::open(&fixture("simple-text.pdf")).unwrap();
+            let fb = embed(&mut bad);
+            let fc = embed(&mut clean);
+            let before = bad.page_content(1).unwrap().len();
+            add(&mut bad, fb);
+            add(&mut clean, fc);
+            let content = String::from_utf8_lossy(&bad.page_content(1).unwrap()).into_owned();
+            let added = &content[before..];
+            for op in ["0 Tr", "100 Tz", "0 Tc", "0 Tw", "0 Ts"] {
+                assert!(added.contains(op), "{name}: missing {op}: {added}");
+            }
+            let bad_els = Document::open(&bad.save()).unwrap().page_text_elements(1);
+            let clean_els = Document::open(&clean.save()).unwrap().page_text_elements(1);
+            let b = bad_els.iter().find(|e| e.text == TEXT).unwrap();
+            let c = clean_els.iter().find(|e| e.text == TEXT).unwrap();
+            assert_eq!(b.rendering_mode, 0, "{name}: run must stay visible");
+            assert!(
+                (b.width - c.width).abs() < 0.01,
+                "{name}: width {} vs clean {}",
+                b.width,
+                c.width
+            );
+            assert!(
+                (b.y - c.y).abs() < 0.01,
+                "{name}: baseline {} vs clean {}",
+                b.y,
+                c.y
+            );
+            if name == "base14" {
+                // The QDF v2 symptom: 88.02 pt natural width scaled to 13.203.
+                assert!(
+                    b.width > 50.0,
+                    "base14 width must not be Tz-scaled: {}",
+                    b.width
+                );
+                // The extracted y is descent-adjusted (597.6 for a 600 pt
+                // baseline at 12 pt); the parity check above proves the
+                // inherited `4 Ts` rise no longer shifts it.
+            }
+        }
+
+        // Header/footer: same reset inside each /GPHF block.
+        let mut doc = blank_pages(1, 612.0, 792.0);
+        leave_scaled_invisible_text_state(&mut doc, 1);
+        doc.set_header(&HeaderFooterSpec {
+            text: "Top".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        doc.set_footer(&HeaderFooterSpec {
+            text: "Bottom".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        for subtype in ["h", "f"] {
+            let block = content
+                .split("/GPHF")
+                .skip(1)
+                .map(|s| &s[..s.find("EMC").unwrap()])
+                .find(|b| b.contains(&format!("({subtype})")))
+                .unwrap_or_else(|| panic!("no {subtype} block in: {content}"));
+            for op in ["0 Tr", "100 Tz", "0 Tc", "0 Tw", "0 Ts"] {
+                assert!(block.contains(op), "header/footer {subtype}: missing {op}: {block}");
+            }
+        }
+
+        // Faux-bold keeps `2 Tr` AND gets the same state reset (both paths).
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        leave_scaled_invisible_text_state(&mut doc, 1);
+        let emb = doc
+            .embed_truetype_font("VisibleFace", crate::font::bundled::FALLBACK_TTF)
+            .unwrap();
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_faux_bold(1, X, Y, SIZE, TEXT, emb, [0.0, 0.0, 0.0], 1.0, 0.0)
+            .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(added.contains("2 Tr"), "embedded faux bold keeps 2 Tr: {added}");
+        assert!(added.contains("100 Tz"), "embedded faux bold resets Tz: {added}");
+        let b14 = doc
+            .embed_font("Helvetica", crate::font::bundled::FALLBACK_TTF)
+            .unwrap();
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_faux_bold(1, X, Y, SIZE, TEXT, b14, [0.0, 0.0, 0.0], 1.0, 0.0)
+            .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(added.contains("2 Tr"), "base14 faux bold keeps 2 Tr: {added}");
+        assert!(added.contains("100 Tz"), "base14 faux bold resets Tz: {added}");
+    }
+
+    #[test]
+    fn add_text_standard_stays_fill_mode_zero() {
+        // The plain standard-font path must remain explicit fill mode 0 — the
+        // faux-bold plumbing on `draw_simple_text_run` must not change it.
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text_standard(
+            1,
+            80.0,
+            650.0,
+            20.0,
+            "plain",
+            "Helvetica",
+            [0.0, 0.0, 0.0],
+            1.0,
+            0.0,
+        )
+        .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        let added = &content[before..];
+        assert!(
+            added.contains("0 Tr"),
+            "standard run stays explicit fill mode: {added}"
+        );
+        assert!(
+            !added.contains("2 Tr"),
+            "standard run never strokes: {added}"
+        );
     }
 
     /// Count `/FontFile`, `/FontFile2` and `/FontFile3` occurrences in raw PDF
@@ -39321,6 +39745,66 @@ mod tests {
         .unwrap();
         let hf = doc.header_footer();
         assert_eq!(hf.header.map(|s| s.text), Some("P 2".to_string()));
+    }
+
+    #[test]
+    fn header_footer_resets_inherited_invisible_text_mode() {
+        // An external OCR stream leaves `3 Tr` active (no q/Q envelope). The
+        // baked header/footer must explicitly write `0 Tr` inside its BT block
+        // so its text stays visible (rendering mode 0) instead of inheriting
+        // the invisible OCR state.
+        let mut doc = blank_pages(1, 612.0, 792.0);
+        leave_invisible_text_state(&mut doc, 1);
+        doc.set_header(&HeaderFooterSpec {
+            text: "Top".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        doc.set_footer(&HeaderFooterSpec {
+            text: "Bottom".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        for (subtype, text) in [("h", "Top"), ("f", "Bottom")] {
+            // A later bake may re-serialise an earlier marker with extra spaces,
+            // so locate the block by its `/GPHF` tag and `(h|f)` subtype.
+            let block = content
+                .split("/GPHF")
+                .skip(1)
+                .map(|s| &s[..s.find("EMC").unwrap()])
+                .find(|b| b.contains(&format!("({subtype})")))
+                .unwrap_or_else(|| panic!("no {subtype} block in: {content}"));
+            assert!(block.contains(text), "baked {subtype} text present");
+            assert!(
+                block.contains("BT\n0 Tr"),
+                "baked {subtype} must reset the inherited invisible mode: {block}"
+            );
+        }
+        // The runs still recover through the marked-content reader.
+        let hf = doc.header_footer();
+        assert_eq!(hf.header.map(|s| s.text), Some("Top".to_string()));
+        assert_eq!(hf.footer.map(|s| s.text), Some("Bottom".to_string()));
+        // Raster proof: both margin bands paint visible ink (the default 36pt
+        // band hugs each edge); an inherited mode 3 would leave them white.
+        let img = crate::raster::decode_png(&doc.render_page(1, 1.0).unwrap()).unwrap();
+        let ink = |rows: std::ops::Range<u32>| {
+            let mut n = 0usize;
+            for y in rows {
+                for x in 0..img.width {
+                    let i = ((y * img.width + x) * 4) as usize;
+                    if img.rgba[i] < 200 || img.rgba[i + 1] < 200 || img.rgba[i + 2] < 200 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(ink(0..40) > 0, "header band paints visible ink");
+        assert!(
+            ink(img.height - 40..img.height) > 0,
+            "footer band paints visible ink"
+        );
     }
 
     // ─── rich running header/footer (set_running_header_footer) ───────────────

@@ -7,6 +7,23 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.12] - 2026-12-15
+
+### Fixed
+
+- Normal embedded-font, base-14 and shaped `add_text` runs, and baked
+  header/footer lines, now explicitly write `0 Tr` instead of inheriting a
+  preceding invisible OCR text state. Visible replacements added after a `3 Tr`
+  content stream remain visible and extract as rendering mode 0. Faux-bold keeps
+  `2 Tr` on every path, including the base-14 reference branches of `add_text`
+  and shaped runs (3%-of-size stroke width in the fill colour, as on embedded
+  faces); plain `add_text_standard` stays `0 Tr`. Public SDK API unchanged.
+- The same standalone writers also reset the run-independent text state an OCR
+  stream can leave active past `ET`: `100 Tz`, `0 Tc`, `0 Tw`, `0 Ts` alongside
+  the explicit `Tr`. A QDF v2 layer ending with `15 Tz` no longer shrinks an
+  added run to 15 % width (88.02 pt → 13.203 pt) or shifts its baseline with the
+  inherited rise; width and baseline match a clean-state document exactly.
+
 ## [0.126.11] - 2026-12-15
 
 ### Fixed
