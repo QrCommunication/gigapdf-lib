@@ -12436,7 +12436,7 @@ impl Document {
                 .and_then(Object::as_dict)
                 .cloned()
         }) {
-            Some(res) => self.render_fonts_for_with_type3_fallback(&res, Some(&res)),
+            Some(res) => self.render_fonts_for_with_type3_fallback(&res, Some(&res), 0),
             None => crate::raster::render::RenderFonts::new(),
         }
     }
@@ -12446,13 +12446,14 @@ impl Document {
     /// resources *and* an annotation appearance's own `/Resources` so an
     /// appearance's text (e.g. a FreeText box) rasterizes with the right faces.
     fn render_fonts_for(&self, resources: &Dictionary) -> crate::raster::render::RenderFonts {
-        self.render_fonts_for_with_type3_fallback(resources, None)
+        self.render_fonts_for_with_type3_fallback(resources, None, 0)
     }
 
     fn render_fonts_for_with_type3_fallback(
         &self,
         resources: &Dictionary,
         page_resources: Option<&Dictionary>,
+        depth: usize,
     ) -> crate::raster::render::RenderFonts {
         let mut out = crate::raster::render::RenderFonts::new();
         let font_dict = resources
@@ -12470,8 +12471,10 @@ impl Document {
             // content stream in `/CharProcs`, drawn under `/FontMatrix`. Build its
             // dedicated render payload and skip the outline-font logic below.
             if font.get(b"Subtype").and_then(Object::as_name) == Some(b"Type3".as_slice()) {
-                if let Some(rf) = self.build_type3_render_font(font, page_resources) {
-                    out.insert(name.clone(), rf);
+                if depth < crate::content::MAX_FORM_DEPTH {
+                    if let Some(rf) = self.build_type3_render_font(font, page_resources, depth) {
+                        out.insert(name.clone(), rf);
+                    }
                 }
                 continue;
             }
@@ -12608,6 +12611,7 @@ impl Document {
         &self,
         font: &Dictionary,
         page_resources: Option<&Dictionary>,
+        depth: usize,
     ) -> Option<crate::raster::render::RenderFont> {
         // `/FontMatrix` maps glyph space → text space (typically [0.001 …]).
         // Default to the 1000-unit em if absent, matching the common case.
@@ -12652,7 +12656,7 @@ impl Document {
                 .map(|resources| self.type3_fallback_resources(resources, &char_procs))
                 .unwrap_or_default(),
         };
-        let fonts = self.render_fonts_for(&resources);
+        let fonts = self.render_fonts_for_with_type3_fallback(&resources, None, depth + 1);
         let images = self.images_for(&resources);
 
         // Raw glyph-space `/Widths` (no 1000-unit scaling — the FontMatrix is the

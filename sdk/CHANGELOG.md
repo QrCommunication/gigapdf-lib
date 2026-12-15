@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.17] - 2026-12-15
+
+### Fixed
+
+- Prevent cyclic Type 3 `/Resources` graphs from overflowing the process stack by
+  bounding font-resource construction to the engine recursion budget. Public SDK
+  API unchanged.
+
 ## [0.126.16] - 2026-12-15
 
 ### Fixed

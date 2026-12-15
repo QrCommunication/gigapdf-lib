@@ -127,7 +127,9 @@ paints `/ImageMask` stencils with the current text colour and composites
 translucent overlapping marks through a single coverage mask. When a Type 3 font
 has no `/Resources`, charprocs resolve fonts and images from the page; only the
 names used by `Tf` and `Do` are materialized, so unrelated page resources are not
-copied into each glyph payload.
+copied into each glyph payload. Recursive Type 3 resource construction is bounded
+by the engine recursion budget, so cyclic `/Resources` graphs cannot overflow the
+process stack.
 
 Font programs transported in `toModel().resources.fonts` are embedded as the exact
 supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times

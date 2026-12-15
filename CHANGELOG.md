@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.17] - 2026-12-15
+
+### Fixed
+
+- Bound recursive Type 3 font-resource construction with the same depth limit as
+  recursive content rendering. Cyclic `/Resources` graphs (for example Type 3 A
+  referencing B referencing A) no longer overflow the process stack and abort
+  rendering. Ordinary nested Type 3 fonts retain their existing behavior within
+  the engine's documented recursion budget. Public SDK API unchanged.
+
 ## [0.126.16] - 2026-12-15
 
 ### Fixed
