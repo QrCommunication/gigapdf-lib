@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.10] - 2026-12-15
+
+### Fixed
+
+- Save and restore the complete raster text state with `q`/`Q`: font reference
+  and size, leading, character/word spacing, horizontal scale and text rise.
+  Scoped `Tf`, `TL`, `Tc`, `Tw`, `Tz` and `Ts` changes no longer leak into text
+  painted after `Q`. Text and line matrices (`Tm`/`Tlm`) remain text-object
+  state and are deliberately not saved, matching the specification and the
+  editable-element interpreter.
+
 ## [0.126.9] - 2026-12-15
 
 ### Fixed

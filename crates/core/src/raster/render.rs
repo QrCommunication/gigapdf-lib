@@ -967,7 +967,16 @@ pub fn render_content_into_ctx(
 
     let mut state = GState::new(Matrix::IDENTITY);
     state.clip = init_clip.cloned();
-    let mut stack: Vec<(GState, f64)> = Vec::new();
+    struct SavedTextState<'a> {
+        font: Option<&'a RenderFont>,
+        font_size: f64,
+        leading: f64,
+        char_spacing: f64,
+        word_spacing: f64,
+        h_scale: f64,
+        text_rise: f64,
+    }
+    let mut stack: Vec<(GState, SavedTextState<'_>)> = Vec::new();
 
     // Path being constructed, in device space, split into sub-paths.
     let mut subpaths: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -1010,11 +1019,28 @@ pub fn render_content_into_ctx(
         let op_excluded = excluded.get(op_index).copied().unwrap_or(false);
         let skip_paint = op_excluded || oc_hidden > 0;
         match op.operator.as_slice() {
-            b"q" => stack.push((state.clone(), text_rise)),
+            b"q" => stack.push((
+                state.clone(),
+                SavedTextState {
+                    font,
+                    font_size,
+                    leading,
+                    char_spacing,
+                    word_spacing,
+                    h_scale,
+                    text_rise,
+                },
+            )),
             b"Q" => {
-                if let Some((s, rise)) = stack.pop() {
+                if let Some((s, text)) = stack.pop() {
                     state = s;
-                    text_rise = rise;
+                    font = text.font;
+                    font_size = text.font_size;
+                    leading = text.leading;
+                    char_spacing = text.char_spacing;
+                    word_spacing = text.word_spacing;
+                    h_scale = text.h_scale;
+                    text_rise = text.text_rise;
                 }
             }
             b"cm" if n.len() == 6 => {
@@ -2686,8 +2712,7 @@ mod tests {
         assert_eq!(canvas.pixels[i + 1], canvas.pixels[i + 2]);
     }
 
-    #[test]
-    fn text_rise_survives_a_new_text_object() {
+    fn bundled_outline_fonts() -> RenderFonts {
         let face = crate::font::bundled::bundled_program_for_base14(
             crate::font::bundled::Base14::Sans,
         )
@@ -2706,6 +2731,12 @@ mod tests {
                 type3: None,
             },
         );
+        fonts
+    }
+
+    #[test]
+    fn text_rise_survives_a_new_text_object() {
+        let fonts = bundled_outline_fonts();
         let render = |content: &[u8]| {
             render_content(
                 content,
@@ -2735,6 +2766,93 @@ mod tests {
         assert!(
             restored == without_rise,
             "Q must restore the text rise saved by q"
+        );
+    }
+
+    #[test]
+    fn text_state_is_restored_by_q() {
+        let fonts = bundled_outline_fonts();
+        let render = |content: &[u8]| {
+            render_content(
+                content,
+                160,
+                160,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+                &fonts,
+                &RenderImages::new(),
+            )
+            .pixels
+        };
+        let base_aa = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (AA) Tj ET");
+        let spacing_cases: &[(&[u8], &str)] = &[
+            (b"q 5 Tc Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (AA) Tj ET", "Tc"),
+            (b"q 50 Tz Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (AA) Tj ET", "Tz"),
+        ];
+        for &(content, name) in spacing_cases {
+            assert!(render(content) == base_aa, "Q must restore {name}");
+        }
+        let base_space = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (A A) Tj ET");
+        assert!(
+            render(b"q 10 Tw Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A A) Tj ET")
+                == base_space,
+            "Q must restore Tw"
+        );
+        let base_a = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET");
+        assert!(
+            render(b"BT /F1 40 Tf ET q /F1 10 Tf Q BT 1 0 0 1 20 60 Tm (A) Tj ET")
+                == base_a,
+            "Q must restore font size"
+        );
+        let base_star = render(b"BT /F1 20 Tf 1 0 0 1 20 100 Tm (A) Tj T* (B) Tj ET");
+        assert!(
+            render(b"q 30 TL Q BT /F1 20 Tf 1 0 0 1 20 100 Tm (A) Tj T* (B) Tj ET")
+                == base_star,
+            "Q must restore TL"
+        );
+        assert!(
+            render(b"q 5 Tc BT /F1 40 Tf 1 0 0 1 20 60 Tm (AA) Tj ET Q") != base_aa,
+            "the test must distinguish spacing applied inside q/Q"
+        );
+    }
+
+    #[test]
+    fn font_reference_is_restored_by_q() {
+        let mut fonts = bundled_outline_fonts();
+        let mut char_procs = BTreeMap::new();
+        char_procs.insert(65, b"1 0 0 rg 0 0 1000 1000 re f".to_vec());
+        fonts.insert(
+            b"F2".to_vec(),
+            RenderFont {
+                program: None,
+                decoder: TextDecoder::default(),
+                two_byte: false,
+                code_to_cid: None,
+                code_to_gid: None,
+                cid_to_gid: None,
+                type3: Some(Type3Glyphs {
+                    font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                    char_procs,
+                    fonts: RenderFonts::new(),
+                    images: RenderImages::new(),
+                }),
+            },
+        );
+        let render = |content: &[u8]| {
+            render_content(
+                content,
+                160,
+                160,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+                &fonts,
+                &RenderImages::new(),
+            )
+            .pixels
+        };
+        let restored = render(b"BT /F1 40 Tf ET q /F2 40 Tf Q BT 1 0 0 1 20 60 Tm (A) Tj ET");
+        let expected = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET");
+        assert!(
+            restored == expected,
+            "Q must restore the font reference, not leave the Type3 substitute active"
         );
     }
 

@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.10] - 2026-12-15
+
+### Fixed
+
+- Raster `q`/`Q` now restore the full text state (`Tf`, `TL`, `Tc`, `Tw`, `Tz`,
+  `Ts`) instead of only `Ts`, preventing scoped font, spacing and scale changes
+  from leaking into later text. `Tm`/`Tlm` are correctly left untouched. Public
+  SDK API unchanged.
+
 ## [0.126.9] - 2026-12-15
 
 ### Fixed
