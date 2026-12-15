@@ -16918,7 +16918,21 @@ fn trim_float(v: f64, decimals: usize) -> String {
 fn group_thousands(v: f64, decimals: usize) -> String {
     let neg = v < 0.0;
     let v = v.abs();
-    let int_part = v.trunc() as u64;
+    let scale = 10u64.pow(decimals as u32);
+    let scaled = (v * scale as f64).round();
+    let (int_part, frac) = if scaled < u64::MAX as f64 {
+        let scaled = scaled as u64;
+        (scaled / scale, scaled % scale)
+    } else {
+        let mut int_part = v.trunc() as u64;
+        let frac = (v.fract() * scale as f64).round() as u64;
+        if frac >= scale {
+            int_part = int_part.saturating_add(1);
+            (int_part, 0)
+        } else {
+            (int_part, frac)
+        }
+    };
     let int_str = {
         let digits = int_part.to_string();
         let bytes = digits.as_bytes();
@@ -16934,7 +16948,6 @@ fn group_thousands(v: f64, decimals: usize) -> String {
     };
     let mut out = if neg { format!("-{int_str}") } else { int_str };
     if decimals > 0 {
-        let frac = (v.fract() * 10f64.powi(decimals as i32)).round() as u64;
         out.push('.');
         out.push_str(&format!("{frac:0width$}", width = decimals));
     }
@@ -25453,6 +25466,30 @@ mod tests {
         assert!(
             table.contains("$1,234.50"),
             "currency rendered formatted: {table}"
+        );
+    }
+
+    #[test]
+    fn xlsx_numfmt_grouped_rounding_carries_into_integer() {
+        assert_eq!(
+            format_cell_number("999.999", "#,##0.00"),
+            Some("1,000.00".to_string()),
+            "fractional rounding must carry into the grouped integer part"
+        );
+        assert_eq!(
+            format_cell_number("9999.999", "\"$\"#,##0.00"),
+            Some("$10,000.00".to_string()),
+            "currency carry across a grouping boundary"
+        );
+        assert_eq!(
+            format_cell_number("-0.999", "#,##0.00"),
+            Some("-1.00".to_string()),
+            "negative carry keeps the sign"
+        );
+        assert_eq!(
+            format_cell_number("1e18", "#,##0.00"),
+            Some("1,000,000,000,000,000,000.00".to_string()),
+            "large integers must not saturate the scaled u64"
         );
     }
 

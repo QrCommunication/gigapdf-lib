@@ -7,6 +7,24 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.8] - 2026-12-15
+
+### Fixed
+
+- Stroke the closing segment of closed PDF paths. `re` now behaves as the
+  specified `m l l l h`, `h` closes the current subpath and restores its starting
+  point, `s` performs `h S`, and `b`/`b*` close before filling and stroking.
+  Construction after `re`/`h` starts a fresh subpath, resetting caps and dash
+  phase. Rectangles, table/form/annotation borders and explicit closepaths no
+  longer lose their final edge; closed-path joins and dash continuity apply to
+  that segment too.
+- Carry rounded XLSX fractional digits into the grouped integer part. Common
+  formats such as `#,##0.00` now display `999.999` as `1,000.00` instead of
+  `999.100`, including currency and negative values. Grouped formats with no
+  decimals now round instead of truncating, matching the non-grouped path. A
+  fallback for scaled values beyond `u64` preserves large integers such as
+  `1e18` instead of saturating them.
+
 ## [0.126.7] - 2026-12-12
 
 ### Added

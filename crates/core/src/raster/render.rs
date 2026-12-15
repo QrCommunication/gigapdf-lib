@@ -567,6 +567,16 @@ fn flatten_cubic(
     }
 }
 
+fn close_current_subpath(subpaths: &mut [Vec<(f64, f64)>]) {
+    if let Some(subpath) = subpaths.last_mut() {
+        if let Some(&first) = subpath.first() {
+            if subpath.last() != Some(&first) {
+                subpath.push(first);
+            }
+        }
+    }
+}
+
 fn subpath_edges(subpaths: &[Vec<(f64, f64)>]) -> Vec<Edge> {
     let mut edges = Vec::new();
     for sub in subpaths {
@@ -962,6 +972,8 @@ pub fn render_content_into_ctx(
     // Path being constructed, in device space, split into sub-paths.
     let mut subpaths: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut cur_user = (0.0, 0.0);
+    let mut subpath_start_user = (0.0, 0.0);
+    let mut start_new_subpath = false;
     // Pending clip armed by `W`/`W*`, applied at the next path-painting operator.
     let mut pending_clip: Option<bool> = None; // Some(even_odd)
 
@@ -1125,12 +1137,18 @@ pub fn render_content_into_ctx(
             }
             b"m" if n.len() == 2 => {
                 cur_user = (n[0], n[1]);
+                subpath_start_user = cur_user;
+                start_new_subpath = false;
                 let ctm = state.ctm;
                 subpaths.push(vec![device(&ctm, &base, n[0], n[1])]);
             }
             b"l" if n.len() == 2 => {
-                cur_user = (n[0], n[1]);
                 let ctm = state.ctm;
+                if start_new_subpath {
+                    subpaths.push(vec![device(&ctm, &base, cur_user.0, cur_user.1)]);
+                    start_new_subpath = false;
+                }
+                cur_user = (n[0], n[1]);
                 if let Some(last) = subpaths.last_mut() {
                     last.push(device(&ctm, &base, n[0], n[1]));
                 }
@@ -1138,6 +1156,10 @@ pub fn render_content_into_ctx(
             b"c" | b"v" | b"y" => {
                 let ctm = state.ctm;
                 let to_dev = |x: f64, y: f64| device(&ctm, &base, x, y);
+                if start_new_subpath {
+                    subpaths.push(vec![to_dev(cur_user.0, cur_user.1)]);
+                    start_new_subpath = false;
+                }
                 let (p1, p2, p3) = bezier_control_points(op.operator.as_slice(), &n, cur_user);
                 if let (Some(p1), Some(p2), Some(p3)) = (p1, p2, p3) {
                     if let Some(last) = subpaths.last_mut() {
@@ -1154,14 +1176,27 @@ pub fn render_content_into_ctx(
                     device(&ctm, &base, x + w, y),
                     device(&ctm, &base, x + w, y + h),
                     device(&ctm, &base, x, y + h),
+                    device(&ctm, &base, x, y),
                 ]);
                 cur_user = (x, y);
+                subpath_start_user = cur_user;
+                start_new_subpath = true;
+            }
+            b"h" => {
+                if !subpaths.is_empty() {
+                    close_current_subpath(&mut subpaths);
+                    cur_user = subpath_start_user;
+                    start_new_subpath = true;
+                }
             }
             // `W`/`W*` arm a clip from the current path; it takes effect at the
             // next path-painting op (which may be `n`, a no-op paint).
             b"W" => pending_clip = Some(false),
             b"W*" => pending_clip = Some(true),
             b"f" | b"F" | b"f*" | b"b" | b"b*" | b"B" | b"B*" => {
+                if matches!(op.operator.as_slice(), b"b" | b"b*") {
+                    close_current_subpath(&mut subpaths);
+                }
                 let even_odd = op.operator.ends_with(b"*");
                 let clip = state.paint_clip();
                 // Excluded element: skip the actual fill/stroke paint, but still
@@ -1221,8 +1256,12 @@ pub fn render_content_into_ctx(
                 }
                 commit_pending_clip(&mut state, &subpaths, &mut pending_clip, canvas);
                 subpaths.clear();
+                start_new_subpath = false;
             }
             b"S" | b"s" => {
+                if op.operator.as_slice() == b"s" {
+                    close_current_subpath(&mut subpaths);
+                }
                 let clip = state.paint_clip();
                 if !skip_paint {
                     if let Some(pat) = state.stroke_pattern.clone() {
@@ -1253,10 +1292,12 @@ pub fn render_content_into_ctx(
                 }
                 commit_pending_clip(&mut state, &subpaths, &mut pending_clip, canvas);
                 subpaths.clear();
+                start_new_subpath = false;
             }
             b"n" => {
                 commit_pending_clip(&mut state, &subpaths, &mut pending_clip, canvas);
                 subpaths.clear();
+                start_new_subpath = false;
             }
 
             // Paint a shading directly across the current clip region.
@@ -2400,6 +2441,76 @@ mod tests {
             "interior is red"
         );
         assert_eq!(&canvas.pixels[0..3], &[255, 255, 255], "corner stays white");
+    }
+
+    #[test]
+    fn stroked_closed_paths_paint_all_four_edges() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"0 0 1 RG 5 w 40 120 120 60 re S", "rectangle"),
+            (
+                b"0 0 1 RG 5 w 40 120 m 160 120 l 160 180 l 40 180 l h S",
+                "closepath then stroke",
+            ),
+            (
+                b"0 0 1 RG 5 w 40 120 m 160 120 l 160 180 l 40 180 l s",
+                "close and stroke",
+            ),
+            (
+                b"0 0 1 RG 0.5 0.5 0.8 rg 5 w 40 120 m 160 120 l 160 180 l 40 180 l b",
+                "close fill and stroke",
+            ),
+        ];
+        for &(content, name) in cases {
+            let canvas = render_content(
+                content,
+                200,
+                200,
+                base(),
+                &RenderFonts::new(),
+                &RenderImages::new(),
+            );
+            let at = |x: usize, y: usize| {
+                let i = (y * 200 + x) * 4;
+                [canvas.pixels[i], canvas.pixels[i + 1], canvas.pixels[i + 2]]
+            };
+            assert_eq!(at(100, 80), [0, 0, 255], "{name}: bottom edge");
+            assert_eq!(at(160, 50), [0, 0, 255], "{name}: right edge");
+            assert_eq!(at(100, 20), [0, 0, 255], "{name}: top edge");
+            assert_eq!(at(40, 50), [0, 0, 255], "{name}: closing edge");
+        }
+    }
+
+    #[test]
+    fn construction_after_closepath_starts_a_new_subpath() {
+        let render = |content: &[u8]| {
+            render_content(
+                content,
+                200,
+                240,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 240.0),
+                &RenderFonts::new(),
+                &RenderImages::new(),
+            )
+            .pixels
+        };
+        let cases: &[(&[u8], &[u8], &str)] = &[
+            (
+                b"5 w [10 10] 0 d 0 0 m 100 0 l 100 100 l h 50 200 l S",
+                b"5 w [10 10] 0 d 0 0 m 100 0 l 100 100 l h 0 0 m 50 200 l S",
+                "closepath",
+            ),
+            (
+                b"5 w [10 10] 0 d 40 40 60 60 re 20 150 l S",
+                b"5 w [10 10] 0 d 40 40 60 60 re 40 40 m 20 150 l S",
+                "rectangle",
+            ),
+        ];
+        for &(actual, equivalent, name) in cases {
+            assert!(
+                render(actual) == render(equivalent),
+                "{name}: the next construction must restart caps and dash phase"
+            );
+        }
     }
 
     #[test]

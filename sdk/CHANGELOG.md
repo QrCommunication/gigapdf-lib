@@ -4,6 +4,19 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.8] - 2026-12-15
+
+### Fixed
+
+- Closed PDF paths (`re`, `h`, `s`, `b`, `b*`) now stroke their closing segment
+  with the correct joins/caps and dash continuity. Construction after `re`/`h`
+  starts a fresh subpath. Rectangle, table, form and annotation borders no
+  longer lose one edge. Public SDK API unchanged.
+- Grouped XLSX number formats propagate rounding into the integer part:
+  `999.999` with `#,##0.00` becomes `1,000.00`, not `999.100`. Currency,
+  negative values and zero-decimal grouping are corrected too, while large
+  integers avoid scaled-`u64` saturation. Public SDK API unchanged.
+
 ## [0.126.7] - 2026-12-12
 
 ### Added
