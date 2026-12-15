@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.19] - 2026-12-15
+
+### Fixed
+
+- Always rasterize Type 3 `d1` pattern-coloured glyphs through the glyph coverage
+  mask, even when the invoking graphics state is opaque. A tiling pattern's own
+  transparency now composites once across overlapping charproc marks instead of
+  darkening repeatedly; outer alpha still combines with intrinsic alpha. Pattern
+  mapping stays in glyph space, matching the direct rendering path. Opaque
+  solid-colour glyphs retain the direct rendering path. Public SDK API unchanged.
+
 ## [0.126.18] - 2026-12-15
 
 ### Fixed

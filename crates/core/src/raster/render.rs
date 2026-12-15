@@ -2099,7 +2099,8 @@ fn show_text_type3(
                 .then(&state.ctm)
                 .then(base);
             if depth < crate::content::MAX_FORM_DEPTH {
-                let coverage_bounds = if global_alpha * state.fill_alpha < 1.0
+                let coverage_bounds = if state.fill_pattern.is_some()
+                    || global_alpha * state.fill_alpha < 1.0
                     || state.blend != BlendMode::Normal
                     || state.clip.is_some()
                     || state.soft_mask.is_some()
@@ -2176,7 +2177,7 @@ fn show_text_type3(
                                 false,
                                 &pattern,
                                 state,
-                                base,
+                                &glyph_base,
                                 global_alpha,
                                 ctx,
                                 depth + 1,
@@ -3611,7 +3612,10 @@ mod tests {
         fn shading(&self, _name: &[u8]) -> Option<Shading> {
             None
         }
-        fn pattern_shading(&self, _name: &[u8]) -> Option<Shading> {
+        fn pattern_shading(&self, name: &[u8]) -> Option<Shading> {
+            if name != b"P0" {
+                return None;
+            }
             Some(Shading {
                 kind: ShadingKind::Axial {
                     x0: 0.0,
@@ -3626,7 +3630,17 @@ mod tests {
             })
         }
         fn tiling_pattern(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
-            None
+            Some(FormXObject {
+                content: b"0 0 1 rg /GS0 gs 0 0 200 200 re f 1 0 0 rg 0 0 20 20 re f".to_vec(),
+                matrix: Matrix::IDENTITY,
+                bbox: [0.0, 0.0, 200.0, 200.0],
+                x_step: 200.0,
+                y_step: 200.0,
+                uncoloured: false,
+                fonts: RenderFonts::new(),
+                images: RenderImages::new(),
+                ctx: Box::new(PatternAlphaCtx),
+            })
         }
         fn ext_gstate(&self, _name: &[u8]) -> Option<ExtGStateParams> {
             Some(ExtGStateParams {
@@ -3666,6 +3680,57 @@ mod tests {
         assert_eq!(overlapping.pixels, one.pixels);
         let pixel = px(&one, 40, 80);
         assert!(pixel[2] > 200 && pixel[0] < 160 && pixel[0] == pixel[1]);
+    }
+
+    fn render_type3_intrinsic_alpha_pattern(char_proc: &[u8]) -> Canvas {
+        let mut canvas = Canvas::new(160, 160);
+        render_content_into_ctx(
+            &mut canvas,
+            b"/Pattern cs /PTile scn BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET",
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            &type3_fonts(char_proc, RenderImages::new()),
+            &RenderImages::new(),
+            1.0,
+            &PatternAlphaCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        canvas
+    }
+
+    #[test]
+    fn type3_d1_pattern_applies_intrinsic_alpha_once_to_overlapping_marks() {
+        let one = render_type3_intrinsic_alpha_pattern(
+            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f",
+        );
+        let overlapping = render_type3_intrinsic_alpha_pattern(
+            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f",
+        );
+        assert_eq!(
+            px(&overlapping, 40, 80),
+            px(&one, 40, 80),
+            "intrinsic alpha must composite once"
+        );
+        assert_eq!(overlapping.pixels, one.pixels);
+        let pixel = px(&one, 40, 80);
+        assert_eq!(pixel[2], 255);
+        assert!((127..=128).contains(&pixel[0]), "intrinsic alpha: {pixel:?}");
+        assert_eq!(pixel[0], pixel[1]);
+    }
+
+    #[test]
+    fn type3_d1_pattern_preserves_the_direct_glyph_mapping() {
+        let d1 = render_type3_intrinsic_alpha_pattern(
+            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f",
+        );
+        let d0 = render_type3_intrinsic_alpha_pattern(b"1000 0 d0 0 0 1000 1000 re f");
+        assert_eq!(px(&d1, 20, 99), px(&d0, 20, 99));
+        assert!(
+            d1.pixels == d0.pixels,
+            "coverage compositing must preserve the direct glyph-space pattern mapping"
+        );
     }
 
     #[test]
