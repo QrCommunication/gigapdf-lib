@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.13] - 2026-12-15
+
+### Fixed
+
+- `addTextLayer` now starts its WinAnsi and Unicode blocks from a clean text
+  state (`0 Tc`, `0 Tw`, `100 Tz`, `0 Ts`). Inherited scale/spacing/rise no
+  longer changes OCR extraction widths or baselines; runs remain invisible in
+  mode 3. Public SDK API unchanged.
+
 ## [0.126.12] - 2026-12-15
 
 ### Fixed

@@ -17814,7 +17814,8 @@ impl Document {
     }
 
     /// WinAnsi text-layer path: a single `3 Tr` block set in standard Helvetica,
-    /// appended to the page content. Returns the number of runs written.
+    /// appended to the page content with a clean run-independent text state.
+    /// Returns the number of runs written.
     fn add_winansi_text_runs(&mut self, page_no: u32, runs: &[&TextLayerRun]) -> Result<usize> {
         if runs.is_empty() {
             return Ok(0);
@@ -17822,6 +17823,7 @@ impl Document {
         let res_name = self.ensure_helvetica_font(page_no)?;
         let mut inner: Vec<u8> = Vec::new();
         inner.extend_from_slice(b"q\nBT\n3 Tr\n");
+        inner.extend_from_slice(Self::TEXT_STATE_RESET.as_bytes());
         for run in runs {
             let (sin, cos) = run.rotation_deg.to_radians().sin_cos();
             inner.push(b'/');
@@ -17858,8 +17860,9 @@ impl Document {
     /// Unicode text-layer path: embed a glyphless Type0 font carrying one empty
     /// glyph per distinct (BMP) character of `runs`, with a `/ToUnicode` CMap so
     /// the invisible text is searchable for any script. Text is shown via
-    /// `/Identity-H` (2-byte CIDs). Returns the number of runs written; a run
-    /// is counted once at least one of its characters lands in the BMP.
+    /// `/Identity-H` (2-byte CIDs). The block starts from a clean run-independent
+    /// text state. Returns the number of runs written; a run is counted once at
+    /// least one of its characters lands in the BMP.
     fn add_unicode_text_runs(&mut self, page_no: u32, runs: &[&TextLayerRun]) -> Result<usize> {
         if runs.is_empty() {
             return Ok(0);
@@ -17885,6 +17888,7 @@ impl Document {
         // Build the encoded runs first; any run with no in-BMP character is dropped.
         let mut inner: Vec<u8> = Vec::new();
         inner.extend_from_slice(b"q\nBT\n3 Tr\n");
+        inner.extend_from_slice(Self::TEXT_STATE_RESET.as_bytes());
         let mut written = 0usize;
         // Resource name is resolved after the font object is allocated (below);
         // use a placeholder marker and patch the resource selects afterwards is
@@ -33910,6 +33914,63 @@ mod tests {
             chunk_b.form_fields().unwrap().is_empty(),
             "out-of-chunk field dropped from extraction"
         );
+    }
+
+    #[test]
+    fn add_text_layer_resets_inherited_text_state() {
+        let runs = vec![
+            TextLayerRun {
+                x: 50.0,
+                y: 700.0,
+                size: 12.0,
+                text: "Latin OCR".to_string(),
+                rotation_deg: 0.0,
+            },
+            TextLayerRun {
+                x: 50.0,
+                y: 650.0,
+                size: 12.0,
+                text: "αβ OCR".to_string(),
+                rotation_deg: 0.0,
+            },
+        ];
+        let build = |scaled: bool| {
+            let pdf = crate::convert::reverse::txt_to_pdf("ocr host page");
+            let mut doc = Document::open(&pdf).unwrap();
+            if scaled {
+                leave_scaled_invisible_text_state(&mut doc, 1);
+            }
+            assert_eq!(doc.add_text_layer(1, &runs).unwrap(), 2);
+            doc
+        };
+        let clean = build(false);
+        let inherited = build(true);
+
+        for text in ["Latin OCR", "αβ OCR"] {
+            let expected = clean
+                .page_text_elements(1)
+                .into_iter()
+                .find(|run| run.text == text)
+                .unwrap();
+            let actual = inherited
+                .page_text_elements(1)
+                .into_iter()
+                .find(|run| run.text == text)
+                .unwrap();
+            assert!(
+                (actual.width - expected.width).abs() < 0.001,
+                "{text}: {} vs {}",
+                actual.width,
+                expected.width
+            );
+            assert!(
+                (actual.y - expected.y).abs() < 0.001,
+                "{text}: baseline drift"
+            );
+        }
+        let content = inherited.page_content(1).unwrap();
+        let content = String::from_utf8_lossy(&content);
+        assert_eq!(content.matches("0 Tc\n0 Tw\n100 Tz\n0 Ts\n").count(), 2);
     }
 
     #[test]

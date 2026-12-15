@@ -210,6 +210,26 @@ describe("@qrcommunication/gigapdf-lib", () => {
     expect(Math.abs(scaled.y - clean.y)).toBeLessThan(0.01);
   });
 
+  it("resets inherited text state when adding an OCR text layer", () => {
+    const measureLayer = (state: string) => {
+      const doc = giga.open(invisibleStatePdf(state));
+      expect(doc.addTextLayer(1, [{ x: 72, y: 600, size: 12, text: "OCR WIDTH" }])).toBe(1);
+      const bytes = doc.save();
+      doc.close();
+      const reopened = giga.open(bytes);
+      const added = reopened.textElements(1).find((run) => run.text === "OCR WIDTH");
+      reopened.close();
+      expect(added).toBeDefined();
+      return { width: added!.width, y: added!.y, renderingMode: added!.renderingMode };
+    };
+    const clean = measureLayer("0 Tr");
+    const scaled = measureLayer(SCALED_STATE);
+    expect(scaled.renderingMode).toBe(3);
+    expect(clean.width).toBeGreaterThan(50);
+    expect(Math.abs(scaled.width - clean.width)).toBeLessThan(0.01);
+    expect(Math.abs(scaled.y - clean.y)).toBeLessThan(0.01);
+  });
+
   it("extracts image elements (placement + bytes + format)", () => {
     const doc = giga.open(giga.txtToPdf("Has an image"));
     // 2x2 opaque RGB → PNG, placed on the page.

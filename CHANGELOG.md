@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.13] - 2026-12-15
+
+### Fixed
+
+- Reset inherited character/word spacing, horizontal scale and text rise at the
+  start of both WinAnsi and Unicode `addTextLayer` blocks. OCR text added after
+  a stream leaving `15 Tz`, non-zero spacing or rise active now keeps the same
+  extraction bounds and baselines as on a clean page. Existing `3 Tr` semantics
+  and the original content remain unchanged. Public SDK API unchanged.
+
 ## [0.126.12] - 2026-12-15
 
 ### Fixed

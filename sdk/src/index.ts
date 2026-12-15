@@ -4046,8 +4046,10 @@ export class GigaPdfDoc {
    * Add an invisible (text render mode 3) standard-Helvetica text layer to
    * `page` in a SINGLE content append — for OCR. Each run is `{x, y, size,
    * text, rotation?}` (PDF user space, baseline-anchored, `rotation`° CCW).
-   * Runs whose text has any non-WinAnsi glyph are skipped. Returns the number
-   * of runs actually written (0 on engine error).
+   * Runs containing non-WinAnsi glyphs use an embedded glyphless Type0 font
+   * with ToUnicode, keeping multi-script OCR searchable. Each content block
+   * resets inherited spacing, horizontal scale and text rise before its own
+   * operators. Returns the number of runs actually written (0 on engine error).
    */
   addTextLayer(
     page: number,

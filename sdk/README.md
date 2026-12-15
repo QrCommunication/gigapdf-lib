@@ -112,6 +112,11 @@ spacing and rise (`100 Tz`, `0 Tc`, `0 Tw`, `0 Ts`), so an OCR layer ending with
 e.g. `15 Tz` no longer shrinks the added run or shifts its baseline. Faux-bold
 runs keep fill+stroke (`2 Tr`) on base-14 fonts exactly as on embedded faces.
 
+`addTextLayer` applies the same spacing/scale/rise reset at the start of its
+WinAnsi and Unicode blocks. Adding OCR after a document that leaves these text
+parameters active therefore produces the same invisible extraction bounds and
+baselines as adding it to a clean page.
+
 Font programs transported in `toModel().resources.fonts` are embedded as the exact
 supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times
 or Courier. This preserves every glyph covered by the original program (for
