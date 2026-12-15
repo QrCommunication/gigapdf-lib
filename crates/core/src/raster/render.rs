@@ -931,7 +931,8 @@ pub fn render_content_into(
 ///
 /// When `skip_text` is true, the text-showing operators (`Tj`, `'`, `"`, `TJ`)
 /// paint nothing: all text-state bookkeeping (the text matrix advances driven by
-/// `'`/`"`/`Td`/`Tm`/…) still runs, but the glyph fills are suppressed. Vector,
+/// `'`/`"`/`Td`/`Tm`/…) still runs, but the glyph fills are suppressed. Text
+/// clipping from Tr 4..7 remains active for subsequent non-text paints. Vector,
 /// shading, image and pattern painting are unaffected. The flag is threaded into
 /// nested form XObjects and tiling patterns so the whole content tree honours it.
 ///
@@ -986,6 +987,8 @@ pub fn render_content_into_ctx(
     let mut start_new_subpath = false;
     // Pending clip armed by `W`/`W*`, applied at the next path-painting operator.
     let mut pending_clip: Option<bool> = None; // Some(even_odd)
+    // Glyph outlines accumulated by Tr 4..7 within the current BT..ET object.
+    let mut text_clip_edges: Vec<Edge> = Vec::new();
 
     // Text state.
     let mut tm = Matrix::IDENTITY;
@@ -1409,9 +1412,11 @@ pub fn render_content_into_ctx(
 
             // ── text ──
             b"BT" => {
+                text_clip_edges.clear();
                 tm = Matrix::IDENTITY;
                 tlm = Matrix::IDENTITY;
             }
+            b"ET" => commit_text_clip(&mut state, &mut text_clip_edges, canvas),
             b"Tf" => {
                 if let Some(Object::Name(name)) = op.operands.first() {
                     font = fonts.get(name);
@@ -1460,7 +1465,7 @@ pub fn render_content_into_ctx(
                     tm = tlm;
                 }
                 if let (Some(f), Some(Object::String(bytes, _))) = (font, op.operands.last()) {
-                    if !skip_text && !skip_paint {
+                    if !skip_paint {
                         show_text(
                             canvas,
                             f,
@@ -1469,12 +1474,14 @@ pub fn render_content_into_ctx(
                             &state,
                             &base,
                             rendering_mode,
+                            skip_text,
                             char_spacing,
                             word_spacing,
                             h_scale,
                             text_rise,
                             global_alpha,
                             bytes,
+                            &mut text_clip_edges,
                             ctx,
                             depth,
                         );
@@ -1485,7 +1492,7 @@ pub fn render_content_into_ctx(
                 if let (Some(f), Some(Object::Array(items))) = (font, op.operands.first()) {
                     for item in items {
                         if let Object::String(bytes, _) = item {
-                            if !skip_text && !skip_paint {
+                            if !skip_paint {
                                 show_text(
                                     canvas,
                                     f,
@@ -1494,12 +1501,14 @@ pub fn render_content_into_ctx(
                                     &state,
                                     &base,
                                     rendering_mode,
+                                    skip_text,
                                     char_spacing,
                                     word_spacing,
                                     h_scale,
                                     text_rise,
                                     global_alpha,
                                     bytes,
+                                    &mut text_clip_edges,
                                     ctx,
                                     depth,
                                 );
@@ -1563,6 +1572,18 @@ fn commit_pending_clip(
         return;
     }
     let mask = ClipMask::from_edges(canvas.width, canvas.height, &edges, even_odd);
+    state.clip = Some(match &state.clip {
+        Some(existing) => existing.intersect(&mask),
+        None => mask,
+    });
+}
+
+fn commit_text_clip(state: &mut GState, pending: &mut Vec<Edge>, canvas: &Canvas) {
+    let edges = std::mem::take(pending);
+    if edges.is_empty() {
+        return;
+    }
+    let mask = ClipMask::from_edges(canvas.width, canvas.height, &edges, false);
     state.clip = Some(match &state.clip {
         Some(existing) => existing.intersect(&mask),
         None => mask,
@@ -1645,6 +1666,7 @@ fn show_text(
     state: &GState,
     base: &Matrix,
     rendering_mode: u8,
+    suppress_paint: bool,
     char_spacing: f64,
     word_spacing: f64,
     h_scale: f64,
@@ -1653,6 +1675,7 @@ fn show_text(
     text_rise: f64,
     global_alpha: f64,
     bytes: &[u8],
+    text_clip: &mut Vec<Edge>,
     ctx: &dyn ResourceCtx,
     depth: usize,
 ) {
@@ -1673,6 +1696,7 @@ fn show_text(
             base,
             state.fill,
             rendering_mode,
+            suppress_paint,
             char_spacing,
             word_spacing,
             h_scale,
@@ -1686,12 +1710,12 @@ fn show_text(
         );
         return;
     }
-    // Paint bits of the rendering mode (ISO 32000-1 §9.3.6). Modes 4–7 also add the
-    // glyph to the clipping path; that clip accumulation is out of scope for this
-    // slice, so only the fill/stroke bits are honoured here. Mode 3 (and 7, which is
-    // clip-only) paints nothing but still advances the pen below.
-    let paint_fill = matches!(rendering_mode, 0 | 2 | 4 | 6);
-    let paint_stroke = matches!(rendering_mode, 1 | 2 | 5 | 6);
+    // Paint bits of the rendering mode (ISO 32000-1 §9.3.6). Modes 4–7 also
+    // accumulate glyph outlines for the clip committed at ET. Mode 3 (and 7,
+    // which is clip-only) paints nothing but still advances the pen below.
+    let paint_fill = !suppress_paint && matches!(rendering_mode, 0 | 2 | 4 | 6);
+    let paint_stroke = !suppress_paint && matches!(rendering_mode, 1 | 2 | 5 | 6);
+    let add_clip = rendering_mode >= 4;
     // Vertical writing mode (ISO 32000-1 §9.4.4): a composite font whose
     // `/Encoding` CMap is `*-V`/`Identity-V`/`/WMode 1`. Each glyph is offset from
     // the pen by its `/W2`/`/DW2` position vector (so it centres on the vertical
@@ -1790,9 +1814,8 @@ fn show_text(
                 *tm
             };
             // Build the glyph's device-space contours once, then paint them per the
-            // mode's fill/stroke bits. Invisible modes (3/7) skip contour building
-            // entirely; the pen advance below is unaffected.
-            if paint_fill || paint_stroke {
+            // mode's fill/stroke bits and/or accumulate them into the ET text clip.
+            if paint_fill || paint_stroke || add_clip {
                 let polygons = if gid == 0 {
                     Vec::new()
                 } else {
@@ -1815,7 +1838,7 @@ fn show_text(
                         .collect();
                     contours.push(dev);
                 }
-                if paint_fill {
+                if paint_fill || add_clip {
                     // One non-zero fill across all contours carves the counters out.
                     let mut edges = Vec::new();
                     for dev in &contours {
@@ -1825,7 +1848,10 @@ fn show_text(
                             edges.push(Edge { x0, y0, x1, y1 });
                         }
                     }
-                    if !edges.is_empty() {
+                    if add_clip {
+                        text_clip.extend(edges.iter().copied());
+                    }
+                    if paint_fill && !edges.is_empty() {
                         canvas.fill_ext(
                             &edges,
                             state.fill,
@@ -1925,6 +1951,7 @@ fn show_text_type3(
     base: &Matrix,
     _fill: [u8; 3],
     rendering_mode: u8,
+    suppress_paint: bool,
     char_spacing: f64,
     word_spacing: f64,
     h_scale: f64,
@@ -1937,10 +1964,9 @@ fn show_text_type3(
     depth: usize,
 ) {
     let _ = blend; // glyph procs carry their own blend state; nothing to seed.
-    // Invisible rendering modes (3 = neither fill nor stroke, 7 = clip-only) paint
-    // nothing: skip the charproc but still advance the pen below. Every other mode
-    // runs the proc unchanged (its marks carry their own colour/`d0`/`d1` state).
-    let invisible = matches!(rendering_mode, 3 | 7);
+    // ISO 32000-1 §9.3.6: only Tr 3 affects Type3 text. Every other mode,
+    // including 4..7, runs the charproc as mode 0 and creates no text clip.
+    let invisible = suppress_paint || rendering_mode == 3;
     let fm = Matrix(type3.font_matrix);
     // The width table for a Type3 font holds raw glyph-space advances; convert to
     // text space via the FontMatrix linear part (`(w,0)` displacement), then by
@@ -3018,6 +3044,98 @@ mod tests {
         any.then_some((x0, y0, x1, y1))
     }
 
+    fn red_ink_bbox(canvas: &Canvas) -> Option<(i32, i32, i32, i32)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut any = false;
+        for y in 0..canvas.height as i32 {
+            for x in 0..canvas.width as i32 {
+                let i = ((y as usize) * canvas.width as usize + x as usize) * 4;
+                if canvas.pixels[i] > canvas.pixels[i + 1]
+                    && canvas.pixels[i] > canvas.pixels[i + 2]
+                    && canvas.pixels[i + 1] == canvas.pixels[i + 2]
+                {
+                    any = true;
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        any.then_some((x0, y0, x1, y1))
+    }
+
+    #[test]
+    fn tr7_clips_at_et_and_q_restores_the_previous_clip() {
+        let fonts = bundled_outline_fonts();
+        let visible = render_tr(
+            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET",
+            &fonts,
+        );
+        let clipped = render_tr(
+            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET 1 0 0 rg 0 0 160 160 re f",
+            &fonts,
+        );
+        assert!(!is_blank(&clipped), "the glyph clip must admit ink");
+        assert_eq!(
+            ink_bbox(&clipped),
+            ink_bbox(&visible),
+            "the whole-page rectangle must be clipped to the glyph silhouette"
+        );
+        let restored = render_tr(
+            b"q BT /F1 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET Q 1 0 0 rg 0 0 160 160 re f",
+            &fonts,
+        );
+        assert_eq!(
+            ink_bbox(&restored),
+            Some((0, 0, 159, 159)),
+            "Q must restore the unclipped graphics state"
+        );
+    }
+
+    #[test]
+    fn tr4_to_7_accumulate_all_glyph_outlines_until_et() {
+        let fonts = bundled_outline_fonts();
+        let expected = render_tr(
+            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj (B) Tj ET 1 0 0 rg 0 0 160 160 re f",
+            &fonts,
+        );
+        let expected = red_ink_bbox(&expected);
+        for mode in [4, 5, 6, 7] {
+            let content = format!(
+                "BT /F1 40 Tf 1 0 0 1 20 60 Tm {mode} Tr (A) Tj (B) Tj ET 1 0 0 rg 0 0 160 160 re f"
+            );
+            let clipped = render_tr(content.as_bytes(), &fonts);
+            assert_eq!(
+                red_ink_bbox(&clipped),
+                expected,
+                "mode {mode} must clip to the union of both show operators"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_text_preserves_text_clipping_for_non_text_paints() {
+        let fonts = bundled_outline_fonts();
+        let content = b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET 1 0 0 rg 0 0 160 160 re f";
+        let expected = red_ink_bbox(&render_tr(content, &fonts));
+        let mut canvas = Canvas::new(160, 160);
+        render_content_into_ctx(
+            &mut canvas,
+            content,
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            &fonts,
+            &RenderImages::new(),
+            1.0,
+            &NoResources,
+            0,
+            None,
+            true,
+            &[],
+        );
+        assert_eq!(red_ink_bbox(&canvas), expected);
+    }
+
     #[test]
     fn tr3_invisible_paints_nothing() {
         let fonts = bundled_outline_fonts();
@@ -3135,7 +3253,7 @@ mod tests {
     }
 
     #[test]
-    fn type3_invisible_modes_paint_nothing_but_advance() {
+    fn type3_only_tr3_is_invisible_and_advance() {
         let mut char_procs = BTreeMap::new();
         char_procs.insert(65, b"1 0 0 rg 0 0 1000 1000 re f".to_vec());
         let mut fonts = bundled_outline_fonts();
@@ -3163,8 +3281,8 @@ mod tests {
             "Type3 Tr 3 must be invisible"
         );
         assert!(
-            is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET", &fonts)),
-            "Type3 Tr 7 must be invisible"
+            !is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET", &fonts)),
+            "Type3 Tr 7 behaves like mode 0; only mode 3 suppresses a charproc"
         );
         let two = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (A) Tj ET", &fonts);
         let one = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);

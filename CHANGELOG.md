@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.14] - 2026-12-15
+
+### Fixed
+
+- Implement text clipping for outline-font rendering modes 4..7. Glyph outlines
+  accumulate across every show operator in a `BT`/`ET` object and intersect the
+  active clip at `ET`, including existing `W`/`W*` clips and `q`/`Q` restoration.
+  `skip_text` suppresses glyph paint but preserves text clipping for subsequent
+  non-text paints. Type 3 text now follows the special ISO rule that only mode 3
+  suppresses its charproc; modes 4..7 paint like mode 0 and create no text clip.
+
 ## [0.126.13] - 2026-12-15
 
 ### Fixed

@@ -117,6 +117,11 @@ WinAnsi and Unicode blocks. Adding OCR after a document that leaves these text
 parameters active therefore produces the same invisible extraction bounds and
 baselines as adding it to a clean page.
 
+Outline-font text rendering modes 4..7 accumulate glyph clipping throughout each
+`BT`/`ET` object and intersect it at `ET`, including inside no-text background
+renders. Type 3 fonts follow their separate rule: only mode 3 suppresses the
+charproc, while all other modes paint like mode 0 and add no text clip.
+
 Font programs transported in `toModel().resources.fonts` are embedded as the exact
 supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times
 or Courier. This preserves every glyph covered by the original program (for

@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.14] - 2026-12-15
+
+### Fixed
+
+- Rasterize text clipping modes 4..7 with accumulation across `BT`/`ET`, existing
+  path clips, `q`/`Q` and no-text background rendering. Type 3 charprocs now
+  treat every mode except 3 as mode 0, as required by ISO 32000. Public SDK API
+  unchanged.
+
 ## [0.126.13] - 2026-12-15
 
 ### Fixed
