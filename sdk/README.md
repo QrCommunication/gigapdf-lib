@@ -148,9 +148,11 @@ round-trip as real gradients too; function/mesh/tiling patterns are preserved as
 cropped RGBA raster fidelity fallbacks alongside a flat representative colour.
 Soft-masked vector paints are baked into cropped RGBA
 images so their appearance survives; those regions are no longer editable vector
-shapes. Direct tiling-pattern painting honours the active external blend mode for
-each tile primitive while keeping tile-local colours and other graphics-state
-parameters independent. Reconstructed blocks also expose an optional `paint_order`; positioned
+shapes. The shared raster compositor implements all 16 PDF blend modes,
+including the non-separable `Hue`, `Saturation`, `Color` and `Luminosity` modes,
+with the ISO 32000 RGB luminosity/saturation functions. Direct tiling-pattern
+painting honours the active external blend mode for each tile primitive while
+keeping tile-local colours and other graphics-state parameters independent. Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.
 

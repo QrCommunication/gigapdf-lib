@@ -14,10 +14,10 @@ pub struct Edge {
     pub y1: f64,
 }
 
-/// A separable PDF blend mode (ISO 32000-1 §11.3.5). Each acts channel-by-channel
-/// on the backdrop `b` and source `s` colours (both `0.0..=1.0`); `Normal` simply
-/// returns the source. Non-separable modes (Hue/Saturation/Color/Luminosity) are
-/// approximated as `Normal` — they need the whole colour, not a per-channel rule.
+/// A PDF blend mode (ISO 32000-1 §11.3.5). Separable modes act
+/// channel-by-channel on the backdrop `b` and source `s` colours (both
+/// `0.0..=1.0`); non-separable modes use the whole RGB colour. `Normal` simply
+/// returns the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BlendMode {
     #[default]
@@ -33,11 +33,15 @@ pub enum BlendMode {
     SoftLight,
     Difference,
     Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 impl BlendMode {
-    /// Parse a `/BM` name (an ExtGState blend-mode entry). Unknown names — and the
-    /// non-separable modes — fall back to `Normal`.
+    /// Parse a `/BM` name (an ExtGState blend-mode entry). Unknown names fall
+    /// back to `Normal`.
     pub fn from_name(name: &[u8]) -> BlendMode {
         match name {
             b"Multiply" => BlendMode::Multiply,
@@ -51,7 +55,25 @@ impl BlendMode {
             b"SoftLight" => BlendMode::SoftLight,
             b"Difference" => BlendMode::Difference,
             b"Exclusion" => BlendMode::Exclusion,
+            b"Hue" => BlendMode::Hue,
+            b"Saturation" => BlendMode::Saturation,
+            b"Color" => BlendMode::Color,
+            b"Luminosity" => BlendMode::Luminosity,
             _ => BlendMode::Normal,
+        }
+    }
+
+    fn apply_rgb(self, b: [f64; 3], s: [f64; 3]) -> [f64; 3] {
+        match self {
+            BlendMode::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
+            BlendMode::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),
+            BlendMode::Color => set_lum(s, lum(b)),
+            BlendMode::Luminosity => set_lum(b, lum(s)),
+            _ => [
+                self.apply(b[0], s[0]),
+                self.apply(b[1], s[1]),
+                self.apply(b[2], s[2]),
+            ],
         }
     }
 
@@ -98,6 +120,10 @@ impl BlendMode {
             }
             BlendMode::Difference => (b - s).abs(),
             BlendMode::Exclusion => b + s - 2.0 * b * s,
+            BlendMode::Hue
+            | BlendMode::Saturation
+            | BlendMode::Color
+            | BlendMode::Luminosity => s,
         }
     }
 }
@@ -109,6 +135,58 @@ fn hard_light(b: f64, s: f64) -> f64 {
         let s2 = 2.0 * s - 1.0;
         b + s2 - b * s2
     }
+}
+
+fn lum(c: [f64; 3]) -> f64 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+fn sat(c: [f64; 3]) -> f64 {
+    c.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - c.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn clip_color(mut c: [f64; 3]) -> [f64; 3] {
+    let l = lum(c);
+    let n = c.iter().copied().fold(f64::INFINITY, f64::min);
+    let x = c.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if n < 0.0 && l > n {
+        for value in &mut c {
+            *value = l + (*value - l) * l / (l - n);
+        }
+    }
+    if x > 1.0 && x > l {
+        for value in &mut c {
+            *value = l + (*value - l) * (1.0 - l) / (x - l);
+        }
+    }
+    c.map(|value| value.clamp(0.0, 1.0))
+}
+
+fn set_lum(c: [f64; 3], l: f64) -> [f64; 3] {
+    let d = l - lum(c);
+    clip_color(c.map(|value| value + d))
+}
+
+fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
+    let mut min = 0;
+    let mut max = 0;
+    for i in 1..3 {
+        if c[i] < c[min] {
+            min = i;
+        }
+        if c[i] > c[max] {
+            max = i;
+        }
+    }
+    if c[max] <= c[min] {
+        return [0.0; 3];
+    }
+    let mid = 3 - min - max;
+    let mut out = [0.0; 3];
+    out[max] = s;
+    out[mid] = (c[mid] - c[min]) * s / (c[max] - c[min]);
+    out
 }
 
 /// A per-pixel clip coverage mask in device space (`0.0..=1.0` per pixel). A pixel
@@ -217,14 +295,17 @@ impl Canvas {
         }
         let a = alpha.clamp(0.0, 1.0);
         let idx = ((y as usize) * (self.width as usize) + x as usize) * 4;
-        for (c, &src) in color.iter().enumerate() {
-            let dst = self.pixels[idx + c] as f64 / 255.0;
-            let blended = if mode == BlendMode::Normal {
-                src as f64 / 255.0
-            } else {
-                mode.apply(dst, src as f64 / 255.0)
-            };
-            self.pixels[idx + c] = ((blended * a + dst * (1.0 - a)) * 255.0).round() as u8;
+        let backdrop = [
+            self.pixels[idx] as f64 / 255.0,
+            self.pixels[idx + 1] as f64 / 255.0,
+            self.pixels[idx + 2] as f64 / 255.0,
+        ];
+        let source = color.map(|component| component as f64 / 255.0);
+        let blended = mode.apply_rgb(backdrop, source);
+        for c in 0..3 {
+            let dst = backdrop[c];
+            self.pixels[idx + c] =
+                ((blended[c] * a + dst * (1.0 - a)) * 255.0).round() as u8;
         }
         // Keep the framebuffer opaque (white paper background).
         self.pixels[idx + 3] = 0xFF;
@@ -247,7 +328,7 @@ impl Canvas {
     /// The full fill path: rasterize `edges` (non-zero or even-odd) and composite
     /// `color` with a constant `alpha`, an optional clip mask `clip` (per-pixel
     /// coverage multiplier — the active `W`/`W*` clip and/or a soft mask), and a
-    /// separable blend `mode`. [`fill_alpha`](Self::fill_alpha) and
+    /// blend `mode`. [`fill_alpha`](Self::fill_alpha) and
     /// [`fill`](Self::fill) are this with no clip and `Normal`.
     pub fn fill_ext(
         &mut self,
@@ -420,6 +501,54 @@ mod tests {
         // A pixel outside stays white.
         let outside = (20 + 1) * 4;
         assert_eq!(&canvas.pixels[outside..outside + 3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn non_separable_blend_modes_match_poppler_reference() {
+        let cases: &[(&[u8], [u8; 3])] = &[
+            (b"Hue", [146, 73, 44]),
+            (b"Saturation", [20, 109, 199]),
+            (b"Color", [187, 59, 8]),
+            (b"Luminosity", [68, 119, 170]),
+        ];
+        for &(name, expected) in cases {
+            let mut canvas = Canvas::new(1, 1);
+            canvas.pixels.copy_from_slice(&[51, 102, 153, 255]);
+            let mode = BlendMode::from_name(name);
+            canvas.blend_mode(0, 0, [204, 76, 26], 1.0, mode);
+            for channel in 0..3 {
+                let actual = canvas.pixels[channel] as i16;
+                let expected = expected[channel] as i16;
+                assert!(
+                    (actual - expected).abs() <= 2,
+                    "{name:?} channel {channel}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_separable_blend_edges_cover_clipping_ties_grey_and_alpha() {
+        let clipped = clip_color([-0.5, 0.5, 1.5]);
+        assert!(clipped.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert!((lum(clipped) - 0.31).abs() < 1e-9);
+        assert_eq!(set_sat([0.4, 0.4, 0.4], 0.8), [0.0; 3]);
+        assert_eq!(set_sat([0.2, 0.8, 0.8], 0.5), [0.0, 0.5, 0.5]);
+        assert_eq!(set_sat([0.2, 0.2, 0.9], 0.5), [0.0, 0.0, 0.5]);
+
+        let backdrop = [51, 102, 153];
+        let mut opaque = Canvas::new(1, 1);
+        opaque.pixels.copy_from_slice(&[51, 102, 153, 255]);
+        opaque.blend_mode(0, 0, [204, 76, 26], 1.0, BlendMode::Color);
+        let mut half = Canvas::new(1, 1);
+        half.pixels.copy_from_slice(&[51, 102, 153, 255]);
+        half.blend_mode(0, 0, [204, 76, 26], 0.5, BlendMode::Color);
+        for (channel, backdrop) in backdrop.into_iter().enumerate() {
+            let expected = (f64::from(opaque.pixels[channel]) * 0.5
+                + f64::from(backdrop) * 0.5)
+                .round() as u8;
+            assert_eq!(half.pixels[channel], expected);
+        }
     }
 
     #[test]

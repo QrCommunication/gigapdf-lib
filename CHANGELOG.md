@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.21] - 2026-12-15
+
+### Fixed
+
+- Implement the four non-separable PDF blend modes (`Hue`, `Saturation`, `Color`
+  and `Luminosity`) instead of falling back to `Normal`. The shared RGB canvas
+  now applies the ISO 32000 luminosity/saturation and colour-clipping functions
+  before the same alpha/coverage compositing used by every other paint path.
+  Public SDK API unchanged.
+
 ## [0.126.20] - 2026-12-15
 
 ### Fixed

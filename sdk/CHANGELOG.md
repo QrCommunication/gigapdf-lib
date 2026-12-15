@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.21] - 2026-12-15
+
+### Fixed
+
+- Rasterize `Hue`, `Saturation`, `Color` and `Luminosity` with the ISO 32000
+  non-separable RGB blend functions instead of treating them as `Normal`. Public
+  SDK API unchanged.
+
 ## [0.126.20] - 2026-12-15
 
 ### Fixed
