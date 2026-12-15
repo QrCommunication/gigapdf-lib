@@ -967,7 +967,7 @@ pub fn render_content_into_ctx(
 
     let mut state = GState::new(Matrix::IDENTITY);
     state.clip = init_clip.cloned();
-    let mut stack: Vec<GState> = Vec::new();
+    let mut stack: Vec<(GState, f64)> = Vec::new();
 
     // Path being constructed, in device space, split into sub-paths.
     let mut subpaths: Vec<Vec<(f64, f64)>> = Vec::new();
@@ -988,8 +988,8 @@ pub fn render_content_into_ctx(
     let mut h_scale = 1.0f64;
     // Text rise (`Ts`, ISO 32000-1 §9.3.1): baseline shift in text-space units.
     // Positive values move the baseline up (superscripts), negative down (subscripts).
-    // Reset to 0 by `BT` per spec. Applied as a y-translation on `tm` before each
-    // text-show so glyphs are placed at the shifted baseline.
+    // This is text state, not text-object state: it persists across BT/ET and is
+    // saved/restored by q/Q. Applied as a y-translation on `tm` before each text-show.
     let mut text_rise = 0.0f64;
 
     // Optional-content (layer) visibility stack (ISO 32000-1 §8.11.3.2). Each
@@ -1010,10 +1010,11 @@ pub fn render_content_into_ctx(
         let op_excluded = excluded.get(op_index).copied().unwrap_or(false);
         let skip_paint = op_excluded || oc_hidden > 0;
         match op.operator.as_slice() {
-            b"q" => stack.push(state.clone()),
+            b"q" => stack.push((state.clone(), text_rise)),
             b"Q" => {
-                if let Some(s) = stack.pop() {
+                if let Some((s, rise)) = stack.pop() {
                     state = s;
+                    text_rise = rise;
                 }
             }
             b"cm" if n.len() == 6 => {
@@ -1307,7 +1308,13 @@ pub fn render_content_into_ctx(
                         // `sh` paints in the current user space → device.
                         shading.to_device = state.ctm.then(&base);
                         let clip = state.paint_clip();
-                        paint_shading(canvas, &shading, clip.as_ref(), global_alpha, state.blend);
+                        paint_shading(
+                            canvas,
+                            &shading,
+                            clip.as_ref(),
+                            global_alpha * state.fill_alpha,
+                            state.blend,
+                        );
                     }
                 }
             }
@@ -1371,8 +1378,6 @@ pub fn render_content_into_ctx(
             b"BT" => {
                 tm = Matrix::IDENTITY;
                 tlm = Matrix::IDENTITY;
-                // ISO 32000-1 §9.3.1: BT resets text rise to 0.
-                text_rise = 0.0;
             }
             b"Tf" => {
                 if let Some(Object::Name(name)) = op.operands.first() {
@@ -1637,6 +1642,7 @@ fn show_text(
             char_spacing,
             word_spacing,
             h_scale,
+            text_rise,
             global_alpha,
             clip,
             blend,
@@ -1803,7 +1809,7 @@ fn show_text(
 /// a glyph whose description is a PDF content stream in `/CharProcs`, drawn in
 /// **glyph space** mapped to text space by the font's `/FontMatrix`. For each
 /// code we compose the glyph render matrix
-/// `FontMatrix · scale(fontSize·h_scale, fontSize) · Tm · CTM` and run the proc
+/// `FontMatrix · scale(fontSize·h_scale, fontSize) · Ts-adjusted Tm · CTM` and run the proc
 /// through the same content-stream rasterizer used for page content and form
 /// XObjects (so its fills, strokes, colours, images and even nested text all
 /// honour the engine's full machinery). `d0`/`d1` glyph-metric operators set the
@@ -1824,6 +1830,7 @@ fn show_text_type3(
     char_spacing: f64,
     word_spacing: f64,
     h_scale: f64,
+    text_rise: f64,
     global_alpha: f64,
     clip: Option<&ClipMask>,
     blend: BlendMode,
@@ -1855,7 +1862,15 @@ fn show_text_type3(
             // is rendered with this composition as its `base` (user→device map),
             // intersecting the active clip so the glyph stays inside any W clip.
             let glyph_to_text = fm.then(&Matrix::new(size * h_scale, 0.0, 0.0, size, 0.0, 0.0));
-            let glyph_base = glyph_to_text.then(tm).then(ctm).then(base);
+            let tm_with_rise = if text_rise.abs() > 1e-12 {
+                Matrix::translate(0.0, text_rise).then(tm)
+            } else {
+                *tm
+            };
+            let glyph_base = glyph_to_text
+                .then(&tm_with_rise)
+                .then(ctm)
+                .then(base);
             if depth < crate::content::MAX_FORM_DEPTH {
                 render_content_into_ctx(
                     canvas,
@@ -2606,6 +2621,164 @@ mod tests {
         assert_eq!(&canvas.pixels[cyan..cyan + 3], &[0, 255, 255]);
         let g = ((200 - 120) * 200 + 120) * 4;
         assert_eq!(canvas.pixels[g], 128);
+    }
+
+    struct AlphaShadingCtx;
+
+    impl ResourceCtx for AlphaShadingCtx {
+        fn form_xobject(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+            None
+        }
+        fn shading(&self, _name: &[u8]) -> Option<Shading> {
+            Some(Shading {
+                kind: ShadingKind::Axial {
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 100.0,
+                    y1: 0.0,
+                },
+                ramp: vec![[255, 0, 0]],
+                func_grid: Vec::new(),
+                extend: [true, true],
+                to_device: Matrix::IDENTITY,
+            })
+        }
+        fn pattern_shading(&self, _name: &[u8]) -> Option<Shading> {
+            None
+        }
+        fn tiling_pattern(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+            None
+        }
+        fn ext_gstate(&self, _name: &[u8]) -> Option<ExtGStateParams> {
+            Some(ExtGStateParams {
+                fill_alpha: Some(0.5),
+                ..ExtGStateParams::default()
+            })
+        }
+        fn resolve_color(&self, _name: &[u8], _comps: &[f64]) -> Option<[u8; 3]> {
+            None
+        }
+    }
+
+    #[test]
+    fn shading_operator_honours_non_stroking_alpha() {
+        let mut canvas = Canvas::new(100, 100);
+        render_content_into_ctx(
+            &mut canvas,
+            b"/GS0 gs /Sh0 sh",
+            Matrix::IDENTITY,
+            &RenderFonts::new(),
+            &RenderImages::new(),
+            1.0,
+            &AlphaShadingCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        let i = (50 * 100 + 50) * 4;
+        assert_eq!(canvas.pixels[i], 255);
+        assert!(
+            (127..=128).contains(&canvas.pixels[i + 1]),
+            "50% red over white must blend to 127/128, got {}",
+            canvas.pixels[i + 1]
+        );
+        assert_eq!(canvas.pixels[i + 1], canvas.pixels[i + 2]);
+    }
+
+    #[test]
+    fn text_rise_survives_a_new_text_object() {
+        let face = crate::font::bundled::bundled_program_for_base14(
+            crate::font::bundled::Base14::Sans,
+        )
+        .unwrap()
+        .clone();
+        let mut fonts = RenderFonts::new();
+        fonts.insert(
+            b"F1".to_vec(),
+            RenderFont {
+                program: Some(GlyphSource::TrueType(face)),
+                decoder: TextDecoder::default(),
+                two_byte: false,
+                code_to_cid: None,
+                code_to_gid: None,
+                cid_to_gid: None,
+                type3: None,
+            },
+        );
+        let render = |content: &[u8]| {
+            render_content(
+                content,
+                160,
+                160,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+                &fonts,
+                &RenderImages::new(),
+            )
+            .pixels
+        };
+        let persistent = render(
+            b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm (A) Tj ET",
+        );
+        let explicit = render(
+            b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm 20 Ts (A) Tj ET",
+        );
+        let without_rise = render(
+            b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm 0 Ts (A) Tj ET",
+        );
+        let restored = render(b"q 20 Ts Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET");
+        assert!(
+            persistent == explicit,
+            "BT must preserve Ts, exactly like reapplying the same rise"
+        );
+        assert!(persistent != without_rise, "the test must distinguish raised text");
+        assert!(
+            restored == without_rise,
+            "Q must restore the text rise saved by q"
+        );
+    }
+
+    #[test]
+    fn type3_text_honours_text_rise() {
+        let mut char_procs = BTreeMap::new();
+        char_procs.insert(65, b"1 0 0 rg 0 0 1000 1000 re f".to_vec());
+        let mut fonts = RenderFonts::new();
+        fonts.insert(
+            b"F1".to_vec(),
+            RenderFont {
+                program: None,
+                decoder: TextDecoder::default(),
+                two_byte: false,
+                code_to_cid: None,
+                code_to_gid: None,
+                cid_to_gid: None,
+                type3: Some(Type3Glyphs {
+                    font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                    char_procs,
+                    fonts: RenderFonts::new(),
+                    images: RenderImages::new(),
+                }),
+            },
+        );
+        let render = |content: &[u8]| {
+            render_content(
+                content,
+                160,
+                160,
+                Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+                &fonts,
+                &RenderImages::new(),
+            )
+            .pixels
+        };
+        let raised = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 20 Ts (A) Tj ET");
+        let translated = render(b"BT /F1 40 Tf 1 0 0 1 20 80 Tm 0 Ts (A) Tj ET");
+        let baseline = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 0 Ts (A) Tj ET");
+        assert!(
+            raised == translated,
+            "Type3 Ts must equal the same translation in the text matrix"
+        );
+        assert!(raised != baseline, "the test must distinguish raised Type3 text");
     }
 
     // ── optional-content (layer) visibility enforcement (issue #54) ──

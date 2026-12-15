@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.9] - 2026-12-15
+
+### Fixed
+
+- Honour non-stroking constant alpha (`/ca`) for the `sh` operator. Direct
+  function/axial/radial/mesh shading paints now multiply the caller alpha by the
+  graphics state's fill alpha, matching paths, images and shading patterns
+  instead of rendering opaque gradients.
+- Preserve text rise (`Ts`) across `BT`/`ET` as required for text state, and
+  apply it to Type 3 glyph procedures as well as outline fonts. Raster glyphs
+  and extracted editable-element bounds keep the same baseline offset without
+  changing pen advance; `q`/`Q` save and restore the value in both interpreters.
+
 ## [0.126.8] - 2026-12-15
 
 ### Fixed

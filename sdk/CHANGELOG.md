@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.9] - 2026-12-15
+
+### Fixed
+
+- Direct `sh` shading paints honour `/ca` non-stroking alpha instead of ignoring
+  it and rendering opaque gradients. Public SDK API unchanged.
+- `Ts` text rise persists across text objects and now offsets Type 3 glyphs too,
+  without affecting pen advance. Raster glyphs and editable-element bounds keep
+  the same baseline in outline and Type 3 fonts. Public SDK API unchanged.
+
 ## [0.126.8] - 2026-12-15
 
 ### Fixed

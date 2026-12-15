@@ -2373,7 +2373,7 @@ fn elements_from_ops_resolved(
     let mut char_spacing = 0.0f64;
     // Text rise (`Ts`, ISO 32000-1 §9.3.1): baseline shift in text-space units.
     // Positive values move the baseline up (superscripts), negative down (subscripts).
-    // Reset to 0 by `BT` per spec.
+    // Text state persists across BT/ET and is saved/restored by q/Q.
     let mut text_rise = 0.0f64;
     let mut word_spacing = 0.0f64;
     let mut h_scale = 1.0f64;
@@ -2518,9 +2518,6 @@ fn elements_from_ops_resolved(
             b"BT" => {
                 tm = Matrix::IDENTITY;
                 tlm = Matrix::IDENTITY;
-                // ISO 32000-1 §9.3.1: BT resets all text-state parameters to
-                // their initial values, including text rise (Ts → 0).
-                text_rise = 0.0;
             }
             b"Tf" => {
                 if let Some(&size) = nums(op).last() {
@@ -5793,6 +5790,23 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // The element box rises by the same 3 (no double translation).
         let dy = risen.bounds.unwrap().y - plain.bounds.unwrap().y;
         assert!((dy - 3.0).abs() < 1e-6, "element box rises by Ts: {dy}");
+    }
+
+    #[test]
+    fn bt_preserves_text_rise_for_editable_positions() {
+        let content = b"BT /F1 10 Tf 100 700 Td 3 Ts (A) Tj ET BT 100 710 Td (B) Tj ET";
+        let els = extract_elements(content).unwrap();
+        let texts: Vec<_> = els
+            .iter()
+            .filter(|e| e.kind == ElementKind::Text)
+            .collect();
+        assert_eq!(texts.len(), 2);
+        let ya = texts[0].bounds.unwrap().y;
+        let yb = texts[1].bounds.unwrap().y;
+        assert!(
+            (yb - ya - 10.0).abs() < 1e-6,
+            "B must keep the inherited rise: {ya} vs {yb}"
+        );
     }
 
     // ── q/Q restores the full graphics + text state ─────────────────────────
