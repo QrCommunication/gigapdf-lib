@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.11] - 2026-12-15
+
+### Fixed
+
+- Rasterize `Tr` text modes 0/1/2/3 correctly, including invisible OCR layers,
+  stroke-only text, fill+stroke/faux-bold, pen advance, `TJ`, `BT`/`ET` and
+  `q`/`Q`. Type 3 charprocs honour invisible modes 3/7. Text-clip accumulation
+  for modes 4..7 and external Type 3 stroke restyling remain explicit limits.
+  Public SDK API unchanged.
+
 ## [0.126.10] - 2026-12-15
 
 ### Fixed

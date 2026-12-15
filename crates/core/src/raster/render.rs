@@ -975,6 +975,7 @@ pub fn render_content_into_ctx(
         word_spacing: f64,
         h_scale: f64,
         text_rise: f64,
+        rendering_mode: u8,
     }
     let mut stack: Vec<(GState, SavedTextState<'_>)> = Vec::new();
 
@@ -1000,6 +1001,10 @@ pub fn render_content_into_ctx(
     // This is text state, not text-object state: it persists across BT/ET and is
     // saved/restored by q/Q. Applied as a y-translation on `tm` before each text-show.
     let mut text_rise = 0.0f64;
+    // Text rendering mode (`Tr`, ISO 32000-1 §9.3.6): 0 fill, 1 stroke, 2 fill+stroke,
+    // 3 invisible, 4/5/6 add a clip path (paint bits of 0/1/2), 7 clip-only (invisible).
+    // Like `Ts` it is text state: it persists across BT/ET and is saved/restored by q/Q.
+    let mut rendering_mode = 0u8;
 
     // Optional-content (layer) visibility stack (ISO 32000-1 §8.11.3.2). Each
     // open marked-content sequence (`BDC`/`BMC`) pushes whether it is *visible*:
@@ -1029,6 +1034,7 @@ pub fn render_content_into_ctx(
                     word_spacing,
                     h_scale,
                     text_rise,
+                    rendering_mode,
                 },
             )),
             b"Q" => {
@@ -1041,6 +1047,7 @@ pub fn render_content_into_ctx(
                     word_spacing = text.word_spacing;
                     h_scale = text.h_scale;
                     text_rise = text.text_rise;
+                    rendering_mode = text.rendering_mode;
                 }
             }
             b"cm" if n.len() == 6 => {
@@ -1439,6 +1446,9 @@ pub fn render_content_into_ctx(
             // Applied as a y-translation on `tm` before each text-show so
             // glyphs are placed at the shifted baseline.
             b"Ts" if !n.is_empty() => text_rise = n[0],
+            // Text rendering mode (`Tr`, ISO 32000-1 §9.3.6). Text state: persists
+            // across BT/ET and is saved/restored by q/Q (see `SavedTextState`).
+            b"Tr" if !n.is_empty() => rendering_mode = n[0].clamp(0.0, 7.0) as u8,
             b"Tj" | b"'" | b"\"" => {
                 if op.operator.as_slice() != b"Tj" {
                     // ' and " move to the next line first; " also sets spacing.
@@ -1456,16 +1466,14 @@ pub fn render_content_into_ctx(
                             f,
                             font_size,
                             &mut tm,
-                            &state.ctm,
+                            &state,
                             &base,
-                            state.fill,
+                            rendering_mode,
                             char_spacing,
                             word_spacing,
                             h_scale,
                             text_rise,
-                            global_alpha * state.fill_alpha,
-                            state.paint_clip().as_ref(),
-                            state.blend,
+                            global_alpha,
                             bytes,
                             ctx,
                             depth,
@@ -1475,7 +1483,6 @@ pub fn render_content_into_ctx(
             }
             b"TJ" => {
                 if let (Some(f), Some(Object::Array(items))) = (font, op.operands.first()) {
-                    let clip = state.paint_clip();
                     for item in items {
                         if let Object::String(bytes, _) = item {
                             if !skip_text && !skip_paint {
@@ -1484,16 +1491,14 @@ pub fn render_content_into_ctx(
                                     f,
                                     font_size,
                                     &mut tm,
-                                    &state.ctm,
+                                    &state,
                                     &base,
-                                    state.fill,
+                                    rendering_mode,
                                     char_spacing,
                                     word_spacing,
                                     h_scale,
                                     text_rise,
-                                    global_alpha * state.fill_alpha,
-                                    clip.as_ref(),
-                                    state.blend,
+                                    global_alpha,
                                     bytes,
                                     ctx,
                                     depth,
@@ -1625,9 +1630,10 @@ fn draw_form(
 }
 
 /// Render a text-show string: for each character code, look up its glyph and
-/// fill the outline, advancing the text matrix by the glyph's width.
-/// `global_alpha` scales the fill coverage (annotation `/CA` opacity); `clip`
-/// modulates per pixel (active `W` clip ∩ soft mask) and `blend` selects the mode.
+/// paint it per the text rendering mode (`Tr`), advancing the text matrix by the
+/// glyph's width in **every** mode (even the invisible ones). `state` supplies the
+/// CTM, fill/stroke colours, line style, clip, blend and constant alphas;
+/// `global_alpha` (annotation `/CA` opacity) scales both fill and stroke coverage.
 /// `ctx`/`depth` are forwarded to the content-stream rasterizer for `/Type3`
 /// glyph procedures (whose marks may invoke nested form/shading resources).
 #[allow(clippy::too_many_arguments)]
@@ -1636,9 +1642,9 @@ fn show_text(
     font: &RenderFont,
     size: f64,
     tm: &mut Matrix,
-    ctm: &Matrix,
+    state: &GState,
     base: &Matrix,
-    fill: [u8; 3],
+    rendering_mode: u8,
     char_spacing: f64,
     word_spacing: f64,
     h_scale: f64,
@@ -1646,12 +1652,13 @@ fn show_text(
     // Applied as a y-translation on the text matrix before each glyph placement.
     text_rise: f64,
     global_alpha: f64,
-    clip: Option<&ClipMask>,
-    blend: BlendMode,
     bytes: &[u8],
     ctx: &dyn ResourceCtx,
     depth: usize,
 ) {
+    let ctm = &state.ctm;
+    let clip = state.paint_clip();
+    let fill_alpha = global_alpha * state.fill_alpha;
     // `/Type3` fonts draw each glyph as a content stream, not an outline — split
     // off to the dedicated path that executes the `/CharProcs` procedure under
     // `FontMatrix · Tm · CTM · base`.
@@ -1664,20 +1671,27 @@ fn show_text(
             tm,
             ctm,
             base,
-            fill,
+            state.fill,
+            rendering_mode,
             char_spacing,
             word_spacing,
             h_scale,
             text_rise,
-            global_alpha,
-            clip,
-            blend,
+            fill_alpha,
+            clip.as_ref(),
+            state.blend,
             bytes,
             ctx,
             depth,
         );
         return;
     }
+    // Paint bits of the rendering mode (ISO 32000-1 §9.3.6). Modes 4–7 also add the
+    // glyph to the clipping path; that clip accumulation is out of scope for this
+    // slice, so only the fill/stroke bits are honoured here. Mode 3 (and 7, which is
+    // clip-only) paints nothing but still advances the pen below.
+    let paint_fill = matches!(rendering_mode, 0 | 2 | 4 | 6);
+    let paint_stroke = matches!(rendering_mode, 1 | 2 | 5 | 6);
     // Vertical writing mode (ISO 32000-1 §9.4.4): a composite font whose
     // `/Encoding` CMap is `*-V`/`Identity-V`/`/WMode 1`. Each glyph is offset from
     // the pen by its `/W2`/`/DW2` position vector (so it centres on the vertical
@@ -1775,33 +1789,90 @@ fn show_text(
             } else {
                 *tm
             };
-            let mut edges = Vec::new();
-            let polygons = if gid == 0 {
-                Vec::new()
-            } else {
-                ttf.glyph_polygons(gid)
-            };
-            for poly in polygons {
-                if poly.len() < 3 {
-                    continue;
+            // Build the glyph's device-space contours once, then paint them per the
+            // mode's fill/stroke bits. Invisible modes (3/7) skip contour building
+            // entirely; the pen advance below is unaffected.
+            if paint_fill || paint_stroke {
+                let polygons = if gid == 0 {
+                    Vec::new()
+                } else {
+                    ttf.glyph_polygons(gid)
+                };
+                let mut contours: Vec<Vec<(f64, f64)>> = Vec::new();
+                for poly in polygons {
+                    if poly.len() < 3 {
+                        continue;
+                    }
+                    let dev: Vec<(f64, f64)> = poly
+                        .iter()
+                        .map(|&(gx, gy)| {
+                            // `off_x`/`off_y` are 0 horizontally; in vertical mode they
+                            // shift the glyph by `-v` so origin 1 lands at the pen.
+                            let (ux, uy) =
+                                tm_with_rise.apply(gx * s * h_scale + off_x, gy * s + off_y);
+                            device(ctm, base, ux, uy)
+                        })
+                        .collect();
+                    contours.push(dev);
                 }
-                let dev: Vec<(f64, f64)> = poly
-                    .iter()
-                    .map(|&(gx, gy)| {
-                        // `off_x`/`off_y` are 0 horizontally; in vertical mode they
-                        // shift the glyph by `-v` so origin 1 lands at the pen.
-                        let (ux, uy) = tm_with_rise.apply(gx * s * h_scale + off_x, gy * s + off_y);
-                        device(ctm, base, ux, uy)
-                    })
-                    .collect();
-                for k in 0..dev.len() {
-                    let (x0, y0) = dev[k];
-                    let (x1, y1) = dev[(k + 1) % dev.len()];
-                    edges.push(Edge { x0, y0, x1, y1 });
+                if paint_fill {
+                    // One non-zero fill across all contours carves the counters out.
+                    let mut edges = Vec::new();
+                    for dev in &contours {
+                        for k in 0..dev.len() {
+                            let (x0, y0) = dev[k];
+                            let (x1, y1) = dev[(k + 1) % dev.len()];
+                            edges.push(Edge { x0, y0, x1, y1 });
+                        }
+                    }
+                    if !edges.is_empty() {
+                        canvas.fill_ext(
+                            &edges,
+                            state.fill,
+                            false,
+                            fill_alpha,
+                            clip.as_ref(),
+                            state.blend,
+                        );
+                    }
                 }
-            }
-            if !edges.is_empty() {
-                canvas.fill_ext(&edges, fill, false, global_alpha, clip, blend);
+                if paint_stroke {
+                    // Stroke each contour as an explicitly closed subpath so
+                    // `stroke_edges` joins (rather than caps) the outline. The line
+                    // width is the graphics-state width scaled to device space by the
+                    // CTM — independent of the font size, per §9.3.6.
+                    let subpaths: Vec<Vec<(f64, f64)>> = contours
+                        .iter()
+                        .map(|dev| {
+                            let mut sub = dev.clone();
+                            let first = sub[0];
+                            if sub.last() != Some(&first) {
+                                sub.push(first);
+                            }
+                            sub
+                        })
+                        .collect();
+                    let lw = device_scale(ctm, base) * state.line_width;
+                    let edges = stroke_edges(
+                        &subpaths,
+                        lw,
+                        &state.dash,
+                        state.dash_phase,
+                        state.line_cap,
+                        state.line_join,
+                        state.miter_limit,
+                    );
+                    if !edges.is_empty() {
+                        canvas.fill_ext(
+                            &edges,
+                            state.stroke,
+                            false,
+                            global_alpha * state.stroke_alpha,
+                            clip.as_ref(),
+                            state.blend,
+                        );
+                    }
+                }
             }
             // The PDF width table wins when present (already in `advance`); only
             // fall back to the program's own glyph metric when the font carries
@@ -1853,6 +1924,7 @@ fn show_text_type3(
     ctm: &Matrix,
     base: &Matrix,
     _fill: [u8; 3],
+    rendering_mode: u8,
     char_spacing: f64,
     word_spacing: f64,
     h_scale: f64,
@@ -1865,6 +1937,10 @@ fn show_text_type3(
     depth: usize,
 ) {
     let _ = blend; // glyph procs carry their own blend state; nothing to seed.
+    // Invisible rendering modes (3 = neither fill nor stroke, 7 = clip-only) paint
+    // nothing: skip the charproc but still advance the pen below. Every other mode
+    // runs the proc unchanged (its marks carry their own colour/`d0`/`d1` state).
+    let invisible = matches!(rendering_mode, 3 | 7);
     let fm = Matrix(type3.font_matrix);
     // The width table for a Type3 font holds raw glyph-space advances; convert to
     // text space via the FontMatrix linear part (`(w,0)` displacement), then by
@@ -1882,7 +1958,7 @@ fn show_text_type3(
             None => size * 0.5,
         };
 
-        if let Some(content) = type3.char_procs.get(&code) {
+        if let Some(content) = type3.char_procs.get(&code).filter(|_| !invisible) {
             // Glyph space → text space (FontMatrix), scaled by the font size and
             // horizontal scaling, then through the text matrix and CTM. The proc
             // is rendered with this composition as its `base` (user→device map),
@@ -2897,6 +2973,205 @@ mod tests {
             "Type3 Ts must equal the same translation in the text matrix"
         );
         assert!(raised != baseline, "the test must distinguish raised Type3 text");
+    }
+
+    // ── text rendering mode (Tr, ISO 32000-1 §9.3.6) ──
+
+    /// Render `content` with `fonts` on a 160×160 page at scale 1 (y-flip), the
+    /// same device the neighbouring text-state tests use.
+    fn render_tr(content: &[u8], fonts: &RenderFonts) -> Canvas {
+        render_content(
+            content,
+            160,
+            160,
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            fonts,
+            &RenderImages::new(),
+        )
+    }
+
+    /// True when every pixel is still the white paper background (no ink at all).
+    fn is_blank(canvas: &Canvas) -> bool {
+        canvas
+            .pixels
+            .chunks(4)
+            .all(|p| p[0] == 255 && p[1] == 255 && p[2] == 255)
+    }
+
+    /// `(min_x, min_y, max_x, max_y)` of the non-white pixels, or `None` if blank.
+    fn ink_bbox(canvas: &Canvas) -> Option<(i32, i32, i32, i32)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        let mut any = false;
+        for y in 0..canvas.height as i32 {
+            for x in 0..canvas.width as i32 {
+                let i = ((y as usize) * canvas.width as usize + x as usize) * 4;
+                if canvas.pixels[i] != 255 || canvas.pixels[i + 1] != 255 || canvas.pixels[i + 2] != 255
+                {
+                    any = true;
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+        }
+        any.then_some((x0, y0, x1, y1))
+    }
+
+    #[test]
+    fn tr3_invisible_paints_nothing() {
+        let fonts = bundled_outline_fonts();
+        let invisible = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr (ABC) Tj ET", &fonts);
+        assert!(is_blank(&invisible), "Tr 3 must paint no ink (OCR text layer)");
+        let visible = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 0 Tr (ABC) Tj ET", &fonts);
+        assert!(!is_blank(&visible), "the test must distinguish visible text");
+    }
+
+    #[test]
+    fn tr3_invisible_preserves_advance() {
+        let fonts = bundled_outline_fonts();
+        let inv = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (B) Tj ET", &fonts);
+        let vis = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (AB) Tj ET", &fonts);
+        let b_at_start = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (B) Tj ET", &fonts);
+        let inv_bb = ink_bbox(&inv).expect("B must still paint after an invisible A");
+        let vis_bb = ink_bbox(&vis).unwrap();
+        let start_bb = ink_bbox(&b_at_start).unwrap();
+        assert_eq!(
+            inv_bb.2, vis_bb.2,
+            "an invisible A must advance the pen exactly like a visible A"
+        );
+        assert!(
+            inv_bb.0 > start_bb.0,
+            "B must be shifted right by A's advance"
+        );
+        assert!(
+            inv_bb.0 > vis_bb.0,
+            "the invisible A must leave no ink on the left"
+        );
+    }
+
+    #[test]
+    fn tr1_stroke_only_no_fill() {
+        let fonts = bundled_outline_fonts();
+        // Fill red, stroke blue, thick line: Tr 1 strokes the outline, never fills.
+        let canvas = render_tr(
+            b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 1 Tr (O) Tj ET",
+            &fonts,
+        );
+        let has_blue = canvas.pixels.chunks(4).any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255);
+        let has_red = canvas.pixels.chunks(4).any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0);
+        assert!(has_blue, "Tr 1 must stroke the glyph outline");
+        assert!(!has_red, "Tr 1 must not fill the glyph");
+        assert!(!is_blank(&canvas));
+    }
+
+    #[test]
+    fn tr2_fill_then_stroke() {
+        let fonts = bundled_outline_fonts();
+        let canvas = render_tr(
+            b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 2 Tr (O) Tj ET",
+            &fonts,
+        );
+        let has_red = canvas.pixels.chunks(4).any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0);
+        let has_blue = canvas.pixels.chunks(4).any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255);
+        assert!(has_red, "Tr 2 must fill the glyph");
+        assert!(has_blue, "Tr 2 must also stroke the glyph (faux bold)");
+        let fill_only = render_tr(
+            b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 0 Tr (O) Tj ET",
+            &fonts,
+        );
+        let stroke_only = render_tr(
+            b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 1 Tr (O) Tj ET",
+            &fonts,
+        );
+        assert!(canvas.pixels != fill_only.pixels, "Tr 2 differs from fill-only");
+        assert!(canvas.pixels != stroke_only.pixels, "Tr 2 differs from stroke-only");
+    }
+
+    #[test]
+    fn tr_is_saved_and_restored_by_q() {
+        let fonts = bundled_outline_fonts();
+        let base_a = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET", &fonts);
+        assert!(
+            render_tr(b"q 3 Tr Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET", &fonts).pixels
+                == base_a.pixels,
+            "Q must restore Tr"
+        );
+        let inner = render_tr(b"q 3 Tr BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET Q", &fonts);
+        assert!(is_blank(&inner), "Tr 3 inside q/Q must stay invisible");
+        let after = render_tr(
+            b"q 3 Tr BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET",
+            &fonts,
+        );
+        assert!(
+            after.pixels == base_a.pixels,
+            "after Q the restored Tr 0 must paint again"
+        );
+        let persist = render_tr(b"3 Tr q Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET", &fonts);
+        assert!(is_blank(&persist), "q/Q must preserve the current Tr 3");
+    }
+
+    #[test]
+    fn tr_persists_across_bt_et() {
+        let fonts = bundled_outline_fonts();
+        let invisible = render_tr(b"BT /F1 40 Tf 3 Tr ET BT 1 0 0 1 20 60 Tm (A) Tj ET", &fonts);
+        assert!(is_blank(&invisible), "Tr must persist across ET/BT");
+        let visible = render_tr(b"BT /F1 40 Tf 3 Tr ET BT 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
+        assert!(!is_blank(&visible), "resetting Tr to 0 in the new BT must paint");
+    }
+
+    #[test]
+    fn tr3_applies_to_tj_and_preserves_advance() {
+        let fonts = bundled_outline_fonts();
+        let blank = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr [(A) (B) (C)] TJ ET", &fonts);
+        assert!(is_blank(&blank), "Tr 3 must make TJ invisible");
+        let inv = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr [(A)] TJ 0 Tr [(B)] TJ ET", &fonts);
+        let vis = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm [(A) (B)] TJ ET", &fonts);
+        assert_eq!(
+            ink_bbox(&inv).unwrap().2,
+            ink_bbox(&vis).unwrap().2,
+            "an invisible TJ glyph must advance the pen like a visible one"
+        );
+    }
+
+    #[test]
+    fn type3_invisible_modes_paint_nothing_but_advance() {
+        let mut char_procs = BTreeMap::new();
+        char_procs.insert(65, b"1 0 0 rg 0 0 1000 1000 re f".to_vec());
+        let mut fonts = bundled_outline_fonts();
+        fonts.insert(
+            b"F3".to_vec(),
+            RenderFont {
+                program: None,
+                decoder: TextDecoder::default(),
+                two_byte: false,
+                code_to_cid: None,
+                code_to_gid: None,
+                cid_to_gid: None,
+                type3: Some(Type3Glyphs {
+                    font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                    char_procs,
+                    fonts: RenderFonts::new(),
+                    images: RenderImages::new(),
+                }),
+            },
+        );
+        let visible = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
+        assert!(!is_blank(&visible), "a Type3 charproc must still paint in Tr 0");
+        assert!(
+            is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj ET", &fonts)),
+            "Type3 Tr 3 must be invisible"
+        );
+        assert!(
+            is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET", &fonts)),
+            "Type3 Tr 7 must be invisible"
+        );
+        let two = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (A) Tj ET", &fonts);
+        let one = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
+        assert!(
+            ink_bbox(&two).unwrap().2 > ink_bbox(&one).unwrap().2,
+            "an invisible Type3 glyph must still advance the pen"
+        );
     }
 
     // ── optional-content (layer) visibility enforcement (issue #54) ──

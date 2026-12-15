@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.11] - 2026-12-15
+
+### Fixed
+
+- Implement PDF text rendering modes in the rasterizer. `Tr` is clamped to
+  0..7, persists across `BT`/`ET`, and is saved/restored with the rest of the
+  text state by `q`/`Q`. Outline fonts now paint fill-only (0), stroke-only (1),
+  fill+stroke/faux-bold (2), and invisible OCR text (3) correctly. Invisible
+  text preserves pen advance in `Tj`, `'`, `"` and `TJ`; Type 3 charprocs honour
+  modes 3/7 too. Modes 4..7 currently honour their fill/stroke/invisible bits,
+  but text-clip accumulation remains a documented limitation, as does external
+  stroke restyling of Type 3 charprocs. Public SDK API unchanged.
+
 ## [0.126.10] - 2026-12-15
 
 ### Fixed
