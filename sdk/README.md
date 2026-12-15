@@ -120,7 +120,11 @@ baselines as adding it to a clean page.
 Outline-font text rendering modes 4..7 accumulate glyph clipping throughout each
 `BT`/`ET` object and intersect it at `ET`, including inside no-text background
 renders. Type 3 fonts follow their separate rule: only mode 3 suppresses the
-charproc, while all other modes paint like mode 0 and add no text clip.
+charproc, while all other modes paint like mode 0 and add no text clip. Type 3
+charprocs inherit the text-show graphics state apart from the CTM. `d0` preserves
+its own colour overrides; `d1` ignores internal colour operators and ExtGStates,
+paints `/ImageMask` stencils with the current text colour and composites
+translucent overlapping marks through a single coverage mask.
 
 Font programs transported in `toModel().resources.fonts` are embedded as the exact
 supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Times

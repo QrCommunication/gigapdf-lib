@@ -957,6 +957,37 @@ pub fn render_content_into_ctx(
     skip_text: bool,
     excluded: &[bool],
 ) {
+    render_content_inherited_into_ctx(
+        canvas,
+        content,
+        base,
+        fonts,
+        images,
+        global_alpha,
+        ctx,
+        depth,
+        init_clip,
+        skip_text,
+        excluded,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_content_inherited_into_ctx(
+    canvas: &mut Canvas,
+    content: &[u8],
+    base: Matrix,
+    fonts: &RenderFonts,
+    images: &RenderImages,
+    global_alpha: f64,
+    ctx: &dyn ResourceCtx,
+    depth: usize,
+    init_clip: Option<&ClipMask>,
+    skip_text: bool,
+    excluded: &[bool],
+    initial_state: Option<&GState>,
+) {
     let global_alpha = global_alpha.clamp(0.0, 1.0);
     if global_alpha <= 0.0 {
         return;
@@ -966,8 +997,21 @@ pub fn render_content_into_ctx(
         Err(_) => return,
     };
 
-    let mut state = GState::new(Matrix::IDENTITY);
-    state.clip = init_clip.cloned();
+    let type3_d1 = initial_state.is_some()
+        && operations
+            .first()
+            .is_some_and(|op| op.operator.as_slice() == b"d1");
+    let mut state = initial_state.cloned().unwrap_or_else(|| GState::new(Matrix::IDENTITY));
+    if type3_d1 {
+        state.stroke = state.fill;
+        state.stroke_alpha = state.fill_alpha;
+        state.stroke_pattern = state.fill_pattern.clone();
+        state.stroke_cs = state.fill_cs.clone();
+    }
+    state.ctm = Matrix::IDENTITY;
+    if initial_state.is_none() {
+        state.clip = init_clip.cloned();
+    }
     struct SavedTextState<'a> {
         font: Option<&'a RenderFont>,
         font_size: f64,
@@ -1026,6 +1070,14 @@ pub fn render_content_into_ctx(
         // optional-content layer suppresses painting just the same.
         let op_excluded = excluded.get(op_index).copied().unwrap_or(false);
         let skip_paint = op_excluded || oc_hidden > 0;
+        if type3_d1
+            && matches!(
+                op.operator.as_slice(),
+                b"rg" | b"RG" | b"g" | b"G" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"scn" | b"SC" | b"SCN" | b"gs"
+            )
+        {
+            continue;
+        }
         match op.operator.as_slice() {
             b"q" => stack.push((
                 state.clone(),
@@ -1692,18 +1744,15 @@ fn show_text(
             type3,
             size,
             tm,
-            ctm,
+            state,
             base,
-            state.fill,
             rendering_mode,
             suppress_paint,
             char_spacing,
             word_spacing,
             h_scale,
             text_rise,
-            fill_alpha,
-            clip.as_ref(),
-            state.blend,
+            global_alpha,
             bytes,
             ctx,
             depth,
@@ -1928,6 +1977,59 @@ fn show_text(
     }
 }
 
+fn type3_d1_device_bounds(
+    content: &[u8],
+    glyph_base: &Matrix,
+    canvas: &Canvas,
+) -> Option<(i32, i32, i32, i32)> {
+    let operations = parse_content(content).ok()?;
+    let first = operations.first()?;
+    if first.operator.as_slice() != b"d1" {
+        return None;
+    }
+    let n = nums(first);
+    if n.len() != 6 {
+        return None;
+    }
+    let corners = [
+        (n[2], n[3]),
+        (n[4], n[3]),
+        (n[4], n[5]),
+        (n[2], n[5]),
+    ]
+    .map(|(x, y)| glyph_base.apply(x, y));
+    let min_x = corners
+        .iter()
+        .map(|point| point.0)
+        .fold(f64::INFINITY, f64::min)
+        .floor() as i32
+        - 2;
+    let min_y = corners
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::INFINITY, f64::min)
+        .floor() as i32
+        - 2;
+    let max_x = corners
+        .iter()
+        .map(|point| point.0)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil() as i32
+        + 2;
+    let max_y = corners
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil() as i32
+        + 2;
+    Some((
+        min_x.max(0),
+        min_y.max(0),
+        max_x.min(canvas.width as i32),
+        max_y.min(canvas.height as i32),
+    ))
+}
+
 /// Draw a `/Type3` text-show string (ISO 32000-1 §9.6.5). Each character code is
 /// a glyph whose description is a PDF content stream in `/CharProcs`, drawn in
 /// **glyph space** mapped to text space by the font's `/FontMatrix`. For each
@@ -1935,9 +2037,10 @@ fn show_text(
 /// `FontMatrix · scale(fontSize·h_scale, fontSize) · Ts-adjusted Tm · CTM` and run the proc
 /// through the same content-stream rasterizer used for page content and form
 /// XObjects (so its fills, strokes, colours, images and even nested text all
-/// honour the engine's full machinery). `d0`/`d1` glyph-metric operators set the
-/// width/bbox and are no-ops for painting (the interpreter simply ignores the
-/// unknown operators). The pen advances by the `/Widths` value transformed
+/// honour the engine's full machinery). `d0` inherits the text-show graphics state
+/// and lets the charproc override its colours; `d1` ignores colour-setting
+/// operators and uses the text-show colour. The metrics operators themselves emit
+/// no paint. The pen advances by the `/Widths` value transformed
 /// through the `/FontMatrix` into text space — never the fixed 1000-unit divisor
 /// the outline path uses, because a Type3 `/FontMatrix` is arbitrary.
 #[allow(clippy::too_many_arguments)]
@@ -1947,9 +2050,8 @@ fn show_text_type3(
     type3: &Type3Glyphs,
     size: f64,
     tm: &mut Matrix,
-    ctm: &Matrix,
+    state: &GState,
     base: &Matrix,
-    _fill: [u8; 3],
     rendering_mode: u8,
     suppress_paint: bool,
     char_spacing: f64,
@@ -1957,13 +2059,10 @@ fn show_text_type3(
     h_scale: f64,
     text_rise: f64,
     global_alpha: f64,
-    clip: Option<&ClipMask>,
-    blend: BlendMode,
     bytes: &[u8],
     ctx: &dyn ResourceCtx,
     depth: usize,
 ) {
-    let _ = blend; // glyph procs carry their own blend state; nothing to seed.
     // ISO 32000-1 §9.3.6: only Tr 3 affects Type3 text. Every other mode,
     // including 4..7, runs the charproc as mode 0 and creates no text clip.
     let invisible = suppress_paint || rendering_mode == 3;
@@ -1997,22 +2096,93 @@ fn show_text_type3(
             };
             let glyph_base = glyph_to_text
                 .then(&tm_with_rise)
-                .then(ctm)
+                .then(&state.ctm)
                 .then(base);
             if depth < crate::content::MAX_FORM_DEPTH {
-                render_content_into_ctx(
-                    canvas,
-                    content,
-                    glyph_base,
-                    &type3.fonts,
-                    &type3.images,
-                    global_alpha,
-                    ctx,
-                    depth + 1,
-                    clip,
-                    false,
-                    &[],
-                );
+                let coverage_bounds = if state.fill_pattern.is_none()
+                    && (global_alpha * state.fill_alpha < 1.0
+                        || state.blend != BlendMode::Normal
+                        || state.clip.is_some()
+                        || state.soft_mask.is_some())
+                {
+                    type3_d1_device_bounds(content, &glyph_base, canvas)
+                } else {
+                    None
+                };
+                if let Some((min_x, min_y, max_x, max_y)) = coverage_bounds {
+                    if min_x < max_x && min_y < max_y {
+                        let mut mask =
+                            Canvas::new((max_x - min_x) as u32, (max_y - min_y) as u32);
+                        let mut mask_state = state.clone();
+                        mask_state.fill = [0, 0, 0];
+                        mask_state.stroke = [0, 0, 0];
+                        mask_state.fill_alpha = 1.0;
+                        mask_state.stroke_alpha = 1.0;
+                        mask_state.blend = BlendMode::Normal;
+                        mask_state.clip = None;
+                        mask_state.soft_mask = None;
+                        mask_state.fill_pattern = None;
+                        mask_state.stroke_pattern = None;
+                        mask_state.fill_cs = None;
+                        mask_state.stroke_cs = None;
+                        let crop_base = glyph_base.then(&Matrix::translate(
+                            -(min_x as f64),
+                            -(min_y as f64),
+                        ));
+                        render_content_inherited_into_ctx(
+                            &mut mask,
+                            content,
+                            crop_base,
+                            &type3.fonts,
+                            &type3.images,
+                            1.0,
+                            ctx,
+                            depth + 1,
+                            None,
+                            false,
+                            &[],
+                            Some(&mask_state),
+                        );
+                        let clip = state.paint_clip();
+                        let alpha = (global_alpha * state.fill_alpha).clamp(0.0, 1.0);
+                        for local_y in 0..mask.height as i32 {
+                            for local_x in 0..mask.width as i32 {
+                                let index = ((local_y as usize) * mask.width as usize
+                                    + local_x as usize)
+                                    * 4;
+                                let darkest = mask.pixels[index]
+                                    .min(mask.pixels[index + 1])
+                                    .min(mask.pixels[index + 2]);
+                                let coverage = 1.0 - f64::from(darkest) / 255.0;
+                                if coverage <= 0.0 {
+                                    continue;
+                                }
+                                let px = min_x + local_x;
+                                let py = min_y + local_y;
+                                let mut alpha = coverage * alpha;
+                                if let Some(clip) = &clip {
+                                    alpha *= clip.at(px, py);
+                                }
+                                canvas.blend_mode(px, py, state.fill, alpha, state.blend);
+                            }
+                        }
+                    }
+                } else {
+                    render_content_inherited_into_ctx(
+                        canvas,
+                        content,
+                        glyph_base,
+                        &type3.fonts,
+                        &type3.images,
+                        global_alpha,
+                        ctx,
+                        depth + 1,
+                        None,
+                        false,
+                        &[],
+                        Some(state),
+                    );
+                }
             }
         }
 
@@ -3250,6 +3420,179 @@ mod tests {
             ink_bbox(&vis).unwrap().2,
             "an invisible TJ glyph must advance the pen like a visible one"
         );
+    }
+
+    fn type3_fonts(char_proc: &[u8], images: RenderImages) -> RenderFonts {
+        let mut char_procs = BTreeMap::new();
+        char_procs.insert(65, char_proc.to_vec());
+        let mut fonts = RenderFonts::new();
+        fonts.insert(
+            b"F3".to_vec(),
+            RenderFont {
+                program: None,
+                decoder: TextDecoder::default(),
+                two_byte: false,
+                code_to_cid: None,
+                code_to_gid: None,
+                cid_to_gid: None,
+                type3: Some(Type3Glyphs {
+                    font_matrix: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
+                    char_procs,
+                    fonts: RenderFonts::new(),
+                    images,
+                }),
+            },
+        );
+        fonts
+    }
+
+    fn render_red_type3(char_proc: &[u8], images: RenderImages) -> Canvas {
+        render_tr(
+            b"1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET",
+            &type3_fonts(char_proc, images),
+        )
+    }
+
+    #[test]
+    fn type3_d0_inherits_text_fill_colour() {
+        let canvas = render_red_type3(
+            b"1000 0 d0 0 0 1000 1000 re f",
+            RenderImages::new(),
+        );
+        assert_eq!(px(&canvas, 40, 80), [255, 0, 0]);
+    }
+
+    #[test]
+    fn type3_d1_ignores_charproc_colour_operators() {
+        let canvas = render_red_type3(
+            b"1000 0 0 0 1000 1000 d1 0 0 1 rg 0 0 1000 1000 re f",
+            RenderImages::new(),
+        );
+        assert_eq!(px(&canvas, 40, 80), [255, 0, 0]);
+    }
+
+    fn render_type3_with_alpha_ctx(char_proc: &[u8], outer_alpha: bool) -> Canvas {
+        let content: &[u8] = if outer_alpha {
+            b"/GS0 gs 1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET"
+        } else {
+            b"1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET"
+        };
+        let mut canvas = Canvas::new(160, 160);
+        render_content_into_ctx(
+            &mut canvas,
+            content,
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            &type3_fonts(char_proc, RenderImages::new()),
+            &RenderImages::new(),
+            1.0,
+            &AlphaShadingCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        canvas
+    }
+
+    #[test]
+    fn type3_d1_cropped_coverage_mask_matches_single_marks_under_clip() {
+        let content = b"10 10 140 140 re W n /GS0 gs 1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET";
+        let mut one = Canvas::new(160, 160);
+        render_content_into_ctx(
+            &mut one,
+            content,
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            &type3_fonts(
+                b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f",
+                RenderImages::new(),
+            ),
+            &RenderImages::new(),
+            1.0,
+            &AlphaShadingCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        let mut overlapping = Canvas::new(160, 160);
+        render_content_into_ctx(
+            &mut overlapping,
+            content,
+            Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 160.0),
+            &type3_fonts(
+                b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f",
+                RenderImages::new(),
+            ),
+            &RenderImages::new(),
+            1.0,
+            &AlphaShadingCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(overlapping.pixels, one.pixels);
+    }
+
+    #[test]
+    fn type3_d1_stroke_uses_non_stroking_text_colour() {
+        let fonts = type3_fonts(
+            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re S",
+            RenderImages::new(),
+        );
+        let content = b"20 w 0 0 1 RG 1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET";
+        let canvas = render_tr(content, &fonts);
+        let expected = render_tr(
+            content,
+            &type3_fonts(
+                b"1000 0 d0 1 0 0 RG 0 0 1000 1000 re S",
+                RenderImages::new(),
+            ),
+        );
+        assert_eq!(canvas.pixels, expected.pixels);
+    }
+
+    #[test]
+    fn type3_d1_ignores_charproc_colour_extgstates() {
+        let canvas = render_type3_with_alpha_ctx(
+            b"1000 0 0 0 1000 1000 d1 /GS0 gs 0 0 1000 1000 re f",
+            false,
+        );
+        assert_eq!(px(&canvas, 40, 80), [255, 0, 0]);
+    }
+
+    #[test]
+    fn type3_d1_applies_outer_alpha_once_to_overlapping_marks() {
+        let canvas = render_type3_with_alpha_ctx(
+            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f",
+            true,
+        );
+        let pixel = px(&canvas, 40, 80);
+        assert_eq!(pixel[0], 255);
+        assert!(
+            (127..=128).contains(&pixel[1]),
+            "overlapping d1 marks must not apply outer alpha twice: {pixel:?}"
+        );
+        assert_eq!(pixel[1], pixel[2]);
+    }
+
+    #[test]
+    fn type3_d1_image_mask_uses_text_fill_colour() {
+        let mut images = RenderImages::new();
+        images.insert(
+            b"Im0".to_vec(),
+            RenderImage {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+                stencil: true,
+            },
+        );
+        let canvas = render_red_type3(
+            b"1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm /Im0 Do Q",
+            images,
+        );
+        assert_eq!(px(&canvas, 40, 80), [255, 0, 0]);
     }
 
     #[test]

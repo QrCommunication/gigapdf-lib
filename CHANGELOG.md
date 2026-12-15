@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.15] - 2026-12-15
+
+### Fixed
+
+- Type 3 charprocs now inherit the graphics state of the text-showing operator,
+  apart from the CTM, instead of restarting with opaque black. `d0` glyphs use
+  inherited colours unless their own colour operators override them. `d1` glyphs
+  ignore internal colour operators and colour-related ExtGStates, including for
+  `/ImageMask` stencils, and paint with the current text colour.
+- Translucent, blended or clipped `d1` glyphs are rasterized through a coverage
+  mask and composited once, so overlapping charproc marks cannot accumulate the
+  outer opacity. Opaque solid-colour glyphs retain the direct rendering path.
+  Public SDK API unchanged.
+
 ## [0.126.14] - 2026-12-15
 
 ### Fixed

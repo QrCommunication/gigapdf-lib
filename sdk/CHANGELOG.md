@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.15] - 2026-12-15
+
+### Fixed
+
+- Inherit the text-show graphics state in Type 3 charprocs. Honour `d0` colour
+  overrides, ignore `d1` internal colour operators/ExtGStates, paint image-mask
+  stencils with the text colour and composite translucent overlapping marks once.
+  Public SDK API unchanged.
+
 ## [0.126.14] - 2026-12-15
 
 ### Fixed
