@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.36] - 2026-12-16
+
+### Fixed
+
+- Perform every COLRv1 `PaintComposite` and every multi-layer `PaintColrLayers`
+  colour calculation in linear light, including `SRC_OVER`, Porter-Duff modes,
+  separable/non-separable blends and simple layer alpha blending. Route these
+  graphs through the bounded raster instead of native encoded-sRGB PDF alpha
+  compositing; a single solid fill remains native. Nonzero `firstLayerIndex`
+  ranges are covered. Public TypeScript SDK API unchanged.
+
 ## [0.126.35] - 2026-12-16
 
 ### Fixed

@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.36] - 2026-12-16
+
+### Fixed
+
+- Use linear-light calculations for all COLRv1 composites and multi-layer alpha
+  blending, including `SRC_OVER` and PDF blend modes. Route every composite and
+  every `PaintColrLayers` with at least two children through the bounded raster,
+  including nonzero `firstLayerIndex` ranges, while keeping a single solid fill
+  native. Public TypeScript SDK API unchanged.
+
 ## [0.126.35] - 2026-12-16
 
 ### Fixed

@@ -329,6 +329,19 @@ fn gamma(c: f64) -> f64 {
     }
 }
 
+pub(crate) fn linear_to_srgb(value: f64) -> f64 {
+    gamma(value)
+}
+
+pub(crate) fn srgb_to_linear(value: f64) -> f64 {
+    let v = value.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 /// Clamp `0..=1` and scale to a byte.
 fn to_byte(v: f64) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8

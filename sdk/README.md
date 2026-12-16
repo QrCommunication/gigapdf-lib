@@ -161,12 +161,15 @@ omitting `/BM` or `/SMask` preserves the current value, while an explicit
 `/BM` array selects `Normal`. COLRv1 `PaintComposite` uses the complete OpenType
 mapping: values 13–23 select the separable PDF modes and 24–27 author `Hue`,
 `Saturation`, `Color` and `Luminosity` ExtGStates instead of falling back to
-`Normal`. Every non-source-over COLRv1 `PaintComposite`, including PDF blend
-modes, is rendered as bounded straight-alpha RGBA groups with per-pixel gradient
-colours and alpha; source-over and non-composite solid graphs retain native
-vector output. Raster fallbacks use 8 pixels per point where budgets allow, at
-most 2048 pixels per axis, 4096 visited paint nodes and 256 MiB of allocations,
-with controlled resolution retries. Linear, radial and sweep ColorLines honour
+`Normal`. Every COLRv1 `PaintComposite`, including `SRC_OVER` and PDF blend
+modes, and every `PaintColrLayers` with at least two children is rendered as
+bounded straight-alpha RGBA groups with per-pixel colours and alpha. Porter-Duff,
+separable/non-separable blends and simple layer alpha blending all perform their
+colour calculations in linear light before converting back to sRGB. A single
+solid fill can retain native vector output; glyph-to-page compositing remains
+governed by the host PDF viewer. Raster fallbacks use 8 pixels per point where
+budgets allow, at most 2048 pixels per axis, 4096 visited paint nodes and 256 MiB
+of allocations, with controlled resolution retries. Linear, radial and sweep ColorLines honour
 `Repeat` and `Reflect` through the raw-parameter raster sampler over their
 actual stop intervals. Radial pixels outside the painted cone stay transparent;
 full-turn sweep behavior is unchanged. Non-pad equal-angle sweeps paint nothing

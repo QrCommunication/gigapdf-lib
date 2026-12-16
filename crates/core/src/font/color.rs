@@ -773,9 +773,9 @@ impl Colrv1 {
         }
     }
 
-    /// Whether this glyph needs raster sampling to preserve composite groups or
-    /// the linear-light, premultiplied-alpha gradient interpolation required by
-    /// OpenType, which native PDF shadings cannot represent.
+    /// Whether this glyph needs raster sampling to preserve every composite or
+    /// multi-layer alpha blend, and the linear-light, premultiplied-alpha colour
+    /// calculations required by OpenType, which native PDF output cannot represent.
     pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
         let Ok(idx) = self
             .base_paints
@@ -787,17 +787,16 @@ impl Colrv1 {
         if !self.has_bounded_definition(base_gid) {
             return true;
         }
-        self.detect_raster_composite(self.base_paints[idx].1 as usize, None, 0, 0, &mut budget)
+        self.detect_raster_composite(self.base_paints[idx].1 as usize, None, 0, &mut budget)
     }
 
-    /// Global visit budget for raster detection. Every non-empty gradient and
-    /// non-trivial composite requires raster sampling.
+    /// Global visit budget for raster detection. Every non-empty gradient,
+    /// composite and multi-layer alpha blend requires raster sampling.
     fn detect_raster_composite(
         &self,
         off: usize,
         glyph: Option<u16>,
         depth: u8,
-        composite_depth: u8,
         budget: &mut usize,
     ) -> bool {
         let d = &self.colr;
@@ -817,6 +816,7 @@ impl Colrv1 {
                     return false;
                 }
                 let total = be32(d, ll) as usize;
+                let mut visited = 0usize;
                 for i in 0..num {
                     let li = first + i;
                     if li >= total {
@@ -827,7 +827,11 @@ impl Colrv1 {
                         break;
                     }
                     let child = ll + be32(d, po) as usize;
-                    if self.detect_raster_composite(child, glyph, depth + 1, composite_depth, budget) {
+                    if self.detect_raster_composite(child, glyph, depth + 1, budget) {
+                        return true;
+                    }
+                    visited += 1;
+                    if visited >= 2 {
                         return true;
                     }
                 }
@@ -837,7 +841,6 @@ impl Colrv1 {
                 off + be24(d, off + 1) as usize,
                 Some(be16(d, off + 4)),
                 depth + 1,
-                composite_depth,
                 budget,
             ),
             11 => {
@@ -849,7 +852,6 @@ impl Colrv1 {
                     self.base_paints[idx].1 as usize,
                     glyph,
                     depth + 1,
-                    composite_depth,
                     budget,
                 )
             }
@@ -857,19 +859,9 @@ impl Colrv1 {
                 off + be24(d, off + 1) as usize,
                 glyph,
                 depth + 1,
-                composite_depth,
                 budget,
             ),
-            32 => {
-                let mode = d.get(off + 4).copied().unwrap_or(3);
-                if mode != 3 || composite_depth > 0 {
-                    return true;
-                }
-                let src = off + be24(d, off + 1) as usize;
-                let backdrop = off + be24(d, off + 5) as usize;
-                self.detect_raster_composite(src, glyph, depth + 1, composite_depth + 1, budget)
-                    || self.detect_raster_composite(backdrop, glyph, depth + 1, composite_depth + 1, budget)
-            }
+            32 => true,
             2 | 3 => glyph.is_none(),
             4..=9 => {
                 if glyph.is_none() {
@@ -2644,15 +2636,62 @@ mod tests {
         colr
     }
 
+    fn layer_detection_graph(num_layers: u8) -> Colrv1 {
+        layer_detection_graph_at(num_layers, 0)
+    }
+
+    fn layer_detection_graph_at(num_layers: u8, first_layer: u32) -> Colrv1 {
+        let total = first_layer + num_layers as u32;
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[1, num_layers]);
+        colr.extend_from_slice(&first_layer.to_be_bytes());
+        let layer_list = 10usize;
+        colr.extend_from_slice(&total.to_be_bytes());
+        let children = 14 + 4 * total as usize;
+        for i in 0..total {
+            let offset = if i < first_layer {
+                0
+            } else {
+                (children + (i - first_layer) as usize * 11 - layer_list) as u32
+            };
+            colr.extend_from_slice(&offset.to_be_bytes());
+        }
+        for _ in 0..num_layers {
+            colr.extend_from_slice(&[10, 0, 0, 6, 0, 1]);
+            colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        }
+        let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
+        cg.layer_list_off = layer_list as u32;
+        cg
+    }
+
     #[test]
-    fn raster_detection_keeps_only_source_over_on_the_native_path() {
+    fn raster_detection_routes_multi_layer_alpha_blending() {
+        let single = layer_detection_graph(1);
+        assert!(single.has_bounded_definition(2));
+        let mut budget = 4096usize;
+        assert!(!single.detect_raster_composite(4, None, 0, &mut budget));
+        assert!(!single.needs_raster(2));
+        assert!(layer_detection_graph(2).needs_raster(2));
+        let offset = layer_detection_graph_at(2, 2);
+        assert!(offset.has_bounded_definition(2));
+        assert!(offset.needs_raster(2));
+    }
+
+    #[test]
+    fn raster_detection_keeps_single_translucent_solid_native() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[10, 0, 0, 6, 0, 1]);
+        colr.extend_from_slice(&[2, 0, 0, 0x20, 0]);
+        let cg = composite_detection_graph(colr, vec![(2, 4)]);
+        assert!(!cg.needs_raster(2));
+    }
+
+    #[test]
+    fn raster_detection_routes_every_composite_mode() {
         for mode in 0..=27 {
             let cg = composite_detection_graph(composite_detection_table(mode), vec![(2, 4)]);
-            assert_eq!(
-                cg.needs_raster(2),
-                mode != 3,
-                "composite mode {mode}"
-            );
+            assert!(cg.needs_raster(2), "composite mode {mode}");
         }
         let cg = composite_detection_graph(composite_detection_table(5), vec![(2, 4)]);
         assert!(!cg.needs_raster(99), "unknown base glyph");
@@ -2761,7 +2800,7 @@ mod tests {
         let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
         cg.layer_list_off = 16;
         let mut detect_budget = 4;
-        let needs = cg.detect_raster_composite(4, None, 0, 0, &mut detect_budget);
+        let needs = cg.detect_raster_composite(4, None, 0, &mut detect_budget);
         assert!(needs, "budget exhaustion selects the safe raster path");
         assert_eq!(detect_budget, 0);
         let mut layers = Vec::new();

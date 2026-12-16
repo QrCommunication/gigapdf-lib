@@ -25,7 +25,8 @@
 //!
 //! Porter-Duff modes 0..=12 delegate to `svg::filter::composite_colrv1`;
 //! separable/non-separable blends 13..=27 use [`BlendMode::apply_rgb`] with the
-//! PDF straight-alpha compositing formula.
+//! PDF straight-alpha compositing formula. Both paths perform their colour
+//! calculations in linear light and convert the result back to sRGB.
 
 use super::{
     around, be16, be24, be32, bei16, f2dot14, read_affine, rotate_around, scale_around, Affine,
@@ -33,6 +34,7 @@ use super::{
 };
 use crate::font::truetype::TrueTypeFont;
 use crate::raster::canvas::{BlendMode, ClipMask, Edge};
+use crate::raster::colorspace::{linear_to_srgb, srgb_to_linear};
 use crate::svg::FilterRaster;
 
 /// A rasterized COLRv1 colour glyph: the PNG bytes plus the placement box in
@@ -170,23 +172,27 @@ fn blank(w: usize, h: usize, b: &mut Budget) -> Option<FilterRaster> {
 
 /// Composite `src` over `dst` in place with a PDF blend mode, on straight-alpha
 /// colours (ISO 32000-1 §11.3.6): `ao = As + Ab(1-As)`,
-/// `co = As·Ab·B + As(1-Ab)·Cs + Ab(1-As)·Cb`, `Co = co/ao`. `Normal` reduces to
-/// plain source-over. Both buffers share the device frame.
+/// `co = As·Ab·B + As(1-Ab)·Cs + Ab(1-As)·Cb`, `Co = co/ao`. Inputs and outputs
+/// are sRGB, while all colour calculations use OpenType-required linear light.
 fn blend_over(dst: &mut FilterRaster, src: &FilterRaster, mode: BlendMode) {
     for i in 0..dst.w * dst.h {
         let j = i * 4;
-        let s = [
+        let mut s = [
             src.px[j] as f64,
             src.px[j + 1] as f64,
             src.px[j + 2] as f64,
             src.px[j + 3] as f64,
         ];
-        let d = [
+        let mut d = [
             dst.px[j] as f64,
             dst.px[j + 1] as f64,
             dst.px[j + 2] as f64,
             dst.px[j + 3] as f64,
         ];
+        for c in 0..3 {
+            s[c] = srgb_to_linear(s[c]);
+            d[c] = srgb_to_linear(d[c]);
+        }
         let (as_, ab) = (s[3], d[3]);
         let ao = as_ + ab * (1.0 - as_);
         if ao <= 0.0 {
@@ -196,7 +202,7 @@ fn blend_over(dst: &mut FilterRaster, src: &FilterRaster, mode: BlendMode) {
         let b = mode.apply_rgb([d[0], d[1], d[2]], [s[0], s[1], s[2]]);
         for c in 0..3 {
             let co = as_ * ab * b[c] + as_ * (1.0 - ab) * s[c] + ab * (1.0 - as_) * d[c];
-            dst.px[j + c] = (co / ao).clamp(0.0, 1.0) as f32;
+            dst.px[j + c] = linear_to_srgb(co / ao) as f32;
         }
         dst.px[j + 3] = ao.clamp(0.0, 1.0) as f32;
     }
@@ -870,24 +876,6 @@ fn sweep_t(center: (f64, f64), start: f64, end: f64, px: f64, py: f64) -> f64 {
     (theta - start) / sweep
 }
 
-fn srgb_to_linear(value: f64) -> f64 {
-    let v = value.clamp(0.0, 1.0);
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_to_srgb(value: f64) -> f64 {
-    let v = value.clamp(0.0, 1.0);
-    if v <= 0.003_130_8 {
-        12.92 * v
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
-}
-
 /// Sample a stop ramp at `t` using the OpenType-required linear-light,
 /// premultiplied-alpha interpolation; `extend` controls positions outside the
 /// stop range. Foreground stops resolve to `fg`.
@@ -1272,16 +1260,16 @@ mod tests {
             (0, [0, 0, 0, 0]),
             (1, [255, 0, 0, 191]),
             (2, [0, 0, 255, 191]),
-            (3, [204, 0, 51, 239]),
-            (4, [51, 0, 204, 239]),
+            (3, [231, 0, 124, 239]),
+            (4, [124, 0, 231, 239]),
             (5, [255, 0, 0, 143]),
             (6, [0, 0, 255, 143]),
             (7, [255, 0, 0, 48]),
             (8, [0, 0, 255, 48]),
-            (9, [191, 0, 64, 191]),
-            (10, [64, 0, 191, 191]),
-            (11, [128, 0, 128, 96]),
-            (12, [191, 0, 191, 255]),
+            (9, [225, 0, 137, 191]),
+            (10, [137, 0, 225, 191]),
+            (11, [188, 0, 188, 96]),
+            (12, [225, 0, 225, 255]),
         ];
         for (mode, want) in expected {
             let mut pb = PaintBuf::new();
@@ -1339,9 +1327,7 @@ mod tests {
         );
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
-        let c = px(&img, 40, 40);
-        assert!((127..=129).contains(&c[0]), "isolated multiply: {c:?}");
-        assert_eq!([c[1], c[2], c[3]], [0, 0, 255]);
+        assert_eq!(px(&img, 40, 40), [188, 0, 0, 255]);
     }
 
     /// Flat group: opaque green, then a SRC_IN group (red .75 / blue .75).
@@ -1363,7 +1349,7 @@ mod tests {
         );
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
-        assert_eq!(px(&img, 40, 40), [143, 112, 0, 255]);
+        assert_eq!(px(&img, 40, 40), [198, 177, 0, 255]);
     }
 
     /// Nested isolation: green base; outer SRC_IN (backdrop blue .75, source =
@@ -1397,7 +1383,7 @@ mod tests {
         );
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
-        assert_eq!(px(&img, 40, 40), [120, 159, 0, 255]);
+        assert_eq!(px(&img, 40, 40), [182, 207, 0, 255]);
     }
 
     /// A linear gradient interpolates alpha per stop (not a uniform mean).
@@ -1654,13 +1640,11 @@ mod tests {
         let cpal = cpal(&[[0, 0, 255, 255], [255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
         let c0 = pb.glyph(1, |p| p.solid(0, 1.0)); // blue opaque
-        let c1 = pb.glyph(1, |p| p.solid(1, 128.0 / 255.0)); // red ~.5
+        let c1 = pb.glyph(1, |p| p.solid(1, 0.5)); // red half opacity
         let root = pb.colr_layers(&[c0, c1]);
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
-        let c = px(&img, 40, 40);
-        assert_eq!(c[3], 255);
-        assert!(c[0] > 120 && c[2] > 120, "red over blue mix: {c:?}");
+        assert_eq!(px(&img, 40, 40), [188, 0, 188, 255]);
     }
 
     /// A translate transform shifts the placement box in PDF space.

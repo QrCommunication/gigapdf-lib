@@ -31,6 +31,7 @@
 use crate::content::svg_path::Seg;
 use crate::html::css::parse_color;
 use crate::html::dom::{Element, Node};
+use crate::raster::colorspace::{linear_to_srgb, srgb_to_linear};
 
 use super::{Fill, Prim};
 
@@ -1302,12 +1303,22 @@ fn hard_light(cs: f32, cb: f32) -> f32 {
 
 /// `feComposite` / COLRv1 Porter-Duff + arithmetic, on premultiplied colours.
 fn composite(a: &Raster, b: &Raster, op: Composite) -> Raster {
+    composite_with_color_space(a, b, op, false)
+}
+
+fn composite_with_color_space(a: &Raster, b: &Raster, op: Composite, linear_light: bool) -> Raster {
     let (w, h) = (a.w.max(b.w), a.h.max(b.h));
     let mut out = Raster::new(w, h);
     for y in 0..h {
         for x in 0..w {
-            let s = a.get(x as i64, y as i64);
-            let d = b.get(x as i64, y as i64);
+            let mut s = a.get(x as i64, y as i64);
+            let mut d = b.get(x as i64, y as i64);
+            if linear_light {
+                for c in 0..3 {
+                    s[c] = srgb_to_linear(s[c] as f64) as f32;
+                    d[c] = srgb_to_linear(d[c] as f64) as f32;
+                }
+            }
             let (sa, da) = (s[3], d[3]);
             let (fa, fb) = match op {
                 Composite::Clear => (0.0, 0.0),
@@ -1355,6 +1366,11 @@ fn composite(a: &Raster, b: &Raster, op: Composite) -> Raster {
                 }
                 col[3] = oa;
             }
+            if linear_light {
+                for channel in col.iter_mut().take(3) {
+                    *channel = linear_to_srgb(*channel as f64) as f32;
+                }
+            }
             out.set(x, y, col);
         }
     }
@@ -1382,9 +1398,15 @@ fn colrv1_composite_op(mode: u8) -> Option<Composite> {
 }
 
 /// Composite `src` over `backdrop` using a COLRv1 `PaintComposite` mode
-/// (OpenType ordering 0..=12); `None` for unknown modes.
+/// (OpenType ordering 0..=12), with colour calculations in linear light;
+/// `None` for unknown modes.
 pub(crate) fn composite_colrv1(src: &Raster, backdrop: &Raster, mode: u8) -> Option<Raster> {
-    Some(composite(src, backdrop, colrv1_composite_op(mode)?))
+    Some(composite_with_color_space(
+        src,
+        backdrop,
+        colrv1_composite_op(mode)?,
+        true,
+    ))
 }
 
 /// `feComponentTransfer` — apply a per-channel transfer function.
@@ -2128,6 +2150,14 @@ mod tests {
     }
 
     #[test]
+    fn colrv1_source_over_uses_linear_light_srgb() {
+        let src = solid_pixel([1.0, 0.0, 0.0, 0.5]);
+        let backdrop = solid_pixel([0.0, 0.0, 1.0, 1.0]);
+        let out = composite_colrv1(&src, &backdrop, 3).expect("SRC_OVER");
+        assert_eq!(rgba8(&out), [188, 0, 188, 255]);
+    }
+
+    #[test]
     fn composite_arithmetic_reference_and_clamps() {
         let src = solid_pixel([0.4, 0.2, 0.8, 0.5]);
         let backdrop = solid_pixel([0.8, 0.4, 0.2, 0.5]);
@@ -2155,7 +2185,7 @@ mod tests {
         assert_eq!(rgba8(&saturated), [255, 255, 255, 255]);
     }
 
-    /// All 13 COLRv1 modes, red α=.75 over blue α=.75, exact RGBA8 references.
+    /// All 13 COLRv1 modes, red α=.75 over blue α=.75, exact linear-light RGBA8 references.
     #[test]
     fn colrv1_composite_modes_rgba8() {
         let src = solid_pixel([1.0, 0.0, 0.0, 0.75]);
@@ -2164,16 +2194,16 @@ mod tests {
             (0, [0, 0, 0, 0]),        // CLEAR
             (1, [255, 0, 0, 191]),    // SRC
             (2, [0, 0, 255, 191]),    // DEST
-            (3, [204, 0, 51, 239]),   // SRC_OVER
-            (4, [51, 0, 204, 239]),   // DEST_OVER
+            (3, [231, 0, 124, 239]),  // SRC_OVER
+            (4, [124, 0, 231, 239]),  // DEST_OVER
             (5, [255, 0, 0, 143]),    // SRC_IN
             (6, [0, 0, 255, 143]),    // DEST_IN
             (7, [255, 0, 0, 48]),     // SRC_OUT
             (8, [0, 0, 255, 48]),     // DEST_OUT
-            (9, [191, 0, 64, 191]),   // SRC_ATOP
-            (10, [64, 0, 191, 191]),  // DEST_ATOP
-            (11, [128, 0, 128, 96]),  // XOR
-            (12, [191, 0, 191, 255]), // PLUS
+            (9, [225, 0, 137, 191]),  // SRC_ATOP
+            (10, [137, 0, 225, 191]), // DEST_ATOP
+            (11, [188, 0, 188, 96]),  // XOR
+            (12, [225, 0, 225, 255]), // PLUS
         ];
         for (mode, want) in expected {
             let out = composite_colrv1(&src, &backdrop, mode).expect("known mode");
@@ -2193,12 +2223,11 @@ mod tests {
         assert_eq!(rgba8(&out), [0, 0, 255, 143]);
     }
 
-    /// PLUS saturates premultiplied channels and alpha before unpremultiplying:
-    /// S=D=(204,0,0) α=.75 → (255,0,0,255), not (204,0,0,255).
+    /// PLUS saturates premultiplied linear-light channels and alpha before
+    /// unpremultiplying: pure red α=.75 over itself remains pure opaque red.
     #[test]
     fn colrv1_plus_clamps_before_unpremultiply() {
-        let c = 204.0 / 255.0;
-        let src = solid_pixel([c, 0.0, 0.0, 0.75]);
+        let src = solid_pixel([1.0, 0.0, 0.0, 0.75]);
         let out = composite_colrv1(&src, &src, 12).expect("PLUS");
         assert_eq!(rgba8(&out), [255, 0, 0, 255]);
     }

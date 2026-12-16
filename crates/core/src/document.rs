@@ -15374,10 +15374,10 @@ impl Document {
     }
 
     /// Draw a **COLR v1 colour glyph** (gradient/transformed paint graph) at the
-    /// baseline origin `(x, baseline)` for text `size`. Solid paint graphs use
-    /// flattened vector layers; gradients and composite groups use an isolated
-    /// per-pixel raster to preserve their OpenType semantics. Returns the glyph
-    /// advance in points. A glyph that isn't a v1 base glyph draws nothing
+    /// baseline origin `(x, baseline)` for text `size`. A single solid paint can
+    /// use a native vector layer; gradients, multi-layer alpha blends and
+    /// composite groups use an isolated per-pixel raster to preserve their
+    /// OpenType semantics. Returns the glyph advance in points. A glyph that isn't a v1 base glyph draws nothing
     /// (returns its advance) so callers can fall back.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_colrv1_glyph(
@@ -33236,7 +33236,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_colrv1_source_over_emits_native_layers() {
+    fn draw_colrv1_source_over_uses_linear_light_raster() {
         let (face, gid) = colrv1_test_face();
         let g = gid.to_be_bytes();
         let one = 0x4000u16.to_be_bytes();
@@ -33266,11 +33266,10 @@ mod tests {
         doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 40.0, [0.0, 0.0, 0.0])
             .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
-        // Both solids remain editable native paths under associative source-over.
-        assert!(content.contains("1 0 0 rg"), "backdrop red drawn");
-        assert!(content.contains("0 1 0 rg"), "source green drawn");
-        assert!(!content.contains("GpBm"), "source-over needs no blend state");
-        assert!(doc.page_images_painted(1).is_empty());
+        // Intra-glyph source-over is linear-light and cannot use native PDF alpha blending.
+        assert!(!content.contains("1 0 0 rg"), "no native backdrop fill");
+        assert!(!content.contains("0 1 0 rg"), "no native source fill");
+        assert_eq!(doc.page_images_painted(1).len(), 1);
         let saved = doc.save();
         assert!(Document::open(&saved).unwrap().page_count() >= 1);
     }
