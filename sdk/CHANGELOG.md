@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.34] - 2026-12-16
+
+### Fixed
+
+- Apply OpenType boundedness to COLRv1 graphs and sample fills without
+  `PaintGlyph` over frames bounded by composites or a root `ClipBox`. Reject
+  unbounded output and transparent empty-outline rasters. Public TypeScript SDK
+  API unchanged.
+
 ## [0.126.33] - 2026-12-16
 
 ### Security

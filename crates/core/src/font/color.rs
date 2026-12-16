@@ -701,6 +701,84 @@ impl Colrv1 {
         Some(out)
     }
 
+    /// Whether the glyph has a finite drawing region, either from its root
+    /// ClipBox or from the paint-graph boundedness rules in OpenType.
+    pub(crate) fn has_bounded_definition(&self, base_gid: u16) -> bool {
+        if self.clip_box(base_gid).is_some() {
+            return true;
+        }
+        let Ok(idx) = self.base_paints.binary_search_by_key(&base_gid, |p| p.0) else {
+            return false;
+        };
+        let mut budget = 4096usize;
+        self.paint_is_bounded(self.base_paints[idx].1 as usize, 0, &mut budget)
+    }
+
+    fn paint_is_bounded(&self, off: usize, depth: u8, budget: &mut usize) -> bool {
+        let d = &self.colr;
+        if depth > 64 || off == 0 || off >= d.len() || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match d[off] {
+            1 => {
+                let num = d.get(off + 1).copied().unwrap_or(0) as usize;
+                let first = be32(d, off + 2) as usize;
+                let ll = self.layer_list_off as usize;
+                if ll == 0 || ll + 4 > d.len() {
+                    return false;
+                }
+                let total = be32(d, ll) as usize;
+                for i in 0..num {
+                    let li = first + i;
+                    if li >= total {
+                        return false;
+                    }
+                    let po = ll + 4 + li * 4;
+                    if po + 4 > d.len() {
+                        return false;
+                    }
+                    let child = ll + be32(d, po) as usize;
+                    if !self.paint_is_bounded(child, depth + 1, budget) {
+                        return false;
+                    }
+                }
+                true
+            }
+            2..=9 => false,
+            10 => true,
+            11 => {
+                let gid = be16(d, off + 1);
+                let Ok(idx) = self.base_paints.binary_search_by_key(&gid, |p| p.0) else {
+                    return false;
+                };
+                self.paint_is_bounded(self.base_paints[idx].1 as usize, depth + 1, budget)
+            }
+            12..=31 => self.paint_is_bounded(off + be24(d, off + 1) as usize, depth + 1, budget),
+            32 => {
+                let mode = d.get(off + 4).copied().unwrap_or(3);
+                if mode == 0 {
+                    return true;
+                }
+                let src = off + be24(d, off + 1) as usize;
+                let backdrop = off + be24(d, off + 5) as usize;
+                match mode {
+                    1 | 7 => self.paint_is_bounded(src, depth + 1, budget),
+                    2 | 8 => self.paint_is_bounded(backdrop, depth + 1, budget),
+                    5 | 6 => {
+                        self.paint_is_bounded(src, depth + 1, budget)
+                            || self.paint_is_bounded(backdrop, depth + 1, budget)
+                    }
+                    _ => {
+                        self.paint_is_bounded(src, depth + 1, budget)
+                            && self.paint_is_bounded(backdrop, depth + 1, budget)
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this glyph needs raster sampling to preserve composite groups or
     /// non-pad gradient extends that native PDF output cannot represent.
     pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
@@ -711,7 +789,10 @@ impl Colrv1 {
             return false;
         };
         let mut budget = 4096usize;
-        self.detect_raster_composite(self.base_paints[idx].1 as usize, 0, 0, &mut budget)
+        if !self.has_bounded_definition(base_gid) {
+            return true;
+        }
+        self.detect_raster_composite(self.base_paints[idx].1 as usize, None, 0, 0, &mut budget)
     }
 
     /// Global visit budget for raster detection. Only plain source-over and pad
@@ -719,6 +800,7 @@ impl Colrv1 {
     fn detect_raster_composite(
         &self,
         off: usize,
+        glyph: Option<u16>,
         depth: u8,
         composite_depth: u8,
         budget: &mut usize,
@@ -750,7 +832,7 @@ impl Colrv1 {
                         break;
                     }
                     let child = ll + be32(d, po) as usize;
-                    if self.detect_raster_composite(child, depth + 1, composite_depth, budget) {
+                    if self.detect_raster_composite(child, glyph, depth + 1, composite_depth, budget) {
                         return true;
                     }
                 }
@@ -758,6 +840,7 @@ impl Colrv1 {
             }
             10 => self.detect_raster_composite(
                 off + be24(d, off + 1) as usize,
+                Some(be16(d, off + 4)),
                 depth + 1,
                 composite_depth,
                 budget,
@@ -769,6 +852,7 @@ impl Colrv1 {
                 };
                 self.detect_raster_composite(
                     self.base_paints[idx].1 as usize,
+                    glyph,
                     depth + 1,
                     composite_depth,
                     budget,
@@ -776,6 +860,7 @@ impl Colrv1 {
             }
             12..=31 => self.detect_raster_composite(
                 off + be24(d, off + 1) as usize,
+                glyph,
                 depth + 1,
                 composite_depth,
                 budget,
@@ -787,10 +872,14 @@ impl Colrv1 {
                 }
                 let src = off + be24(d, off + 1) as usize;
                 let backdrop = off + be24(d, off + 5) as usize;
-                self.detect_raster_composite(src, depth + 1, composite_depth + 1, budget)
-                    || self.detect_raster_composite(backdrop, depth + 1, composite_depth + 1, budget)
+                self.detect_raster_composite(src, glyph, depth + 1, composite_depth + 1, budget)
+                    || self.detect_raster_composite(backdrop, glyph, depth + 1, composite_depth + 1, budget)
             }
+            2 | 3 => glyph.is_none(),
             4..=9 => {
+                if glyph.is_none() {
+                    return true;
+                }
                 let cl = off + be24(d, off + 1) as usize;
                 if self.color_line_extend(cl) != GradientExtend::Pad || matches!(d[off], 8 | 9) {
                     return true;
@@ -2552,8 +2641,10 @@ mod tests {
 
     fn composite_detection_table(mode: u8) -> Vec<u8> {
         let mut colr = vec![0; 4];
-        colr.extend_from_slice(&[32, 0, 0, 8, mode, 0, 0, 13]);
+        colr.extend_from_slice(&[32, 0, 0, 8, mode, 0, 0, 19]);
+        colr.extend_from_slice(&[10, 0, 0, 6, 0, 2]);
         colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[10, 0, 0, 6, 0, 2]);
         colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
         colr
     }
@@ -2570,6 +2661,43 @@ mod tests {
         }
         let cg = composite_detection_graph(composite_detection_table(5), vec![(2, 4)]);
         assert!(!cg.needs_raster(99), "unknown base glyph");
+    }
+
+    #[test]
+    fn composite_boundedness_matches_the_opentype_mode_table() {
+        let paint = |bounded: bool| {
+            let mut out = Vec::new();
+            if bounded {
+                out.extend_from_slice(&[10, 0, 0, 6, 0, 1]);
+            }
+            out.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+            out
+        };
+        for mode in 0..=27 {
+            for (source_bounded, backdrop_bounded) in [(false, false), (false, true), (true, false), (true, true)] {
+                let source = paint(source_bounded);
+                let backdrop = paint(backdrop_bounded);
+                let mut colr = vec![0; 4];
+                colr.extend_from_slice(&[32, 0, 0, 8, mode, 0, 0, 0]);
+                let backdrop_offset = 8 + source.len();
+                colr[9..12].copy_from_slice(&(backdrop_offset as u32).to_be_bytes()[1..]);
+                colr.extend_from_slice(&source);
+                colr.extend_from_slice(&backdrop);
+                let cg = composite_detection_graph(colr, vec![(2, 4)]);
+                let expected = match mode {
+                    0 => true,
+                    1 | 7 => source_bounded,
+                    2 | 8 => backdrop_bounded,
+                    5 | 6 => source_bounded || backdrop_bounded,
+                    _ => source_bounded && backdrop_bounded,
+                };
+                assert_eq!(
+                    cg.has_bounded_definition(2),
+                    expected,
+                    "mode {mode}, source bounded={source_bounded}, backdrop bounded={backdrop_bounded}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2638,7 +2766,7 @@ mod tests {
         let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
         cg.layer_list_off = 16;
         let mut detect_budget = 4;
-        let needs = cg.detect_raster_composite(4, 0, 0, &mut detect_budget);
+        let needs = cg.detect_raster_composite(4, None, 0, 0, &mut detect_budget);
         assert!(needs, "budget exhaustion selects the safe raster path");
         assert_eq!(detect_budget, 0);
         let mut layers = Vec::new();

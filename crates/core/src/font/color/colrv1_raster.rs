@@ -278,6 +278,9 @@ impl Colrv1 {
             return None;
         }
         let s = size / face.units_per_em().max(1.0);
+        if !self.has_bounded_definition(base_gid) {
+            return None;
+        }
 
         // A root ClipBox directly defines the drawing surface. Otherwise derive
         // bounds from the transformed outlines, using the same budgeted walk as
@@ -288,6 +291,7 @@ impl Colrv1 {
             if layers
                 .iter()
                 .all(|layer| face.glyph_polygons(layer.gid).is_empty())
+                && !self.has_unbounded_leaf(base_gid)
             {
                 return None;
             }
@@ -387,6 +391,86 @@ impl Colrv1 {
         None
     }
 
+    fn has_unbounded_leaf(&self, base_gid: u16) -> bool {
+        let Ok(idx) = self.base_paints.binary_search_by_key(&base_gid, |p| p.0) else {
+            return false;
+        };
+        let mut budget = VISIT_BUDGET;
+        self.paint_has_unbounded_leaf(self.base_paints[idx].1 as usize, None, 0, &mut budget)
+    }
+
+    fn paint_has_unbounded_leaf(
+        &self,
+        off: usize,
+        glyph: Option<u16>,
+        depth: u8,
+        budget: &mut usize,
+    ) -> bool {
+        let d = &self.colr;
+        if depth > MAX_DEPTH || off == 0 || off >= d.len() || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        match d[off] {
+            1 => {
+                let num = d.get(off + 1).copied().unwrap_or(0) as usize;
+                let first = be32(d, off + 2) as usize;
+                let ll = self.layer_list_off as usize;
+                if ll == 0 || ll + 4 > d.len() {
+                    return false;
+                }
+                let total = be32(d, ll) as usize;
+                for i in 0..num {
+                    let li = first + i;
+                    if li >= total {
+                        break;
+                    }
+                    let po = ll + 4 + li * 4;
+                    if po + 4 > d.len() {
+                        break;
+                    }
+                    let child = ll + be32(d, po) as usize;
+                    if self.paint_has_unbounded_leaf(child, glyph, depth + 1, budget) {
+                        return true;
+                    }
+                }
+                false
+            }
+            2..=9 => glyph.is_none(),
+            10 => self.paint_has_unbounded_leaf(
+                off + be24(d, off + 1) as usize,
+                Some(be16(d, off + 4)),
+                depth + 1,
+                budget,
+            ),
+            11 => {
+                let gid = be16(d, off + 1);
+                let Ok(idx) = self.base_paints.binary_search_by_key(&gid, |p| p.0) else {
+                    return false;
+                };
+                self.paint_has_unbounded_leaf(
+                    self.base_paints[idx].1 as usize,
+                    glyph,
+                    depth + 1,
+                    budget,
+                )
+            }
+            12..=31 => self.paint_has_unbounded_leaf(
+                off + be24(d, off + 1) as usize,
+                glyph,
+                depth + 1,
+                budget,
+            ),
+            32 => {
+                let src = off + be24(d, off + 1) as usize;
+                let backdrop = off + be24(d, off + 5) as usize;
+                self.paint_has_unbounded_leaf(src, glyph, depth + 1, budget)
+                    || self.paint_has_unbounded_leaf(backdrop, glyph, depth + 1, budget)
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluate a paint sub-tree into an isolated transparent buffer the size of
     /// the device frame. `PaintComposite` renders its source and backdrop into
     /// separate buffers before combining, preserving group isolation. Every
@@ -432,11 +516,16 @@ impl Colrv1 {
                 }
                 Some(acc)
             }
-            // Solid / gradient leaf: fill the enclosing glyph outline.
+            // Solid / gradient leaf: fill the enclosing glyph outline, or the
+            // whole bounded device frame when no PaintGlyph encloses the paint.
             2..=9 => {
                 let mut buf = blank(ctx.w, ctx.h, b)?;
-                if let Some(layer) = self.leaf_layer(off, ctm, glyph, BlendName::Normal) {
-                    paint_leaf(&mut buf, &layer, ctx, b)?;
+                if glyph.is_some() {
+                    if let Some(layer) = self.leaf_layer(off, ctm, glyph, BlendName::Normal) {
+                        paint_leaf(&mut buf, &layer, ctx, b)?;
+                    }
+                } else if let Some(layer) = self.leaf_layer(off, ctm, Some(0), BlendName::Normal) {
+                    paint_unbounded_leaf(&mut buf, &layer, ctx);
                 }
                 Some(buf)
             }
@@ -595,6 +684,26 @@ impl Colrv1 {
             _ => return None,
         };
         Some((sub, t))
+    }
+}
+
+/// Paint a solid or gradient without an enclosing PaintGlyph over the already
+/// bounded device frame. The caller has verified the graph's boundedness.
+fn paint_unbounded_leaf(buf: &mut FilterRaster, layer: &Colrv1Layer, ctx: &Ctx) {
+    let m = ctx.device_affine(&layer.transform);
+    let Some(inv) = invert(&m) else {
+        return;
+    };
+    for py in 0..ctx.h {
+        for px in 0..ctx.w {
+            let (fx, fy) = map(&inv, px as f64 + 0.5, py as f64 + 0.5);
+            let rgba = sample_fill(&layer.fill, fx, fy, ctx.fg);
+            let j = (py * ctx.w + px) * 4;
+            buf.px[j] = rgba[0].clamp(0.0, 1.0) as f32;
+            buf.px[j + 1] = rgba[1].clamp(0.0, 1.0) as f32;
+            buf.px[j + 2] = rgba[2].clamp(0.0, 1.0) as f32;
+            buf.px[j + 3] = rgba[3].clamp(0.0, 1.0) as f32;
+        }
     }
 }
 
@@ -1165,6 +1274,36 @@ mod tests {
     }
 
     #[test]
+    fn src_in_bounds_unbounded_source_by_backdrop() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.composite(
+            5,
+            |p| p.solid(0, 0.5),
+            |p| p.glyph(1, |p| p.solid(1, 1.0)),
+        );
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        let img = render(&cg, &face, 7, 10.0);
+        assert_eq!(px(&img, 40, 40), [255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn dest_in_bounds_unbounded_backdrop_by_source() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.composite(
+            6,
+            |p| p.glyph(1, |p| p.solid(1, 0.5)),
+            |p| p.solid(0, 1.0),
+        );
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        let img = render(&cg, &face, 7, 10.0);
+        assert_eq!(px(&img, 40, 40), [255, 0, 0, 128]);
+    }
+
+    #[test]
     fn pdf_blend_uses_isolated_backdrop_alpha() {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
@@ -1431,6 +1570,21 @@ mod tests {
             .is_none());
     }
 
+    #[test]
+    fn unbounded_layer_stack_is_rejected() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[0, 0, 255, 255], [255, 0, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let bounded = pb.glyph(1, |p| p.solid(0, 1.0));
+        let unbounded = pb.solid(1, 1.0);
+        let root = pb.colr_layers(&[bounded, unbounded]);
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(cg.needs_raster(7), "unbounded graphs must not use native output");
+        assert!(cg
+            .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
+            .is_none());
+    }
+
     /// PaintColrLayers stacks children source-over via the LayerList.
     #[test]
     fn colr_layers_source_over_stack() {
@@ -1483,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn clipped_transparent_paint_does_not_emit_a_raster() {
+    fn clip_box_bounds_sweep_without_paint_glyph() {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
@@ -1491,9 +1645,8 @@ mod tests {
         let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [0, 0, 1000, 1000])]);
         let cg = Colrv1::parse(&colr, &cpal).unwrap();
         assert!(cg.needs_raster(7));
-        assert!(cg
-            .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
-            .is_none());
+        let img = render(&cg, &face, 7, 10.0);
+        assert_eq!(px(&img, 40, 40), [255, 0, 0, 255]);
     }
 
     #[test]
@@ -1507,6 +1660,36 @@ mod tests {
         assert!(cg
             .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
             .is_none());
+    }
+
+    #[test]
+    fn clipped_empty_outlines_with_raster_fill_do_not_emit_a_raster() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(0, |p| {
+            p.linear_extend((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 1.0), (1.0, 0, 1.0)], 1)
+        });
+        let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [0, 0, 1000, 1000])]);
+        let cg = Colrv1::parse(&colr, &cpal).unwrap();
+        assert!(cg.needs_raster(7));
+        assert!(cg
+            .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
+            .is_none());
+    }
+
+    #[test]
+    fn clip_box_unbounded_leaf_survives_other_empty_outlines() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let empty = pb.glyph(0, |p| p.solid(1, 1.0));
+        let unbounded = pb.solid(0, 0.5);
+        let root = pb.colr_layers(&[empty, unbounded]);
+        let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [0, 0, 1000, 1000])]);
+        let cg = Colrv1::parse(&colr, &cpal).unwrap();
+        let img = render(&cg, &face, 7, 10.0);
+        assert_eq!(px(&img, 40, 40), [255, 0, 0, 128]);
     }
 
     #[test]

@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.34] - 2026-12-16
+
+### Fixed
+
+- Implement the complete COLRv1 paint-graph boundedness rules, including every
+  `PaintComposite` mode. Solids and gradients without an enclosing `PaintGlyph`
+  now render across an already bounded frame when a composite or root `ClipBox`
+  supplies the bounds; genuinely unbounded glyphs render nothing. Empty-outline
+  graphs no longer emit transparent rasters. Public TypeScript SDK API unchanged.
+
 ## [0.126.33] - 2026-12-16
 
 ### Security

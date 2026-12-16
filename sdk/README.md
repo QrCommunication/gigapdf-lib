@@ -183,6 +183,9 @@ COLRv1 variation indices that reach or exceed the `DeltaSetIndexMap` count use
 its last logical entry, preserving the required deltas for every variable paint.
 Map allocation and iteration are bounded by complete entries physically present,
 so a truncated declared count cannot force disproportionate memory reservation.
+Every paint graph is checked with the OpenType boundedness rules. A solid or
+gradient without `PaintGlyph` is sampled over a frame bounded by its composite
+or root `ClipBox`; genuinely unbounded glyphs and empty-only graphs emit nothing.
 Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.
