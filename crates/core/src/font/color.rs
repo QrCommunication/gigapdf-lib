@@ -1485,8 +1485,10 @@ fn parse_delta_set_index_map(d: &[u8], off: usize) -> Vec<(u16, u16)> {
     let inner_bits = (entry_format & 0x0F) as u32 + 1;
     let entry_size = ((entry_format & 0x30) >> 4) as usize + 1; // bytes per entry
     let inner_mask = (1u32 << inner_bits) - 1;
-    let mut out = Vec::with_capacity(map_count);
-    for i in 0..map_count {
+    let available_count = d.len().saturating_sub(data_start) / entry_size;
+    let count = map_count.min(available_count);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
         let o = data_start + i * entry_size;
         if o + entry_size > d.len() {
             break;
@@ -2774,6 +2776,14 @@ mod tests {
         assert_eq!(store.delta(1, &[1.0]), 20.0);
         assert_eq!(store.delta(2, &[1.0]), 20.0);
         assert_eq!(store.delta(100, &[1.0]), 20.0);
+    }
+
+    #[test]
+    fn truncated_index_map_bounds_allocation_to_available_entries() {
+        let data = [0, 0, 0xFF, 0xFF, 0];
+        let map = parse_delta_set_index_map(&data, 0);
+        assert_eq!(map, vec![(0, 0)]);
+        assert_eq!(map.capacity(), 1, "declared mapCount must not drive allocation");
     }
 
     #[test]

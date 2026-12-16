@@ -181,6 +181,8 @@ defines the raster surface; empty boxes draw nothing. Referenced
 `PaintColrGlyph` graphs reuse their paint definitions without forcing raster output.
 COLRv1 variation indices that reach or exceed the `DeltaSetIndexMap` count use
 its last logical entry, preserving the required deltas for every variable paint.
+Map allocation and iteration are bounded by complete entries physically present,
+so a truncated declared count cannot force disproportionate memory reservation.
 Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.

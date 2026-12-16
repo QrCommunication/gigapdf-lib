@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.33] - 2026-12-16
+
+### Security
+
+- Bound COLRv1 `DeltaSetIndexMap` allocation and iteration by the number of
+  complete entries actually present in the table. A truncated or hostile
+  `mapCount` can no longer reserve gigabytes before parsing stops. Complete maps
+  produce exactly the same entries and capacity as before. Public TypeScript SDK
+  API unchanged.
+
 ## [0.126.32] - 2026-12-16
 
 ### Fixed
