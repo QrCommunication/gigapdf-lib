@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.41] - 2026-12-17
+
+### Fixed
+
+- Fall back to documented defaults for non-finite pie 3D rotation, doughnut hole
+  size and of-pie split/secondary-size options. Malformed values can no longer
+  create NaN geometry or change the selected points. Valid charts and the public
+  TypeScript SDK API are unchanged.
+
 ## [0.126.40] - 2026-12-17
 
 ### Fixed

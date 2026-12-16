@@ -1056,7 +1056,10 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         }
                     }
                     "holeSize" => {
-                        if let Some(v) = attr(&attrs, "val").and_then(|s| s.parse::<f64>().ok()) {
+                        if let Some(v) = attr(&attrs, "val")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .filter(|v| v.is_finite())
+                        {
                             chart.inner_fraction = (v / 100.0).clamp(0.0, 0.95);
                         }
                     }
@@ -1084,14 +1087,16 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "splitPos" => {
                         if current_plot == Some(ChartKind::OfPie) {
-                            chart.split_pos =
-                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                            chart.split_pos = attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
                         }
                     }
                     "secondPieSize" => {
                         if current_plot == Some(ChartKind::OfPie) {
-                            chart.second_pie_size =
-                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                            chart.second_pie_size = attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
                         }
                     }
                     "secondPiePt" => {
@@ -1160,8 +1165,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "firstSliceAng" => {
                         if current_plot == Some(ChartKind::Pie3D) {
-                            chart.first_slice_ang =
-                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                            chart.first_slice_ang = attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
                         }
                     }
                     // `c:wireframe val="1"` forces a wireframe surface;
@@ -4074,6 +4080,45 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn non_finite_chart_group_options_fall_back_to_defaults() {
+        let series = r#"<c:ser>
+          <c:cat><c:strRef><c:strCache>
+            <c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt>
+            <c:pt idx="2"><c:v>C</c:v></c:pt><c:pt idx="3"><c:v>D</c:v></c:pt>
+            <c:pt idx="4"><c:v>E</c:v></c:pt>
+          </c:strCache></c:strRef></c:cat>
+          <c:val><c:numRef><c:numCache>
+            <c:pt idx="0"><c:v>40</c:v></c:pt><c:pt idx="1"><c:v>30</c:v></c:pt>
+            <c:pt idx="2"><c:v>20</c:v></c:pt><c:pt idx="3"><c:v>10</c:v></c:pt>
+            <c:pt idx="4"><c:v>5</c:v></c:pt>
+          </c:numCache></c:numRef></c:val>
+        </c:ser>"#;
+        let render = |plot: &str| {
+            parse_chart(&format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea>{plot}</c:plotArea></c:chart></c:chartSpace>"#
+            ))
+        };
+        for (plot_tag, option_tag) in [
+            ("pie3DChart", "firstSliceAng"),
+            ("doughnutChart", "holeSize"),
+            ("ofPieChart", "splitPos"),
+            ("ofPieChart", "secondPieSize"),
+        ] {
+            let expected = render(&format!("<c:{plot_tag}>{series}</c:{plot_tag}>"));
+            assert!(!expected.is_empty(), "{plot_tag} baseline must render");
+            for invalid in ["NaN", "1e999"] {
+                let actual = render(&format!(
+                    r#"<c:{plot_tag}>{series}<c:{option_tag} val="{invalid}"/></c:{plot_tag}>"#
+                ));
+                assert_eq!(
+                    actual, expected,
+                    "{plot_tag}/{option_tag}={invalid} must retain its default"
+                );
+            }
+        }
     }
 
     #[test]

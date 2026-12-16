@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.41] - 2026-12-17
+
+### Fixed
+
+- Reject non-finite `firstSliceAng`, `holeSize`, `splitPos` and `secondPieSize`
+  values in OOXML charts. Pie 3D, doughnut and pie/bar-of-pie figures now retain
+  their documented defaults instead of emitting NaN geometry or selecting a
+  different split. Valid options and the public TypeScript SDK API are unchanged.
+
 ## [0.126.40] - 2026-12-17
 
 ### Fixed
