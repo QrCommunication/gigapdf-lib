@@ -296,15 +296,7 @@ pub struct Colrv1Stop {
 }
 
 fn gradient_stops_require_raster(stops: &[Colrv1Stop]) -> bool {
-    let Some(first) = stops.first() else {
-        return false;
-    };
-    let last = &stops[stops.len() - 1];
-    first.offset != 0.0
-        || last.offset != 1.0
-        || stops.iter().any(|stop| stop.offset < 0.0 || stop.offset > 1.0)
-        || stops.windows(2).any(|pair| pair[0].offset > pair[1].offset)
-        || stops.iter().any(|stop| stop.alpha != first.alpha)
+    !stops.is_empty()
 }
 
 /// How a COLRv1 ColorLine extends beyond its first and last stops.
@@ -644,7 +636,8 @@ impl Colrv1 {
     /// `numStops(u16)` + `ColorStop[]`. A plain `ColorStop` is 6 bytes
     /// (stopOffset F2Dot14, paletteIndex u16, alpha F2Dot14); a `VarColorStop`
     /// (when `variable`) adds a `varIndexBase(u32)` (10 bytes) whose deltas
-    /// adjust the stop's offset (+0) and alpha (+1).
+    /// adjust the stop's offset (+0) and alpha (+1). Resolved stops are sorted
+    /// stably by offset, including after variations change their file ordering.
     fn color_line(&self, off: usize, variable: bool) -> Vec<Colrv1Stop> {
         let d = &self.colr;
         let mut stops = Vec::new();
@@ -674,6 +667,7 @@ impl Colrv1 {
                 use_foreground: fg,
             });
         }
+        stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
         stops
     }
 
@@ -780,7 +774,8 @@ impl Colrv1 {
     }
 
     /// Whether this glyph needs raster sampling to preserve composite groups or
-    /// non-pad gradient extends that native PDF output cannot represent.
+    /// the linear-light, premultiplied-alpha gradient interpolation required by
+    /// OpenType, which native PDF shadings cannot represent.
     pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
         let Ok(idx) = self
             .base_paints
@@ -795,8 +790,8 @@ impl Colrv1 {
         self.detect_raster_composite(self.base_paints[idx].1 as usize, None, 0, 0, &mut budget)
     }
 
-    /// Global visit budget for raster detection. Only plain source-over and pad
-    /// gradients can be flattened onto the page without changing semantics.
+    /// Global visit budget for raster detection. Every non-empty gradient and
+    /// non-trivial composite requires raster sampling.
     fn detect_raster_composite(
         &self,
         off: usize,
@@ -2811,16 +2806,35 @@ mod tests {
     }
 
     #[test]
-    fn gradient_stop_domain_checks_every_offset_and_order() {
+    fn color_line_sorts_stops_after_resolving_offsets() {
+        let (colr, cpal) = colrv1_fixture();
+        let mut cg = Colrv1::parse(&colr, &cpal).expect("parsed v1");
+        let off = cg.colr.len();
+        cg.colr.extend_from_slice(&[0, 0, 3]);
+        for (offset, palette) in [(1.0, 0u16), (0.0, 1), (0.5, 2)] {
+            cg.colr
+                .extend_from_slice(&((offset * 16384.0) as i16).to_be_bytes());
+            cg.colr.extend_from_slice(&palette.to_be_bytes());
+            cg.colr.extend_from_slice(&16384i16.to_be_bytes());
+        }
+        let stops = cg.color_line(off, false);
+        let offsets = stops.iter().map(|stop| stop.offset).collect::<Vec<_>>();
+        assert_eq!(offsets, [0.0, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn non_empty_gradients_require_linear_light_raster() {
         let stop = |offset| Colrv1Stop {
             offset,
             rgb: [1.0, 0.0, 0.0],
             alpha: 1.0,
             use_foreground: false,
         };
+        assert!(!gradient_stops_require_raster(&[]));
+        assert!(gradient_stops_require_raster(&[stop(0.0)]));
         assert!(gradient_stops_require_raster(&[stop(0.0), stop(1.2), stop(1.0)]));
         assert!(gradient_stops_require_raster(&[stop(0.0), stop(0.8), stop(0.4), stop(1.0)]));
-        assert!(!gradient_stops_require_raster(&[stop(0.0), stop(0.4), stop(0.8), stop(1.0)]));
+        assert!(gradient_stops_require_raster(&[stop(0.0), stop(0.4), stop(0.8), stop(1.0)]));
     }
 
     #[test]

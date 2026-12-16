@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.35] - 2026-12-16
+
+### Fixed
+
+- Render every non-empty COLRv1 linear, radial and sweep gradient with the
+  OpenType-required linear-light interpolation of premultiplied-alpha stops.
+  Native PDF shadings no longer approximate these gradients in encoded sRGB.
+  Resolved stops are stably sorted after variations, duplicate offsets select the
+  last stop at that position and empty ColorLines emit nothing. Public
+  TypeScript SDK API unchanged.
+
 ## [0.126.34] - 2026-12-16
 
 ### Fixed

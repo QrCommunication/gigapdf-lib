@@ -15147,9 +15147,7 @@ impl Document {
     ///
     /// This builds only the **colour** pattern; per-stop alpha is handled
     /// separately (a uniform `ca` for constant alpha, or a luminosity soft mask
-    /// via [`Self::svg_gradient_alpha_smask`] when it varies). The COLRv1 colour
-    /// glyph path calls this directly and supplies its own (uniform) alpha, so its
-    /// behaviour is unchanged.
+    /// via [`Self::svg_gradient_alpha_smask`] when it varies).
     fn register_svg_shading(
         &mut self,
         page_no: u32,
@@ -15376,12 +15374,11 @@ impl Document {
     }
 
     /// Draw a **COLR v1 colour glyph** (gradient/transformed paint graph) at the
-    /// baseline origin `(x, baseline)` for text `size`. Each flattened layer
-    /// fills its glyph outline — clipped to the glyph contour — with a solid
-    /// CPAL colour or a real PDF axial/radial **shading** (reusing the engine's
-    /// gradient machinery). Returns the glyph advance in points. A glyph that
-    /// isn't a v1 base glyph draws nothing (returns its advance) so callers can
-    /// fall back.
+    /// baseline origin `(x, baseline)` for text `size`. Solid paint graphs use
+    /// flattened vector layers; gradients and composite groups use an isolated
+    /// per-pixel raster to preserve their OpenType semantics. Returns the glyph
+    /// advance in points. A glyph that isn't a v1 base glyph draws nothing
+    /// (returns its advance) so callers can fall back.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_colrv1_glyph(
         &mut self,
@@ -15475,10 +15472,8 @@ impl Document {
                     (ops, *alpha)
                 }
                 PaintFill::Linear { .. } | PaintFill::Radial { .. } => {
-                    // Build an SVG-style gradient in font units (the `p2`
-                    // rotation is modelled by `colrv1_to_svg_gradient`), then
-                    // register it as a PDF shading pattern via the existing
-                    // machinery, mapping its coords to the page through `t`.
+                    // Only an empty ColorLine can reach this native fallback:
+                    // every non-empty gradient uses the linear-light raster.
                     let grad = colrv1_to_svg_gradient(&layer.fill, fg);
                     let det = (t.a * t.d - t.b * t.c).abs();
                     let rscale = s * det.sqrt().max(1e-6);
@@ -15513,9 +15508,7 @@ impl Document {
                     stops,
                     ..
                 } => {
-                    // No native PDF conic shading: paint a fan of flat-coloured
-                    // sectors about the centre (same approach as CSS
-                    // `conic-gradient`), clipped to the glyph contour.
+                    // Legacy native fallback; every sweep uses the raster above.
                     let ops = colrv1_sweep_ops(
                         &clip,
                         (bx0, by0, bx1, by1),
@@ -25456,9 +25449,9 @@ fn gradient_alpha_varies(stops: &[crate::svg::GradStop]) -> bool {
     stops.iter().any(|s| (s.alpha - first.alpha).abs() > 1e-6)
 }
 
-/// Convert a COLRv1 gradient [`PaintFill`] (font-unit coords) to an
-/// [`crate::svg::Gradient`] so the existing axial/radial shading machinery can
-/// render it. Foreground-indexed stops resolve to `fg`.
+/// Legacy conversion for the native-gradient fallback in `draw_colrv1_glyph`.
+/// Non-empty COLRv1 gradients use the per-pixel raster because native PDF
+/// shadings interpolate in encoded sRGB instead of linear light.
 ///
 /// For a linear gradient the COLRv1 `p2` "rotation" reference controls the angle
 /// of the iso-colour lines (per OpenType §COLR): the effective gradient
@@ -25535,9 +25528,9 @@ fn colrv1_linear_effective_p1(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) ->
     (p0.0 + proj * nx, p0.1 + proj * ny)
 }
 
-/// The uniform opacity for a native COLRv1 gradient fill. Detection routes every
-/// varying-alpha gradient to the per-pixel raster, so all stops here share one
-/// alpha and their mean is exact. Solid fills return `1.0`; sweeps use the raster.
+/// Mean stop opacity for the legacy native-gradient fallback. Only an empty
+/// ColorLine can reach it, so no shading is emitted; non-empty gradients and
+/// sweeps use the per-pixel raster. Solid fills return `1.0`.
 fn colrv1_fill_alpha(fill: &crate::font::color::PaintFill) -> f64 {
     use crate::font::color::PaintFill;
     let stops = match fill {
@@ -25551,11 +25544,9 @@ fn colrv1_fill_alpha(fill: &crate::font::color::PaintFill) -> f64 {
     (sum / stops.len() as f64).clamp(0.0, 1.0)
 }
 
-/// Build the PDF content for a COLRv1 **sweep** (conic) gradient: a fan of
-/// flat-coloured triangular sectors about `center`, clipped to the glyph
-/// contour (`clip` path), covering the contour's page-space bbox. One sector per
-/// degree of the swept arc — the flat-fill steps are below visual acuity at any
-/// print resolution, the same ceiling the CSS `conic-gradient` renderer uses.
+/// Build the PDF content for the legacy native COLRv1 **sweep** fallback: a fan
+/// of flat-coloured triangular sectors about `center`, clipped to the glyph
+/// contour (`clip` path). All sweeps currently use the per-pixel raster instead.
 #[allow(clippy::too_many_arguments)]
 fn colrv1_sweep_ops(
     clip: &[u8],
@@ -25616,9 +25607,8 @@ fn colrv1_sweep_ops(
     ops
 }
 
-/// Sample a COLRv1 stop ramp at position `t ∈ [0,1]`, linearly interpolating the
-/// bracketing stops' colours and clamping outside the range. Foreground stops
-/// resolve to `fg`.
+/// Sample a COLRv1 stop ramp for the legacy native sweep fallback. Exact sweep
+/// rendering uses the raster's linear-light, premultiplied-alpha interpolation.
 fn colrv1_sample_stops(stops: &[crate::font::color::Colrv1Stop], t: f64, fg: [f64; 3]) -> [f64; 3] {
     let color = |s: &crate::font::color::Colrv1Stop| if s.use_foreground { fg } else { s.rgb };
     let Some(first) = stops.first() else {
@@ -33038,7 +33028,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_colrv1_glyph_emits_solid_and_shading_layers() {
+    fn draw_colrv1_gradient_uses_linear_light_raster() {
         use crate::font::truetype::TrueTypeFont;
         use crate::font::GlyphSource;
         // A real embedded TrueType face for genuine glyph outlines.
@@ -33107,17 +33097,14 @@ mod tests {
             .unwrap();
         assert!(adv > 0.0, "advance returned for pen movement");
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
-        // Layer 0 is a flat red fill; layer 1 is a real PDF shading pattern.
-        assert!(content.contains("1 0 0 rg"), "solid red layer: {content}");
+        // COLR stops require linear-light, premultiplied-alpha interpolation,
+        // which a native PDF shading cannot represent.
+        assert_eq!(doc.page_images_painted(1).len(), 1, "one exact gradient image");
         assert!(
-            content.contains("/Pattern cs") && content.contains(" scn"),
-            "gradient layer painted via a shading pattern: {content}"
+            !content.contains("/Pattern cs"),
+            "no encoded-sRGB native shading: {content}"
         );
-        assert!(
-            content.contains("W n"),
-            "gradient clipped to the glyph contour"
-        );
-        // The shading + function objects serialize into a valid PDF.
+        // The raster and resources serialize into a valid PDF.
         let reopened = Document::open(&doc.save()).unwrap();
         assert!(reopened.page_count() >= 1);
     }

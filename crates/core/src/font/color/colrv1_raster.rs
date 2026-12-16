@@ -7,8 +7,8 @@
 //! expressed as a flat sequence of PDF `/BM` blends, so [`Colrv1::needs_raster`]
 //! flags those glyphs and [`Colrv1::raster_glyph`] evaluates the whole tree here
 //! into a straight-alpha RGBA raster, encoded as a PNG for `Document::add_image`.
-//! Non-pad gradient ColorLines, varying stop alpha and sweep gradients also use
-//! this path for exact per-pixel colour/alpha sampling.
+//! All non-empty gradient ColorLines use this path for OpenType-compliant
+//! linear-light, premultiplied-alpha colour/alpha sampling.
 //!
 //! Device space is top-left origin, y down (the [`ClipMask`]/`Canvas`
 //! convention); the returned placement box is in PDF user space (bottom-left
@@ -870,40 +870,64 @@ fn sweep_t(center: (f64, f64), start: f64, end: f64, px: f64, py: f64) -> f64 {
     (theta - start) / sweep
 }
 
-/// Sample a stop ramp at `t`, linearly interpolating the bracketing stops'
-/// colour **and alpha**; `extend` controls positions outside the stop range.
-/// Foreground stops resolve to `fg`.
+fn srgb_to_linear(value: f64) -> f64 {
+    let v = value.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f64) -> f64 {
+    let v = value.clamp(0.0, 1.0);
+    if v <= 0.003_130_8 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Sample a stop ramp at `t` using the OpenType-required linear-light,
+/// premultiplied-alpha interpolation; `extend` controls positions outside the
+/// stop range. Foreground stops resolve to `fg`.
 fn sample_stops(stops: &[Colrv1Stop], t: f64, fg: [f64; 3], extend: GradientExtend) -> [f64; 4] {
     let rgba = |s: &Colrv1Stop| {
         let c = if s.use_foreground { fg } else { s.rgb };
         [c[0], c[1], c[2], s.alpha]
     };
     let Some(first) = stops.first() else {
-        return [fg[0], fg[1], fg[2], 1.0];
+        return [0.0; 4];
     };
     let last = &stops[stops.len() - 1];
     let t = extend.apply(t, first.offset, last.offset);
-    if t <= first.offset {
+    let upper = stops.partition_point(|stop| stop.offset <= t);
+    if upper == 0 {
         return rgba(first);
     }
-    if t >= last.offset {
+    if upper == stops.len() {
         return rgba(last);
     }
-    for w in stops.windows(2) {
-        let (a, b) = (&w[0], &w[1]);
-        if t >= a.offset && t <= b.offset {
-            let span = (b.offset - a.offset).max(1e-9);
-            let f = ((t - a.offset) / span).clamp(0.0, 1.0);
-            let (ca, cb) = (rgba(a), rgba(b));
-            return [
-                ca[0] + (cb[0] - ca[0]) * f,
-                ca[1] + (cb[1] - ca[1]) * f,
-                ca[2] + (cb[2] - ca[2]) * f,
-                ca[3] + (cb[3] - ca[3]) * f,
-            ];
-        }
+    let a = &stops[upper - 1];
+    if a.offset == t {
+        return rgba(a);
     }
-    rgba(last)
+    let b = &stops[upper];
+    let span = (b.offset - a.offset).max(1e-9);
+    let f = ((t - a.offset) / span).clamp(0.0, 1.0);
+    let (ca, cb) = (rgba(a), rgba(b));
+    let alpha = ca[3] + (cb[3] - ca[3]) * f;
+    if alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    let mut out = [0.0, 0.0, 0.0, alpha];
+    for c in 0..3 {
+        let pa = srgb_to_linear(ca[c]) * ca[3];
+        let pb = srgb_to_linear(cb[c]) * cb[3];
+        let premultiplied = pa + (pb - pa) * f;
+        out[c] = linear_to_srgb(premultiplied / alpha);
+    }
+    out
 }
 #[cfg(test)]
 mod tests {
@@ -1398,14 +1422,14 @@ mod tests {
     }
 
     #[test]
-    fn pad_uniform_alpha_stays_on_native_path() {
+    fn pad_uniform_alpha_uses_linear_light_raster() {
         let cpal = cpal(&[[255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
             p.linear((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 0.5), (1.0, 0, 0.5)])
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-        assert!(!cg.needs_raster(7));
+        assert!(cg.needs_raster(7), "COLR stops interpolate in linear light");
     }
 
     #[test]
@@ -1420,14 +1444,14 @@ mod tests {
     }
 
     #[test]
-    fn pad_radial_zero_inner_radius_stays_native() {
+    fn pad_radial_zero_inner_radius_uses_linear_light_raster() {
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
             p.radial((500, 500), 0, (500, 500), 500, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-        assert!(!cg.needs_raster(7));
+        assert!(cg.needs_raster(7), "COLR stops interpolate in linear light");
     }
 
     #[test]
@@ -1469,7 +1493,7 @@ mod tests {
     fn linear_repeat_and_reflect_reach_raster() {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
-        for (extend, expected) in [(1, [191, 0, 64, 255]), (2, [64, 0, 191, 255])] {
+        for (extend, expected) in [(1, [225, 0, 137, 255]), (2, [137, 0, 225, 255])] {
             let mut pb = PaintBuf::new();
             let root = pb.glyph(1, |p| {
                 p.linear_extend((0, 0), (405, 0), (0, 405), &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
@@ -1491,7 +1515,7 @@ mod tests {
     fn radial_repeat_and_reflect_reach_raster() {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
-        for (extend, expected) in [(1, [191, 0, 64, 255]), (2, [64, 0, 191, 255])] {
+        for (extend, expected) in [(1, [225, 0, 137, 255]), (2, [137, 0, 225, 255])] {
             let mut pb = PaintBuf::new();
             let root = pb.glyph(1, |p| {
                 p.radial_extend((405, 305), 0, (405, 305), 400, &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
@@ -1505,15 +1529,53 @@ mod tests {
     }
 
     #[test]
+    fn gradient_midpoint_uses_linear_light_srgb() {
+        let stops = vec![
+            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+        ];
+        let color = sample_stops(&stops, 0.5, [0.0; 3], GradientExtend::Pad);
+        assert_eq!(color.map(|v| (v * 255.0).round() as u8), [188, 0, 188, 255]);
+    }
+
+    #[test]
+    fn gradient_interpolation_premultiplies_linear_alpha() {
+        let stops = vec![
+            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 0.0, use_foreground: false },
+        ];
+        let color = sample_stops(&stops, 0.5, [0.0; 3], GradientExtend::Pad);
+        assert_eq!(color.map(|v| (v * 255.0).round() as u8), [255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn duplicate_stop_offset_uses_last_stop_at_offset() {
+        let stops = vec![
+            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 0.5, rgb: [0.0, 1.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 0.5, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 1.0, rgb: [1.0, 1.0, 0.0], alpha: 1.0, use_foreground: false },
+        ];
+        let color = sample_stops(&stops, 0.5, [0.0; 3], GradientExtend::Pad);
+        assert_eq!(color, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn empty_color_line_is_transparent() {
+        let color = sample_stops(&[], 0.5, [1.0, 0.0, 0.0], GradientExtend::Pad);
+        assert_eq!(color, [0.0; 4]);
+    }
+
+    #[test]
     fn color_line_extend_uses_defined_stop_interval() {
         let stops = vec![
             Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
             Colrv1Stop { offset: 0.5, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
         ];
         let repeat = sample_stops(&stops, 0.75, [0.0; 3], GradientExtend::Repeat);
-        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [128, 0, 128, 255]);
+        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [188, 0, 188, 255]);
         let reflect = sample_stops(&stops, 0.6, [0.0; 3], GradientExtend::Reflect);
-        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [51, 0, 204, 255]);
+        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [124, 0, 231, 255]);
     }
 
     #[test]
@@ -1745,8 +1807,8 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         for (extend, expected) in [
             (0, [0, 0, 255, 255]),
-            (1, [128, 0, 128, 255]),
-            (2, [128, 0, 128, 255]),
+            (1, [188, 0, 188, 255]),
+            (2, [188, 0, 188, 255]),
         ] {
             let mut pb = PaintBuf::new();
             let root = pb.glyph(1, |p| {
@@ -1775,9 +1837,9 @@ mod tests {
             Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
         ];
         let repeat = sample_stops(&stops, t, [0.0; 3], GradientExtend::Repeat);
-        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [64, 0, 191, 255]);
+        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [137, 0, 225, 255]);
         let reflect = sample_stops(&stops, t, [0.0; 3], GradientExtend::Reflect);
-        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [191, 0, 64, 255]);
+        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [225, 0, 137, 255]);
     }
 
     #[test]

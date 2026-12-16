@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.35] - 2026-12-16
+
+### Fixed
+
+- Interpolate every non-empty COLRv1 gradient in linear light with
+  premultiplied alpha, as required by OpenType, instead of using native PDF
+  shadings that interpolate in encoded sRGB. Stable-sort stops after variation,
+  honour duplicate-offset ordering and keep empty ColorLines transparent.
+  Public TypeScript SDK API unchanged.
+
 ## [0.126.34] - 2026-12-16
 
 ### Fixed
