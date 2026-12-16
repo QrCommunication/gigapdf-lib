@@ -9540,16 +9540,20 @@ impl Document {
             .get(b"CA")
             .map(|o| self.resolve(o))
             .and_then(|o| o.as_f64());
-        let blend = gs
-            .get(b"BM")
-            .and_then(|o| self.blend_mode_name(o))
-            .map(crate::raster::canvas::BlendMode::from_name)
-            .unwrap_or_default();
-        let soft_mask = match gs.get(b"SMask").map(|o| self.resolve(o)) {
-            Some(Object::Dictionary(sm)) => {
-                self.render_soft_mask(sm, resources, width, height, base, seen)
-            }
-            _ => None, // `/None` or absent
+        let blend = gs.get(b"BM").map(|object| {
+            self.blend_mode_name(object)
+                .map(crate::raster::canvas::BlendMode::from_name)
+                .unwrap_or_default()
+        });
+        let soft_mask = match gs.get(b"SMask") {
+            Some(value) => match self.resolve(value) {
+                Object::Dictionary(sm) => self
+                    .render_soft_mask(sm, resources, width, height, base, seen)
+                    .map(Some),
+                Object::Name(name) if name.as_slice() == b"None" => Some(None),
+                _ => None,
+            },
+            None => None,
         };
         Some(crate::raster::render::ExtGStateParams {
             fill_alpha,
@@ -38540,6 +38544,21 @@ mod tests {
                 &objects,
             );
             assert_eq!(px(&canvas, 50, 50), expected, "gstate={gstate}");
+        }
+    }
+
+    #[test]
+    fn ext_gstate_unrecognized_blend_array_resets_normal() {
+        for gstate in ["<< /BM [] >>", "<< /BM [/FutureBlend] >>"] {
+            let canvas = render_canvas(
+                "1 0 0 rg 0 0 100 100 re f /GS0 gs /GS1 gs 0 0 1 rg 0 0 100 100 re f",
+                "/ExtGState << /GS0 5 0 R /GS1 6 0 R >>",
+                &[
+                    (5, "<< /BM /Multiply >>".to_string()),
+                    (6, gstate.to_string()),
+                ],
+            );
+            assert_eq!(px(&canvas, 50, 50), [0, 0, 255], "gstate={gstate}");
         }
     }
 

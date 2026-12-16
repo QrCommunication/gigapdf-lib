@@ -155,10 +155,10 @@ pub struct ExtGStateParams {
     pub fill_alpha: Option<f64>,
     /// `/CA` stroking constant alpha, if present.
     pub stroke_alpha: Option<f64>,
-    /// `/BM` blend mode (defaults to Normal).
-    pub blend: BlendMode,
-    /// `/SMask` resolved to per-device-pixel alpha (`None` = `/None`, no mask).
-    pub soft_mask: Option<ClipMask>,
+    /// `/BM` blend mode, if present.
+    pub blend: Option<BlendMode>,
+    /// `/SMask`: `None` when absent, `Some(None)` for `/None`, or a resolved mask.
+    pub soft_mask: Option<Option<ClipMask>>,
 }
 
 /// Resolves the named resources a content stream refers to (form XObjects,
@@ -1212,15 +1212,18 @@ fn render_content_inherited_into_ctx(
             b"gs" => {
                 if let Some(Object::Name(name)) = op.operands.first() {
                     if let Some(params) = ctx.ext_gstate(name) {
-                        state.blend = params.blend;
+                        if let Some(blend) = params.blend {
+                            state.blend = blend;
+                        }
                         if let Some(a) = params.fill_alpha {
                             state.fill_alpha = a.clamp(0.0, 1.0);
                         }
                         if let Some(a) = params.stroke_alpha {
                             state.stroke_alpha = a.clamp(0.0, 1.0);
                         }
-                        // `/SMask /None` clears the mask; a mask replaces it.
-                        state.soft_mask = params.soft_mask;
+                        if let Some(mask) = params.soft_mask {
+                            state.soft_mask = mask;
+                        }
                     }
                 }
             }
@@ -3035,6 +3038,91 @@ mod tests {
         }
     }
 
+    struct PartialGStateCtx;
+
+    impl ResourceCtx for PartialGStateCtx {
+        fn form_xobject(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+            None
+        }
+        fn shading(&self, _name: &[u8]) -> Option<Shading> {
+            None
+        }
+        fn pattern_shading(&self, _name: &[u8]) -> Option<Shading> {
+            None
+        }
+        fn tiling_pattern(&self, _name: &[u8]) -> Option<FormXObject<'_>> {
+            None
+        }
+        fn ext_gstate(&self, name: &[u8]) -> Option<ExtGStateParams> {
+            let params = match name {
+                b"Blend" => ExtGStateParams {
+                    blend: Some(BlendMode::Multiply),
+                    ..ExtGStateParams::default()
+                },
+                b"Alpha" => ExtGStateParams {
+                    fill_alpha: Some(0.5),
+                    ..ExtGStateParams::default()
+                },
+                b"Mask" => ExtGStateParams {
+                    soft_mask: Some(Some(ClipMask {
+                        width: 100,
+                        height: 100,
+                        cover: vec![0.5; 10_000],
+                    })),
+                    ..ExtGStateParams::default()
+                },
+                b"Opaque" => ExtGStateParams::default(),
+                b"ClearMask" => ExtGStateParams {
+                    soft_mask: Some(None),
+                    ..ExtGStateParams::default()
+                },
+                _ => return None,
+            };
+            Some(params)
+        }
+        fn resolve_color(&self, _name: &[u8], _comps: &[f64]) -> Option<[u8; 3]> {
+            None
+        }
+    }
+
+    fn render_partial_gstates(content: &[u8]) -> Canvas {
+        let mut canvas = Canvas::new(100, 100);
+        render_content_into_ctx(
+            &mut canvas,
+            content,
+            Matrix::IDENTITY,
+            &RenderFonts::new(),
+            &RenderImages::new(),
+            1.0,
+            &PartialGStateCtx,
+            0,
+            None,
+            false,
+            &[],
+        );
+        canvas
+    }
+
+    #[test]
+    fn ext_gstate_preserves_blend_when_bm_is_absent() {
+        let canvas = render_partial_gstates(
+            b"1 0 0 rg 0 0 100 100 re f /Blend gs /Alpha gs 0 0 1 rg 0 0 100 100 re f",
+        );
+        assert_eq!(px(&canvas, 50, 50), [128, 0, 0]);
+    }
+
+    #[test]
+    fn ext_gstate_preserves_soft_mask_when_smask_is_absent() {
+        let canvas = render_partial_gstates(b"/Mask gs /Opaque gs 1 0 0 rg 0 0 100 100 re f");
+        assert_eq!(px(&canvas, 50, 50), [255, 128, 128]);
+    }
+
+    #[test]
+    fn ext_gstate_explicit_none_clears_soft_mask() {
+        let canvas = render_partial_gstates(b"/Mask gs /ClearMask gs 1 0 0 rg 0 0 100 100 re f");
+        assert_eq!(px(&canvas, 50, 50), [255, 0, 0]);
+    }
+
     #[test]
     fn shading_operator_honours_non_stroking_alpha() {
         let mut canvas = Canvas::new(100, 100);
@@ -3668,7 +3756,7 @@ mod tests {
         fn ext_gstate(&self, _name: &[u8]) -> Option<ExtGStateParams> {
             Some(ExtGStateParams {
                 fill_alpha: Some(0.5),
-                blend: BlendMode::Multiply,
+                blend: Some(BlendMode::Multiply),
                 ..ExtGStateParams::default()
             })
         }

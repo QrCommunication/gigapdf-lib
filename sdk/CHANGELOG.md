@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.24] - 2026-12-16
+
+### Fixed
+
+- Preserve the current blend mode and soft mask when an ExtGState omits `/BM` or
+  `/SMask`; explicit `/SMask /None` continues to clear the mask. Empty or fully
+  unrecognized `/BM` arrays select `Normal`. Public TypeScript SDK API unchanged.
+
 ## [0.126.23] - 2026-12-16
 
 ### Fixed

@@ -7,6 +7,18 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.24] - 2026-12-16
+
+### Fixed
+
+- Apply ExtGState resources cumulatively: an absent `/BM` now preserves the
+  current blend mode and an absent `/SMask` preserves the current soft mask.
+  An explicit `/SMask /None` still clears it. The document resolver transports
+  these absent/explicit states distinctly instead of collapsing them to `Normal`
+  or no mask. A present `/BM` array with no recognized entries explicitly selects
+  `Normal`; only an absent `/BM` preserves the previous mode. Public TypeScript
+  SDK API unchanged.
+
 ## [0.126.23] - 2026-12-16
 
 ### Fixed
