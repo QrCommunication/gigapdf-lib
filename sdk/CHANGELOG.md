@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.40] - 2026-12-17
+
+### Fixed
+
+- Fall back to the ECMA default when a 3D chart camera field is `NaN` or
+  infinite. Rotations, height/depth percentages and perspective can no longer
+  contaminate the whole chart with non-finite coordinates. Valid views and the
+  public TypeScript SDK API are unchanged.
+
 ## [0.126.39] - 2026-12-16
 
 ### Fixed

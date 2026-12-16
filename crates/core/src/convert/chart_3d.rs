@@ -3246,6 +3246,28 @@ mod tests {
     }
 
     #[test]
+    fn bar3d_non_finite_view_fields_fall_back_to_defaults() {
+        let expected = parse_chart(&bar3d_xml(None, None, ""));
+        for tag in ["rotX", "rotY", "hPercent", "depthPercent", "perspective"] {
+            for invalid in ["NaN", "1e999"] {
+                let view = format!(r#"<c:view3D><c:{tag} val="{invalid}"/></c:view3D>"#);
+                let blocks = parse_chart(&bar3d_xml_vals(
+                    None,
+                    None,
+                    (10.0, 30.0),
+                    (20.0, 15.0),
+                    &view,
+                    "",
+                ));
+                assert_eq!(
+                    blocks, expected,
+                    "{tag}={invalid} must retain the schema default"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bar3d_horizontal_overlap_moves_clustered_series_depth_rows() {
         let at = |overlap: i32| {
             parse_chart(&bar3d_h_xml(

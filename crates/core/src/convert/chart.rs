@@ -1184,7 +1184,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "rotX" if in_view3d => {
                         if let (Some(view), Some(v)) = (
                             chart.view3d.as_mut(),
-                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                            attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite()),
                         ) {
                             view.rot_x = v;
                         }
@@ -1192,7 +1194,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "rotY" if in_view3d => {
                         if let (Some(view), Some(v)) = (
                             chart.view3d.as_mut(),
-                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                            attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite()),
                         ) {
                             view.rot_y = v;
                         }
@@ -1200,7 +1204,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "hPercent" if in_view3d => {
                         if let (Some(view), Some(v)) = (
                             chart.view3d.as_mut(),
-                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                            attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite()),
                         ) {
                             view.h_percent = v;
                         }
@@ -1208,7 +1214,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "depthPercent" if in_view3d => {
                         if let (Some(view), Some(v)) = (
                             chart.view3d.as_mut(),
-                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                            attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite()),
                         ) {
                             view.depth_percent = v;
                         }
@@ -1221,7 +1229,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "perspective" if in_view3d => {
                         if let (Some(view), Some(v)) = (
                             chart.view3d.as_mut(),
-                            attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok()),
+                            attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite()),
                         ) {
                             view.perspective = v;
                         }

@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.40] - 2026-12-17
+
+### Fixed
+
+- Reject non-finite OOXML 3D camera fields instead of allowing NaN coordinates
+  throughout chart walls, axes and labels. `rotX`, `rotY`, `hPercent`,
+  `depthPercent` and `perspective` now retain their ECMA defaults for `NaN` and
+  infinite values, with geometry identical to an omitted field. Valid views and
+  the public TypeScript SDK API are unchanged.
+
 ## [0.126.39] - 2026-12-16
 
 ### Fixed

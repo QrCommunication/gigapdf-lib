@@ -164,7 +164,7 @@ accessible. The renderer covers every type:
 |--------------------|-------------|
 | `c:barChart` `barDir=col` | vertical column rects per category/series (clustered, or stacked / percentStacked per `c:grouping`) |
 | `c:barChart` `barDir=bar` | horizontal bar rects (clustered/stacked) |
-| `c:bar3DChart` `barDir=col` / `barDir=bar` | projected vertical or horizontal box/column, cylinder, cone and rectangular-pyramid vectors; `coneToMax`/`pyramidToMax` truncate toward the axis maximum, with stacked segments sharing one converging silhouette and correct swapped axes for horizontal bars; clustered series honour `gapWidth`, `gapDepth` and `overlap` |
+| `c:bar3DChart` `barDir=col` / `barDir=bar` | projected vertical or horizontal box/column, cylinder, cone and rectangular-pyramid vectors; `coneToMax`/`pyramidToMax` truncate toward the axis maximum, with stacked segments sharing one converging silhouette and correct swapped axes for horizontal bars; clustered series honour `gapWidth`, `gapDepth` and `overlap`; non-finite `view3D` camera fields retain their ECMA defaults |
 | `c:lineChart` | a polyline path per series + point markers |
 | `c:areaChart` | a filled region per series (lightened fill + outline) |
 | `c:pieChart` / `c:doughnutChart` | arc wedges of the first series (Bézier-approx arcs; doughnut cuts an inner radius from `c:holeSize`) |
