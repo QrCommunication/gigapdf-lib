@@ -295,6 +295,18 @@ pub struct Colrv1Stop {
     pub use_foreground: bool,
 }
 
+fn gradient_stops_require_raster(stops: &[Colrv1Stop]) -> bool {
+    let Some(first) = stops.first() else {
+        return false;
+    };
+    let last = &stops[stops.len() - 1];
+    first.offset != 0.0
+        || last.offset != 1.0
+        || stops.iter().any(|stop| stop.offset < 0.0 || stop.offset > 1.0)
+        || stops.windows(2).any(|pair| pair[0].offset > pair[1].offset)
+        || stops.iter().any(|stop| stop.alpha != first.alpha)
+}
+
 /// How a COLRv1 ColorLine extends beyond its first and last stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GradientExtend {
@@ -713,11 +725,19 @@ impl Colrv1 {
                 if self.color_line_extend(cl) != GradientExtend::Pad || matches!(d[off], 8 | 9) {
                     return true;
                 }
-                let stops = self.color_line(cl, matches!(d[off], 5 | 7));
-                let Some(first) = stops.first() else {
-                    return false;
-                };
-                stops.iter().any(|stop| stop.alpha != first.alpha)
+                match self.leaf_layer(off, Affine::identity(), Some(0), BlendName::Normal) {
+                    Some(Colrv1Layer { fill: PaintFill::Linear { stops, .. }, .. }) => {
+                        gradient_stops_require_raster(&stops)
+                    }
+                    Some(Colrv1Layer { fill: PaintFill::Radial { c0, r0, c1, r1, stops, .. }, .. }) => {
+                        let dx = c1.0 - c0.0;
+                        let dy = c1.1 - c0.1;
+                        r0 != 0.0
+                            || dx * dx + dy * dy >= r1 * r1
+                            || gradient_stops_require_raster(&stops)
+                    }
+                    _ => false,
+                }
             }
             _ => false,
         }
@@ -2488,6 +2508,19 @@ mod tests {
         assert!((GradientExtend::Reflect.apply(-0.25, 0.0, 1.0) - 0.25).abs() < 1e-9);
         assert!((GradientExtend::Reflect.apply(1.25, 0.0, 1.0) - 0.75).abs() < 1e-9);
         assert_eq!(GradientExtend::Reflect.apply(1.0, 0.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn gradient_stop_domain_checks_every_offset_and_order() {
+        let stop = |offset| Colrv1Stop {
+            offset,
+            rgb: [1.0, 0.0, 0.0],
+            alpha: 1.0,
+            use_foreground: false,
+        };
+        assert!(gradient_stops_require_raster(&[stop(0.0), stop(1.2), stop(1.0)]));
+        assert!(gradient_stops_require_raster(&[stop(0.0), stop(0.8), stop(0.4), stop(1.0)]));
+        assert!(!gradient_stops_require_raster(&[stop(0.0), stop(0.4), stop(0.8), stop(1.0)]));
     }
 
     #[test]

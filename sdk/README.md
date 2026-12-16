@@ -163,16 +163,17 @@ mapping: values 13–23 select the separable PDF modes and 24–27 author `Hue`,
 `Saturation`, `Color` and `Luminosity` ExtGStates instead of falling back to
 `Normal`. Every non-source-over COLRv1 `PaintComposite`, including PDF blend
 modes, is rendered as bounded straight-alpha RGBA groups with per-pixel gradient
-colours and alpha; source-over and non-composite graphs without sweep or
-varying stop alpha retain native vector output. Raster fallbacks use 8 pixels per point where budgets
+colours and alpha; source-over and non-composite graphs whose gradients satisfy
+the native domain, alpha and radius constraints retain native vector output. Raster fallbacks use 8 pixels per point where budgets
 allow, at most 2048 pixels per axis, 4096 visited paint nodes and 256 MiB of
 allocations, with controlled resolution retries. Linear, radial and sweep
 ColorLines honour `Repeat` and `Reflect` through the raw-parameter raster sampler
 over their actual stop intervals. Radial pixels outside the painted cone stay
 transparent; native pad output and full-turn sweep behavior are unchanged.
 Non-pad equal-angle sweeps paint nothing and partial arcs use absolute-angle phase.
-All sweeps and varying-alpha gradients use per-pixel stop interpolation; only
-uniform-alpha pad linear/radial gradients retain native PDF shadings. Raster
+All sweeps and varying-alpha gradients use per-pixel stop interpolation; native
+pad shadings also require ordered stops in a zero-to-one domain plus a contained
+zero-radius radial focus strictly inside the outer circle. Raster
 refusal emits no approximate native blend, mean-alpha or sweep-sector fallback.
 Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading

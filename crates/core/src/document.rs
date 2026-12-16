@@ -25466,8 +25466,8 @@ fn colrv1_to_svg_gradient(
         PaintFill::Radial {
             c1, r1, c0, stops, ..
         } => Gradient {
-            // PDF type-3 radial models one end circle + a focal point; use the
-            // larger circle `(c1, r1)` as the outer circle and `c0` as the focus.
+            // Detection guarantees r0 == 0 and c0 strictly inside (c1, r1): PDF
+            // type-3 radial models the outer circle plus its focus exactly.
             kind: GradKind::Radial {
                 cx: c1.0,
                 cy: c1.1,

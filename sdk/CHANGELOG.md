@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.30] - 2026-12-16
+
+### Fixed
+
+- Route non-unit or unordered stops, nonzero inner radii and outside radial
+  foci to the exact raster sampler. Native pad shadings now require ordered
+  zero-to-one stops, uniform alpha and a strictly contained zero-radius focus. Public
+  TypeScript SDK API unchanged.
+
 ## [0.126.29] - 2026-12-16
 
 ### Fixed

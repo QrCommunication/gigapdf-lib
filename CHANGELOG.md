@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.30] - 2026-12-16
+
+### Fixed
+
+- Restrict native COLRv1 pad shadings to monotonic stops contained in a
+  zero-to-one domain, uniform alpha and radial gradients with zero inner radius
+  and a focus strictly inside the outer circle. All other geometries use exact
+  per-pixel sampling, with Var deltas resolved through the same leaf parser as
+  rendering. Public TypeScript SDK API unchanged.
+
 ## [0.126.29] - 2026-12-16
 
 ### Fixed

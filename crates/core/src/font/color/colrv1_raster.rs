@@ -1232,6 +1232,63 @@ mod tests {
     }
 
     #[test]
+    fn pad_radial_inner_radius_uses_raster() {
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(1, |p| {
+            p.radial((500, 500), 100, (500, 500), 500, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+        });
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(cg.needs_raster(7), "nonzero inner radius needs raster sampling");
+    }
+
+    #[test]
+    fn pad_radial_zero_inner_radius_stays_native() {
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(1, |p| {
+            p.radial((500, 500), 0, (500, 500), 500, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+        });
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(!cg.needs_raster(7));
+    }
+
+    #[test]
+    fn pad_radial_focus_outside_outer_circle_uses_raster() {
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(1, |p| {
+            p.radial((0, 0), 0, (100, 0), 50, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+        });
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(cg.needs_raster(7), "outside focus needs transparent cone handling");
+    }
+
+    #[test]
+    fn pad_radial_tangent_or_degenerate_focus_uses_raster() {
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        for (c1, r1) in [((300, 400), 500), ((0, 0), 0)] {
+            let mut pb = PaintBuf::new();
+            let root = pb.glyph(1, |p| {
+                p.radial((0, 0), 0, c1, r1, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+            });
+            let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+            assert!(cg.needs_raster(7), "focus must be strictly inside outer circle");
+        }
+    }
+
+    #[test]
+    fn pad_stop_domain_outside_unit_interval_uses_raster() {
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(1, |p| {
+            p.linear((0, 0), (1000, 0), (0, 1000), &[(0.2, 0, 1.0), (1.5, 1, 1.0)])
+        });
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(cg.needs_raster(7), "native stops must span exactly zero to one");
+    }
+
+    #[test]
     fn linear_repeat_and_reflect_reach_raster() {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
