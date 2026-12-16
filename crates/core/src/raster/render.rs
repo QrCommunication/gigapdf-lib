@@ -805,10 +805,16 @@ fn stroke_edges(
                 continue;
             }
 
-            let mut phase = (dash_phase.max(0.0) + travelled) % total;
+            let mut travelled_phase = travelled % total;
+            if travelled_phase <= 1e-9 {
+                travelled_phase = 0.0;
+            }
+            let mut phase = (dash_phase.max(0.0) + travelled_phase) % total;
             let mut index = 0usize;
             for _ in 0..pattern.len() {
-                if phase < pattern[index] {
+                if phase < pattern[index]
+                    || (phase == 0.0 && pattern[index] == 0.0 && index.is_multiple_of(2))
+                {
                     break;
                 }
                 phase -= pattern[index];
@@ -833,6 +839,9 @@ fn stroke_edges(
                         push_round_cap(&mut edges, start, half);
                         push_round_cap(&mut edges, end, half);
                     }
+                } else if index.is_multiple_of(2) && line_cap == 1 && remaining <= 1e-9 {
+                    let a = position / len;
+                    push_round_cap(&mut edges, (x0 + dx * a, y0 + dy * a), half);
                 }
                 position += step;
                 remaining -= step;
@@ -2871,6 +2880,107 @@ mod tests {
             assert_eq!(at(100, 20), [0, 0, 255], "{name}: top edge");
             assert_eq!(at(40, 50), [0, 0, 255], "{name}: closing edge");
         }
+    }
+
+    #[test]
+    fn zero_length_round_dashes_paint_dots() {
+        let edges = stroke_edges(
+            &[vec![(20.0, 100.0), (65.0, 100.0)]],
+            4.0,
+            &[0.0, 15.0],
+            0.0,
+            1,
+            0,
+            10.0,
+        );
+        assert_eq!(edges.len(), 3 * 16, "three round dots");
+        let canvas = render_content(
+            b"1 0 0 RG 4 w 1 J [0 15] 0 d 20 100 m 65 100 l S",
+            200,
+            200,
+            base(),
+            &RenderFonts::new(),
+            &RenderImages::new(),
+        );
+        let at = |x: usize| {
+            let i = (100 * 200 + x) * 4;
+            [canvas.pixels[i], canvas.pixels[i + 1], canvas.pixels[i + 2]]
+        };
+        for x in [20, 35, 50] {
+            assert_eq!(at(x), [255, 0, 0], "missing round dot at x={x}");
+        }
+        assert_eq!(at(27), [255, 255, 255], "gap between dots stays white");
+        assert_eq!(at(65), [255, 255, 255], "path endpoint stays white");
+    }
+
+    #[test]
+    fn positive_dash_phase_does_not_emit_leading_zero_length_dot() {
+        let canvas = render_content(
+            b"1 0 0 RG 4 w 1 J [0 15] 0.000000001 d 20 100 m 65 100 l S",
+            200,
+            200,
+            base(),
+            &RenderFonts::new(),
+            &RenderImages::new(),
+        );
+        let i = (100 * 200 + 20) * 4;
+        assert_eq!(
+            &canvas.pixels[i..i + 3],
+            &[255, 255, 255],
+            "a positive phase starts after the zero-length dash"
+        );
+    }
+
+    #[test]
+    fn positive_dash_phase_survives_later_segment_boundaries() {
+        let canvas = render_content(
+            b"1 0 0 RG 4 w 1 J [0 15] 0.0000000001 d 20 100 m 35 100 l 50 100 l S",
+            200,
+            200,
+            base(),
+            &RenderFonts::new(),
+            &RenderImages::new(),
+        );
+        let i = (100 * 200 + 35) * 4;
+        assert_eq!(
+            &canvas.pixels[i..i + 3],
+            &[255, 255, 255],
+            "roundoff tolerance must not erase the user's positive phase"
+        );
+    }
+
+    #[test]
+    fn nonzero_dashes_continue_across_segment_boundaries() {
+        let edges = stroke_edges(
+            &[vec![(0.0, 0.0), (3.0, 0.0), (5.0, 0.0), (8.0, 0.0)]],
+            2.0,
+            &[3.0, 2.0],
+            0.0,
+            0,
+            0,
+            10.0,
+        );
+        assert_eq!(edges.len(), 2 * 4, "two ordinary dash quads");
+    }
+
+    #[test]
+    fn zero_length_round_dashes_survive_accumulated_phase_roundoff() {
+        let edges = stroke_edges(
+            &[vec![
+                (0.0, 0.0),
+                (0.1, 0.0),
+                (0.2, 0.0),
+                (0.30000000000000004, 0.0),
+                (0.4, 0.0),
+            ]],
+            1.0,
+            &[0.0, 0.3],
+            0.0,
+            1,
+            0,
+            10.0,
+        );
+        assert_eq!(edges.len(), 2 * 16, "dots at both cycle boundaries");
     }
 
     #[test]

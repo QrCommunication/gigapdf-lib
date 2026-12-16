@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.38] - 2026-12-16
+
+### Fixed
+
+- Render zero-length dash elements with round caps as dots instead of dropping
+  them or joining them into solid lines. Honour the initial zero-length dash,
+  preserve strictly positive phases and tolerate accumulated floating-point
+  roundoff only at later segment boundaries. Other caps, ordinary dashes and
+  path endpoints are unchanged. Public TypeScript SDK API unchanged.
+
 ## [0.126.37] - 2026-12-16
 
 ### Fixed

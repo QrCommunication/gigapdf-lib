@@ -7,6 +7,18 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.38] - 2026-12-16
+
+### Fixed
+
+- Paint zero-length "on" dash elements as filled circles when round line caps
+  are active, including the initial `[0 …] 0 d` element. Preserve positive dash
+  phases without rewinding to a leading zero-length dash, and normalise only
+  floating-point roundoff at later subpath-segment boundaries so dotted curves
+  do not lose points. Butt/projecting-square caps, nonzero dashes, solid strokes
+  and an exact path endpoint retain their reference behavior. Public TypeScript
+  SDK API unchanged.
+
 ## [0.126.37] - 2026-12-16
 
 ### Fixed
