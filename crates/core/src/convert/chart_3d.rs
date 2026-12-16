@@ -10,7 +10,7 @@
 //! `bar`), `grouping`, `shape` (`box`, `cylinder`, `cone`, `coneToMax`,
 //! `pyramid`, `pyramidToMax`), `gapWidth` and `gapDepth`;
 //! `line3DChart`/`area3DChart`'s `grouping`/`gapDepth`; `pie3DChart`'s
-//! `firstSliceAng`. `overlap` is parsed but not yet applied.
+//! `firstSliceAng`. Clustered bars also honour `overlap` from -100% to 100%.
 //!
 //! **Rendering choices (not published by Excel, calibrated — do not read as
 //! spec)**: the camera distance `d = frontDiag / tan(fov/2)` with
@@ -23,6 +23,8 @@
 //! top = `lighten(c, 0.2)`, side = `shade(c, 0.25)`) — the model has no
 //! gradients, so Excel's shaded faces are approximated by one colour per face;
 //! the uniform fit-to-plot scaling (95 % of the plot rectangle, centred).
+//! When clustered `overlap` changes the row spacing, bar depth is rescaled to
+//! retain `gapDepth` and the physical bounds, with series zero front-anchored.
 //! `barDir=bar` reuses every shape geometry through an oriented adapter
 //! ([`BarProj`]): the helpers keep working in virtual `x` = category, `y` =
 //! value, `z` = depth coordinates, mapped into the world box by
@@ -928,6 +930,12 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
     let (hh, zd) = (proj.hh, proj.zd);
     let gap_w = chart.gap_width_pct.unwrap_or(150.0).max(0.0);
     let gap_d = chart.gap_depth_pct.unwrap_or(150.0).max(0.0);
+    let overlap = chart
+        .overlap_pct
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-100.0, 100.0)
+        / 100.0;
     let slot = w / n_cat as f64;
     let bw = slot / (1.0 + gap_w / 100.0);
     let span = (hi - lo).max(f64::MIN_POSITIVE);
@@ -996,8 +1004,17 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
             let t = zd / (1.0 + gap_d / 100.0);
             ((zd - t) / 2.0, (zd + t) / 2.0)
         } else {
-            let row = zd / n_ser as f64;
-            let t = row / (1.0 + gap_d / 100.0);
+            // Keep the default path bit-identical. Otherwise compute the centre
+            // spacing directly from the physical depth so gapDepth cannot
+            // create a 0 × infinity product; thickness keeps rows in bounds.
+            let depth_gap = 1.0 + gap_d / 100.0;
+            let (row, t) = if overlap == 0.0 {
+                let row = zd / n_ser as f64;
+                (row, row / depth_gap)
+            } else {
+                let denom = n_ser as f64 - (n_ser - 1) as f64 * overlap;
+                (zd * (1.0 - overlap) / denom, zd / (depth_gap * denom))
+            };
             let z_front = zd - row * si as f64;
             (z_front - t, z_front)
         };
@@ -1475,6 +1492,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn front_centre_distance(blocks: &[Block]) -> f64 {
+        let centre = |si: usize| {
+            let pts = poly_points(filled_with(blocks, series_color(si))[0]);
+            let n = pts.len() as f64;
+            (
+                pts.iter().map(|p| p.0).sum::<f64>() / n,
+                pts.iter().map(|p| p.1).sum::<f64>() / n,
+            )
+        };
+        let (a, b) = (centre(0), centre(1));
+        (a.0 - b.0).hypot(a.1 - b.1)
     }
 
     /// Every segment END point of a shape (curve end points included, control
@@ -3166,6 +3196,76 @@ mod tests {
                 .zip(&side_b)
                 .any(|(pa, pb)| (pa.0 - pb.0).abs() > 1.0 || (pa.1 - pb.1).abs() > 1.0),
             "gapDepth changes the depth row extent: {side_a:?} vs {side_b:?}"
+        );
+    }
+
+    #[test]
+    fn bar3d_overlap_moves_clustered_series_depth_rows() {
+        let at = |overlap: i32| {
+            parse_chart(&bar3d_xml_vals(
+                None,
+                None,
+                (10.0, 30.0),
+                (10.0, 30.0),
+                "",
+                &format!(r#"<c:overlap val="{overlap}"/>"#),
+            ))
+        };
+        let normal = front_centre_distance(&at(0));
+        assert!(normal > 1.0, "clustered series start in distinct rows");
+        assert!(
+            front_centre_distance(&at(100)) < 1e-6,
+            "100% overlap places both series in the same depth row"
+        );
+        assert!(
+            front_centre_distance(&at(-100)) > normal * 1.2,
+            "negative overlap separates the depth rows further"
+        );
+    }
+
+    #[test]
+    fn bar3d_non_finite_gap_depth_keeps_geometry_finite() {
+        for overlap in [0, 50, 100, -100] {
+            let blocks = parse_chart(&bar3d_xml(
+                None,
+                None,
+                &format!(
+                    r#"<c:gapDepth val="1e999"/><c:overlap val="{overlap}"/>"#
+                ),
+            ));
+            for s in shapes(&blocks) {
+                for p in all_endpoints(s) {
+                    assert!(
+                        p.0.is_finite() && p.1.is_finite(),
+                        "overlap={overlap}: non-finite point in {:?}",
+                        s.segments
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bar3d_horizontal_overlap_moves_clustered_series_depth_rows() {
+        let at = |overlap: i32| {
+            parse_chart(&bar3d_h_xml(
+                None,
+                None,
+                (10.0, 30.0),
+                (10.0, 30.0),
+                "",
+                &format!(r#"<c:overlap val="{overlap}"/>"#),
+            ))
+        };
+        let normal = front_centre_distance(&at(0));
+        assert!(normal > 1.0, "clustered series start in distinct rows");
+        assert!(
+            front_centre_distance(&at(100)) < 1e-6,
+            "100% overlap places both series in the same depth row"
+        );
+        assert!(
+            front_centre_distance(&at(-100)) > normal * 1.2,
+            "negative overlap separates the depth rows further"
         );
     }
 

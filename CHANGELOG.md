@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.39] - 2026-12-16
+
+### Fixed
+
+- Apply OOXML `c:overlap` and legacy BIFF `pcOverlap` to clustered 3D bars.
+  Positive values bring series depth rows together, with 100% sharing one row;
+  negative values separate them further. `gapDepth`, the physical plot bounds,
+  horizontal bars, stacked/percent-stacked groups and the default zero-overlap
+  geometry retain their behavior. Public TypeScript SDK API unchanged.
+
 ## [0.126.38] - 2026-12-16
 
 ### Fixed

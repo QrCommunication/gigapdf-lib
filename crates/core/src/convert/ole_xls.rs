@@ -1585,8 +1585,7 @@ struct RawChartSeries {
 struct LegacyBarOptions {
     /// `pcGap` → the engine's `gap_width_pct`.
     gap_width_pct: Option<f64>,
-    /// `pcOverlap` → the engine's `overlap_pct` (transposed even though the
-    /// 3D renderer does not apply it yet).
+    /// `pcOverlap` → the engine's `overlap_pct`, applied by the 3D renderer.
     overlap_pct: Option<f64>,
     /// `fTranspose` (bit 0): horizontal bars.
     transpose: bool,

@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.39] - 2026-12-16
+
+### Fixed
+
+- Honour `overlap` for clustered 3D bars imported from OOXML and legacy XLS.
+  Series now share one depth row at 100%, separate further at negative values
+  and retain the previous geometry at the default 0%. Horizontal and stacked
+  charts are preserved. Public TypeScript SDK API unchanged.
+
 ## [0.126.38] - 2026-12-16
 
 ### Fixed
