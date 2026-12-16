@@ -15422,6 +15422,11 @@ impl Document {
         // Map a font-unit point through a layer's affine `t`, then to PDF page
         // space (Y-up; glyph y=0 sits on `baseline`). Font outlines are already
         // Y-up like PDF, so no flip.
+        let clip_box = colors.clip_box(base_gid);
+        if clip_box.is_some_and(|c| c[2] <= c[0] || c[3] <= c[1]) {
+            return Ok(advance);
+        }
+        let mut glyph_ops = Vec::new();
         for layer in layers {
             let contours = face.glyph_polygons(layer.gid);
             if contours.is_empty() {
@@ -15529,7 +15534,28 @@ impl Document {
             // then the uniform fill opacity.
             let ops = self.with_blend(page_no, fill_ops, layer.blend)?;
             let ops = self.with_opacity(page_no, ops, opacity)?;
+            glyph_ops.extend_from_slice(&ops);
+        }
+        if glyph_ops.is_empty() {
+            return Ok(advance);
+        }
+        if let Some(c) = clip_box {
+            let mut ops = b"q\n".to_vec();
+            ops.extend_from_slice(
+                format!(
+                    "{} {} {} {} re\nW n\n",
+                    num(x + c[0] * s),
+                    num(baseline + c[1] * s),
+                    num((c[2] - c[0]) * s),
+                    num((c[3] - c[1]) * s)
+                )
+                .as_bytes(),
+            );
+            ops.extend_from_slice(&glyph_ops);
+            ops.extend_from_slice(b"Q\n");
             self.append_page_content(page_no, &ops)?;
+        } else {
+            self.append_page_content(page_no, &glyph_ops)?;
         }
         Ok(advance)
     }
@@ -33123,6 +33149,58 @@ mod tests {
             .find(|&g| !face.glyph_polygons(g).is_empty())
             .expect("a glyph with an outline");
         (face, gid)
+    }
+
+    #[test]
+    fn draw_colrv1_root_clip_wraps_native_layers() {
+        let (face, gid) = colrv1_test_face();
+        let g = gid.to_be_bytes();
+        let one = 0x4000u16.to_be_bytes();
+        let mut colr: Vec<u8> = vec![0, 1, 0, 0];
+        colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 34]);
+        colr.extend_from_slice(&[0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 55]);
+        colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 1, g[0], g[1], 0, 0, 0, 10]);
+        colr.extend_from_slice(&[10, 0, 0, 6, g[0], g[1]]);
+        colr.extend_from_slice(&[2, 0, 0]);
+        colr.extend_from_slice(&one);
+        assert_eq!(colr.len(), 55);
+        colr.extend_from_slice(&[1, 0, 0, 0, 1]);
+        colr.extend_from_slice(&g);
+        colr.extend_from_slice(&g);
+        colr.extend_from_slice(&[0, 0, 12]);
+        colr.push(1);
+        for value in [-100i16, -200, 500, 600] {
+            colr.extend_from_slice(&value.to_be_bytes());
+        }
+        let cpal = vec![0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 14, 0, 0, 0, 0, 255, 255];
+        let colors = crate::font::color::Colrv1::parse(&colr, &cpal).expect("v1 parsed");
+        assert!(!colors.needs_raster(gid));
+
+        let mut doc = Document::open(&crate::convert::reverse::txt_to_pdf("clip host")).unwrap();
+        doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 200.0, 40.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        let s = 40.0 / face.units_per_em().max(1.0);
+        let rect = format!(
+            "{} {} {} {} re\nW n\n",
+            crate::content::num(100.0 - 100.0 * s),
+            crate::content::num(200.0 - 200.0 * s),
+            crate::content::num(600.0 * s),
+            crate::content::num(800.0 * s),
+        );
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        assert!(content.contains(&rect), "root clip in page space: {content}");
+        assert!(doc.page_images_painted(1).is_empty(), "layers stay native");
+
+        let mut empty_colr = colr.clone();
+        empty_colr[72..74].copy_from_slice(&(-100i16).to_be_bytes());
+        let empty = crate::font::color::Colrv1::parse(&empty_colr, &cpal).unwrap();
+        let before = doc.page_content(1).unwrap();
+        doc.draw_colrv1_glyph(1, &face, &empty, gid, 100.0, 200.0, 40.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!(doc.page_content(1).unwrap(), before, "empty clip draws nothing");
     }
 
     #[test]

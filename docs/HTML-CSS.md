@@ -444,8 +444,9 @@ glyph outline filled with its palette colour — right where the text flows.
 Non-colour characters in the same run still render as ordinary text. **Apple
 `sbix` bitmap emoji** are also drawn (the glyph's PNG is placed on the baseline).
 This works in every output (HTML→PDF and, since COLR layers are vector, the
-rasterized `renderPage` too). Not drawn: COLRv1 gradient glyphs and `CBDT/CBLC`
-bitmap strikes.
+rasterized `renderPage` too). COLRv1 gradients, composites and transforms are
+also painted, with static and variable root `ClipList`/`ClipBox` bounds honoured.
+Not drawn: `CBDT/CBLC` bitmap strikes.
 
 ---
 

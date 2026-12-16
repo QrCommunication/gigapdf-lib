@@ -175,6 +175,10 @@ All sweeps and varying-alpha gradients use per-pixel stop interpolation; native
 pad shadings also require ordered stops in a zero-to-one domain plus a contained
 zero-radius radial focus strictly inside the outer circle. Raster
 refusal emits no approximate native blend, mean-alpha or sweep-sector fallback.
+COLRv1 `ClipList`/`ClipBox` static and variable bounds are resolved with outward
+rounding and binary record lookup. A root clip wraps native vector layers or
+defines the raster surface; empty boxes draw nothing. Referenced
+`PaintColrGlyph` graphs reuse their paint definitions without forcing raster output.
 Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.

@@ -471,6 +471,8 @@ pub struct Colrv1 {
     base_paints: Vec<(u16, u32)>,
     /// Absolute offset of the `LayerList` (or 0 if absent).
     layer_list_off: u32,
+    /// Absolute offset of the optional `ClipList`.
+    clip_list_off: u32,
     /// Palette 0 entries as RGBA in `0..=1` (shared with COLRv0's CPAL parse).
     palette: Vec<[f64; 4]>,
     /// Variation deltas for `PaintVar*` formats: the `ItemVariationStore` plus
@@ -493,6 +495,7 @@ impl Colrv1 {
         // BaseGlyphList, LayerList, ClipList, then VarIdxMap + ItemVariationStore.
         let base_list_off = be32(colr, 14) as usize;
         let layer_list_off = be32(colr, 18);
+        let clip_list_off = be32(colr, 22);
         let var_idx_map_off = be32(colr, 26) as usize;
         let var_store_off = be32(colr, 30) as usize;
 
@@ -531,6 +534,7 @@ impl Colrv1 {
             colr: colr.to_vec(),
             base_paints,
             layer_list_off,
+            clip_list_off,
             palette,
             var,
             coords: Vec::new(),
@@ -555,6 +559,72 @@ impl Colrv1 {
             Some(v) => v.delta(var_index_base + field, &self.coords),
             None => 0.0,
         }
+    }
+
+    /// Resolved `(x_min, y_min, x_max, y_max)` bounds in font units. Variable
+    /// boxes expand outward after applying deltas, as required by OpenType.
+    pub(crate) fn clip_box(&self, base_gid: u16) -> Option<[f64; 4]> {
+        let d = &self.colr;
+        let list = self.clip_list_off as usize;
+        if list == 0 || d.get(list) != Some(&1) {
+            return None;
+        }
+        let records = list.checked_add(5)?;
+        if records > d.len() {
+            return None;
+        }
+        let count = (be32(d, list + 1) as usize).min((d.len() - records) / 7);
+        let mut low = 0usize;
+        let mut high = count;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let start = be16(d, records + mid * 7);
+            if start <= base_gid {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let record = records + low.checked_sub(1)? * 7;
+        let start = be16(d, record);
+        let end = be16(d, record + 2);
+        if start > end || base_gid > end {
+            return None;
+        }
+        let relative = be24(d, record + 4) as usize;
+        if relative == 0 {
+            return None;
+        }
+        let off = list.checked_add(relative)?;
+        let format = *d.get(off)?;
+        let size = match format {
+            1 => 9,
+            2 => 13,
+            _ => return None,
+        };
+        if off.checked_add(size)? > d.len() {
+            return None;
+        }
+        let mut bounds = [
+            bei16(d, off + 1) as f64,
+            bei16(d, off + 3) as f64,
+            bei16(d, off + 5) as f64,
+            bei16(d, off + 7) as f64,
+        ];
+        if format == 2 {
+            let var_index = be32(d, off + 9);
+            if var_index != 0xFFFF_FFFF && var_index > 0xFFFF_FFFC {
+                return None;
+            }
+            for (field, value) in bounds.iter_mut().enumerate() {
+                *value += self.delta(var_index, field as u32);
+            }
+            bounds[0] = bounds[0].floor();
+            bounds[1] = bounds[1].floor();
+            bounds[2] = bounds[2].ceil();
+            bounds[3] = bounds[3].ceil();
+        }
+        bounds.iter().all(|v| v.is_finite()).then_some(bounds)
     }
 
     /// Resolve a CPAL `(palette_index, alpha_factor)` to `(rgb, alpha, fg?)`.
@@ -2054,6 +2124,101 @@ mod tests {
         h
     }
 
+    fn append_clip_list(
+        colr: &mut Vec<u8>,
+        clips: &[(u16, u16, [i16; 4], Option<u32>)],
+    ) {
+        let list = colr.len();
+        colr[22..26].copy_from_slice(&(list as u32).to_be_bytes());
+        colr.push(1);
+        colr.extend_from_slice(&(clips.len() as u32).to_be_bytes());
+        let mut records = Vec::new();
+        for &(start, end, _, _) in clips {
+            records.push(colr.len());
+            colr.extend_from_slice(&start.to_be_bytes());
+            colr.extend_from_slice(&end.to_be_bytes());
+            colr.extend_from_slice(&[0, 0, 0]);
+        }
+        for (record, &(_, _, bounds, var_index)) in records.into_iter().zip(clips) {
+            let clip_box = colr.len();
+            let relative = (clip_box - list) as u32;
+            colr[record + 4..record + 7].copy_from_slice(&relative.to_be_bytes()[1..]);
+            colr.push(if var_index.is_some() { 2 } else { 1 });
+            for value in bounds {
+                colr.extend_from_slice(&value.to_be_bytes());
+            }
+            if let Some(index) = var_index {
+                colr.extend_from_slice(&index.to_be_bytes());
+            }
+        }
+    }
+
+    fn append_var_deltas(colr: &mut Vec<u8>, deltas: &[i16]) {
+        let store = colr.len();
+        colr[30..34].copy_from_slice(&(store as u32).to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&12u32.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&22u32.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&0u16.to_be_bytes());
+        colr.extend_from_slice(&0x4000u16.to_be_bytes());
+        colr.extend_from_slice(&0x4000u16.to_be_bytes());
+        colr.extend_from_slice(&(deltas.len() as u16).to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&1u16.to_be_bytes());
+        colr.extend_from_slice(&0u16.to_be_bytes());
+        for delta in deltas {
+            colr.extend_from_slice(&delta.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn colrv1_clip_list_resolves_inclusive_glyph_ranges() {
+        let (mut colr, cpal) = colrv1_fixture();
+        append_clip_list(
+            &mut colr,
+            &[
+                (7, 8, [10, 20, 110, 120], None),
+                (10, 10, [-5, -10, 500, 600], None),
+            ],
+        );
+        let cg = Colrv1::parse(&colr, &cpal).expect("v1 parsed");
+        assert_eq!(cg.clip_box(7), Some([10.0, 20.0, 110.0, 120.0]));
+        assert_eq!(cg.clip_box(8), Some([10.0, 20.0, 110.0, 120.0]));
+        assert_eq!(cg.clip_box(10), Some([-5.0, -10.0, 500.0, 600.0]));
+        assert_eq!(cg.clip_box(9), None);
+        assert_eq!(cg.clip_box(11), None);
+    }
+
+    #[test]
+    fn colrv1_variable_clip_expands_fractional_bounds_outward() {
+        let (mut colr, cpal) = colrv1_fixture();
+        append_clip_list(&mut colr, &[(7, 7, [10, 20, 110, 120], Some(0))]);
+        append_var_deltas(&mut colr, &[-1, -1, 1, 1]);
+        let cg = Colrv1::parse(&colr, &cpal)
+            .expect("v1 parsed")
+            .with_coords(vec![0.5]);
+        assert_eq!(cg.clip_box(7), Some([9.0, 19.0, 111.0, 121.0]));
+    }
+
+    #[test]
+    fn colrv1_degenerate_clip_box_is_preserved() {
+        let (mut colr, cpal) = colrv1_fixture();
+        append_clip_list(&mut colr, &[(7, 7, [0, 0, 0, 100], None)]);
+        let cg = Colrv1::parse(&colr, &cpal).expect("v1 parsed");
+        assert_eq!(cg.clip_box(7), Some([0.0, 0.0, 0.0, 100.0]));
+    }
+
+    #[test]
+    fn colrv1_invalid_clip_offset_is_ignored() {
+        let (mut colr, cpal) = colrv1_fixture();
+        append_clip_list(&mut colr, &[(7, 7, [0, 0, 100, 100], None)]);
+        colr[22..26].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(Colrv1::parse(&colr, &cpal).unwrap().clip_box(7), None);
+    }
+
     #[test]
     fn colrv1_sweep_gradient_flattened() {
         // base gid 3 → PaintGlyph(3) → PaintSweepGradient(start 0°, end 180°,
@@ -2372,6 +2537,7 @@ mod tests {
             colr,
             base_paints,
             layer_list_off: 0,
+            clip_list_off: 0,
             palette: Vec::new(),
             var: None,
             coords: Vec::new(),

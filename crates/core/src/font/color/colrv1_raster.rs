@@ -279,29 +279,44 @@ impl Colrv1 {
         }
         let s = size / face.units_per_em().max(1.0);
 
-        // Bounding box in PDF user space: union of every flattened layer's
-        // transformed glyph contour (reuses the parent's budgeted tree walk).
-        let layers = self.layers(base_gid)?;
-        let mut b = [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ];
-        for layer in &layers {
-            let t = layer.transform;
-            for contour in face.glyph_polygons(layer.gid) {
-                for (fx, fy) in contour {
-                    let (tx, ty) = map(&t, fx, fy);
-                    let (px, py) = (x + tx * s, baseline + ty * s);
-                    b[0] = b[0].min(px);
-                    b[1] = b[1].min(py);
-                    b[2] = b[2].max(px);
-                    b[3] = b[3].max(py);
-                }
+        // A root ClipBox directly defines the drawing surface. Otherwise derive
+        // bounds from the transformed outlines, using the same budgeted walk as
+        // native output.
+        let root_clip = self.clip_box(base_gid);
+        if root_clip.is_some() {
+            let layers = self.layers(base_gid)?;
+            if layers
+                .iter()
+                .all(|layer| face.glyph_polygons(layer.gid).is_empty())
+            {
+                return None;
             }
         }
-        let (bx0, by0, bx1, by1) = (b[0], b[1], b[2], b[3]);
+        let (bx0, by0, bx1, by1) = if let Some(c) = root_clip {
+            (x + c[0] * s, baseline + c[1] * s, x + c[2] * s, baseline + c[3] * s)
+        } else {
+            let layers = self.layers(base_gid)?;
+            let mut b = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for layer in &layers {
+                let t = layer.transform;
+                for contour in face.glyph_polygons(layer.gid) {
+                    for (fx, fy) in contour {
+                        let (tx, ty) = map(&t, fx, fy);
+                        let (px, py) = (x + tx * s, baseline + ty * s);
+                        b[0] = b[0].min(px);
+                        b[1] = b[1].min(py);
+                        b[2] = b[2].max(px);
+                        b[3] = b[3].max(py);
+                    }
+                }
+            }
+            (b[0], b[1], b[2], b[3])
+        };
         if ![bx0, by0, bx1, by1].iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -1078,6 +1093,29 @@ mod tests {
         }
     }
 
+    fn with_clip_list(mut colr: Vec<u8>, clips: &[(u16, u16, [i16; 4])]) -> Vec<u8> {
+        let list = colr.len();
+        colr[22..26].copy_from_slice(&(list as u32).to_be_bytes());
+        colr.push(1);
+        colr.extend_from_slice(&(clips.len() as u32).to_be_bytes());
+        let mut records = Vec::new();
+        for &(start, end, _) in clips {
+            records.push(colr.len());
+            colr.extend_from_slice(&start.to_be_bytes());
+            colr.extend_from_slice(&end.to_be_bytes());
+            colr.extend_from_slice(&[0, 0, 0]);
+        }
+        for (record, &(_, _, bounds)) in records.into_iter().zip(clips) {
+            let relative = (colr.len() - list) as u32;
+            colr[record + 4..record + 7].copy_from_slice(&relative.to_be_bytes()[1..]);
+            colr.push(1);
+            for value in bounds {
+                colr.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        colr
+    }
+
     fn render(cg: &Colrv1, face: &TrueTypeFont, gid: u16, size: f64) -> DecodedImage {
         let r = cg
             .raster_glyph(gid, face, 0.0, 0.0, size, [0.0, 0.0, 0.0])
@@ -1424,6 +1462,69 @@ mod tests {
         assert!((r.width - 10.0).abs() < 1e-6);
         let img = decode_png(&r.png).unwrap();
         assert_eq!(px(&img, 40, 40), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn root_clip_box_defines_the_raster_surface() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(1, |p| p.solid(0, 1.0));
+        let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [100, 200, 400, 600])]);
+        let cg = Colrv1::parse(&colr, &cpal).unwrap();
+        assert!(!cg.needs_raster(7), "a root clip remains native in PDF output");
+        let r = cg
+            .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!([r.x, r.y, r.width, r.height], [1.0, 2.0, 3.0, 4.0]);
+        let img = decode_png(&r.png).unwrap();
+        assert_eq!((img.width, img.height), (24, 32));
+        assert_eq!(px(&img, 12, 16), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn clipped_transparent_paint_does_not_emit_a_raster() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.sweep((0, 0), 0.0, 1.0, &[(0.0, 0, 1.0), (1.0, 0, 1.0)]);
+        let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [0, 0, 1000, 1000])]);
+        let cg = Colrv1::parse(&colr, &cpal).unwrap();
+        assert!(cg.needs_raster(7));
+        assert!(cg
+            .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
+            .is_none());
+    }
+
+    #[test]
+    fn clipped_empty_outlines_do_not_emit_a_raster() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(0, |p| p.solid(0, 1.0));
+        let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [0, 0, 1000, 1000])]);
+        let cg = Colrv1::parse(&colr, &cpal).unwrap();
+        assert!(cg
+            .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
+            .is_none());
+    }
+
+    #[test]
+    fn referenced_colr_glyph_clip_does_not_clip_reuse() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[0, 255, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let inner = pb.glyph(1, |p| p.solid(0, 1.0));
+        let root = pb.colr_glyph(9);
+        let colr = with_clip_list(
+            pb.finalize(&[(7, root), (9, inner)]),
+            &[(9, 9, [0, 0, 500, 1000])],
+        );
+        let cg = Colrv1::parse(&colr, &cpal).unwrap();
+        assert!(!cg.needs_raster(7), "a referenced ClipBox is not a paint node");
+        let img = render(&cg, &face, 7, 10.0);
+        assert_eq!(px(&img, 20, 40), [0, 255, 0, 255]);
+        assert_eq!(px(&img, 60, 40), [0, 255, 0, 255]);
     }
 
     /// PaintColrGlyph paints another base glyph's graph in place.

@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.31] - 2026-12-16
+
+### Fixed
+
+- Apply COLRv1 static and variable root `ClipBox` bounds to native and raster
+  output. Root clips keep simple glyphs vectorial or define the raster surface,
+  empty boxes draw nothing and binary record lookup avoids linear scans.
+  Referenced `PaintColrGlyph` graphs retain their existing rendering path.
+  Public TypeScript SDK API unchanged.
+
 ## [0.126.30] - 2026-12-16
 
 ### Fixed

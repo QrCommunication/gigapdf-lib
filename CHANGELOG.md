@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.31] - 2026-12-16
+
+### Fixed
+
+- Honour COLRv1 `ClipList` and `ClipBox` formats 1 and 2, including inclusive
+  glyph ranges and Var deltas rounded outward. Root clips retain native PDF
+  vectors and define the raster drawing surface; degenerate boxes render nothing.
+  Clip lookup is binary, referenced `PaintColrGlyph` graphs stay native unless
+  their paints require rasterization, and malformed offsets are ignored safely.
+  Public TypeScript SDK API unchanged.
+
 ## [0.126.30] - 2026-12-16
 
 ### Fixed
