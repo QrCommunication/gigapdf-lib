@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.37] - 2026-12-16
+
+### Fixed
+
+- Decode baseline JPEG scans with `DRI`/`RST` restart markers correctly:
+  byte-align at each interval, validate the cyclic marker sequence and reset
+  DC predictors. Valid restart-marker photos no longer disappear from rendered
+  PDFs; other JPEG paths and the public TypeScript SDK API are unchanged.
+
 ## [0.126.36] - 2026-12-16
 
 ### Fixed

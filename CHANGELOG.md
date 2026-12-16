@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.37] - 2026-12-16
+
+### Fixed
+
+- Honour JPEG `DRI`/`RST` restart intervals in baseline Huffman scans. The
+  decoder now aligns to the next byte, validates the cyclic `RST0`–`RST7`
+  markers and resets every DC predictor at each interval instead of returning
+  no image or losing synchronisation. JPEGs without restart markers and the
+  progressive/arithmetic paths are unchanged. Public TypeScript SDK API
+  unchanged.
+
 ## [0.126.36] - 2026-12-16
 
 ### Fixed

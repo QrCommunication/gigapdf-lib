@@ -471,6 +471,18 @@ impl<'a> BitReader<'a> {
         self.nbits -= 1;
         (self.acc >> self.nbits) & 1
     }
+    fn restart(&mut self, marker: u8) -> Option<()> {
+        self.acc = 0;
+        self.nbits = 0;
+        while self.data.get(self.pos) == Some(&0xFF) && self.data.get(self.pos + 1) == Some(&0xFF) {
+            self.pos += 1;
+        }
+        if self.data.get(self.pos) != Some(&0xFF) || self.data.get(self.pos + 1) != Some(&marker) {
+            return None;
+        }
+        self.pos += 2;
+        Some(())
+    }
     fn receive(&mut self, n: u8) -> i32 {
         let mut v = 0i32;
         for _ in 0..n {
@@ -748,6 +760,7 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 // Baseline: a single interleaved scan decodes the whole image.
                 return decode_scan(
                     data, pos, width, height, &mut comps, &quant, &dc_tabs, &ac_tabs,
+                    restart_interval,
                 );
             }
             0xD0..=0xD7 => continue, // standalone restart (shouldn't appear here)
@@ -835,6 +848,7 @@ fn decode_scan(
     quant: &[[u16; 64]; 4],
     dc_tabs: &[HuffTable],
     ac_tabs: &[HuffTable],
+    restart_interval: usize,
 ) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || height == 0 || comps.is_empty() {
         return None;
@@ -849,8 +863,16 @@ fn decode_scan(
     let mut planes: Vec<Vec<f32>> = comps.iter().map(|_| vec![0f32; w * h]).collect();
 
     let mut br = BitReader::new(&data[start..]);
+    let mut mcu_index = 0usize;
     for my in 0..mcus_y {
         for mx in 0..mcus_x {
+            if restart_interval > 0 && mcu_index > 0 && mcu_index.is_multiple_of(restart_interval) {
+                let restart_number = mcu_index / restart_interval - 1;
+                br.restart(0xD0 + (restart_number % 8) as u8)?;
+                for c in comps.iter_mut() {
+                    c.pred = 0;
+                }
+            }
             for (ci, c) in comps.iter_mut().enumerate() {
                 let (ch, cv) = (c.h as usize, c.v as usize);
                 let sx = hmax / ch;
@@ -872,6 +894,7 @@ fn decode_scan(
                     }
                 }
             }
+            mcu_index += 1;
         }
     }
 
@@ -2245,6 +2268,27 @@ mod tests {
         assert!(encode_jpeg(0, 0, &[], 90).is_empty());
         assert!(encode_jpeg(2, 2, &[0; 3], 90).is_empty());
         assert!(decode_jpeg(&[0, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn baseline_restart_markers_decode_and_reset_predictors() {
+        let data = include_bytes!("../../../../fixtures/restart-interval.jpg");
+        let (w, h, rgba) = decode_jpeg(data).expect("baseline JPEG with restart markers decodes");
+        assert_eq!((w, h), (195, 204));
+        let references = [
+            (150usize, 100usize, [120, 169, 210]),
+            (90, 80, [172, 211, 250]),
+            (100, 50, [252, 248, 245]),
+            (194, 100, [0, 0, 0]),
+        ];
+        for (x, y, expected) in references {
+            let i = (y * w as usize + x) * 4;
+            for c in 0..3 {
+                let error = (rgba[i + c] as i32 - expected[c]).abs();
+                assert!(error <= 24, "pixel ({x},{y}) channel {c}: got {}, expected {}", rgba[i + c], expected[c]);
+            }
+            assert_eq!(rgba[i + 3], 255);
+        }
     }
 
     #[test]

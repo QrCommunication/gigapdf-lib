@@ -221,6 +221,10 @@ const pdf = giga.imageToPdf(imageBytes); // PNG/JPEG/GIF/WebP/AVIF → one A4 pa
 // (image centred, shrink-to-fit, never upscaled; empty array if not an image)
 ```
 
+The built-in JPEG decoder handles baseline, progressive and arithmetic streams.
+Baseline scans honour `DRI`/`RST` restart intervals, including byte alignment,
+the cyclic marker sequence and DC-predictor resets.
+
 ### Edit an image's alternative text
 
 ```ts
