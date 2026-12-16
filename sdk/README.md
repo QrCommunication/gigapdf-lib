@@ -179,6 +179,8 @@ COLRv1 `ClipList`/`ClipBox` static and variable bounds are resolved with outward
 rounding and binary record lookup. A root clip wraps native vector layers or
 defines the raster surface; empty boxes draw nothing. Referenced
 `PaintColrGlyph` graphs reuse their paint definitions without forcing raster output.
+COLRv1 variation indices that reach or exceed the `DeltaSetIndexMap` count use
+its last logical entry, preserving the required deltas for every variable paint.
 Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.

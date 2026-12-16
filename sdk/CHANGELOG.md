@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.32] - 2026-12-16
+
+### Fixed
+
+- Use the last `DeltaSetIndexMap` entry when a COLRv1 variation index reaches or
+  exceeds `mapCount`, as required by OpenType, rather than dropping its delta.
+  Public TypeScript SDK API unchanged.
+
 ## [0.126.31] - 2026-12-16
 
 ### Fixed

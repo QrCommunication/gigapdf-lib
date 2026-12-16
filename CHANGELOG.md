@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.32] - 2026-12-16
+
+### Fixed
+
+- Follow OpenType `DeltaSetIndexMap` fallback rules for COLRv1 variable paints:
+  an index greater than or equal to `mapCount` now uses the last logical mapping
+  entry instead of a zero delta. Valid indices, identity mapping and default
+  instances are unchanged. Public TypeScript SDK API unchanged.
+
 ## [0.126.31] - 2026-12-16
 
 ### Fixed

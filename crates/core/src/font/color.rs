@@ -1400,7 +1400,11 @@ impl VarStore {
     /// The scalar delta for variation index `var_index` at normalized `coords`.
     fn delta(&self, var_index: u32, coords: &[f64]) -> f64 {
         let (outer, inner) = if !self.index_map.is_empty() {
-            match self.index_map.get(var_index as usize) {
+            match self
+                .index_map
+                .get(var_index as usize)
+                .or_else(|| self.index_map.last())
+            {
                 Some(&oi) => (oi.0 as usize, oi.1 as usize),
                 None => return 0.0,
             }
@@ -2749,6 +2753,27 @@ mod tests {
         assert!((region_scalar(&region, &[0.25]) - 0.5).abs() < 1e-9); // rising
         assert!((region_scalar(&region, &[0.75]) - 0.5).abs() < 1e-9); // falling
         assert_eq!(region_scalar(&region, &[2.0]), 0.0); // outside support
+    }
+
+    #[test]
+    fn delta_index_beyond_map_uses_last_entry() {
+        let store = VarStore {
+            regions: vec![vec![AxisRegion {
+                start: 0.0,
+                peak: 1.0,
+                end: 1.0,
+            }]],
+            data: vec![ItemVarData {
+                region_indices: vec![0],
+                deltas: vec![10.0, 20.0],
+                region_count: 1,
+            }],
+            index_map: vec![(0, 0), (0, 1)],
+        };
+        assert_eq!(store.delta(0, &[1.0]), 10.0);
+        assert_eq!(store.delta(1, &[1.0]), 20.0);
+        assert_eq!(store.delta(2, &[1.0]), 20.0);
+        assert_eq!(store.delta(100, &[1.0]), 20.0);
     }
 
     #[test]
