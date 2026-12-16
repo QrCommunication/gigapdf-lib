@@ -161,7 +161,12 @@ omitting `/BM` or `/SMask` preserves the current value, while an explicit
 `/BM` array selects `Normal`. COLRv1 `PaintComposite` uses the complete OpenType
 mapping: values 13–23 select the separable PDF modes and 24–27 author `Hue`,
 `Saturation`, `Color` and `Luminosity` ExtGStates instead of falling back to
-`Normal`. Reconstructed blocks also expose an optional `paint_order`; positioned
+`Normal`. Every non-source-over COLRv1 `PaintComposite`, including PDF blend
+modes, is rendered as bounded straight-alpha RGBA groups with per-pixel gradient
+colours and alpha; source-over and non-composite graphs retain native vector
+output. Raster fallbacks use 8 pixels per point where budgets
+allow, at most 2048 pixels per axis, 4096 visited paint nodes and 256 MiB of
+allocations, with controlled resolution retries. Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.
 

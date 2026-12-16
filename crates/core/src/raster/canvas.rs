@@ -63,7 +63,7 @@ impl BlendMode {
         }
     }
 
-    fn apply_rgb(self, b: [f64; 3], s: [f64; 3]) -> [f64; 3] {
+    pub(crate) fn apply_rgb(self, b: [f64; 3], s: [f64; 3]) -> [f64; 3] {
         match self {
             BlendMode::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
             BlendMode::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),

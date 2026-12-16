@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.26] - 2026-12-16
+
+### Fixed
+
+- Render every non-source-over COLRv1 `PaintComposite` in isolated raster
+  groups with per-pixel gradient alpha, while retaining native vectors for
+  source-over and non-composite graphs. Bound traversal and raster memory with
+  controlled resolution retries. Public TypeScript SDK API unchanged.
+
 ## [0.126.25] - 2026-12-16
 
 ### Fixed

@@ -207,11 +207,19 @@ enum BlendMode {
 
 #[derive(Debug, Clone, Copy)]
 enum Composite {
+    Clear,
+    Src,
+    Dest,
     Over,
+    DestOver,
     In,
+    DestIn,
     Out,
+    DestOut,
     Atop,
+    DestAtop,
     Xor,
+    Plus,
     Arithmetic { k1: f64, k2: f64, k3: f64, k4: f64 },
 }
 
@@ -1292,7 +1300,7 @@ fn hard_light(cs: f32, cb: f32) -> f32 {
     }
 }
 
-/// `feComposite` Porter-Duff + arithmetic, on premultiplied colours.
+/// `feComposite` / COLRv1 Porter-Duff + arithmetic, on premultiplied colours.
 fn composite(a: &Raster, b: &Raster, op: Composite) -> Raster {
     let (w, h) = (a.w.max(b.w), a.h.max(b.h));
     let mut out = Raster::new(w, h);
@@ -1302,11 +1310,19 @@ fn composite(a: &Raster, b: &Raster, op: Composite) -> Raster {
             let d = b.get(x as i64, y as i64);
             let (sa, da) = (s[3], d[3]);
             let (fa, fb) = match op {
+                Composite::Clear => (0.0, 0.0),
+                Composite::Src => (1.0, 0.0),
+                Composite::Dest => (0.0, 1.0),
                 Composite::Over => (1.0, 1.0 - sa),
+                Composite::DestOver => (1.0 - da, 1.0),
                 Composite::In => (da, 0.0),
+                Composite::DestIn => (0.0, sa),
                 Composite::Out => (1.0 - da, 0.0),
+                Composite::DestOut => (0.0, 1.0 - sa),
                 Composite::Atop => (da, 1.0 - sa),
+                Composite::DestAtop => (1.0 - da, sa),
                 Composite::Xor => (1.0 - da, 1.0 - sa),
+                Composite::Plus => (1.0, 1.0),
                 Composite::Arithmetic { .. } => (0.0, 0.0), // handled below
             };
             let mut col = [0.0f32; 4];
@@ -1326,21 +1342,49 @@ fn composite(a: &Raster, b: &Raster, op: Composite) -> Raster {
                 }
                 col[3] = oa;
             } else {
-                let oa = sa * fa + da * fb;
+                // Clamp premultiplied channels and alpha before unpremultiplying
+                // (Plus can push both past 1.0).
+                let oa = (sa * fa + da * fb).clamp(0.0, 1.0);
                 for c in 0..3 {
-                    let prem = s[c] * sa * fa + d[c] * da * fb;
+                    let prem = (s[c] * sa * fa + d[c] * da * fb).clamp(0.0, 1.0);
                     col[c] = if oa > 0.0 {
                         (prem / oa).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
                 }
-                col[3] = oa.clamp(0.0, 1.0);
+                col[3] = oa;
             }
             out.set(x, y, col);
         }
     }
     out
+}
+
+/// COLRv1 `PaintComposite` mode → Porter-Duff operator, in OpenType spec order.
+fn colrv1_composite_op(mode: u8) -> Option<Composite> {
+    Some(match mode {
+        0 => Composite::Clear,
+        1 => Composite::Src,
+        2 => Composite::Dest,
+        3 => Composite::Over,
+        4 => Composite::DestOver,
+        5 => Composite::In,
+        6 => Composite::DestIn,
+        7 => Composite::Out,
+        8 => Composite::DestOut,
+        9 => Composite::Atop,
+        10 => Composite::DestAtop,
+        11 => Composite::Xor,
+        12 => Composite::Plus,
+        _ => return None,
+    })
+}
+
+/// Composite `src` over `backdrop` using a COLRv1 `PaintComposite` mode
+/// (OpenType ordering 0..=12); `None` for unknown modes.
+pub(crate) fn composite_colrv1(src: &Raster, backdrop: &Raster, mode: u8) -> Option<Raster> {
+    Some(composite(src, backdrop, colrv1_composite_op(mode)?))
 }
 
 /// `feComponentTransfer` — apply a per-channel transfer function.
@@ -2063,6 +2107,127 @@ mod tests {
             render_filter("a", &one_rect([1.0, 0.0, 0.0]), &filters, 1.0).expect("arithmetic");
         let c = raster.get((raster.w / 2) as i64, (raster.h / 2) as i64);
         assert!(c[3] > 0.0, "arithmetic produced output (a={})", c[3]);
+    }
+
+    // ── COLRv1 PaintComposite modes ───────────────────────────────────────────
+
+    fn solid_pixel(rgba: [f32; 4]) -> Raster {
+        let mut r = Raster::new(1, 1);
+        r.set(0, 0, rgba);
+        r
+    }
+
+    fn rgba8(r: &Raster) -> [u8; 4] {
+        let c = r.get(0, 0);
+        [
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8,
+            (c[3] * 255.0).round() as u8,
+        ]
+    }
+
+    #[test]
+    fn composite_arithmetic_reference_and_clamps() {
+        let src = solid_pixel([0.4, 0.2, 0.8, 0.5]);
+        let backdrop = solid_pixel([0.8, 0.4, 0.2, 0.5]);
+        let out = composite(
+            &src,
+            &backdrop,
+            Composite::Arithmetic {
+                k1: 0.25,
+                k2: 0.5,
+                k3: 0.25,
+                k4: 0.1,
+            },
+        );
+        assert_eq!(rgba8(&out), [152, 97, 159, 137]);
+        let saturated = composite(
+            &src,
+            &backdrop,
+            Composite::Arithmetic {
+                k1: 0.0,
+                k2: 0.0,
+                k3: 0.0,
+                k4: 2.0,
+            },
+        );
+        assert_eq!(rgba8(&saturated), [255, 255, 255, 255]);
+    }
+
+    /// All 13 COLRv1 modes, red α=.75 over blue α=.75, exact RGBA8 references.
+    #[test]
+    fn colrv1_composite_modes_rgba8() {
+        let src = solid_pixel([1.0, 0.0, 0.0, 0.75]);
+        let backdrop = solid_pixel([0.0, 0.0, 1.0, 0.75]);
+        let expected: [(u8, [u8; 4]); 13] = [
+            (0, [0, 0, 0, 0]),        // CLEAR
+            (1, [255, 0, 0, 191]),    // SRC
+            (2, [0, 0, 255, 191]),    // DEST
+            (3, [204, 0, 51, 239]),   // SRC_OVER
+            (4, [51, 0, 204, 239]),   // DEST_OVER
+            (5, [255, 0, 0, 143]),    // SRC_IN
+            (6, [0, 0, 255, 143]),    // DEST_IN
+            (7, [255, 0, 0, 48]),     // SRC_OUT
+            (8, [0, 0, 255, 48]),     // DEST_OUT
+            (9, [191, 0, 64, 191]),   // SRC_ATOP
+            (10, [64, 0, 191, 191]),  // DEST_ATOP
+            (11, [128, 0, 128, 96]),  // XOR
+            (12, [191, 0, 191, 255]), // PLUS
+        ];
+        for (mode, want) in expected {
+            let out = composite_colrv1(&src, &backdrop, mode).expect("known mode");
+            assert_eq!(rgba8(&out), want, "COLRv1 mode {mode}");
+        }
+    }
+
+    #[test]
+    fn colrv1_dest_out_uses_source_alpha() {
+        let opaque = solid_pixel([1.0, 0.0, 0.0, 1.0]);
+        let half_blue = solid_pixel([0.0, 0.0, 1.0, 0.5]);
+        let out = composite_colrv1(&opaque, &half_blue, 8).expect("DEST_OUT");
+        assert_eq!(rgba8(&out), [0, 0, 0, 0]);
+        let quarter = solid_pixel([1.0, 0.0, 0.0, 0.25]);
+        let three_quarter_blue = solid_pixel([0.0, 0.0, 1.0, 0.75]);
+        let out = composite_colrv1(&quarter, &three_quarter_blue, 8).expect("DEST_OUT");
+        assert_eq!(rgba8(&out), [0, 0, 255, 143]);
+    }
+
+    /// PLUS saturates premultiplied channels and alpha before unpremultiplying:
+    /// S=D=(204,0,0) α=.75 → (255,0,0,255), not (204,0,0,255).
+    #[test]
+    fn colrv1_plus_clamps_before_unpremultiply() {
+        let c = 204.0 / 255.0;
+        let src = solid_pixel([c, 0.0, 0.0, 0.75]);
+        let out = composite_colrv1(&src, &src, 12).expect("PLUS");
+        assert_eq!(rgba8(&out), [255, 0, 0, 255]);
+    }
+
+    /// SRC_IN keeps the source hue: gray 128 α=.5 in white α=.5 → (128,128,128,64).
+    #[test]
+    fn colrv1_src_in_gray_on_white() {
+        let g = 128.0 / 255.0;
+        let src = solid_pixel([g, g, g, 0.5]);
+        let backdrop = solid_pixel([1.0, 1.0, 1.0, 0.5]);
+        let out = composite_colrv1(&src, &backdrop, 5).expect("SRC_IN");
+        assert_eq!(rgba8(&out), [128, 128, 128, 64]);
+    }
+
+    /// XOR of two opaque layers cancels to fully transparent.
+    #[test]
+    fn colrv1_xor_opaque_is_transparent() {
+        let src = solid_pixel([1.0, 0.0, 0.0, 1.0]);
+        let backdrop = solid_pixel([0.0, 0.0, 1.0, 1.0]);
+        let out = composite_colrv1(&src, &backdrop, 11).expect("XOR");
+        assert_eq!(rgba8(&out), [0, 0, 0, 0]);
+    }
+
+    /// Modes outside the COLRv1 0..=12 range are rejected.
+    #[test]
+    fn colrv1_unknown_mode_is_none() {
+        let p = solid_pixel([1.0, 0.0, 0.0, 1.0]);
+        assert!(composite_colrv1(&p, &p, 13).is_none());
+        assert!(composite_colrv1(&p, &p, 255).is_none());
     }
 
     /// feMorphology erode shrinks coverage (the opposite of the dilate test).

@@ -6,8 +6,12 @@
 //! [`super::truetype::TrueTypeFont::glyph_polygons`]), which renders the emoji in
 //! colour regardless of viewer support and rasterizes for free.
 //!
-//! COLRv1 (gradients/transforms) is not interpreted; its v0 base/layer records
-//! still parse, so simple layered glyphs in a v1 font render in flat colour.
+//! COLRv1 (gradients/transforms/composites) is flattened to native vector
+//! layers by [`Colrv1::layers`]; glyphs whose `PaintComposite` tree needs
+//! isolated-group semantics are instead rasterized by [`Colrv1::raster_glyph`]
+//! (see [`colrv1_raster`]).
+
+mod colrv1_raster;
 
 fn be16(d: &[u8], o: usize) -> u16 {
     if o + 2 <= d.len() {
@@ -575,6 +579,219 @@ impl Colrv1 {
         Some(out)
     }
 
+    /// Whether this glyph needs an isolated raster to preserve composite-group
+    /// semantics that a flat sequence of PDF blend modes cannot represent.
+    pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
+        let Ok(idx) = self
+            .base_paints
+            .binary_search_by_key(&base_gid, |p| p.0)
+        else {
+            return false;
+        };
+        let mut budget = 4096usize;
+        self.detect_raster_composite(self.base_paints[idx].1 as usize, 0, 0, &mut budget)
+    }
+
+    /// Global visit budget for composite detection. Only plain source-over can
+    /// be flattened onto the existing page without changing group semantics.
+    fn detect_raster_composite(
+        &self,
+        off: usize,
+        depth: u8,
+        composite_depth: u8,
+        budget: &mut usize,
+    ) -> bool {
+        let d = &self.colr;
+        if depth > 64 || off == 0 || off >= d.len() {
+            return false;
+        }
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match d[off] {
+            1 => {
+                let num = d.get(off + 1).copied().unwrap_or(0) as usize;
+                let first = be32(d, off + 2) as usize;
+                let ll = self.layer_list_off as usize;
+                if ll == 0 || ll + 4 > d.len() {
+                    return false;
+                }
+                let total = be32(d, ll) as usize;
+                for i in 0..num {
+                    let li = first + i;
+                    if li >= total {
+                        break;
+                    }
+                    let po = ll + 4 + li * 4;
+                    if po + 4 > d.len() {
+                        break;
+                    }
+                    let child = ll + be32(d, po) as usize;
+                    if self.detect_raster_composite(child, depth + 1, composite_depth, budget) {
+                        return true;
+                    }
+                }
+                false
+            }
+            10 => self.detect_raster_composite(
+                off + be24(d, off + 1) as usize,
+                depth + 1,
+                composite_depth,
+                budget,
+            ),
+            11 => {
+                let gid = be16(d, off + 1);
+                let Ok(idx) = self.base_paints.binary_search_by_key(&gid, |p| p.0) else {
+                    return false;
+                };
+                self.detect_raster_composite(
+                    self.base_paints[idx].1 as usize,
+                    depth + 1,
+                    composite_depth,
+                    budget,
+                )
+            }
+            12..=31 => self.detect_raster_composite(
+                off + be24(d, off + 1) as usize,
+                depth + 1,
+                composite_depth,
+                budget,
+            ),
+            32 => {
+                let mode = d.get(off + 4).copied().unwrap_or(3);
+                if mode != 3 || composite_depth > 0 {
+                    return true;
+                }
+                let src = off + be24(d, off + 1) as usize;
+                let backdrop = off + be24(d, off + 5) as usize;
+                self.detect_raster_composite(src, depth + 1, composite_depth + 1, budget)
+                    || self.detect_raster_composite(backdrop, depth + 1, composite_depth + 1, budget)
+            }
+            _ => false,
+        }
+    }
+
+    /// Decode a solid or gradient paint into a flattened layer. Shared by the
+    /// native PDF path and the isolated raster evaluator.
+    fn leaf_layer(
+        &self,
+        off: usize,
+        ctm: Affine,
+        glyph: Option<u16>,
+        blend: BlendName,
+    ) -> Option<Colrv1Layer> {
+        let d = &self.colr;
+        let format = *d.get(off)?;
+        let g = glyph?;
+        match format {
+            2 | 3 => {
+                let pi = be16(d, off + 1);
+                let mut alpha = f2dot14(d, off + 3);
+                if format == 3 {
+                    alpha += self.delta(be32(d, off + 5), 0) / 16384.0;
+                }
+                let (rgb, a, fg) = self.cpal_color(pi, alpha.clamp(0.0, 1.0));
+                Some(Colrv1Layer {
+                    gid: g,
+                    fill: PaintFill::Solid {
+                        rgb,
+                        alpha: a,
+                        use_foreground: fg,
+                    },
+                    transform: ctm,
+                    blend,
+                })
+            }
+            4 | 5 => {
+                let cl = off + be24(d, off + 1) as usize;
+                let mut p = [
+                    bei16(d, off + 4) as f64,
+                    bei16(d, off + 6) as f64,
+                    bei16(d, off + 8) as f64,
+                    bei16(d, off + 10) as f64,
+                    bei16(d, off + 12) as f64,
+                    bei16(d, off + 14) as f64,
+                ];
+                if format == 5 {
+                    let vib = be32(d, off + 16);
+                    for (k, v) in p.iter_mut().enumerate() {
+                        *v += self.delta(vib, k as u32);
+                    }
+                }
+                let stops = self.color_line(cl, format == 5);
+                (!stops.is_empty()).then_some(Colrv1Layer {
+                    gid: g,
+                    fill: PaintFill::Linear {
+                        p0: (p[0], p[1]),
+                        p1: (p[2], p[3]),
+                        p2: (p[4], p[5]),
+                        stops,
+                    },
+                    transform: ctm,
+                    blend,
+                })
+            }
+            6 | 7 => {
+                let cl = off + be24(d, off + 1) as usize;
+                let mut v = [
+                    bei16(d, off + 4) as f64,
+                    bei16(d, off + 6) as f64,
+                    be16(d, off + 8) as f64,
+                    bei16(d, off + 10) as f64,
+                    bei16(d, off + 12) as f64,
+                    be16(d, off + 14) as f64,
+                ];
+                if format == 7 {
+                    let vib = be32(d, off + 16);
+                    for (k, val) in v.iter_mut().enumerate() {
+                        *val += self.delta(vib, k as u32);
+                    }
+                }
+                let stops = self.color_line(cl, format == 7);
+                (!stops.is_empty()).then_some(Colrv1Layer {
+                    gid: g,
+                    fill: PaintFill::Radial {
+                        c0: (v[0], v[1]),
+                        r0: v[2].max(0.0),
+                        c1: (v[3], v[4]),
+                        r1: v[5].max(0.0),
+                        stops,
+                    },
+                    transform: ctm,
+                    blend,
+                })
+            }
+            8 | 9 => {
+                let cl = off + be24(d, off + 1) as usize;
+                let mut cx = bei16(d, off + 4) as f64;
+                let mut cy = bei16(d, off + 6) as f64;
+                let mut start = f2dot14(d, off + 8);
+                let mut end = f2dot14(d, off + 10);
+                if format == 9 {
+                    let vib = be32(d, off + 12);
+                    cx += self.delta(vib, 0);
+                    cy += self.delta(vib, 1);
+                    start += self.delta(vib, 2) / 16384.0;
+                    end += self.delta(vib, 3) / 16384.0;
+                }
+                let stops = self.color_line(cl, format == 9);
+                (!stops.is_empty()).then_some(Colrv1Layer {
+                    gid: g,
+                    fill: PaintFill::Sweep {
+                        center: (cx, cy),
+                        start_angle: start * std::f64::consts::PI,
+                        end_angle: end * std::f64::consts::PI,
+                        stops,
+                    },
+                    transform: ctm,
+                    blend,
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Recursively walk a `Paint` subtree. `glyph` is the outline gid set by the
     /// nearest enclosing `PaintGlyph` (the shape a fill paints into); `blend` is
     /// the `/BM` mode inherited from an enclosing `PaintComposite` source.
@@ -587,10 +804,26 @@ impl Colrv1 {
         depth: u8,
         out: &mut Vec<Colrv1Layer>,
     ) {
+        let mut budget = 4096usize;
+        self.walk_paint_inner(off, ctm, glyph, blend, depth, out, &mut budget);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_paint_inner(
+        &self,
+        off: usize,
+        ctm: Affine,
+        glyph: Option<u16>,
+        blend: BlendName,
+        depth: u8,
+        out: &mut Vec<Colrv1Layer>,
+        budget: &mut usize,
+    ) {
         let d = &self.colr;
-        if depth > 64 || off == 0 || off >= d.len() {
-            return; // cycle guard / out of range
+        if depth > 64 || off == 0 || off >= d.len() || *budget == 0 {
+            return;
         }
+        *budget -= 1;
         let format = d[off];
         match format {
             // PaintColrLayers: a run of children in the LayerList.
@@ -612,150 +845,26 @@ impl Colrv1 {
                         break;
                     }
                     let child = ll + be32(d, po) as usize;
-                    self.walk_paint(child, ctm, glyph, blend, depth + 1, out);
+                    self.walk_paint_inner(child, ctm, glyph, blend, depth + 1, out, budget);
                 }
             }
-            // PaintSolid (2) / PaintVarSolid (3): fill `glyph` with a CPAL colour.
-            // The Var form carries a trailing `varIndexBase` whose +0 delta
-            // adjusts the alpha.
-            2 | 3 => {
-                if let Some(g) = glyph {
-                    let pi = be16(d, off + 1);
-                    let mut alpha = f2dot14(d, off + 3);
-                    if format == 3 {
-                        alpha += self.delta(be32(d, off + 5), 0) / 16384.0;
-                    }
-                    let (rgb, a, fg) = self.cpal_color(pi, alpha.clamp(0.0, 1.0));
-                    out.push(Colrv1Layer {
-                        gid: g,
-                        fill: PaintFill::Solid {
-                            rgb,
-                            alpha: a,
-                            use_foreground: fg,
-                        },
-                        transform: ctm,
-                        blend,
-                    });
-                }
-            }
-            // PaintLinearGradient (4) / Var (5). Var deltas +0..+5 adjust
-            // x0,y0,x1,y1,x2,y2 (the `varIndexBase` follows the 6 coords).
-            4 | 5 => {
-                if let Some(g) = glyph {
-                    let cl = off + be24(d, off + 1) as usize;
-                    let mut p = [
-                        bei16(d, off + 4) as f64,
-                        bei16(d, off + 6) as f64,
-                        bei16(d, off + 8) as f64,
-                        bei16(d, off + 10) as f64,
-                        bei16(d, off + 12) as f64,
-                        bei16(d, off + 14) as f64,
-                    ];
-                    if format == 5 {
-                        let vib = be32(d, off + 16);
-                        for (k, v) in p.iter_mut().enumerate() {
-                            *v += self.delta(vib, k as u32);
-                        }
-                    }
-                    let stops = self.color_line(cl, format == 5);
-                    if !stops.is_empty() {
-                        out.push(Colrv1Layer {
-                            gid: g,
-                            fill: PaintFill::Linear {
-                                p0: (p[0], p[1]),
-                                p1: (p[2], p[3]),
-                                p2: (p[4], p[5]),
-                                stops,
-                            },
-                            transform: ctm,
-                            blend,
-                        });
-                    }
-                }
-            }
-            // PaintRadialGradient (6) / Var (7). Var deltas +0..+5 adjust
-            // x0,y0,r0,x1,y1,r1.
-            6 | 7 => {
-                if let Some(g) = glyph {
-                    let cl = off + be24(d, off + 1) as usize;
-                    let mut v = [
-                        bei16(d, off + 4) as f64,
-                        bei16(d, off + 6) as f64,
-                        be16(d, off + 8) as f64,
-                        bei16(d, off + 10) as f64,
-                        bei16(d, off + 12) as f64,
-                        be16(d, off + 14) as f64,
-                    ];
-                    if format == 7 {
-                        let vib = be32(d, off + 16);
-                        for (k, val) in v.iter_mut().enumerate() {
-                            *val += self.delta(vib, k as u32);
-                        }
-                    }
-                    let stops = self.color_line(cl, format == 7);
-                    if !stops.is_empty() {
-                        out.push(Colrv1Layer {
-                            gid: g,
-                            fill: PaintFill::Radial {
-                                c0: (v[0], v[1]),
-                                r0: v[2].max(0.0),
-                                c1: (v[3], v[4]),
-                                r1: v[5].max(0.0),
-                                stops,
-                            },
-                            transform: ctm,
-                            blend,
-                        });
-                    }
-                }
-            }
-            // PaintSweepGradient (8) / Var (9): a conic sweep. Rendered as a fan
-            // of flat-coloured sectors (PDF has no native conic shading), the
-            // same approach as CSS `conic-gradient`. Var deltas +0..+3 adjust
-            // centerX,centerY,startAngle,endAngle.
-            8 | 9 => {
-                if let Some(g) = glyph {
-                    let cl = off + be24(d, off + 1) as usize;
-                    let mut cx = bei16(d, off + 4) as f64;
-                    let mut cy = bei16(d, off + 6) as f64;
-                    // Angles are F2Dot14 in counter-clockwise ×180° units.
-                    let mut start = f2dot14(d, off + 8);
-                    let mut end = f2dot14(d, off + 10);
-                    if format == 9 {
-                        let vib = be32(d, off + 12);
-                        cx += self.delta(vib, 0);
-                        cy += self.delta(vib, 1);
-                        start += self.delta(vib, 2) / 16384.0;
-                        end += self.delta(vib, 3) / 16384.0;
-                    }
-                    let stops = self.color_line(cl, format == 9);
-                    if !stops.is_empty() {
-                        out.push(Colrv1Layer {
-                            gid: g,
-                            fill: PaintFill::Sweep {
-                                center: (cx, cy),
-                                start_angle: start * std::f64::consts::PI,
-                                end_angle: end * std::f64::consts::PI,
-                                stops,
-                            },
-                            transform: ctm,
-                            blend,
-                        });
-                    }
+            2..=9 => {
+                if let Some(layer) = self.leaf_layer(off, ctm, glyph, blend) {
+                    out.push(layer);
                 }
             }
             // PaintGlyph (10): set the clip glyph, recurse into the sub-paint.
             10 => {
                 let sub = off + be24(d, off + 1) as usize;
                 let gid = be16(d, off + 4);
-                self.walk_paint(sub, ctm, Some(gid), blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm, Some(gid), blend, depth + 1, out, budget);
             }
             // PaintColrGlyph (11): paint another base glyph's graph in place.
             11 => {
                 let gid = be16(d, off + 1);
                 if let Ok(i) = self.base_paints.binary_search_by_key(&gid, |p| p.0) {
                     let child = self.base_paints[i].1 as usize;
-                    self.walk_paint(child, ctm, glyph, blend, depth + 1, out);
+                    self.walk_paint_inner(child, ctm, glyph, blend, depth + 1, out, budget);
                 }
             }
             // PaintTransform (12) / Var (13): child paint + an Affine2x3 record.
@@ -774,7 +883,7 @@ impl Colrv1 {
                     t.e += self.delta(vib, 4);
                     t.f += self.delta(vib, 5);
                 }
-                self.walk_paint(sub, ctm.then(t), glyph, blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm.then(t), glyph, blend, depth + 1, out, budget);
             }
             // PaintTranslate (14) / Var (15).
             14 | 15 => {
@@ -791,7 +900,7 @@ impl Colrv1 {
                     f: dy,
                     ..Affine::identity()
                 };
-                self.walk_paint(sub, ctm.then(t), glyph, blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm.then(t), glyph, blend, depth + 1, out, budget);
             }
             // PaintScale (16/17) and PaintScaleAroundCenter (18/19).
             16..=19 => {
@@ -814,7 +923,7 @@ impl Colrv1 {
                     }
                 }
                 let t = scale_around(sx, sy, cx, cy);
-                self.walk_paint(sub, ctm.then(t), glyph, blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm.then(t), glyph, blend, depth + 1, out, budget);
             }
             // PaintScaleUniform (20/21) / PaintScaleUniformAroundCenter (22/23).
             20..=23 => {
@@ -835,7 +944,7 @@ impl Colrv1 {
                     }
                 }
                 let t = scale_around(s, s, cx, cy);
-                self.walk_paint(sub, ctm.then(t), glyph, blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm.then(t), glyph, blend, depth + 1, out, budget);
             }
             // PaintRotate (24/25) / PaintRotateAroundCenter (26/27). Angle in
             // F2Dot14 ×180° → radians = value × π.
@@ -857,7 +966,7 @@ impl Colrv1 {
                     }
                 }
                 let t = rotate_around(ang * std::f64::consts::PI, cx, cy);
-                self.walk_paint(sub, ctm.then(t), glyph, blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm.then(t), glyph, blend, depth + 1, out, budget);
             }
             // PaintSkew (28/29) / PaintSkewAroundCenter (30/31). Skew angles in
             // F2Dot14 ×180°.
@@ -892,7 +1001,7 @@ impl Colrv1 {
                     f: 0.0,
                 };
                 let t = around(skew, cx, cy);
-                self.walk_paint(sub, ctm.then(t), glyph, blend, depth + 1, out);
+                self.walk_paint_inner(sub, ctm.then(t), glyph, blend, depth + 1, out, budget);
             }
             // PaintComposite (32): draw backdrop, then source with the composite
             // mode mapped to a PDF `/BM` blend mode applied to the source.
@@ -900,9 +1009,9 @@ impl Colrv1 {
                 let src = off + be24(d, off + 1) as usize;
                 let mode = d.get(off + 4).copied().unwrap_or(3);
                 let backdrop = off + be24(d, off + 5) as usize;
-                self.walk_paint(backdrop, ctm, glyph, blend, depth + 1, out);
+                self.walk_paint_inner(backdrop, ctm, glyph, blend, depth + 1, out, budget);
                 let src_blend = BlendName::from_composite_mode(mode);
-                self.walk_paint(src, ctm, glyph, src_blend, depth + 1, out);
+                self.walk_paint_inner(src, ctm, glyph, src_blend, depth + 1, out, budget);
             }
             _ => {} // unknown / unsupported paint format: skip
         }
@@ -2180,6 +2289,138 @@ mod tests {
         let rot = rotate_around(std::f64::consts::PI, 5.0, 5.0);
         let (rx, ry) = map(&rot, 5.0, 5.0);
         assert!((rx - 5.0).abs() < 1e-9 && (ry - 5.0).abs() < 1e-9);
+    }
+
+    fn composite_detection_graph(colr: Vec<u8>, base_paints: Vec<(u16, u32)>) -> Colrv1 {
+        Colrv1 {
+            colr,
+            base_paints,
+            layer_list_off: 0,
+            palette: Vec::new(),
+            var: None,
+            coords: Vec::new(),
+        }
+    }
+
+    fn composite_detection_table(mode: u8) -> Vec<u8> {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[32, 0, 0, 8, mode, 0, 0, 13]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr
+    }
+
+    #[test]
+    fn raster_detection_keeps_only_source_over_on_the_native_path() {
+        for mode in 0..=27 {
+            let cg = composite_detection_graph(composite_detection_table(mode), vec![(2, 4)]);
+            assert_eq!(
+                cg.needs_raster(2),
+                mode != 3,
+                "composite mode {mode}"
+            );
+        }
+        let cg = composite_detection_graph(composite_detection_table(5), vec![(2, 4)]);
+        assert!(!cg.needs_raster(99), "unknown base glyph");
+    }
+
+    #[test]
+    fn raster_detection_rejects_nested_composites() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[32, 0, 0, 8, 13, 0, 0, 26]);
+        colr.extend_from_slice(&[32, 0, 0, 8, 3, 0, 0, 13]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        let cg = composite_detection_graph(colr, vec![(2, 4)]);
+        assert!(cg.needs_raster(2), "nested SRC_OVER still needs isolation");
+    }
+
+    #[test]
+    fn raster_detection_follows_colr_glyph_references() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[11, 0, 2]);
+        colr.extend_from_slice(&[32, 0, 0, 8, 5, 0, 0, 13]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        let cg = composite_detection_graph(colr, vec![(1, 4), (2, 7)]);
+        assert!(cg.needs_raster(1));
+    }
+
+    #[test]
+    fn raster_detection_follows_layers_and_transforms() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[14, 0, 0, 8, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[1, 1, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 8]);
+        colr.extend_from_slice(&[32, 0, 0, 8, 5, 0, 0, 13]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
+        cg.layer_list_off = 18;
+        assert!(cg.needs_raster(2));
+    }
+
+    #[test]
+    fn raster_detection_isolates_multi_layer_blend_sources() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[32, 0, 0, 8, 13, 0, 0, 36]);
+        colr.extend_from_slice(&[1, 2, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 12, 0, 0, 0, 17]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
+        cg.layer_list_off = 18;
+        assert!(cg.needs_raster(2), "source must be blended as one group");
+    }
+
+    #[test]
+    fn paint_traversals_enforce_global_visit_budgets() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[10, 0, 0, 6, 0, 2]);
+        colr.extend_from_slice(&[1, 10, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 10]);
+        for i in 0..10u32 {
+            colr.extend_from_slice(&(44 + i * 5).to_be_bytes());
+        }
+        for _ in 0..10 {
+            colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        }
+        let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
+        cg.layer_list_off = 16;
+        let mut detect_budget = 4;
+        let needs = cg.detect_raster_composite(4, 0, 0, &mut detect_budget);
+        assert!(needs, "budget exhaustion selects the safe raster path");
+        assert_eq!(detect_budget, 0);
+        let mut layers = Vec::new();
+        let mut walk_budget = 4;
+        cg.walk_paint_inner(
+            4,
+            Affine::identity(),
+            None,
+            BlendName::Normal,
+            0,
+            &mut layers,
+            &mut walk_budget,
+        );
+        assert_eq!(walk_budget, 0);
+        assert_eq!(layers.len(), 2, "root + list + two leaves consume the budget");
+    }
+
+    #[test]
+    fn raster_detection_isolates_blends_with_previous_siblings() {
+        let mut colr = vec![0; 4];
+        colr.extend_from_slice(&[1, 2, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 12, 0, 0, 0, 23]);
+        colr.extend_from_slice(&[10, 0, 0, 6, 0, 2]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[32, 0, 0, 8, 13, 0, 0, 13]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
+        let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
+        cg.layer_list_off = 10;
+        assert!(cg.needs_raster(2), "blend backdrop must exclude earlier siblings");
     }
 
     #[test]

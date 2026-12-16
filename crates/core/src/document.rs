@@ -15399,6 +15399,20 @@ impl Document {
         let upm = face.units_per_em().max(1.0);
         let s = size / upm;
         let advance = face.advance_width(base_gid) * s;
+        if colors.needs_raster(base_gid) {
+            if let Some(raster) = colors.raster_glyph(base_gid, face, x, baseline, size, fg) {
+                self.add_image(
+                    page_no,
+                    &raster.png,
+                    raster.x,
+                    raster.y,
+                    raster.width,
+                    raster.height,
+                    1.0,
+                )?;
+                return Ok(advance);
+            }
+        }
         let Some(layers) = colors.layers(base_gid) else {
             return Ok(advance);
         };
@@ -33185,18 +33199,18 @@ mod tests {
     }
 
     #[test]
-    fn draw_colrv1_composite_emits_blend_extgstate() {
+    fn draw_colrv1_source_over_emits_native_layers() {
         let (face, gid) = colrv1_test_face();
         let g = gid.to_be_bytes();
         let one = 0x4000u16.to_be_bytes();
-        // base gid → PaintComposite(SCREEN) of two solid glyph layers.
+        // base gid → PaintComposite(SRC_OVER) of two solid glyph layers.
         let mut colr: Vec<u8> = vec![0, 1, 0, 0];
         colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         colr.extend_from_slice(&[0, 0, 0, 34]); // baseGlyphListOffset
         colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         colr.extend_from_slice(&[0, 0, 0, 1, g[0], g[1], 0, 0, 0, 10]); // BaseGlyphList @34
-        colr.extend_from_slice(&[32, 0, 0, 11, 13, 0, 0, 17]); // PaintComposite @44: src→55 SCREEN backdrop→61
+        colr.extend_from_slice(&[32, 0, 0, 11, 3, 0, 0, 17]); // PaintComposite @44: src→55 SRC_OVER backdrop→61
         colr.extend_from_slice(&[0, 0, 0]); // pad → @55
         colr.extend_from_slice(&[10, 0, 0, 12, g[0], g[1]]); // src PaintGlyph @55 → solid @67
         colr.extend_from_slice(&[10, 0, 0, 11, g[0], g[1]]); // backdrop PaintGlyph @61 → solid @72
@@ -33215,17 +33229,46 @@ mod tests {
         doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 40.0, [0.0, 0.0, 0.0])
             .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
-        // Both solids drawn; the source layer references a blend ExtGState.
+        // Both solids remain editable native paths under associative source-over.
         assert!(content.contains("1 0 0 rg"), "backdrop red drawn");
         assert!(content.contains("0 1 0 rg"), "source green drawn");
-        assert!(content.contains("GpBm"), "blend ExtGState applied via gs");
-        // The saved PDF carries the `/BM /Screen` ExtGState resource.
+        assert!(!content.contains("GpBm"), "source-over needs no blend state");
+        assert!(doc.page_images_painted(1).is_empty());
         let saved = doc.save();
-        let blob = String::from_utf8_lossy(&saved);
-        assert!(
-            blob.contains("/BM /Screen") || blob.contains("/BM/Screen"),
-            "Screen blend mode serialized into an ExtGState"
-        );
+        assert!(Document::open(&saved).unwrap().page_count() >= 1);
+    }
+
+    #[test]
+    fn draw_colrv1_porter_duff_uses_bounded_raster() {
+        let (face, gid) = colrv1_test_face();
+        let g = gid.to_be_bytes();
+        let one = 0x4000u16.to_be_bytes();
+        let mut colr: Vec<u8> = vec![0, 1, 0, 0];
+        colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 34]);
+        colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        colr.extend_from_slice(&[0, 0, 0, 1, g[0], g[1], 0, 0, 0, 10]);
+        colr.extend_from_slice(&[32, 0, 0, 11, 5, 0, 0, 17]); // SRC_IN
+        colr.extend_from_slice(&[0, 0, 0]);
+        colr.extend_from_slice(&[10, 0, 0, 12, g[0], g[1]]);
+        colr.extend_from_slice(&[10, 0, 0, 11, g[0], g[1]]);
+        colr.extend_from_slice(&[2, 0, 1]);
+        colr.extend_from_slice(&one);
+        colr.extend_from_slice(&[2, 0, 0]);
+        colr.extend_from_slice(&one);
+        let mut cpal = vec![0, 0, 0, 2, 0, 1, 0, 2, 0, 0, 0, 14, 0, 0];
+        cpal.extend_from_slice(&[0, 0, 255, 255]);
+        cpal.extend_from_slice(&[0, 255, 0, 255]);
+        let colors = crate::font::color::Colrv1::parse(&colr, &cpal).expect("v1 parsed");
+        let mut doc =
+            Document::open(&crate::convert::reverse::txt_to_pdf("composite host")).unwrap();
+        doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 40.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!(doc.page_images_painted(1).len(), 1, "one bounded glyph image");
+        let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
+        assert!(!content.contains("GpBm"), "no flat PDF blend approximation");
+        let saved = doc.save();
         assert!(Document::open(&saved).unwrap().page_count() >= 1);
     }
 

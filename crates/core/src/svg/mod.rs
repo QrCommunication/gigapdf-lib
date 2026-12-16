@@ -25,7 +25,7 @@ use crate::font::truetype::TrueTypeFont;
 use crate::html::css::parse_color;
 use crate::html::dom::{self, Element, Node};
 
-mod filter;
+pub(crate) mod filter;
 
 // SVG **filter effects** (`filter="url(#…)"`). Implemented as a self-contained
 // raster pipeline in [`filter`]: a filtered element's primitives are rasterized

@@ -7,6 +7,21 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.26] - 2026-12-16
+
+### Fixed
+
+- Preserve COLRv1 composite-group semantics instead of flattening unsupported
+  graphs onto the page. Every non-source-over `PaintComposite`, including
+  Porter-Duff and PDF blend modes, now renders through isolated straight-alpha
+  raster groups. Solid, linear, radial and sweep paints are sampled per pixel,
+  including per-stop alpha. Native vector output remains for source-over and
+  non-composite graphs.
+- Bound paint traversal and raster allocation: 4096 visited nodes, 2048 pixels
+  per axis and a 256 MiB allocation budget, with bounded resolution retries.
+  Malformed or adversarial fonts fail closed without exponential revisits or
+  unbounded buffers. Public TypeScript SDK API unchanged.
+
 ## [0.126.25] - 2026-12-16
 
 ### Fixed
