@@ -33196,7 +33196,7 @@ mod tests {
         colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         colr.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
         colr.extend_from_slice(&[0, 0, 0, 1, g[0], g[1], 0, 0, 0, 10]); // BaseGlyphList @34
-        colr.extend_from_slice(&[32, 0, 0, 11, 9, 0, 0, 17]); // PaintComposite @44: src→55 SCREEN backdrop→61
+        colr.extend_from_slice(&[32, 0, 0, 11, 13, 0, 0, 17]); // PaintComposite @44: src→55 SCREEN backdrop→61
         colr.extend_from_slice(&[0, 0, 0]); // pad → @55
         colr.extend_from_slice(&[10, 0, 0, 12, g[0], g[1]]); // src PaintGlyph @55 → solid @67
         colr.extend_from_slice(&[10, 0, 0, 11, g[0], g[1]]); // backdrop PaintGlyph @61 → solid @72
@@ -33227,6 +33227,49 @@ mod tests {
             "Screen blend mode serialized into an ExtGState"
         );
         assert!(Document::open(&saved).unwrap().page_count() >= 1);
+    }
+
+    #[test]
+    fn blend_extgstate_serializes_all_pdf_modes() {
+        use crate::font::color::BlendName;
+        let modes = [
+            BlendName::Normal,
+            BlendName::Multiply,
+            BlendName::Screen,
+            BlendName::Overlay,
+            BlendName::Darken,
+            BlendName::Lighten,
+            BlendName::ColorDodge,
+            BlendName::ColorBurn,
+            BlendName::HardLight,
+            BlendName::SoftLight,
+            BlendName::Difference,
+            BlendName::Exclusion,
+            BlendName::Hue,
+            BlendName::Saturation,
+            BlendName::Color,
+            BlendName::Luminosity,
+        ];
+        let mut doc = Document::open(&crate::convert::reverse::txt_to_pdf("blend host")).unwrap();
+        for blend in modes {
+            let ops = b"0 0 m\n".to_vec();
+            let wrapped = doc.with_blend(1, ops.clone(), blend).unwrap();
+            if blend == BlendName::Normal {
+                assert_eq!(wrapped, ops, "Normal needs no ExtGState");
+            } else {
+                assert!(wrapped.starts_with(b"q\n/GpBm"));
+                assert!(wrapped.ends_with(b"0 0 m\nQ\n"));
+            }
+        }
+        let saved = doc.save();
+        let blob = String::from_utf8_lossy(&saved);
+        for blend in modes.into_iter().filter(|mode| *mode != BlendName::Normal) {
+            let token = std::str::from_utf8(blend.pdf_name()).unwrap();
+            assert!(
+                blob.contains(&format!("/BM /{token}")) || blob.contains(&format!("/BM/{token}")),
+                "{token} blend mode serialized into an ExtGState"
+            );
+        }
     }
 
     #[test]

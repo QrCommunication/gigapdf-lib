@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.25] - 2026-12-16
+
+### Fixed
+
+- Map COLRv1 `PaintComposite` values with the complete OpenType `CompositeMode`
+  table: separable modes start at 13 (`Screen`) through 23 (`Multiply`), while
+  24–27 now emit the PDF non-separable `Hue`, `Saturation`, `Color` and
+  `Luminosity` ExtGState blend modes. Porter-Duff values 0–12 retain the
+  `Normal` fallback. Public TypeScript SDK API unchanged.
+
 ## [0.126.24] - 2026-12-16
 
 ### Fixed

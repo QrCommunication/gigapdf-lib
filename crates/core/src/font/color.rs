@@ -340,9 +340,9 @@ pub struct Colrv1Layer {
     pub blend: BlendName,
 }
 
-/// A PDF separable blend-mode name (the `/BM` entry of an ExtGState), mapped
-/// from a COLRv1 `CompositeMode`. Non-separable / unsupported modes fall back to
-/// `Normal` (plain source-over).
+/// A PDF blend-mode name (the `/BM` entry of an ExtGState), mapped from a
+/// COLRv1 `CompositeMode`. Unsupported Porter-Duff modes fall back to `Normal`
+/// (plain source-over).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlendName {
     Normal,
@@ -357,6 +357,10 @@ pub enum BlendName {
     SoftLight,
     Difference,
     Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 impl BlendName {
@@ -375,29 +379,34 @@ impl BlendName {
             BlendName::SoftLight => b"SoftLight",
             BlendName::Difference => b"Difference",
             BlendName::Exclusion => b"Exclusion",
+            BlendName::Hue => b"Hue",
+            BlendName::Saturation => b"Saturation",
+            BlendName::Color => b"Color",
+            BlendName::Luminosity => b"Luminosity",
         }
     }
 
     /// Map a COLRv1 `CompositeMode` (OpenType §COLR, table 8) to a PDF blend
-    /// mode. The Porter-Duff alpha modes (CLEAR/SRC/DEST/…) and the
-    /// non-separable HSL modes have no separable `/BM` equivalent and fall back
-    /// to `Normal` (the common `SRC_OVER` case).
+    /// mode. The Porter-Duff alpha modes (CLEAR/SRC/DEST/…) have no `/BM`
+    /// equivalent and fall back to `Normal` (the common `SRC_OVER` case).
     fn from_composite_mode(mode: u8) -> BlendName {
         match mode {
-            // 0..=8 are the Porter-Duff alpha compositing modes; SRC_OVER (3)
-            // and the rest composite normally for our purposes.
-            9 => BlendName::Screen,
-            10 => BlendName::Overlay,
-            11 => BlendName::Darken,
-            12 => BlendName::Lighten,
-            13 => BlendName::ColorDodge,
-            14 => BlendName::ColorBurn,
-            15 => BlendName::HardLight,
-            16 => BlendName::SoftLight,
-            17 => BlendName::Difference,
-            18 => BlendName::Exclusion,
-            19 => BlendName::Multiply,
-            _ => BlendName::Normal, // CLEAR/SRC/.../SRC_OVER + HSL modes
+            13 => BlendName::Screen,
+            14 => BlendName::Overlay,
+            15 => BlendName::Darken,
+            16 => BlendName::Lighten,
+            17 => BlendName::ColorDodge,
+            18 => BlendName::ColorBurn,
+            19 => BlendName::HardLight,
+            20 => BlendName::SoftLight,
+            21 => BlendName::Difference,
+            22 => BlendName::Exclusion,
+            23 => BlendName::Multiply,
+            24 => BlendName::Hue,
+            25 => BlendName::Saturation,
+            26 => BlendName::Color,
+            27 => BlendName::Luminosity,
+            _ => BlendName::Normal,
         }
     }
 }
@@ -1913,7 +1922,7 @@ mod tests {
 
     #[test]
     fn colrv1_composite_maps_blend_mode() {
-        // base gid 2 → PaintComposite(SCREEN=9) of backdrop=PaintGlyph(2)→
+        // base gid 2 → PaintComposite(SCREEN=13) of backdrop=PaintGlyph(2)→
         // PaintSolid(palette 0) and source=PaintGlyph(2)→PaintSolid(palette 1).
         let one = 0x4000u16.to_be_bytes();
         let mut colr = colrv1_header(34, 0, 0, 0);
@@ -1924,7 +1933,7 @@ mod tests {
         // @44 layout: [32][src O24][mode u8][backdrop O24] = 8 bytes → ends @52.
         colr.extend_from_slice(&[32]); // format
         colr.extend_from_slice(&[0, 0, 11]); // sourcePaintOffset = 11 (→55)
-        colr.extend_from_slice(&[9]); // compositeMode = SCREEN
+        colr.extend_from_slice(&[13]); // compositeMode = SCREEN
         colr.extend_from_slice(&[0, 0, 17]); // backdropPaintOffset = 17 (→61)
                                              // pad to @55 (we are at @52): 3 bytes.
         colr.extend_from_slice(&[0, 0, 0]);
@@ -2179,19 +2188,36 @@ mod tests {
         assert_eq!(BlendName::Multiply.pdf_name(), b"Multiply");
         assert_eq!(BlendName::SoftLight.pdf_name(), b"SoftLight");
         assert_eq!(BlendName::Exclusion.pdf_name(), b"Exclusion");
-        // Composite-mode mapping: Porter-Duff (0..=8) → Normal; separable modes.
+        // Porter-Duff modes 0..=12 fall back to Normal; 13..=27 map to the
+        // corresponding separable and non-separable PDF blend modes.
         assert!(matches!(
             BlendName::from_composite_mode(3),
             BlendName::Normal
         ));
         assert!(matches!(
             BlendName::from_composite_mode(9),
-            BlendName::Screen
+            BlendName::Normal
         ));
-        assert!(matches!(
-            BlendName::from_composite_mode(19),
-            BlendName::Multiply
-        ));
+        let cases: &[(u8, &[u8])] = &[
+            (13, b"Screen"),
+            (14, b"Overlay"),
+            (15, b"Darken"),
+            (16, b"Lighten"),
+            (17, b"ColorDodge"),
+            (18, b"ColorBurn"),
+            (19, b"HardLight"),
+            (20, b"SoftLight"),
+            (21, b"Difference"),
+            (22, b"Exclusion"),
+            (23, b"Multiply"),
+            (24, b"Hue"),
+            (25, b"Saturation"),
+            (26, b"Color"),
+            (27, b"Luminosity"),
+        ];
+        for &(mode, expected) in cases {
+            assert_eq!(BlendName::from_composite_mode(mode).pdf_name(), expected);
+        }
         assert!(matches!(
             BlendName::from_composite_mode(200),
             BlendName::Normal

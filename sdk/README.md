@@ -158,7 +158,10 @@ state extractor resolve indirect names and select the first supported array
 entry, preserving an explicit `Normal`. ExtGState updates are cumulative:
 omitting `/BM` or `/SMask` preserves the current value, while an explicit
 `/SMask /None` clears the soft mask. A present but empty or fully unrecognized
-`/BM` array selects `Normal`. Reconstructed blocks also expose an optional `paint_order`; positioned
+`/BM` array selects `Normal`. COLRv1 `PaintComposite` uses the complete OpenType
+mapping: values 13–23 select the separable PDF modes and 24–27 author `Hue`,
+`Saturation`, `Color` and `Luminosity` ExtGStates instead of falling back to
+`Normal`. Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.
 

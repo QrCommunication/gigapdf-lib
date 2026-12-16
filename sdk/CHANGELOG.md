@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.25] - 2026-12-16
+
+### Fixed
+
+- Correct the COLRv1 `CompositeMode` offset and author all 15 non-normal PDF
+  blend modes, including HSL values 24–27, when converting colour glyphs.
+  Public TypeScript SDK API unchanged.
+
 ## [0.126.24] - 2026-12-16
 
 ### Fixed
