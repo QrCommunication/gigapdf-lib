@@ -166,10 +166,11 @@ modes, is rendered as bounded straight-alpha RGBA groups with per-pixel gradient
 colours and alpha; source-over and non-composite graphs retain native vector
 output. Raster fallbacks use 8 pixels per point where budgets
 allow, at most 2048 pixels per axis, 4096 visited paint nodes and 256 MiB of
-allocations, with controlled resolution retries. Linear and radial ColorLines
-also honour `Repeat` and `Reflect` through the raw-parameter raster sampler over
-their actual stop intervals; radial pixels outside the painted cone stay
-transparent and native pad output is unchanged. Sweep gradients retain pad behavior.
+allocations, with controlled resolution retries. Linear, radial and sweep
+ColorLines honour `Repeat` and `Reflect` through the raw-parameter raster sampler
+over their actual stop intervals. Radial pixels outside the painted cone stay
+transparent; native pad output and full-turn sweep behavior are unchanged.
+Non-pad equal-angle sweeps paint nothing and partial arcs use absolute-angle phase.
 Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.

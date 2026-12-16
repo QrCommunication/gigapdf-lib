@@ -362,6 +362,7 @@ pub enum PaintFill {
         center: (f64, f64),
         start_angle: f64,
         end_angle: f64,
+        extend: GradientExtend,
         stops: Vec<Colrv1Stop>,
     },
 }
@@ -619,7 +620,7 @@ impl Colrv1 {
     }
 
     /// Whether this glyph needs raster sampling to preserve composite groups or
-    /// non-pad linear/radial gradient extends that native PDF output cannot represent.
+    /// non-pad gradient extends that native PDF output cannot represent.
     pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
         let Ok(idx) = self
             .base_paints
@@ -707,7 +708,7 @@ impl Colrv1 {
                 self.detect_raster_composite(src, depth + 1, composite_depth + 1, budget)
                     || self.detect_raster_composite(backdrop, depth + 1, composite_depth + 1, budget)
             }
-            4..=7 => {
+            4..=9 => {
                 let cl = off + be24(d, off + 1) as usize;
                 self.color_line_extend(cl) != GradientExtend::Pad
             }
@@ -827,6 +828,7 @@ impl Colrv1 {
                         center: (cx, cy),
                         start_angle: start * std::f64::consts::PI,
                         end_angle: end * std::f64::consts::PI,
+                        extend: self.color_line_extend(cl),
                         stops,
                     },
                     transform: ctm,
@@ -2058,8 +2060,10 @@ mod tests {
                 center,
                 start_angle,
                 end_angle,
+                extend,
                 stops,
             } => {
+                assert_eq!(*extend, GradientExtend::Pad);
                 assert_eq!(*center, (10.0, 20.0));
                 assert!((start_angle - 0.0).abs() < 1e-9, "start 0 rad");
                 assert!(

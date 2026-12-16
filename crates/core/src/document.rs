@@ -15503,6 +15503,7 @@ impl Document {
                     start_angle,
                     end_angle,
                     stops,
+                    ..
                 } => {
                     // No native PDF conic shading: paint a fan of flat-coloured
                     // sectors about the centre (same approach as CSS

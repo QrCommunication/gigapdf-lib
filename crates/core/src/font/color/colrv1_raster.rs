@@ -7,7 +7,7 @@
 //! expressed as a flat sequence of PDF `/BM` blends, so [`Colrv1::needs_raster`]
 //! flags those glyphs and [`Colrv1::raster_glyph`] evaluates the whole tree here
 //! into a straight-alpha RGBA raster, encoded as a PNG for `Document::add_image`.
-//! Non-pad linear/radial ColorLines also use this path for repeat/reflect sampling.
+//! Non-pad gradient ColorLines also use this path for repeat/reflect sampling.
 //!
 //! Device space is top-left origin, y down (the [`ClipMask`]/`Canvas`
 //! convention); the returned placement box is in PDF user space (bottom-left
@@ -666,8 +666,15 @@ fn sample_fill(fill: &PaintFill, fx: f64, fy: f64, fg: [f64; 3]) -> [f64; 4] {
             center,
             start_angle,
             end_angle,
+            extend,
             stops,
-        } => sample_stops(stops, sweep_t(*center, *start_angle, *end_angle, fx, fy), fg, GradientExtend::Pad),
+        } => {
+            if *extend != GradientExtend::Pad && (start_angle - end_angle).abs() < 1e-9 {
+                [0.0; 4]
+            } else {
+                sample_stops(stops, sweep_t(*center, *start_angle, *end_angle, fx, fy), fg, *extend)
+            }
+        }
     }
 }
 
@@ -721,12 +728,13 @@ fn radial_t(c0: (f64, f64), r0: f64, c1: (f64, f64), r1: f64, px: f64, py: f64) 
     Some(best)
 }
 
-/// The sweep (conic) parameter `t` for a point about `center`, sweeping CCW from
-/// `start_angle` to `end_angle` (a full turn when they coincide). Angles are in
-/// the font-unit frame (y up). Clamped to `[0,1]` (pad extend).
+/// The sweep (conic) parameter `t` for a point about `center`, from `start_angle`
+/// to `end_angle` in either direction (a full turn when they coincide for pad).
+/// Angles are in the font-unit frame (y up). Returns the raw angular parameter, including
+/// values outside a partial arc; `sample_stops` applies the ColorLine extend.
 fn sweep_t(center: (f64, f64), start: f64, end: f64, px: f64, py: f64) -> f64 {
     let tau = std::f64::consts::TAU;
-    let theta = (py - center.1).atan2(px - center.0);
+    let theta = (py - center.1).atan2(px - center.0).rem_euclid(tau);
     let mut sweep = end - start;
     if sweep.abs() < 1e-9 {
         sweep = tau;
@@ -734,21 +742,7 @@ fn sweep_t(center: (f64, f64), start: f64, end: f64, px: f64, py: f64) -> f64 {
     if sweep >= tau - 1e-9 {
         return (theta - start).rem_euclid(tau) / tau;
     }
-    if sweep > 0.0 {
-        let d = (theta - start).rem_euclid(tau);
-        if d <= sweep {
-            d / sweep
-        } else {
-            1.0
-        }
-    } else {
-        let d = (start - theta).rem_euclid(tau);
-        if d <= -sweep {
-            d / (-sweep)
-        } else {
-            1.0
-        }
-    }
+    (theta - start) / sweep
 }
 
 /// Sample a stop ramp at `t`, linearly interpolating the bracketing stops'
@@ -954,9 +948,6 @@ mod tests {
             self.b[off + 4..off + 7].copy_from_slice(&o24(aff - off));
             off
         }
-        fn color_line(&mut self, stops: &[(f64, u16, f64)]) -> usize {
-            self.color_line_extend(stops, 0)
-        }
         fn color_line_extend(&mut self, stops: &[(f64, u16, f64)], extend: u8) -> usize {
             let cl = self.b.len();
             self.b.push(extend);
@@ -1034,6 +1025,16 @@ mod tests {
             end: f64,
             stops: &[(f64, u16, f64)],
         ) -> usize {
+            self.sweep_extend(center, start, end, stops, 0)
+        }
+        fn sweep_extend(
+            &mut self,
+            center: (i16, i16),
+            start: f64,
+            end: f64,
+            stops: &[(f64, u16, f64)],
+            extend: u8,
+        ) -> usize {
             let off = self.b.len();
             self.b.push(8);
             self.b.extend_from_slice(&[0, 0, 0]);
@@ -1041,7 +1042,7 @@ mod tests {
             self.b.extend_from_slice(&center.1.to_be_bytes());
             self.b.extend_from_slice(&f2(start));
             self.b.extend_from_slice(&f2(end));
-            let cl = self.color_line(stops);
+            let cl = self.color_line_extend(stops, extend);
             self.b[off + 1..off + 4].copy_from_slice(&o24(cl - off));
             off
         }
@@ -1382,6 +1383,92 @@ mod tests {
         let above = px(&img, 40, 10); // upper half → mid-sweep mix
         assert!(above[0] > 40 && above[2] > 40, "angular mix: {above:?}");
         assert_eq!(above[3], 255);
+    }
+
+    #[test]
+    fn sweep_extend_preserves_raw_angle_outside_arc() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        for (extend, expected) in [
+            (0, [0, 0, 255, 255]),
+            (1, [128, 0, 128, 255]),
+            (2, [128, 0, 128, 255]),
+        ] {
+            let mut pb = PaintBuf::new();
+            let root = pb.glyph(1, |p| {
+                p.sweep_extend((405, 305), 0.0, 0.5, &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
+            });
+            let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+            assert_eq!(cg.needs_raster(7), extend != 0, "sweep extend {extend}");
+            let img = render(&cg, &face, 7, 12.5);
+            assert_eq!(px(&img, 30, 59), expected, "sweep extend {extend}");
+        }
+    }
+
+    #[test]
+    fn sweep_repeat_and_reflect_differ_outside_arc() {
+        let theta = 157.5f64.to_radians();
+        let t = sweep_t(
+            (0.0, 0.0),
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+            theta.cos(),
+            theta.sin(),
+        );
+        assert!((t - 1.75).abs() < 1e-9, "raw sweep parameter: {t}");
+        let stops = vec![
+            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+        ];
+        let repeat = sample_stops(&stops, t, [0.0; 3], GradientExtend::Repeat);
+        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [64, 0, 191, 255]);
+        let reflect = sample_stops(&stops, t, [0.0; 3], GradientExtend::Reflect);
+        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [191, 0, 64, 255]);
+    }
+
+    #[test]
+    fn sweep_negative_direction_preserves_raw_angle() {
+        let theta = -135.0f64.to_radians();
+        let t = sweep_t(
+            (0.0, 0.0),
+            0.0,
+            -std::f64::consts::FRAC_PI_2,
+            theta.cos(),
+            theta.sin(),
+        );
+        assert!((t + 2.5).abs() < 1e-9, "clockwise absolute phase: {t}");
+    }
+
+    #[test]
+    fn sweep_equal_angles_non_pad_draws_nothing() {
+        let stops = vec![Colrv1Stop {
+            offset: 0.0,
+            rgb: [1.0, 0.0, 0.0],
+            alpha: 1.0,
+            use_foreground: false,
+        }];
+        for extend in [GradientExtend::Repeat, GradientExtend::Reflect] {
+            let fill = PaintFill::Sweep {
+                center: (0.0, 0.0),
+                start_angle: 0.25,
+                end_angle: 0.25,
+                extend,
+                stops: stops.clone(),
+            };
+            assert_eq!(sample_fill(&fill, 1.0, 1.0, [0.0; 3]), [0.0; 4]);
+        }
+    }
+
+    #[test]
+    fn sweep_phase_uses_absolute_angle_before_extend() {
+        let start = 110.0f64.to_radians();
+        let end = 230.0f64.to_radians();
+        let t = sweep_t((0.0, 0.0), start, end, 1.0, 0.0);
+        assert!((t + 110.0 / 120.0).abs() < 1e-9, "absolute phase: {t}");
+        let start = 90.0f64.to_radians();
+        let end = 190.0f64.to_radians();
+        let t = sweep_t((0.0, 0.0), start, end, 1.0, 0.0);
+        assert!((t + 0.9).abs() < 1e-9, "repeat phase: {t}");
     }
 
     /// A radial gradient samples by radius (centre red → edge blue).

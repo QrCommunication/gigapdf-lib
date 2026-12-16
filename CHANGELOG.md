@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.28] - 2026-12-16
+
+### Fixed
+
+- Honour `Repeat` and `Reflect` for COLRv1 sweep gradients as well as linear and
+  radial gradients. Partial arcs retain the raw angular parameter outside their
+  range before applying the actual ColorLine interval and extend mode. The phase
+  uses absolute angles, and equal-angle repeat/reflect sweeps paint nothing. Pad
+  sweep output and full-turn behavior remain unchanged. Public TypeScript SDK API
+  unchanged.
+
 ## [0.126.27] - 2026-12-16
 
 ### Fixed
