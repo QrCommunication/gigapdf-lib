@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.23] - 2026-12-16
+
+### Fixed
+
+- Select the first supported name in `/BM` arrays and resolve indirect names in
+  both raster rendering and graphics-state extraction. Public SDK API unchanged.
+
 ## [0.126.22] - 2026-12-16
 
 ### Fixed

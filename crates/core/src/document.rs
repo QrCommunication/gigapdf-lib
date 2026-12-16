@@ -5896,6 +5896,21 @@ impl Document {
         )
     }
 
+    fn blend_mode_name<'a>(&'a self, object: &'a Object) -> Option<&'a [u8]> {
+        match self.resolve(object) {
+            Object::Name(name) => Some(name),
+            Object::Array(items) => items
+                .iter()
+                .filter_map(|item| self.resolve(item).as_name())
+                .find(|name| {
+                    crate::raster::canvas::BlendMode::from_name(name)
+                        != crate::raster::canvas::BlendMode::Normal
+                        || *name == b"Normal"
+                }),
+            _ => None,
+        }
+    }
+
     /// Map each `/ExtGState` resource name on `page_no` to its `/BM` (blend mode).
     /// The element walker reads this when it hits a `gs` operator so text elements
     /// carry their effective blend mode. Names without a `/BM` are skipped.
@@ -5918,7 +5933,7 @@ impl Document {
             let Some(state) = self.resolve(value).as_dict() else {
                 continue;
             };
-            if let Some(bm) = state.get(b"BM").and_then(Object::as_name) {
+            if let Some(bm) = state.get(b"BM").and_then(|o| self.blend_mode_name(o)) {
                 out.insert(
                     String::from_utf8_lossy(name).into_owned(),
                     String::from_utf8_lossy(bm).into_owned(),
@@ -5970,17 +5985,10 @@ impl Document {
             };
             let ca = state.get(b"ca").and_then(Object::as_f64);
             let ca_stroke = state.get(b"CA").and_then(Object::as_f64);
-            // `/BM` may be a single name or an array of names (PDF §11.6.3);
-            // we take the first name when present.
-            let bm = state.get(b"BM").and_then(|o| match o {
-                Object::Name(n) => Some(String::from_utf8_lossy(n).into_owned()),
-                Object::Array(arr) => arr.first().and_then(|first| {
-                    self.resolve(first)
-                        .as_name()
-                        .map(|n| String::from_utf8_lossy(n).into_owned())
-                }),
-                _ => None,
-            });
+            let bm = state
+                .get(b"BM")
+                .and_then(|o| self.blend_mode_name(o))
+                .map(|name| String::from_utf8_lossy(name).into_owned());
             // `/SMask`: a dictionary attaches a soft mask (the shape extractor
             // cannot carry it — the path is flagged so the reconstruction can
             // rasterise it instead of dropping the mask); an explicit `/None`
@@ -9534,16 +9542,8 @@ impl Document {
             .and_then(|o| o.as_f64());
         let blend = gs
             .get(b"BM")
-            .map(|o| self.resolve(o))
-            .and_then(|o| match o {
-                Object::Name(n) => Some(crate::raster::canvas::BlendMode::from_name(n)),
-                // /BM may be an array of names; use the first supported one.
-                Object::Array(items) => items
-                    .first()
-                    .and_then(Object::as_name)
-                    .map(crate::raster::canvas::BlendMode::from_name),
-                _ => None,
-            })
+            .and_then(|o| self.blend_mode_name(o))
+            .map(crate::raster::canvas::BlendMode::from_name)
             .unwrap_or_default();
         let soft_mask = match gs.get(b"SMask").map(|o| self.resolve(o)) {
             Some(Object::Dictionary(sm)) => {
@@ -38512,6 +38512,35 @@ mod tests {
             [255, 255, 255],
             "outside the form square is white"
         );
+    }
+
+    #[test]
+    fn ext_gstate_blend_array_uses_first_supported_and_resolves_names() {
+        let cases = [
+            ("<< /BM [/FutureBlend /Multiply] >>", None, [0, 0, 0]),
+            (
+                "<< /BM [6 0 R] >>",
+                Some((6, "/Screen".to_string())),
+                [255, 0, 255],
+            ),
+            (
+                "<< /BM [/FutureBlend /Normal /Multiply] >>",
+                None,
+                [0, 0, 255],
+            ),
+            ("<< /BM [] >>", None, [0, 0, 255]),
+            ("<< /BM [/FutureBlend] >>", None, [0, 0, 255]),
+        ];
+        for (gstate, extra, expected) in cases {
+            let mut objects = vec![(5, gstate.to_string())];
+            objects.extend(extra);
+            let canvas = render_canvas(
+                "1 0 0 rg 0 0 100 100 re f /GS0 gs 0 0 1 rg 0 0 100 100 re f",
+                "/ExtGState << /GS0 5 0 R >>",
+                &objects,
+            );
+            assert_eq!(px(&canvas, 50, 50), expected, "gstate={gstate}");
+        }
     }
 
     /// Assemble a PDF from binary object bodies with a real cross-reference

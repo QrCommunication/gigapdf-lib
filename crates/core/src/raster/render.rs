@@ -147,7 +147,7 @@ impl std::fmt::Debug for FormXObject<'_> {
 }
 
 /// Parameters pulled from an ExtGState (`gs`) that affect compositing: constant
-/// non-stroking/stroking alphas (`/ca`, `/CA`), a separable blend mode (`/BM`),
+/// non-stroking/stroking alphas (`/ca`, `/CA`), a blend mode (`/BM`),
 /// and an optional soft mask resolved to a full-page device-resolution alpha buffer.
 #[derive(Debug, Clone, Default)]
 pub struct ExtGStateParams {

@@ -153,7 +153,9 @@ including the non-separable `Hue`, `Saturation`, `Color` and `Luminosity` modes,
 with the ISO 32000 RGB luminosity/saturation functions. Form-XObject and direct
 tiling-pattern painting honour the active external blend mode for each nested
 primitive while keeping local colours and other graphics-state parameters
-independent. Reconstructed blocks also expose an optional `paint_order`; positioned
+independent. `/BM` values may be names or arrays; the renderer and editable
+state extractor resolve indirect names and select the first supported array
+entry, preserving an explicit `Normal`. Reconstructed blocks also expose an optional `paint_order`; positioned
 exports use it to preserve text/image/vector z-order without changing the reading
 order consumed by Office exporters.
 

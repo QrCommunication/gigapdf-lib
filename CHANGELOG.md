@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.23] - 2026-12-16
+
+### Fixed
+
+- Parse ExtGState `/BM` arrays by selecting the first blend-mode name supported
+  by the engine instead of inspecting only the first array item, and resolve
+  indirect names. Raster rendering and editable graphics-state extraction share
+  the same selection logic, while an explicit `Normal` entry remains supported.
+  Public SDK API unchanged.
+
 ## [0.126.22] - 2026-12-16
 
 ### Fixed
