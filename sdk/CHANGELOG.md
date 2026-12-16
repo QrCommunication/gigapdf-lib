@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.27] - 2026-12-16
+
+### Fixed
+
+- Sample linear and radial COLRv1 `Repeat`/`Reflect` ColorLines over their actual
+  stop intervals in the bounded raster path; radial pixels outside the cone stay
+  transparent and native pad output is unchanged. Public TypeScript SDK API unchanged.
+
 ## [0.126.26] - 2026-12-16
 
 ### Fixed

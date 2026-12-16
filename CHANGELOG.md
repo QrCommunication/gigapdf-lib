@@ -7,6 +7,19 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.27] - 2026-12-16
+
+### Fixed
+
+- Honour COLRv1 `ColorLine` extend modes for linear and radial gradients.
+  `Repeat` wraps the raw gradient parameter over the actual first/last-stop
+  interval and `Reflect` folds it over twice that interval, including negative
+  positions. Non-pad gradients use the bounded raster sampler; radial points
+  outside the painted cone remain transparent. Pad gradients retain their native
+  vector path.
+  Sweep gradients retain pad behavior in this release. Public TypeScript SDK API
+  unchanged.
+
 ## [0.126.26] - 2026-12-16
 
 ### Fixed

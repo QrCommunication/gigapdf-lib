@@ -25447,7 +25447,7 @@ fn colrv1_to_svg_gradient(
         alpha: s.alpha,
     };
     match fill {
-        PaintFill::Linear { p0, p1, p2, stops } => {
+        PaintFill::Linear { p0, p1, p2, stops, .. } => {
             let (x2, y2) = colrv1_linear_effective_p1(*p0, *p1, *p2);
             Gradient {
                 kind: GradKind::Linear {

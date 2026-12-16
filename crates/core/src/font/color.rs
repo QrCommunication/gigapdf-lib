@@ -295,6 +295,39 @@ pub struct Colrv1Stop {
     pub use_foreground: bool,
 }
 
+/// How a COLRv1 ColorLine extends beyond its first and last stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientExtend {
+    Pad,
+    Repeat,
+    Reflect,
+}
+
+impl GradientExtend {
+    fn from_byte(value: u8) -> Self {
+        match value {
+            1 => Self::Repeat,
+            2 => Self::Reflect,
+            _ => Self::Pad,
+        }
+    }
+
+    fn apply(self, t: f64, first: f64, last: f64) -> f64 {
+        let span = last - first;
+        if !first.is_finite() || !last.is_finite() || span <= 0.0 {
+            return first;
+        }
+        match self {
+            Self::Pad => t.clamp(first, last),
+            Self::Repeat => first + (t - first).rem_euclid(span),
+            Self::Reflect => {
+                let t = (t - first).rem_euclid(2.0 * span);
+                first + if t > span { 2.0 * span - t } else { t }
+            }
+        }
+    }
+}
+
 /// How a COLRv1 layer glyph is filled.
 #[derive(Debug, Clone)]
 pub enum PaintFill {
@@ -310,6 +343,7 @@ pub enum PaintFill {
         p0: (f64, f64),
         p1: (f64, f64),
         p2: (f64, f64),
+        extend: GradientExtend,
         stops: Vec<Colrv1Stop>,
     },
     /// `PaintRadialGradient`: two circles `(c0,r0)`/`(c1,r1)`.
@@ -318,6 +352,7 @@ pub enum PaintFill {
         r0: f64,
         c1: (f64, f64),
         r1: f64,
+        extend: GradientExtend,
         stops: Vec<Colrv1Stop>,
     },
     /// `PaintSweepGradient`: a conic sweep about `center` from `start_angle` to
@@ -559,6 +594,10 @@ impl Colrv1 {
         stops
     }
 
+    fn color_line_extend(&self, off: usize) -> GradientExtend {
+        GradientExtend::from_byte(self.colr.get(off).copied().unwrap_or(0))
+    }
+
     /// Flatten the paint graph of `base_gid` into back-to-front layers, or
     /// `None` if it isn't a v1 base glyph.
     pub fn layers(&self, base_gid: u16) -> Option<Vec<Colrv1Layer>> {
@@ -579,8 +618,8 @@ impl Colrv1 {
         Some(out)
     }
 
-    /// Whether this glyph needs an isolated raster to preserve composite-group
-    /// semantics that a flat sequence of PDF blend modes cannot represent.
+    /// Whether this glyph needs raster sampling to preserve composite groups or
+    /// non-pad linear/radial gradient extends that native PDF output cannot represent.
     pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
         let Ok(idx) = self
             .base_paints
@@ -592,8 +631,8 @@ impl Colrv1 {
         self.detect_raster_composite(self.base_paints[idx].1 as usize, 0, 0, &mut budget)
     }
 
-    /// Global visit budget for composite detection. Only plain source-over can
-    /// be flattened onto the existing page without changing group semantics.
+    /// Global visit budget for raster detection. Only plain source-over and pad
+    /// gradients can be flattened onto the page without changing semantics.
     fn detect_raster_composite(
         &self,
         off: usize,
@@ -668,6 +707,10 @@ impl Colrv1 {
                 self.detect_raster_composite(src, depth + 1, composite_depth + 1, budget)
                     || self.detect_raster_composite(backdrop, depth + 1, composite_depth + 1, budget)
             }
+            4..=7 => {
+                let cl = off + be24(d, off + 1) as usize;
+                self.color_line_extend(cl) != GradientExtend::Pad
+            }
             _ => false,
         }
     }
@@ -726,6 +769,7 @@ impl Colrv1 {
                         p0: (p[0], p[1]),
                         p1: (p[2], p[3]),
                         p2: (p[4], p[5]),
+                        extend: self.color_line_extend(cl),
                         stops,
                     },
                     transform: ctm,
@@ -756,6 +800,7 @@ impl Colrv1 {
                         r0: v[2].max(0.0),
                         c1: (v[3], v[4]),
                         r1: v[5].max(0.0),
+                        extend: self.color_line_extend(cl),
                         stops,
                     },
                     transform: ctm,
@@ -2421,6 +2466,17 @@ mod tests {
         let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
         cg.layer_list_off = 10;
         assert!(cg.needs_raster(2), "blend backdrop must exclude earlier siblings");
+    }
+
+    #[test]
+    fn gradient_extend_handles_negative_and_boundary_positions() {
+        assert_eq!(GradientExtend::Pad.apply(-0.25, 0.0, 1.0), 0.0);
+        assert_eq!(GradientExtend::Pad.apply(1.25, 0.0, 1.0), 1.0);
+        assert_eq!(GradientExtend::Repeat.apply(1.0, 0.0, 1.0), 0.0);
+        assert!((GradientExtend::Repeat.apply(-0.25, 0.0, 1.0) - 0.75).abs() < 1e-9);
+        assert!((GradientExtend::Reflect.apply(-0.25, 0.0, 1.0) - 0.25).abs() < 1e-9);
+        assert!((GradientExtend::Reflect.apply(1.25, 0.0, 1.0) - 0.75).abs() < 1e-9);
+        assert_eq!(GradientExtend::Reflect.apply(1.0, 0.0, 1.0), 1.0);
     }
 
     #[test]

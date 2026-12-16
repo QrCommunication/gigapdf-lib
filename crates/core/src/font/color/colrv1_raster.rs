@@ -7,6 +7,7 @@
 //! expressed as a flat sequence of PDF `/BM` blends, so [`Colrv1::needs_raster`]
 //! flags those glyphs and [`Colrv1::raster_glyph`] evaluates the whole tree here
 //! into a straight-alpha RGBA raster, encoded as a PNG for `Document::add_image`.
+//! Non-pad linear/radial ColorLines also use this path for repeat/reflect sampling.
 //!
 //! Device space is top-left origin, y down (the [`ClipMask`]/`Canvas`
 //! convention); the returned placement box is in PDF user space (bottom-left
@@ -27,7 +28,7 @@
 
 use super::{
     around, be16, be24, be32, bei16, f2dot14, read_affine, rotate_around, scale_around, Affine,
-    BlendName, Colrv1, Colrv1Layer, Colrv1Stop, PaintFill,
+    BlendName, Colrv1, Colrv1Layer, Colrv1Stop, GradientExtend, PaintFill,
 };
 use crate::font::truetype::TrueTypeFont;
 use crate::raster::canvas::{BlendMode, ClipMask, Edge};
@@ -644,7 +645,7 @@ fn sample_fill(fill: &PaintFill, fx: f64, fy: f64, fg: [f64; 3]) -> [f64; 4] {
             let c = if *use_foreground { fg } else { *rgb };
             [c[0], c[1], c[2], *alpha]
         }
-        PaintFill::Linear { p0, p1, p2, stops } => {
+        PaintFill::Linear { p0, p1, p2, extend, stops } => {
             let (ex, ey) = effective_p1(*p0, *p1, *p2);
             let (dx, dy) = (ex - p0.0, ey - p0.1);
             let len2 = dx * dx + dy * dy;
@@ -653,17 +654,20 @@ fn sample_fill(fill: &PaintFill, fx: f64, fy: f64, fg: [f64; 3]) -> [f64; 4] {
             } else {
                 ((fx - p0.0) * dx + (fy - p0.1) * dy) / len2
             };
-            sample_stops(stops, t, fg)
+            sample_stops(stops, t, fg, *extend)
         }
-        PaintFill::Radial { c0, r0, c1, r1, stops } => {
-            sample_stops(stops, radial_t(*c0, *r0, *c1, *r1, fx, fy), fg)
+        PaintFill::Radial { c0, r0, c1, r1, extend, stops } => {
+            match radial_t(*c0, *r0, *c1, *r1, fx, fy) {
+                Some(t) => sample_stops(stops, t, fg, *extend),
+                None => [0.0; 4],
+            }
         }
         PaintFill::Sweep {
             center,
             start_angle,
             end_angle,
             stops,
-        } => sample_stops(stops, sweep_t(*center, *start_angle, *end_angle, fx, fy), fg),
+        } => sample_stops(stops, sweep_t(*center, *start_angle, *end_angle, fx, fy), fg, GradientExtend::Pad),
     }
 }
 
@@ -683,8 +687,9 @@ fn effective_p1(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> (f64, f64) {
 
 /// The radial-gradient parameter `t` for a point: solve for the interpolated
 /// circle `(c0,r0)→(c1,r1)` passing through it, taking the outermost root with a
-/// non-negative radius. Clamped to `[0,1]` (pad extend).
-fn radial_t(c0: (f64, f64), r0: f64, c1: (f64, f64), r1: f64, px: f64, py: f64) -> f64 {
+/// non-negative radius. Returns `None` outside the painted cone/strip. The
+/// selected ColorLine extend is applied later by `sample_stops`.
+fn radial_t(c0: (f64, f64), r0: f64, c1: (f64, f64), r1: f64, px: f64, py: f64) -> Option<f64> {
     let (cdx, cdy) = (c1.0 - c0.0, c1.1 - c0.1);
     let dr = r1 - r0;
     let (dpx, dpy) = (px - c0.0, py - c0.1);
@@ -711,14 +716,9 @@ fn radial_t(c0: (f64, f64), r0: f64, c1: (f64, f64), r1: f64, px: f64, py: f64) 
         }
     }
     if best == f64::NEG_INFINITY {
-        let len2 = cdx * cdx + cdy * cdy;
-        best = if len2 > 1e-12 {
-            (dpx * cdx + dpy * cdy) / len2
-        } else {
-            0.0
-        };
+        return None;
     }
-    best.clamp(0.0, 1.0)
+    Some(best)
 }
 
 /// The sweep (conic) parameter `t` for a point about `center`, sweeping CCW from
@@ -752,9 +752,9 @@ fn sweep_t(center: (f64, f64), start: f64, end: f64, px: f64, py: f64) -> f64 {
 }
 
 /// Sample a stop ramp at `t`, linearly interpolating the bracketing stops'
-/// colour **and alpha**; clamps outside the range. Foreground stops resolve to
-/// `fg`.
-fn sample_stops(stops: &[Colrv1Stop], t: f64, fg: [f64; 3]) -> [f64; 4] {
+/// colour **and alpha**; `extend` controls positions outside the stop range.
+/// Foreground stops resolve to `fg`.
+fn sample_stops(stops: &[Colrv1Stop], t: f64, fg: [f64; 3], extend: GradientExtend) -> [f64; 4] {
     let rgba = |s: &Colrv1Stop| {
         let c = if s.use_foreground { fg } else { s.rgb };
         [c[0], c[1], c[2], s.alpha]
@@ -763,7 +763,7 @@ fn sample_stops(stops: &[Colrv1Stop], t: f64, fg: [f64; 3]) -> [f64; 4] {
         return [fg[0], fg[1], fg[2], 1.0];
     };
     let last = &stops[stops.len() - 1];
-    let t = t.clamp(0.0, 1.0);
+    let t = extend.apply(t, first.offset, last.offset);
     if t <= first.offset {
         return rgba(first);
     }
@@ -955,8 +955,11 @@ mod tests {
             off
         }
         fn color_line(&mut self, stops: &[(f64, u16, f64)]) -> usize {
+            self.color_line_extend(stops, 0)
+        }
+        fn color_line_extend(&mut self, stops: &[(f64, u16, f64)], extend: u8) -> usize {
             let cl = self.b.len();
-            self.b.push(0); // extend = pad
+            self.b.push(extend);
             self.b.extend_from_slice(&(stops.len() as u16).to_be_bytes());
             for &(so, pi, al) in stops {
                 self.b.extend_from_slice(&f2(so));
@@ -972,13 +975,23 @@ mod tests {
             p2: (i16, i16),
             stops: &[(f64, u16, f64)],
         ) -> usize {
+            self.linear_extend(p0, p1, p2, stops, 0)
+        }
+        fn linear_extend(
+            &mut self,
+            p0: (i16, i16),
+            p1: (i16, i16),
+            p2: (i16, i16),
+            stops: &[(f64, u16, f64)],
+            extend: u8,
+        ) -> usize {
             let off = self.b.len();
             self.b.push(4);
             self.b.extend_from_slice(&[0, 0, 0]);
             for v in [p0.0, p0.1, p1.0, p1.1, p2.0, p2.1] {
                 self.b.extend_from_slice(&v.to_be_bytes());
             }
-            let cl = self.color_line(stops);
+            let cl = self.color_line_extend(stops, extend);
             self.b[off + 1..off + 4].copy_from_slice(&o24(cl - off));
             off
         }
@@ -990,6 +1003,17 @@ mod tests {
             r1: u16,
             stops: &[(f64, u16, f64)],
         ) -> usize {
+            self.radial_extend(c0, r0, c1, r1, stops, 0)
+        }
+        fn radial_extend(
+            &mut self,
+            c0: (i16, i16),
+            r0: u16,
+            c1: (i16, i16),
+            r1: u16,
+            stops: &[(f64, u16, f64)],
+            extend: u8,
+        ) -> usize {
             let off = self.b.len();
             self.b.push(6);
             self.b.extend_from_slice(&[0, 0, 0]);
@@ -999,7 +1023,7 @@ mod tests {
             self.b.extend_from_slice(&c1.0.to_be_bytes());
             self.b.extend_from_slice(&c1.1.to_be_bytes());
             self.b.extend_from_slice(&r1.to_be_bytes());
-            let cl = self.color_line(stops);
+            let cl = self.color_line_extend(stops, extend);
             self.b[off + 1..off + 4].copy_from_slice(&o24(cl - off));
             off
         }
@@ -1191,6 +1215,78 @@ mod tests {
         assert!(right < 60, "near end alpha ~0, got {right}");
         assert!((100..160).contains(&mid), "mid alpha ~0.5, got {mid}");
         assert_eq!(&px(&img, 40, 40)[..3], &[255, 0, 0], "hue stays red");
+    }
+
+    #[test]
+    fn linear_repeat_and_reflect_reach_raster() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        for (extend, expected) in [(1, [191, 0, 64, 255]), (2, [64, 0, 191, 255])] {
+            let mut pb = PaintBuf::new();
+            let root = pb.glyph(1, |p| {
+                p.linear_extend((0, 0), (405, 0), (0, 405), &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
+            });
+            let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+            assert!(cg.needs_raster(7), "extend {extend} needs raster sampling");
+            let img = render(&cg, &face, 7, 10.0);
+            assert_eq!(px(&img, 40, 40), expected, "extend {extend} at t=1.25");
+        }
+    }
+
+    #[test]
+    fn radial_parameter_is_not_clamped_before_extend() {
+        let t = radial_t((0.0, 0.0), 0.0, (0.0, 0.0), 400.0, 500.0, 0.0).expect("inside cone");
+        assert!((t - 1.25).abs() < 1e-9, "raw radial parameter: {t}");
+    }
+
+    #[test]
+    fn radial_repeat_and_reflect_reach_raster() {
+        let face = full_frame_face();
+        let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        for (extend, expected) in [(1, [191, 0, 64, 255]), (2, [64, 0, 191, 255])] {
+            let mut pb = PaintBuf::new();
+            let root = pb.glyph(1, |p| {
+                p.radial_extend((405, 305), 0, (405, 305), 400, &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
+            });
+            let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+            assert!(cg.needs_raster(7));
+            let img = render(&cg, &face, 7, 12.5);
+            assert_eq!(img.width, 100);
+            assert_eq!(px(&img, 80, 39), expected, "radial extend {extend}");
+        }
+    }
+
+    #[test]
+    fn color_line_extend_uses_defined_stop_interval() {
+        let stops = vec![
+            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop { offset: 0.5, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+        ];
+        let repeat = sample_stops(&stops, 0.75, [0.0; 3], GradientExtend::Repeat);
+        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [128, 0, 128, 255]);
+        let reflect = sample_stops(&stops, 0.6, [0.0; 3], GradientExtend::Reflect);
+        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [51, 0, 204, 255]);
+    }
+
+    #[test]
+    fn radial_outside_cone_is_transparent_for_every_extend() {
+        let stops = vec![Colrv1Stop {
+            offset: 0.0,
+            rgb: [1.0, 0.0, 0.0],
+            alpha: 1.0,
+            use_foreground: false,
+        }];
+        for extend in [GradientExtend::Pad, GradientExtend::Repeat, GradientExtend::Reflect] {
+            let fill = PaintFill::Radial {
+                c0: (0.0, 0.0),
+                r0: 0.0,
+                c1: (100.0, 0.0),
+                r1: 50.0,
+                extend,
+                stops: stops.clone(),
+            };
+            assert_eq!(sample_fill(&fill, -1000.0, 0.0, [0.0; 3]), [0.0; 4]);
+        }
     }
 
     /// Dimensions clamp to 2048/axis while the placement box keeps its point size.
