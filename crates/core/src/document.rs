@@ -15400,18 +15400,21 @@ impl Document {
         let s = size / upm;
         let advance = face.advance_width(base_gid) * s;
         if colors.needs_raster(base_gid) {
-            if let Some(raster) = colors.raster_glyph(base_gid, face, x, baseline, size, fg) {
-                self.add_image(
-                    page_no,
-                    &raster.png,
-                    raster.x,
-                    raster.y,
-                    raster.width,
-                    raster.height,
-                    1.0,
-                )?;
+            let Some(raster) = colors.raster_glyph(base_gid, face, x, baseline, size, fg) else {
+                // Do not reintroduce approximate blends, mean alpha or sweep
+                // sectors when the bounded exact path refuses the glyph.
                 return Ok(advance);
-            }
+            };
+            self.add_image(
+                page_no,
+                &raster.png,
+                raster.x,
+                raster.y,
+                raster.width,
+                raster.height,
+                1.0,
+            )?;
+            return Ok(advance);
         }
         let Some(layers) = colors.layers(base_gid) else {
             return Ok(advance);
@@ -25506,10 +25509,9 @@ fn colrv1_linear_effective_p1(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) ->
     (p0.0 + proj * nx, p0.1 + proj * ny)
 }
 
-/// The representative uniform opacity for a COLRv1 gradient fill — the mean of
-/// its stops' alphas (a true per-stop soft mask would need a mask group; the
-/// shading itself is painted opaque and the box alpha approximates it). Solid
-/// and sweep fills carry their own alpha and return `1.0` here.
+/// The uniform opacity for a native COLRv1 gradient fill. Detection routes every
+/// varying-alpha gradient to the per-pixel raster, so all stops here share one
+/// alpha and their mean is exact. Solid fills return `1.0`; sweeps use the raster.
 fn colrv1_fill_alpha(fill: &crate::font::color::PaintFill) -> f64 {
     use crate::font::color::PaintFill;
     let stops = match fill {
@@ -33124,7 +33126,7 @@ mod tests {
     }
 
     #[test]
-    fn draw_colrv1_sweep_emits_sector_fan() {
+    fn draw_colrv1_sweep_uses_per_pixel_raster() {
         let (face, gid) = colrv1_test_face();
         let g = gid.to_be_bytes();
         let one = 0x4000u16.to_be_bytes();
@@ -33158,43 +33160,12 @@ mod tests {
         doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 40.0, [0.0, 0.0, 0.0])
             .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
-        assert!(
-            content.contains("W n"),
-            "sweep clipped to the glyph contour"
-        );
-        // A fan emits many flat-coloured sector fills (one `rg` per sector), and
-        // the colours vary across the sweep (red → green → blue ramp).
-        let rg_lines: Vec<&str> = content.lines().filter(|l| l.ends_with(" rg")).collect();
-        assert!(
-            rg_lines.len() > 50,
-            "sector fan emits many fills, got {}",
-            rg_lines.len()
-        );
-        let unique: std::collections::BTreeSet<&str> = rg_lines.iter().copied().collect();
-        assert!(
-            unique.len() > 20,
-            "sweep ramps through many distinct colours, got {}",
-            unique.len()
-        );
-        // The ramp produces both red-dominant and blue-dominant sectors.
-        let rgb = |l: &str| -> Option<[f64; 3]> {
-            let p: Vec<f64> = l
-                .trim_end_matches(" rg")
-                .split_whitespace()
-                .filter_map(|n| n.parse().ok())
-                .collect();
-            (p.len() == 3).then(|| [p[0], p[1], p[2]])
-        };
-        let red_dominant = rg_lines
-            .iter()
-            .filter_map(|l| rgb(l))
-            .any(|c| c[0] > 0.8 && c[2] < 0.2);
-        let blue_dominant = rg_lines
-            .iter()
-            .filter_map(|l| rgb(l))
-            .any(|c| c[2] > 0.8 && c[0] < 0.2);
-        assert!(red_dominant, "a red-dominant sector near the sweep start");
-        assert!(blue_dominant, "a blue-dominant sector near the sweep end");
+        assert_eq!(doc.page_images_painted(1).len(), 1, "one per-pixel sweep image");
+        assert!(!content.contains("W n"), "no sector-fan clip path");
+        let before = doc.page_content(1).unwrap();
+        doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 0.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        assert_eq!(doc.page_content(1).unwrap(), before, "no approximate native fallback");
         let reopened = Document::open(&doc.save()).unwrap();
         assert!(reopened.page_count() >= 1);
     }

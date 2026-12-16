@@ -710,7 +710,14 @@ impl Colrv1 {
             }
             4..=9 => {
                 let cl = off + be24(d, off + 1) as usize;
-                self.color_line_extend(cl) != GradientExtend::Pad
+                if self.color_line_extend(cl) != GradientExtend::Pad || matches!(d[off], 8 | 9) {
+                    return true;
+                }
+                let stops = self.color_line(cl, matches!(d[off], 5 | 7));
+                let Some(first) = stops.first() else {
+                    return false;
+                };
+                stops.iter().any(|stop| stop.alpha != first.alpha)
             }
             _ => false,
         }

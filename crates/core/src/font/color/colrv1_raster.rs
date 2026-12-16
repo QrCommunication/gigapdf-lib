@@ -7,7 +7,8 @@
 //! expressed as a flat sequence of PDF `/BM` blends, so [`Colrv1::needs_raster`]
 //! flags those glyphs and [`Colrv1::raster_glyph`] evaluates the whole tree here
 //! into a straight-alpha RGBA raster, encoded as a PNG for `Document::add_image`.
-//! Non-pad gradient ColorLines also use this path for repeat/reflect sampling.
+//! Non-pad gradient ColorLines, varying stop alpha and sweep gradients also use
+//! this path for exact per-pixel colour/alpha sampling.
 //!
 //! Device space is top-left origin, y down (the [`ClipMask`]/`Canvas`
 //! convention); the returned placement box is in PDF user space (bottom-left
@@ -1208,6 +1209,7 @@ mod tests {
             p.linear((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 1.0), (1.0, 0, 0.0)])
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(cg.needs_raster(7), "per-stop alpha needs raster sampling");
         let img = render(&cg, &face, 7, 10.0);
         let left = px(&img, 2, 40)[3];
         let mid = px(&img, 40, 40)[3];
@@ -1216,6 +1218,17 @@ mod tests {
         assert!(right < 60, "near end alpha ~0, got {right}");
         assert!((100..160).contains(&mid), "mid alpha ~0.5, got {mid}");
         assert_eq!(&px(&img, 40, 40)[..3], &[255, 0, 0], "hue stays red");
+    }
+
+    #[test]
+    fn pad_uniform_alpha_stays_on_native_path() {
+        let cpal = cpal(&[[255, 0, 0, 255]]);
+        let mut pb = PaintBuf::new();
+        let root = pb.glyph(1, |p| {
+            p.linear((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 0.5), (1.0, 0, 0.5)])
+        });
+        let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
+        assert!(!cg.needs_raster(7));
     }
 
     #[test]
@@ -1399,7 +1412,7 @@ mod tests {
                 p.sweep_extend((405, 305), 0.0, 0.5, &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
             });
             let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-            assert_eq!(cg.needs_raster(7), extend != 0, "sweep extend {extend}");
+            assert!(cg.needs_raster(7), "sweep uses per-pixel raster sampling");
             let img = render(&cg, &face, 7, 12.5);
             assert_eq!(px(&img, 30, 59), expected, "sweep extend {extend}");
         }

@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.29] - 2026-12-16
+
+### Fixed
+
+- Sample every COLRv1 sweep gradient and every varying-alpha linear/radial
+  gradient per pixel, including pad ColorLines. This replaces the sweep sector
+  fan and the mean-alpha approximation with exact stop interpolation. Uniform-
+  alpha pad linear/radial gradients retain native PDF shadings. If the bounded
+  raster path refuses a glyph, no approximate native fallback is emitted. Public
+  TypeScript SDK API unchanged.
+
 ## [0.126.28] - 2026-12-16
 
 ### Fixed

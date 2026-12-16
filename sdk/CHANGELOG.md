@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.29] - 2026-12-16
+
+### Fixed
+
+- Render COLRv1 sweeps and varying-alpha gradients through the per-pixel raster
+  sampler instead of sector fans or mean alpha. Uniform-alpha pad shadings stay
+  native; raster refusal emits no approximate native fallback. Public TypeScript SDK API unchanged.
+
 ## [0.126.28] - 2026-12-16
 
 ### Fixed
