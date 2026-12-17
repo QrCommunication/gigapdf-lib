@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.49] - 2026-12-17
+
+### Fixed
+
+- Honour `c:catAx/c:delete` in native single-axis 2D bar, column and line chart
+  rendering. Deleted category axes no longer emit category labels, an axis
+  stroke or an axis title, while value ticks, grid lines and plotted data remain
+  visible. The default `delete` value of true is supported. Explicit `delete=0`,
+  multi-axis charts and combinations retain their previous rendering; the public
+  SDK API is unchanged.
+
 ## [0.126.48] - 2026-12-17
 
 ### Performance

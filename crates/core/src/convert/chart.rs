@@ -241,6 +241,8 @@ pub(crate) struct Chart {
     has_legend: bool,
     /// Category-axis title text, if any.
     cat_axis_title: String,
+    cat_axis_count: usize,
+    cat_axis_deleted: bool,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
     /// Explicit 2D bar value-axis bounds from `c:valAx/c:scaling`.
@@ -1278,6 +1280,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             chart.value_axis_scaling_invalid = true;
                         }
                     }
+                    "delete" if axis_scope == TitleScope::CatAxis && !in_dlbls => {
+                        chart.cat_axis_deleted = xml_bool(attr(&attrs, "val"));
+                    }
                     "delete" if axis_scope == TitleScope::ValAxis && !in_dlbls => {
                         chart.value_axis_deleted = xml_bool(attr(&attrs, "val"));
                     }
@@ -1286,7 +1291,10 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             .and_then(|v| v.parse::<f64>().ok())
                             .filter(|v| v.is_finite() && *v > 0.0);
                     }
-                    "catAx" if !sc => axis_scope = TitleScope::CatAxis,
+                    "catAx" if !sc => {
+                        axis_scope = TitleScope::CatAxis;
+                        chart.cat_axis_count = chart.cat_axis_count.saturating_add(1);
+                    }
                     "valAx" if !sc => {
                         axis_scope = TitleScope::ValAxis;
                         chart.value_axis_count = chart.value_axis_count.saturating_add(1);
@@ -1679,6 +1687,10 @@ fn explicit_bar_major_unit(chart: &Chart, range: (f64, f64)) -> Option<f64> {
 
 fn value_axis_is_deleted(chart: &Chart) -> bool {
     chart.value_axis_deleted && chart.value_axis_count == 1 && combo_plot_kinds(chart).len() == 1
+}
+
+fn category_axis_is_deleted(chart: &Chart) -> bool {
+    chart.cat_axis_deleted && chart.cat_axis_count == 1 && combo_plot_kinds(chart).len() == 1
 }
 
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
@@ -2485,7 +2497,8 @@ pub(crate) fn draw_value_axis(chart: &Chart, out: &mut Vec<Block>, lo: f64, hi: 
 /// restricted to `lo <= t <= hi` so none ever maps outside its own pane;
 /// without it the classic half-step tick margin applies (unchanged global
 /// behaviour for every other chart). A deleted single value axis retains its
-/// grid lines but omits its labels, axis stroke and title.
+/// grid lines but omits its labels, axis stroke and title. A deleted category
+/// axis also omits the bottom category stroke.
 pub(crate) fn draw_value_axis_in(
     chart: &Chart,
     out: &mut Vec<Block>,
@@ -2536,7 +2549,9 @@ pub(crate) fn draw_value_axis_in(
     if side == AxisLabelSide::Right && !value_axis_deleted {
         out.push(line_shape(x0 + w, y0, x0 + w, y0 + h, AXIS_RGB, 1.0));
     }
-    out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
+    if !category_axis_is_deleted(chart) {
+        out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
+    }
     // Value-axis title (primary axis only): a text path rotated −90° (reading
     // bottom-to-top) along the left margin, centred against the pane height.
     if side == AxisLabelSide::Left && !value_axis_deleted && !chart.val_axis_title.is_empty() {
@@ -2586,6 +2601,12 @@ pub(crate) fn draw_category_labels(cats: &[String], out: &mut Vec<Block>) {
     }
 }
 
+fn draw_chart_category_labels(chart: &Chart, cats: &[String], out: &mut Vec<Block>) {
+    if !category_axis_is_deleted(chart) {
+        draw_category_labels(cats, out);
+    }
+}
+
 /// Bar / column renderer (clustered and stacked). `horizontal` swaps the axes
 /// (a `c:barChart` with `barDir=bar`). Draws axes, the bars per category/series,
 /// and a legend.
@@ -2606,6 +2627,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         // the left.
         let major_unit = explicit_bar_major_unit(chart, (lo, hi));
         let value_axis_deleted = value_axis_is_deleted(chart);
+        let category_axis_deleted = category_axis_is_deleted(chart);
         let bound_ticks = major_unit.is_some()
             || explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
@@ -2634,14 +2656,18 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
             }
             t += step;
         }
-        out.push(line_shape(x0, y0, x0, y0 + h, AXIS_RGB, 1.0));
+        if !category_axis_deleted {
+            out.push(line_shape(x0, y0, x0, y0 + h, AXIS_RGB, 1.0));
+        }
         if !value_axis_deleted {
             out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
         }
         // Horizontal bars: the category axis is the vertical (left) one — its
         // title is rotated along the left margin; the value axis is the bottom
         // X axis — its title is centred below the value labels.
-        draw_cat_axis_title(chart, out, true);
+        if !category_axis_deleted {
+            draw_cat_axis_title(chart, out, true);
+        }
         if !value_axis_deleted {
             draw_val_axis_title_below(chart, out);
         }
@@ -2651,15 +2677,17 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         for c in 0..n_cat {
             // Category labels at the left, centred in the slot.
             let cy_up = y0 + slot * (n_cat as f64 - 1.0 - c as f64 + 0.5);
-            if let Some(label) = cats.get(c) {
-                out.push(label_block(
-                    label,
-                    2.0,
-                    CHART_H - cy_up - 5.0,
-                    MARGIN_LEFT - 6.0,
-                    8.0,
-                    Align::Right,
-                ));
+            if !category_axis_deleted {
+                if let Some(label) = cats.get(c) {
+                    out.push(label_block(
+                        label,
+                        2.0,
+                        CHART_H - cy_up - 5.0,
+                        MARGIN_LEFT - 6.0,
+                        8.0,
+                        Align::Right,
+                    ));
+                }
             }
             if stacked {
                 let total: f64 = if percent {
@@ -2757,8 +2785,10 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
     } else {
         // Vertical columns.
         let baseline = draw_value_axis(chart, out, lo, hi);
-        draw_category_labels(&cats, out);
-        draw_cat_axis_title(chart, out, false);
+        draw_chart_category_labels(chart, &cats, out);
+        if !category_axis_is_deleted(chart) {
+            draw_cat_axis_title(chart, out, false);
+        }
         let slot = w / n_cat as f64;
         for c in 0..n_cat {
             let cx = x0 + slot * c as f64;
@@ -2936,8 +2966,10 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
     let (lo, hi) = value_range(chart);
     let (x0, y0, w, h) = plot_rect();
     let baseline = draw_value_axis(chart, out, lo, hi);
-    draw_category_labels(&cats, out);
-    draw_cat_axis_title(chart, out, false);
+    draw_chart_category_labels(chart, &cats, out);
+    if !category_axis_is_deleted(chart) {
+        draw_cat_axis_title(chart, out, false);
+    }
     // Data labels placed so far (for the best-effort overlap nudge).
     let mut placed: Vec<Rect> = Vec::new();
 
@@ -5177,6 +5209,69 @@ mod tests {
         let xml = BAR_CHART.replace(
             r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
             r#"<c:valAx><c:axId val="2"/><c:delete val="0"/></c:valAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn category_axis_delete_hides_only_the_category_axis() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        for source in [column, horizontal, line] {
+            let reference = parse_chart(&source);
+            let xml = source.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                r#"<c:catAx><c:axId val="1"/><c:title><c:tx><c:rich><a:p><a:r><a:t>CATEGORIES</a:t></a:r></a:p></c:rich></c:tx></c:title><c:delete/></c:catAx>"#,
+            );
+            let blocks = parse_chart(&xml);
+            let texts = label_texts(&blocks);
+            for category in ["Q1", "Q2", "Q3"] {
+                assert!(!texts.iter().any(|text| text == category));
+            }
+            assert!(texts.iter().any(|text| text == "0"));
+            assert!(!texts.iter().any(|text| text == "CATEGORIES"));
+            assert_eq!(text_path_shapes(&blocks), text_path_shapes(&reference));
+
+            let grid_count = |blocks: &[Block]| {
+                shapes(blocks)
+                    .into_iter()
+                    .filter(|shape| shape.stroke == Some(GRID_RGB))
+                    .count()
+            };
+            assert_eq!(grid_count(&blocks), grid_count(&reference));
+            let axis_line_count = |blocks: &[Block]| {
+                shapes(blocks)
+                    .into_iter()
+                    .filter(|shape| {
+                        shape.stroke == Some(AXIS_RGB)
+                            && shape.segments.len() == 2
+                            && matches!(shape.segments[0], PathSeg::Move(..))
+                            && matches!(shape.segments[1], PathSeg::Line(..))
+                    })
+                    .count()
+            };
+            assert_eq!(axis_line_count(&blocks), axis_line_count(&reference) - 1);
+        }
+    }
+
+    #[test]
+    fn category_axis_delete_with_multiple_axes_keeps_existing_rendering() {
+        let xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:delete val="1"/></c:catAx><c:catAx><c:axId val="3"/></c:catAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn category_axis_delete_zero_matches_an_omitted_option() {
+        let xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:delete val="0"/></c:catAx>"#,
         );
         assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
     }

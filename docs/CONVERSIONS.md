@@ -193,7 +193,10 @@ the exact axis minimum or maximum or admit distant grid lines. Single-axis 2D
 plots also honour `c:valAx/c:delete`: a deleted value axis omits its tick labels,
 axis stroke and title without removing grid lines, category labels or data.
 Explicit `delete=0`, multi-axis and combination plots retain their previous
-rendering.
+rendering. Native 2D bars, columns and lines also honour `c:catAx/c:delete`:
+category labels, the category-axis stroke and its title are omitted while value
+ticks, grid lines and plotted data remain visible. Explicit false, multi-axis
+and combination plots are unchanged.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
