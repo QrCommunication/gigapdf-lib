@@ -199,7 +199,9 @@ ticks, grid lines and plotted data remain visible. Explicit false, multi-axis
 and combination plots are unchanged. Positive `c:catAx/c:tickLblSkip` values draw
 every Nth category label starting with the first on native 2D bars, columns,
 lines and areas without changing category slots or vector geometry. Invalid,
-multi-axis and combination plots retain every label.
+multi-axis and combination plots retain every label. On native single-axis 2D
+bars, columns and lines, `c:tickLblPos val="none"` suppresses only value or
+category tick labels while preserving axis strokes, titles, grid lines and data.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

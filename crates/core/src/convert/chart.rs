@@ -244,6 +244,7 @@ pub(crate) struct Chart {
     cat_axis_count: usize,
     cat_axis_deleted: bool,
     cat_axis_label_skip: Option<usize>,
+    cat_axis_tick_labels_hidden: bool,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
     /// Explicit 2D bar value-axis bounds from `c:valAx/c:scaling`.
@@ -252,6 +253,7 @@ pub(crate) struct Chart {
     value_axis_scaling_invalid: bool,
     value_axis_count: usize,
     value_axis_deleted: bool,
+    value_axis_tick_labels_hidden: bool,
     value_axis_major_unit: Option<f64>,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
@@ -1281,6 +1283,14 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             chart.value_axis_scaling_invalid = true;
                         }
                     }
+                    "tickLblPos" if axis_scope == TitleScope::CatAxis => {
+                        chart.cat_axis_tick_labels_hidden =
+                            attr(&attrs, "val").is_some_and(|value| value == "none");
+                    }
+                    "tickLblPos" if axis_scope == TitleScope::ValAxis => {
+                        chart.value_axis_tick_labels_hidden =
+                            attr(&attrs, "val").is_some_and(|value| value == "none");
+                    }
                     "tickLblSkip" if axis_scope == TitleScope::CatAxis => {
                         chart.cat_axis_label_skip = attr(&attrs, "val")
                             .and_then(|value| value.parse::<usize>().ok())
@@ -1698,8 +1708,20 @@ fn value_axis_is_deleted(chart: &Chart) -> bool {
     chart.value_axis_deleted && chart.value_axis_count == 1 && combo_plot_kinds(chart).len() == 1
 }
 
+fn value_tick_labels_hidden(chart: &Chart) -> bool {
+    chart.value_axis_tick_labels_hidden
+        && chart.value_axis_count == 1
+        && combo_plot_kinds(chart).len() == 1
+}
+
 fn category_axis_is_deleted(chart: &Chart) -> bool {
     chart.cat_axis_deleted && chart.cat_axis_count == 1 && combo_plot_kinds(chart).len() == 1
+}
+
+fn category_tick_labels_hidden(chart: &Chart) -> bool {
+    chart.cat_axis_tick_labels_hidden
+        && chart.cat_axis_count == 1
+        && combo_plot_kinds(chart).len() == 1
 }
 
 fn category_label_skip(chart: &Chart) -> usize {
@@ -2533,6 +2555,7 @@ pub(crate) fn draw_value_axis_in(
 ) -> f64 {
     let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
     let value_axis_deleted = value_axis_is_deleted(chart);
+    let value_tick_labels_hidden = value_tick_labels_hidden(chart);
     let bound_ticks = bound_ticks
         || major_unit.is_some()
         || explicit_bar_value_range(chart, (lo, hi)).is_some();
@@ -2553,7 +2576,7 @@ pub(crate) fn draw_value_axis_in(
             // Grid line across the pane.
             out.push(line_shape(x0, y, x0 + w, y, GRID_RGB, 0.5));
             // Tick label (Y-down top from the Y-up tick).
-            if !value_axis_deleted {
+            if !value_axis_deleted && !value_tick_labels_hidden {
                 let y_top = CHART_H - y - 5.0;
                 let (lx, lw) = match side {
                     AxisLabelSide::Left => (2.0, MARGIN_LEFT - 6.0),
@@ -2628,7 +2651,7 @@ fn draw_category_labels_with_skip(cats: &[String], out: &mut Vec<Block>, skip: u
 }
 
 fn draw_chart_category_labels(chart: &Chart, cats: &[String], out: &mut Vec<Block>) {
-    if !category_axis_is_deleted(chart) {
+    if !category_axis_is_deleted(chart) && !category_tick_labels_hidden(chart) {
         draw_category_labels_with_skip(cats, out, category_label_skip(chart));
     }
 }
@@ -2653,7 +2676,9 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         // the left.
         let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
         let value_axis_deleted = value_axis_is_deleted(chart);
+        let value_tick_labels_hidden = value_tick_labels_hidden(chart);
         let category_axis_deleted = category_axis_is_deleted(chart);
+        let category_tick_labels_hidden = category_tick_labels_hidden(chart);
         let category_label_skip = category_label_skip(chart);
         let bound_ticks = major_unit.is_some()
             || explicit_bar_value_range(chart, (lo, hi)).is_some();
@@ -2670,7 +2695,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
             if draw {
                 let vx = map_value_x(t, lo, hi, x0, w);
                 out.push(line_shape(vx, y0, vx, y0 + h, GRID_RGB, 0.5));
-                if !value_axis_deleted {
+                if !value_axis_deleted && !value_tick_labels_hidden {
                     out.push(label_block(
                         &fmt_num(t),
                         vx - 18.0,
@@ -2704,7 +2729,10 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         for c in 0..n_cat {
             // Category labels at the left, centred in the slot.
             let cy_up = y0 + slot * (n_cat as f64 - 1.0 - c as f64 + 0.5);
-            if !category_axis_deleted && c % category_label_skip == 0 {
+            if !category_axis_deleted
+                && !category_tick_labels_hidden
+                && c % category_label_skip == 0
+            {
                 if let Some(label) = cats.get(c) {
                     out.push(label_block(
                         label,
@@ -5238,6 +5266,58 @@ mod tests {
             r#"<c:valAx><c:axId val="2"/><c:delete val="0"/></c:valAx>"#,
         );
         assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn value_axis_tick_label_position_none_hides_only_value_labels() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        for source in [column, horizontal, line] {
+            let titled = source.replace(
+                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                r#"<c:valAx><c:axId val="2"/><c:title><c:tx><c:rich><a:p><a:r><a:t>UNITS</a:t></a:r></a:p></c:rich></c:tx></c:title></c:valAx>"#,
+            );
+            let xml = titled.replace("</c:valAx>", "<c:tickLblPos val=\"none\"/></c:valAx>");
+            let reference = parse_chart(&titled);
+            let blocks = parse_chart(&xml);
+            let texts = label_texts(&blocks);
+            for tick in ["0", "5", "10", "15", "20", "25"] {
+                assert!(!texts.iter().any(|text| text == tick));
+            }
+            for category in ["Q1", "Q2", "Q3"] {
+                assert!(texts.iter().any(|text| text == category));
+            }
+            assert_eq!(shapes(&blocks), shapes(&reference));
+        }
+    }
+
+    #[test]
+    fn category_axis_tick_label_position_none_hides_only_category_labels() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        for source in [column, horizontal, line] {
+            let titled = source.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                r#"<c:catAx><c:axId val="1"/><c:title><c:tx><c:rich><a:p><a:r><a:t>CATEGORIES</a:t></a:r></a:p></c:rich></c:tx></c:title></c:catAx>"#,
+            );
+            let xml = titled.replace("</c:catAx>", "<c:tickLblPos val=\"none\"/></c:catAx>");
+            let reference = parse_chart(&titled);
+            let blocks = parse_chart(&xml);
+            let texts = label_texts(&blocks);
+            for category in ["Q1", "Q2", "Q3"] {
+                assert!(!texts.iter().any(|text| text == category));
+            }
+            assert!(texts.iter().any(|text| text == "0"));
+            assert_eq!(shapes(&blocks), shapes(&reference));
+        }
     }
 
     #[test]

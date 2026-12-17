@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.52] - 2026-12-17
+
+### Added
+
+- Apply Office `tickLblPos=none` to value and category axes on native single-axis
+  2D bars, columns and lines without removing axis strokes, titles, grids or
+  data. Multi-axis and combination charts are unchanged. The public TypeScript
+  SDK API remains compatible.
+
 ## [0.126.51] - 2026-12-17
 
 ### Added

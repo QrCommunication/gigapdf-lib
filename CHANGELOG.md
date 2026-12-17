@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.52] - 2026-12-17
+
+### Added
+
+- Honour `c:tickLblPos val="none"` on value and category axes of native
+  single-axis 2D bars, columns and lines. Suppress only the corresponding tick
+  labels while preserving axis strokes, titles, grid lines and plotted data.
+  Multi-axis and combination charts retain their existing labels; the public SDK
+  API is unchanged.
+
 ## [0.126.51] - 2026-12-17
 
 ### Added
