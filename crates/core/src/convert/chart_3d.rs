@@ -3527,6 +3527,21 @@ mod tests {
     }
 
     #[test]
+    fn bar3d_non_finite_gaps_match_omitted_options() {
+        let reference = parse_chart(&bar3d_xml(None, None, ""));
+        for value in ["NaN", "inf", "-inf"] {
+            let extras = format!(
+                r#"<c:gapWidth val="{value}"/><c:gapDepth val="{value}"/>"#
+            );
+            assert_eq!(
+                reference,
+                parse_chart(&bar3d_xml(None, None, &extras)),
+                "non-finite gap {value} must retain the schema defaults"
+            );
+        }
+    }
+
+    #[test]
     fn view3d_absent_uses_schema_defaults() {
         // No c:view3D at all: the OOXML defaults (rotX=15/rotY=20/perspective
         // =30) still give a genuine 3D look — side faces exist.

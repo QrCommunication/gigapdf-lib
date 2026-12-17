@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.43] - 2026-12-17
+
+### Fixed
+
+- Fall back to the documented `gapWidth` and `gapDepth` defaults for non-finite
+  OOXML values. Native 3D bars, stock candles and volume columns match the
+  omitted-option geometry instead of producing non-finite coordinates or altered
+  widths. Valid charts and the public TypeScript SDK API are unchanged.
+
 ## [0.126.42] - 2026-12-17
 
 ### Fixed

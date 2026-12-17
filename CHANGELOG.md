@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.43] - 2026-12-17
+
+### Fixed
+
+- Retain the documented default `gapWidth` and `gapDepth` when OOXML supplies
+  `NaN` or infinite values. Native 3D bars, stock candles and volume columns
+  now produce exactly the same geometry as charts with those options omitted
+  instead of admitting non-finite coordinates or silently changing bar widths.
+  Valid spacing, rendering and the public TypeScript SDK API are unchanged.
+
 ## [0.126.42] - 2026-12-17
 
 ### Fixed

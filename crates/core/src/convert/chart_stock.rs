@@ -654,6 +654,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn stock_non_finite_gap_matches_omitted_option() {
+        let series = [(10.0, 12.0), (14.0, 13.0), (9.0, 8.0), (12.0, 11.0)];
+        let reference = parse_chart(&stock_xml(
+            &series,
+            r#"<c:hiLowLines/><c:upDownBars/>"#,
+        ));
+        for value in ["NaN", "inf", "-inf"] {
+            let extras = format!(
+                r#"<c:hiLowLines/><c:upDownBars/><c:gapWidth val="{value}"/>"#
+            );
+            assert_eq!(
+                reference,
+                parse_chart(&stock_xml(&series, &extras)),
+                "non-finite gap {value} must retain the schema default"
+            );
+        }
+    }
+
     // ── Volume-HLC / Volume-OHLC (sibling barChart + stockChart) ─────────────
     //
     // Excel's Volume-* stock charts are NOT 5-series `c:stockChart`s (the

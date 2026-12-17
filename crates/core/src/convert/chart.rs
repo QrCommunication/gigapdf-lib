@@ -1122,8 +1122,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     // as before).
                     "gapWidth" => {
                         if matches!(current_plot, Some(ChartKind::Stock | ChartKind::Bar3D)) {
-                            chart.gap_width_pct =
-                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                            chart.gap_width_pct = attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
                         }
                     }
                     // ── 3D group settings ──────────────────────────────────
@@ -1157,8 +1158,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             current_plot,
                             Some(ChartKind::Bar3D | ChartKind::Line3D | ChartKind::Area3D)
                         ) {
-                            chart.gap_depth_pct =
-                                attr(&attrs, "val").and_then(|v| v.parse::<f64>().ok());
+                            chart.gap_depth_pct = attr(&attrs, "val")
+                                .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
                         }
                     }
                     "overlap" => {

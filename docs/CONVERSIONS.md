@@ -179,6 +179,9 @@ zero fallback as other unparseable numeric cache entries. The renderer covers ev
 | `c:surfaceChart` / `c:surface3DChart` | filled or wireframe projected mesh with signed depths, stable painter ordering, axes and Z legend; bounded quad count with safe omission of incomplete cells |
 | `c:line3DChart` / `c:area3DChart` / `c:pie3DChart` | projected vector geometry with documented camera and flat-shading choices; non-finite first-slice angles retain the default |
 
+Non-finite `c:gapWidth` and `c:gapDepth` values retain their documented
+defaults in native 3D and stock plots, exactly as if the options were omitted.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the
