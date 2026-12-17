@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.64] - 2026-12-18
+
+### Added
+
+- Honour `c:dLblPos` values `t`, `b`, `l`, `r` and `ctr` on native scatter charts.
+  Share the coordinate calculation with line/area charts, preserve the existing
+  top/default placement, and keep point overrides, geometry and the public SDK
+  API compatible.
+
 ## [0.126.63] - 2026-12-17
 
 ### Added

@@ -2134,6 +2134,18 @@ pub(crate) fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, 
 /// smaller than the 8 pt axis/legend text, as Office draws them.
 pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 
+fn data_label_coordinates(x: f64, y_up: f64, position: DataLabelPosition) -> (f64, f64) {
+    let label_h = DATA_LABEL_SIZE * 1.4;
+    let point_y = CHART_H - y_up;
+    match position {
+        DataLabelPosition::Top => (x - 20.0, point_y - 4.0 - label_h),
+        DataLabelPosition::Bottom => (x - 20.0, point_y + 4.0),
+        DataLabelPosition::Left => (x - 44.0, point_y - label_h / 2.0),
+        DataLabelPosition::Right => (x + 4.0, point_y - label_h / 2.0),
+        DataLabelPosition::Center => (x - 20.0, point_y - label_h / 2.0),
+    }
+}
+
 /// The finished label text for point `ci` of series `si` (raw value `v`), or
 /// `None` when the chart's `c:dLbls` settings show nothing there. Parts join
 /// Office-style — series name, category name, value, percentage and bubble size
@@ -3299,15 +3311,7 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
                     .point_label(si, i)
                     .and_then(|(_, _, _, position)| position)
                     .unwrap_or(DataLabelPosition::Top);
-                let label_h = DATA_LABEL_SIZE * 1.4;
-                let point_y = CHART_H - y;
-                let (label_x, label_y) = match position {
-                    DataLabelPosition::Top => (x - 20.0, point_y - 4.0 - label_h),
-                    DataLabelPosition::Bottom => (x - 20.0, point_y + 4.0),
-                    DataLabelPosition::Left => (x - 44.0, point_y - label_h / 2.0),
-                    DataLabelPosition::Right => (x + 4.0, point_y - label_h / 2.0),
-                    DataLabelPosition::Center => (x - 20.0, point_y - label_h / 2.0),
-                };
+                let (label_x, label_y) = data_label_coordinates(x, y, position);
                 push_data_label(
                     out,
                     &mut placed,
@@ -3572,12 +3576,17 @@ fn render_scatter(chart: &Chart, out: &mut Vec<Block>) {
             let cy = map_value_y(y, ylo, yhi, y0, h);
             out.push(marker_shape(cx, cy, 2.5, color));
             if let Some(text) = data_label(chart, si, i, y, &cats) {
+                let position = chart
+                    .point_label(si, i)
+                    .and_then(|(_, _, _, position)| position)
+                    .unwrap_or(DataLabelPosition::Top);
+                let (label_x, label_y) = data_label_coordinates(cx, cy, position);
                 push_data_label(
                     out,
                     &mut placed,
                     &text,
-                    cx - 20.0,
-                    CHART_H - cy - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    label_x,
+                    label_y,
                     40.0,
                     Align::Center,
                 );
@@ -6904,6 +6913,37 @@ mod tests {
         let blocks = parse_chart(xml);
         let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
         assert_eq!(texts, vec!["Alpha → 10", "Beta → 20"]);
+    }
+
+    #[test]
+    fn scatter_data_label_positions_follow_dlbl_pos() {
+        let frame = |position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea><c:scatterChart><c:ser>
+    <c:dLbls><c:showVal val="1"/>{position}</c:dLbls>
+    <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+    <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+  </c:ser></c:scatterChart></c:plotArea></c:chart>
+</c:chartSpace>"#
+            );
+            data_label_frame(&parse_chart(&xml), "10")
+        };
+        let omitted = frame(None);
+        let top = frame(Some("t"));
+        let bottom = frame(Some("b"));
+        let left = frame(Some("l"));
+        let right = frame(Some("r"));
+        let center = frame(Some("ctr"));
+        assert_eq!(top, omitted);
+        assert!(bottom.y > top.y + DATA_LABEL_SIZE);
+        assert!(left.x < top.x);
+        assert!(right.x > top.x);
+        assert_eq!(center.x, top.x);
+        assert!(center.y > top.y && center.y < bottom.y);
     }
 
     // #113 — a doughnut (a hole + a title) draws a centred label in the hole, so

@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.64] - 2026-12-18
+
+### Added
+
+- Apply Office scatter data-label positions `t`, `b`, `l`, `r` and `ctr` through
+  the same coordinate calculation as line/area charts. Existing default/top
+  behavior and the public TypeScript SDK API remain compatible.
+
 ## [0.126.63] - 2026-12-17
 
 ### Added
