@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.46] - 2026-12-17
+
+### Fixed
+
+- Preserve exact endpoint ticks on bounded chart axes with a tolerance bounded
+  by both step and span. Fractional `majorUnit` values no longer lose the maximum
+  grid line; automatic unbounded ticks and the public SDK API remain unchanged.
+
 ## [0.126.45] - 2026-12-17
 
 ### Added

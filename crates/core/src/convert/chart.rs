@@ -2494,10 +2494,11 @@ pub(crate) fn draw_value_axis_in(
     let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
     // First tick at or below `lo`, last at or above `hi`.
     let start = (lo / step).floor() * step;
+    let tick_tolerance = (step * 1e-9).min((hi - lo).abs() * 1e-9);
     let mut t = start;
     while t <= hi + step * 0.5 {
         let draw = if bound_ticks {
-            t >= lo - f64::EPSILON && t <= hi + f64::EPSILON
+            t >= lo - tick_tolerance && t <= hi + tick_tolerance
         } else {
             t >= lo - step * 0.5
         };
@@ -2594,10 +2595,11 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
             || explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
         let start = (lo / step).floor() * step;
+        let tick_tolerance = (step * 1e-9).min((hi - lo).abs() * 1e-9);
         let mut t = start;
         while t <= hi + step * 0.5 {
             let draw = if bound_ticks {
-                t >= lo - f64::EPSILON && t <= hi + f64::EPSILON
+                t >= lo - tick_tolerance && t <= hi + tick_tolerance
             } else {
                 t >= lo - step * 0.5
             };
@@ -5183,6 +5185,62 @@ mod tests {
         let (lo, hi) = value_range(&chart);
         let step = explicit_bar_major_unit(&chart, (lo, hi)).expect("explicit major unit");
         assert!(lo + step > lo, "step must advance from {lo}: {step}");
+    }
+
+    #[test]
+    fn bar_fractional_major_unit_draws_the_exact_maximum_tick() {
+        for direction in ["col", "bar"] {
+            let xml = BAR_CHART
+                .replace(
+                    r#"<c:barDir val="col"/>"#,
+                    &format!(r#"<c:barDir val="{direction}"/>"#),
+                )
+                .replace(
+                    r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                    r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="0"/><c:max val="3"/></c:scaling><c:majorUnit val="0.2"/></c:valAx>"#,
+                );
+            let blocks = parse_chart(&xml);
+            let (x0, y0, w, h) = plot_rect();
+            let expected = if direction == "col" {
+                map_value_y(3.0, 0.0, 3.0, y0, h)
+            } else {
+                map_value_x(3.0, 0.0, 3.0, x0, w)
+            };
+            let found = shapes(&blocks)
+                .into_iter()
+                .filter(|shape| shape.stroke == Some(GRID_RGB))
+                .filter_map(|shape| shape.segments.first())
+                .any(|segment| match (direction, segment) {
+                    ("col", PathSeg::Move(_, y)) => (*y - expected).abs() < 1e-9,
+                    ("bar", PathSeg::Move(x, _)) => (*x - expected).abs() < 1e-9,
+                    _ => false,
+                });
+            assert!(found, "missing max tick for {direction}: {expected}");
+        }
+    }
+
+    #[test]
+    fn bar_huge_major_unit_cannot_admit_far_out_of_range_grid_lines() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="-1000000"/><c:max val="-999999"/></c:scaling><c:majorUnit val="1000000000000000"/></c:valAx>"#,
+        );
+        let blocks = parse_chart(&xml);
+        let (x0, y0, w, h) = plot_rect();
+        for shape in shapes(&blocks)
+            .into_iter()
+            .filter(|shape| shape.stroke == Some(GRID_RGB))
+        {
+            for segment in &shape.segments {
+                let (x, y) = match segment {
+                    PathSeg::Move(x, y) | PathSeg::Line(x, y) => (*x, *y),
+                    PathSeg::Close => continue,
+                    other => panic!("unexpected grid segment: {other:?}"),
+                };
+                assert!(x >= x0 - 1e-9 && x <= x0 + w + 1e-9);
+                assert!(y >= y0 - 1e-9 && y <= y0 + h + 1e-9);
+            }
+        }
     }
 
     #[test]

@@ -187,7 +187,9 @@ multi-axis scaling retains automatic bounds; combination plots keep their
 existing scale. Positive finite `c:majorUnit` values control 2D bar/column tick
 spacing in both orientations, with bounded tick generation from `span/1000`
 and magnitude-aware minimum steps that guarantee floating-point progress;
-invalid or omitted values retain automatic spacing.
+invalid or omitted values retain automatic spacing. Bounded endpoint ticks use
+a tolerance bounded by both step and span so fractional accumulation cannot drop
+the exact axis minimum or maximum or admit distant grid lines.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

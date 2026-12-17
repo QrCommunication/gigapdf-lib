@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.46] - 2026-12-17
+
+### Fixed
+
+- Keep exact minimum/maximum ticks when fractional accumulation lands a few ULPs
+  beyond a bounded chart axis. A tolerance bounded by both step and span replaces
+  the absolute `f64::EPSILON` check in both orientations, restoring e.g. the `3`
+  tick for `0..3` with `majorUnit=0.2` without admitting visibly out-of-range
+  grid lines. Unbounded automatic ticks and the public SDK API are unchanged.
+
 ## [0.126.45] - 2026-12-17
 
 ### Added
