@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.50] - 2026-12-17
+
+### Added
+
+- Apply positive finite Office `majorUnit` values to native 2D line and area tick
+  spacing as well as bars and columns. Bounded interval generation, invalid-value
+  fallback and multi-axis/combination behavior are shared with the existing
+  implementation. The public TypeScript SDK API remains compatible.
+
 ## [0.126.49] - 2026-12-17
 
 ### Fixed

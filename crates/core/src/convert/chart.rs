@@ -1666,9 +1666,12 @@ fn explicit_bar_value_range(chart: &Chart, automatic: (f64, f64)) -> Option<(f64
     (lo < hi).then_some((lo, hi))
 }
 
-fn explicit_bar_major_unit(chart: &Chart, range: (f64, f64)) -> Option<f64> {
+fn explicit_value_axis_major_unit(chart: &Chart, range: (f64, f64)) -> Option<f64> {
     if chart.value_axis_count != 1
-        || !matches!(chart.kind, ChartKind::Column | ChartKind::Bar)
+        || !matches!(
+            chart.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+        )
         || combo_plot_kinds(chart).len() != 1
     {
         return None;
@@ -2508,7 +2511,7 @@ pub(crate) fn draw_value_axis_in(
     side: AxisLabelSide,
     bound_ticks: bool,
 ) -> f64 {
-    let major_unit = explicit_bar_major_unit(chart, (lo, hi));
+    let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
     let value_axis_deleted = value_axis_is_deleted(chart);
     let bound_ticks = bound_ticks
         || major_unit.is_some()
@@ -2625,7 +2628,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         // Horizontal bars: value runs along X, categories down Y.
         // Draw a vertical grid + value labels along the bottom, category labels at
         // the left.
-        let major_unit = explicit_bar_major_unit(chart, (lo, hi));
+        let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
         let value_axis_deleted = value_axis_is_deleted(chart);
         let category_axis_deleted = category_axis_is_deleted(chart);
         let bound_ticks = major_unit.is_some()
@@ -5331,6 +5334,39 @@ mod tests {
     }
 
     #[test]
+    fn line_area_major_unit_controls_tick_spacing() {
+        for plot in ["lineChart", "areaChart"] {
+            let xml = BAR_CHART
+                .replace("<c:barChart>", &format!("<c:{plot}>"))
+                .replace("</c:barChart>", &format!("</c:{plot}>"))
+                .replace(r#"<c:barDir val="col"/>"#, "")
+                .replace("<c:v>25</c:v>", "<c:v>20</c:v>")
+                .replace(
+                    r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                    r#"<c:valAx><c:axId val="2"/><c:majorUnit val="2"/></c:valAx>"#,
+                );
+            let blocks = parse_chart(&xml);
+            let (_, y0, _, h) = plot_rect();
+            let mut ticks: Vec<f64> = shapes(&blocks)
+                .into_iter()
+                .filter(|shape| shape.stroke == Some(GRID_RGB))
+                .filter_map(|shape| match shape.segments.first() {
+                    Some(PathSeg::Move(_, y)) => Some(*y),
+                    _ => None,
+                })
+                .collect();
+            ticks.sort_by(f64::total_cmp);
+            let expected: Vec<f64> = (0..=10)
+                .map(|index| map_value_y(index as f64 * 2.0, 0.0, 20.0, y0, h))
+                .collect();
+            assert_eq!(ticks.len(), expected.len(), "two-point major ticks for {plot}");
+            for (actual, expected) in ticks.into_iter().zip(expected) {
+                assert!((actual - expected).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn bar_major_unit_invalid_values_match_omitted_option() {
         let reference = parse_chart(BAR_CHART);
         for value in ["NaN", "inf", "0", "-2"] {
@@ -5367,7 +5403,7 @@ mod tests {
         );
         let chart = parse_chart_xml(&xml);
         let (lo, hi) = value_range(&chart);
-        let step = explicit_bar_major_unit(&chart, (lo, hi)).expect("explicit major unit");
+        let step = explicit_value_axis_major_unit(&chart, (lo, hi)).expect("explicit major unit");
         assert!(lo + step > lo, "step must advance from {lo}: {step}");
     }
 

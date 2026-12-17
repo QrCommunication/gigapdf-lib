@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.50] - 2026-12-17
+
+### Added
+
+- Honour positive finite `c:valAx/c:majorUnit` values in native 2D line and area
+  charts in addition to bars and columns. Reuse the existing bounded tick
+  generation and magnitude-aware minimum steps. Invalid values, multi-axis and
+  combination charts retain automatic tick spacing; the public SDK API is
+  unchanged.
+
 ## [0.126.49] - 2026-12-17
 
 ### Fixed
