@@ -227,6 +227,13 @@ pub(crate) struct Series {
     combo_kind: Option<ChartKind>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CategoryTickMark {
+    In,
+    Out,
+    Cross,
+}
+
 /// The fully-parsed chart.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Chart {
@@ -246,7 +253,7 @@ pub(crate) struct Chart {
     cat_axis_label_skip: Option<usize>,
     cat_axis_label_offset: Option<u16>,
     cat_axis_tick_mark_skip: Option<usize>,
-    cat_axis_major_tick_out: bool,
+    cat_axis_major_tick_mark: Option<CategoryTickMark>,
     cat_axis_tick_labels_hidden: bool,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
@@ -1305,8 +1312,14 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             .filter(|value| *value <= 1000);
                     }
                     "majorTickMark" if axis_scope == TitleScope::CatAxis => {
-                        chart.cat_axis_major_tick_out = attr(&attrs, "val")
-                            .is_some_and(|value| value == "out");
+                        chart.cat_axis_major_tick_mark = attr(&attrs, "val").and_then(|value| {
+                            match value {
+                                "in" => Some(CategoryTickMark::In),
+                                "out" => Some(CategoryTickMark::Out),
+                                "cross" => Some(CategoryTickMark::Cross),
+                                _ => None,
+                            }
+                        });
                     }
                     "tickMarkSkip" if axis_scope == TitleScope::CatAxis => {
                         chart.cat_axis_tick_mark_skip = attr(&attrs, "val")
@@ -1769,16 +1782,16 @@ fn category_label_offset(chart: &Chart) -> f64 {
     }
 }
 
-fn category_tick_mark_skip(chart: &Chart) -> Option<usize> {
-    (chart.cat_axis_major_tick_out
-        && !category_axis_is_deleted(chart)
+fn category_tick_mark(chart: &Chart) -> Option<(CategoryTickMark, usize)> {
+    let mode = chart.cat_axis_major_tick_mark?;
+    (!category_axis_is_deleted(chart)
         && chart.cat_axis_count == 1
         && matches!(
             chart.kind,
             ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
         )
         && combo_plot_kinds(chart).len() == 1)
-        .then(|| chart.cat_axis_tick_mark_skip.unwrap_or(1))
+        .then_some((mode, chart.cat_axis_tick_mark_skip.unwrap_or(1)))
 }
 
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
@@ -2705,7 +2718,7 @@ fn draw_chart_category_labels(chart: &Chart, cats: &[String], out: &mut Vec<Bloc
 }
 
 fn draw_category_tick_marks(chart: &Chart, n_cat: usize, horizontal: bool, out: &mut Vec<Block>) {
-    let Some(skip) = category_tick_mark_skip(chart) else {
+    let Some((mode, skip)) = category_tick_mark(chart) else {
         return;
     };
     let (x0, y0, w, h) = plot_rect();
@@ -2717,10 +2730,20 @@ fn draw_category_tick_marks(chart: &Chart, n_cat: usize, horizontal: bool, out: 
     for index in (0..=n_cat).step_by(skip) {
         if horizontal {
             let y = y0 + slot * (n_cat - index) as f64;
-            out.push(line_shape(x0, y, x0 - 3.0, y, AXIS_RGB, 1.0));
+            let (tx0, tx1) = match mode {
+                CategoryTickMark::In => (x0, x0 + 3.0),
+                CategoryTickMark::Out => (x0, x0 - 3.0),
+                CategoryTickMark::Cross => (x0 - 3.0, x0 + 3.0),
+            };
+            out.push(line_shape(tx0, y, tx1, y, AXIS_RGB, 1.0));
         } else {
             let x = x0 + slot * index as f64;
-            out.push(line_shape(x, y0, x, y0 - 3.0, AXIS_RGB, 1.0));
+            let (ty0, ty1) = match mode {
+                CategoryTickMark::In => (y0, y0 + 3.0),
+                CategoryTickMark::Out => (y0, y0 - 3.0),
+                CategoryTickMark::Cross => (y0 - 3.0, y0 + 3.0),
+            };
+            out.push(line_shape(x, ty0, x, ty1, AXIS_RGB, 1.0));
         }
     }
 }
@@ -5493,6 +5516,51 @@ mod tests {
                 }), "missing outer tick at ({x}, {y})");
             }
             assert_eq!(label_texts(&blocks), label_texts(&reference));
+        }
+    }
+
+    #[test]
+    fn category_tick_mark_in_and_cross_use_axis_relative_endpoints() {
+        for is_horizontal in [false, true] {
+            let source = if is_horizontal {
+                BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#)
+            } else {
+                BAR_CHART.to_string()
+            };
+            for mode in ["in", "cross"] {
+                let reference = parse_chart(&source);
+                let xml = source.replace(
+                    r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                    &format!(r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="{mode}"/></c:catAx>"#),
+                );
+                let blocks = parse_chart(&xml);
+                let reference_shapes = shapes(&reference);
+                let ticks: Vec<_> = shapes(&blocks)
+                    .into_iter()
+                    .filter(|shape| !reference_shapes.contains(shape))
+                    .collect();
+                assert_eq!(ticks.len(), 4, "{mode} ticks at every boundary");
+                let (x0, y0, _w, h) = plot_rect();
+                let (x, y) = if is_horizontal { (x0, y0 + h) } else { (x0, y0) };
+                let (dx1, dy1, dx2, dy2) = match (mode, is_horizontal) {
+                    ("in", false) => (0.0, 0.0, 0.0, 3.0),
+                    ("in", true) => (0.0, 0.0, 3.0, 0.0),
+                    ("cross", false) => (0.0, -3.0, 0.0, 3.0),
+                    ("cross", true) => (-3.0, 0.0, 3.0, 0.0),
+                    _ => unreachable!(),
+                };
+                assert!(ticks.iter().any(|shape| {
+                    matches!(
+                        shape.segments.as_slice(),
+                        [PathSeg::Move(mx, my), PathSeg::Line(tx, ty)]
+                            if (*mx - (x + dx1)).abs() < 1e-9
+                                && (*my - (y + dy1)).abs() < 1e-9
+                                && (*tx - (x + dx2)).abs() < 1e-9
+                                && (*ty - (y + dy2)).abs() < 1e-9
+                    )
+                }), "wrong {mode} endpoints, horizontal={is_horizontal}");
+                assert_eq!(label_texts(&blocks), label_texts(&reference));
+            }
         }
     }
 

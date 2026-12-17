@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.55] - 2026-12-17
+
+### Added
+
+- Honour explicit `c:majorTickMark val="in"` and `cross` on native single-axis
+  2D bars, columns, lines and areas. Draw 3 pt inward or 6 pt axis-crossing ticks
+  in both bar orientations, with the same `tickMarkSkip` intervals as outer ticks.
+  Existing `out`, `none`, omitted, deleted-axis, multi-axis and combination
+  behavior is preserved; the public SDK API is unchanged.
+
 ## [0.126.54] - 2026-12-17
 
 ### Added
