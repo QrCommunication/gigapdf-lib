@@ -227,6 +227,12 @@ default `", "`. A per-point `c:dLbl/c:separator` overrides the group separator
 for that point only, while other points continue to inherit the group setting.
 Point-specific visibility, flags and number formats are unchanged.
 
+Native bubble charts render their data labels above the corresponding bubbles,
+with the shared de-collision pass. `c:showVal` and `c:showBubbleSize` compose the
+point's value and size using the effective group or point separator and number
+format. Without `c:dLbls`, bubble charts retain their previous label-free output;
+bubble geometry and accessible data tables are unchanged.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

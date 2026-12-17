@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.60] - 2026-12-17
+
+### Added
+
+- Render Office bubble-chart data labels, including `showBubbleSize`. Values and
+  sizes compose with the existing separators and number formats, with labels
+  placed above their bubbles and the shared de-collision behavior. The public
+  TypeScript SDK API remains compatible.
+
 ## [0.126.59] - 2026-12-17
 
 ### Added

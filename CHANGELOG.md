@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.60] - 2026-12-17
+
+### Added
+
+- Render native bubble-chart data labels and honour `c:showBubbleSize`. Labels
+  sit above their bubbles, use the shared de-collision pass, and can combine
+  values and sizes with group or point separators and number formats. Charts
+  without `c:dLbls`, bubble geometry and the public SDK API are unchanged.
+
 ## [0.126.59] - 2026-12-17
 
 ### Added

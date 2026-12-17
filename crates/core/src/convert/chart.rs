@@ -169,12 +169,18 @@ struct LabelFlags {
     show_ser_name: bool,
     /// `c:showPercent` — the point's share of the series total (pies).
     show_percent: bool,
+    /// `c:showBubbleSize` — the point's bubble-size value.
+    show_bubble_size: bool,
 }
 
 impl LabelFlags {
     /// Whether anything at all is shown.
     fn any(self) -> bool {
-        self.show_val || self.show_cat_name || self.show_ser_name || self.show_percent
+        self.show_val
+            || self.show_cat_name
+            || self.show_ser_name
+            || self.show_percent
+            || self.show_bubble_size
     }
 }
 
@@ -1431,7 +1437,7 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             dlbls.deleted = on;
                         }
                     }
-                    "showVal" | "showCatName" | "showSerName" | "showPercent" if in_dlbls => {
+                    "showVal" | "showCatName" | "showSerName" | "showPercent" | "showBubbleSize" if in_dlbls => {
                         let on = xml_bool(attr(&attrs, "val"));
                         let flags = if in_dlbl {
                             dlbl.has_flags = true;
@@ -1443,7 +1449,8 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             "showVal" => flags.show_val = on,
                             "showCatName" => flags.show_cat_name = on,
                             "showSerName" => flags.show_ser_name = on,
-                            _ => flags.show_percent = on,
+                            "showPercent" => flags.show_percent = on,
+                            _ => flags.show_bubble_size = on,
                         }
                     }
                     "separator" if in_dlbls => {
@@ -2093,11 +2100,11 @@ pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 
 /// The finished label text for point `ci` of series `si` (raw value `v`), or
 /// `None` when the chart's `c:dLbls` settings show nothing there. Parts join
-/// Office-style — series name, category name, value, percentage — with the
-/// effective group or point separator, defaulting to `", "`. The percentage is
-/// the point's share of the series' positive total (the pie convention),
-/// formatted by the label's `numFmt` when that is a `%` code, else as a rounded
-/// integer + `%`.
+/// Office-style — series name, category name, value, percentage and bubble size
+/// — with the effective group or point separator, defaulting to `", "`. The
+/// percentage is the point's share of the series' positive total (the pie
+/// convention), formatted by the label's `numFmt` when that is a `%` code, else
+/// as a rounded integer + `%`. Bubble sizes use the same number format as values.
 pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
     let (flags, format, separator) = chart.point_label(si, ci)?;
     let mut parts: Vec<String> = Vec::new();
@@ -2130,6 +2137,16 @@ pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[St
                 Some(code) if code.contains('%') => fmt_with_code(frac, Some(code)),
                 _ => format!("{}%", (frac * 100.0).round() as i64),
             });
+        }
+    }
+    if flags.show_bubble_size {
+        if let Some(size) = chart
+            .series
+            .get(si)
+            .and_then(|s| s.sizes.get(ci))
+            .filter(|size| size.is_finite())
+        {
+            parts.push(fmt_with_code(*size, format));
         }
     }
     (!parts.is_empty()).then(|| parts.join(separator))
@@ -3379,6 +3396,7 @@ fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
         .bubble_scale_pct
         .filter(|pct| pct.is_finite())
         .map_or(1.0, |pct| pct.clamp(0.0, 300.0) / 100.0);
+    let mut placed = Vec::new();
     for (si, s) in chart.series.iter().enumerate() {
         let color = series_color(si);
         for (i, &y) in s.values.iter().enumerate() {
@@ -3404,6 +3422,17 @@ fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
                 Some(color),
                 1.0,
             ));
+            if let Some(text) = data_label(chart, si, i, y, &cats) {
+                push_data_label(
+                    out,
+                    &mut placed,
+                    &text,
+                    cx - 20.0,
+                    CHART_H - cy - r - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    40.0,
+                    Align::Center,
+                );
+            }
         }
     }
 
@@ -4698,6 +4727,24 @@ mod tests {
         for want in ["Series", "X", "Y", "Size", "S1", "95", "30", "3"] {
             assert!(cells.iter().any(|c| c == want), "cell {want:?}: {cells:?}");
         }
+    }
+
+    #[test]
+    fn bubble_data_labels_show_sizes() {
+        let blocks = parse_chart(&bubble_chart_xml(
+            r#"<c:dLbls><c:showBubbleSize val="1"/></c:dLbls>"#,
+        ));
+        let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["5", "50", "95"]);
+    }
+
+    #[test]
+    fn bubble_data_labels_combine_values_and_sizes_with_group_separator() {
+        let blocks = parse_chart(&bubble_chart_xml(
+            r#"<c:dLbls><c:showVal val="1"/><c:showBubbleSize val="1"/><c:separator>; </c:separator></c:dLbls>"#,
+        ));
+        let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["10; 5", "20; 50", "30; 95"]);
     }
 
     #[test]
