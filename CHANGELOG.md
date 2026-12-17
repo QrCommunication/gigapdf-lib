@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.58] - 2026-12-17
+
+### Added
+
+- Honour custom `c:dLbls/c:separator` text between series, category, value and
+  percentage parts of data labels. Apply series-level and chart-group-level
+  separators with their original whitespace, while an omitted separator retains
+  the default `", "`. Point overrides and number formats are unchanged; the
+  public SDK API is unchanged.
+
 ## [0.126.57] - 2026-12-17
 
 ### Added

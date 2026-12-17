@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.58] - 2026-12-17
+
+### Added
+
+- Apply Office data-label `separator` text at series and chart-group level.
+  Custom separators preserve their whitespace between all enabled label parts;
+  omitted separators keep the compatible comma-space default. Point-specific
+  behavior and number formats remain unchanged. The public TypeScript SDK API
+  remains compatible.
+
 ## [0.126.57] - 2026-12-17
 
 ### Added

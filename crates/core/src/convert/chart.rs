@@ -201,6 +201,8 @@ struct DataLabels {
     flags: LabelFlags,
     /// Group-level `c:numFmt@formatCode`, if any.
     format: Option<String>,
+    /// Group-level `c:separator` used between label parts.
+    separator: Option<String>,
     /// Per-point `c:dLbl` overrides keyed by their `c:idx@val`.
     points: std::collections::BTreeMap<usize, PointLabel>,
 }
@@ -352,7 +354,7 @@ impl Chart {
     /// series' own `c:dLbls` (falling back to the chart-group default), then
     /// any matching per-point `c:dLbl` override. `None` ⇒ no label for that
     /// point — which is also the Office default when no `c:dLbls` exists.
-    fn point_label(&self, si: usize, idx: usize) -> Option<(LabelFlags, Option<&str>)> {
+    fn point_label(&self, si: usize, idx: usize) -> Option<(LabelFlags, Option<&str>, &str)> {
         let base = self
             .series
             .get(si)
@@ -363,6 +365,7 @@ impl Chart {
         }
         let mut flags = base.flags;
         let mut format = base.format.as_deref();
+        let separator = base.separator.as_deref().unwrap_or(", ");
         if let Some(p) = base.points.get(&idx) {
             if p.deleted {
                 return None;
@@ -374,7 +377,7 @@ impl Chart {
                 format = Some(f);
             }
         }
-        flags.any().then_some((flags, format))
+        flags.any().then_some((flags, format, separator))
     }
 }
 
@@ -991,6 +994,8 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
     let mut in_dlbl = false;
     let mut dlbl = PointLabel::default();
     let mut dlbl_idx: Option<usize> = None;
+    let mut in_separator = false;
+    let mut separator_buf = String::new();
 
     // Inside a chart-level `c:view3D` element (3D camera settings).
     let mut in_view3d = false;
@@ -1436,6 +1441,10 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             _ => flags.show_percent = on,
                         }
                     }
+                    "separator" if in_dlbls && !in_dlbl => {
+                        in_separator = true;
+                        separator_buf.clear();
+                    }
                     "numFmt" if in_dlbls => {
                         if let Some(f) = attr(&attrs, "formatCode") {
                             let f = Some(f.to_string());
@@ -1454,6 +1463,8 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     formula_buf.push_str(&t);
                 } else if depth_in_v {
                     v_buf.push_str(&t);
+                } else if in_separator {
+                    separator_buf.push_str(&t);
                 } else if in_title {
                     title_buf.push_str(&t);
                 }
@@ -1506,6 +1517,10 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         field = Field::None;
                         field_formula.clear();
                     }
+                    "separator" if in_separator => {
+                        in_separator = false;
+                        dlbls.separator = Some(std::mem::take(&mut separator_buf));
+                    }
                     "dLbl" if in_dlbl => {
                         in_dlbl = false;
                         if let Some(i) = dlbl_idx.take() {
@@ -1515,6 +1530,8 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "dLbls" if in_dlbls => {
                         in_dlbls = false;
                         in_dlbl = false;
+                        in_separator = false;
+                        separator_buf.clear();
                         let d = std::mem::take(&mut dlbls);
                         if in_ser {
                             ser.labels = Some(d);
@@ -1530,6 +1547,8 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         // the next series.
                         in_dlbls = false;
                         in_dlbl = false;
+                        in_separator = false;
+                        separator_buf.clear();
                         // The series belongs to the plot group it was read in.
                         ser.combo_kind = current_plot;
                         chart.series.push(std::mem::take(&mut ser));
@@ -2064,12 +2083,12 @@ pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 
 /// The finished label text for point `ci` of series `si` (raw value `v`), or
 /// `None` when the chart's `c:dLbls` settings show nothing there. Parts join
-/// Office-style — series name, category name, value, percentage — with `", "`.
-/// The percentage is the point's share of the series' positive total (the pie
-/// convention), formatted by the label's `numFmt` when that is a `%` code,
-/// else as a rounded integer + `%`.
+/// Office-style — series name, category name, value, percentage — with the
+/// group separator, defaulting to `", "`. The percentage is the point's share
+/// of the series' positive total (the pie convention), formatted by the label's
+/// `numFmt` when that is a `%` code, else as a rounded integer + `%`.
 pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
-    let (flags, format) = chart.point_label(si, ci)?;
+    let (flags, format, separator) = chart.point_label(si, ci)?;
     let mut parts: Vec<String> = Vec::new();
     if flags.show_ser_name {
         if let Some(s) = chart.series.get(si) {
@@ -2102,7 +2121,7 @@ pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[St
             });
         }
     }
-    (!parts.is_empty()).then(|| parts.join(", "))
+    (!parts.is_empty()).then(|| parts.join(separator))
 }
 
 /// Push one data label at `(x, y_top, w)` (top-left / Y-down canvas frame),
@@ -6987,6 +7006,29 @@ mod tests {
         let blocks = parse_chart(&xml);
         let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
         assert_eq!(texts, vec!["Q1, 10", "Q2, 25", "Q3, 17"]);
+    }
+
+    #[test]
+    fn data_label_parts_honour_a_custom_group_separator() {
+        let xml = BAR_CHART_SHOWVAL.replace(
+            "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>",
+            "<c:dLbls><c:showVal val=\"1\"/><c:showCatName val=\"1\"/><c:separator>; </c:separator></c:dLbls>",
+        );
+        let blocks = parse_chart(&xml);
+        let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["Q1; 10", "Q2; 25", "Q3; 17"]);
+    }
+
+    #[test]
+    fn chart_group_data_labels_use_their_custom_separator() {
+        let xml = BAR_CHART_SHOWVAL.replace("<c:dLbls><c:showVal val=\"1\"/></c:dLbls>", "");
+        let xml = xml.replace(
+            "</c:ser>",
+            "</c:ser><c:dLbls><c:showVal val=\"1\"/><c:showCatName val=\"1\"/><c:separator> | </c:separator></c:dLbls>",
+        );
+        let blocks = parse_chart(&xml);
+        let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["Q1 | 10", "Q2 | 25", "Q3 | 17"]);
     }
 
     // C5 — line-chart labels sit just above their points (higher value ⇒

@@ -220,6 +220,11 @@ unchanged; `none`, deleted axes, multi-axis and combination plots preserve their
 previous rendering. An omitted element remains tick-free and a missing `val`
 uses the Office `out` default.
 
+Data-label groups preserve custom `c:dLbls/c:separator` text between series,
+category, value and percentage parts, including whitespace. This applies to
+series-level and chart-group-level settings; an omitted separator retains the
+default `", "`. Point-specific visibility, flags and number formats are unchanged.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the
