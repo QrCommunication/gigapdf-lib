@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.47] - 2026-12-17
+
+### Fixed
+
+- Apply Office value-axis `c:delete` settings to native single-axis 2D charts.
+  Tick labels, axis strokes and titles are suppressed without removing grid
+  lines, category labels or plotted data. Explicit false, multi-axis and
+  combination charts are unchanged; the TypeScript SDK API remains compatible.
+
 ## [0.126.46] - 2026-12-17
 
 ### Fixed

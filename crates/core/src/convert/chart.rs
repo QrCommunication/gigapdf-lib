@@ -248,6 +248,7 @@ pub(crate) struct Chart {
     value_axis_max: Option<f64>,
     value_axis_scaling_invalid: bool,
     value_axis_count: usize,
+    value_axis_deleted: bool,
     value_axis_major_unit: Option<f64>,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
@@ -1277,6 +1278,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             chart.value_axis_scaling_invalid = true;
                         }
                     }
+                    "delete" if axis_scope == TitleScope::ValAxis && !in_dlbls => {
+                        chart.value_axis_deleted = xml_bool(attr(&attrs, "val"));
+                    }
                     "majorUnit" if axis_scope == TitleScope::ValAxis => {
                         chart.value_axis_major_unit = attr(&attrs, "val")
                             .and_then(|v| v.parse::<f64>().ok())
@@ -1671,6 +1675,10 @@ fn explicit_bar_major_unit(chart: &Chart, range: (f64, f64)) -> Option<f64> {
                 .max(magnitude_step)
                 .max(f64::MIN_POSITIVE)
         })
+}
+
+fn value_axis_is_deleted(chart: &Chart) -> bool {
+    chart.value_axis_deleted && chart.value_axis_count == 1 && combo_plot_kinds(chart).len() == 1
 }
 
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
@@ -2476,7 +2484,8 @@ pub(crate) fn draw_value_axis(chart: &Chart, out: &mut Vec<Block>, lo: f64, hi: 
 /// `bound_ticks`, ticks (and their labels, under the same condition) are
 /// restricted to `lo <= t <= hi` so none ever maps outside its own pane;
 /// without it the classic half-step tick margin applies (unchanged global
-/// behaviour for every other chart).
+/// behaviour for every other chart). A deleted single value axis retains its
+/// grid lines but omits its labels, axis stroke and title.
 pub(crate) fn draw_value_axis_in(
     chart: &Chart,
     out: &mut Vec<Block>,
@@ -2487,6 +2496,7 @@ pub(crate) fn draw_value_axis_in(
     bound_ticks: bool,
 ) -> f64 {
     let major_unit = explicit_bar_major_unit(chart, (lo, hi));
+    let value_axis_deleted = value_axis_is_deleted(chart);
     let bound_ticks = bound_ticks
         || major_unit.is_some()
         || explicit_bar_value_range(chart, (lo, hi)).is_some();
@@ -2507,25 +2517,29 @@ pub(crate) fn draw_value_axis_in(
             // Grid line across the pane.
             out.push(line_shape(x0, y, x0 + w, y, GRID_RGB, 0.5));
             // Tick label (Y-down top from the Y-up tick).
-            let y_top = CHART_H - y - 5.0;
-            let (lx, lw) = match side {
-                AxisLabelSide::Left => (2.0, MARGIN_LEFT - 6.0),
-                AxisLabelSide::Right => (x0 + w - 44.0, 40.0),
-            };
-            out.push(label_block(&fmt_num(t), lx, y_top, lw, 8.0, Align::Right));
+            if !value_axis_deleted {
+                let y_top = CHART_H - y - 5.0;
+                let (lx, lw) = match side {
+                    AxisLabelSide::Left => (2.0, MARGIN_LEFT - 6.0),
+                    AxisLabelSide::Right => (x0 + w - 44.0, 40.0),
+                };
+                out.push(label_block(&fmt_num(t), lx, y_top, lw, 8.0, Align::Right));
+            }
         }
         t += step;
     }
     // Axis lines: left (value) and bottom (category); a right-side axis also
     // closes the pane on the right.
-    out.push(line_shape(x0, y0, x0, y0 + h, AXIS_RGB, 1.0));
-    if side == AxisLabelSide::Right {
+    if !value_axis_deleted {
+        out.push(line_shape(x0, y0, x0, y0 + h, AXIS_RGB, 1.0));
+    }
+    if side == AxisLabelSide::Right && !value_axis_deleted {
         out.push(line_shape(x0 + w, y0, x0 + w, y0 + h, AXIS_RGB, 1.0));
     }
     out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
     // Value-axis title (primary axis only): a text path rotated −90° (reading
     // bottom-to-top) along the left margin, centred against the pane height.
-    if side == AxisLabelSide::Left && !chart.val_axis_title.is_empty() {
+    if side == AxisLabelSide::Left && !value_axis_deleted && !chart.val_axis_title.is_empty() {
         let size = 8.0;
         // The rotated baseline runs upward; centre the title over the plot by
         // starting it half its drawn width below the plot midpoint.
@@ -2591,6 +2605,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         // Draw a vertical grid + value labels along the bottom, category labels at
         // the left.
         let major_unit = explicit_bar_major_unit(chart, (lo, hi));
+        let value_axis_deleted = value_axis_is_deleted(chart);
         let bound_ticks = major_unit.is_some()
             || explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
@@ -2606,24 +2621,30 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
             if draw {
                 let vx = map_value_x(t, lo, hi, x0, w);
                 out.push(line_shape(vx, y0, vx, y0 + h, GRID_RGB, 0.5));
-                out.push(label_block(
-                    &fmt_num(t),
-                    vx - 18.0,
-                    CHART_H - MARGIN_BOTTOM + 3.0,
-                    36.0,
-                    8.0,
-                    Align::Center,
-                ));
+                if !value_axis_deleted {
+                    out.push(label_block(
+                        &fmt_num(t),
+                        vx - 18.0,
+                        CHART_H - MARGIN_BOTTOM + 3.0,
+                        36.0,
+                        8.0,
+                        Align::Center,
+                    ));
+                }
             }
             t += step;
         }
         out.push(line_shape(x0, y0, x0, y0 + h, AXIS_RGB, 1.0));
-        out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
+        if !value_axis_deleted {
+            out.push(line_shape(x0, y0, x0 + w, y0, AXIS_RGB, 1.0));
+        }
         // Horizontal bars: the category axis is the vertical (left) one — its
         // title is rotated along the left margin; the value axis is the bottom
         // X axis — its title is centred below the value labels.
         draw_cat_axis_title(chart, out, true);
-        draw_val_axis_title_below(chart, out);
+        if !value_axis_deleted {
+            draw_val_axis_title_below(chart, out);
+        }
 
         let slot = h / n_cat as f64;
         let baseline_x = map_value_x(0.0_f64.clamp(lo, hi), lo, hi, x0, w);
@@ -5090,6 +5111,74 @@ mod tests {
                <c:valAx><c:axId val="4"/><c:scaling><c:max val="5"/></c:scaling></c:valAx>"#,
         );
         assert_eq!(value_range(&parse_chart_xml(&xml)), (0.0, 25.0));
+    }
+
+    #[test]
+    fn value_axis_delete_hides_only_the_value_axis() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        for source in [column, horizontal, line] {
+            let reference = parse_chart(&source);
+            let xml = source.replace(
+                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                r#"<c:valAx><c:axId val="2"/><c:title><c:tx><c:rich><a:p><a:r><a:t>UNITS</a:t></a:r></a:p></c:rich></c:tx></c:title><c:delete/></c:valAx>"#,
+            );
+            let blocks = parse_chart(&xml);
+            let texts = label_texts(&blocks);
+            for tick in ["0", "5", "10", "15", "20", "25"] {
+                assert!(
+                    !texts.iter().any(|text| text == tick),
+                    "deleted tick {tick}"
+                );
+            }
+            for category in ["Q1", "Q2", "Q3"] {
+                assert!(texts.iter().any(|text| text == category));
+            }
+            assert!(!texts.iter().any(|text| text == "UNITS"));
+            assert_eq!(text_path_shapes(&blocks), text_path_shapes(&reference));
+
+            let grid_count = |blocks: &[Block]| {
+                shapes(blocks)
+                    .into_iter()
+                    .filter(|shape| shape.stroke == Some(GRID_RGB))
+                    .count()
+            };
+            assert_eq!(grid_count(&blocks), grid_count(&reference));
+            let axis_line_count = |blocks: &[Block]| {
+                shapes(blocks)
+                    .into_iter()
+                    .filter(|shape| {
+                        shape.stroke == Some(AXIS_RGB)
+                            && shape.segments.len() == 2
+                            && matches!(shape.segments[0], PathSeg::Move(..))
+                            && matches!(shape.segments[1], PathSeg::Line(..))
+                    })
+                    .count()
+            };
+            assert_eq!(axis_line_count(&blocks), axis_line_count(&reference) - 1);
+        }
+    }
+
+    #[test]
+    fn value_axis_delete_with_multiple_axes_keeps_existing_rendering() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:delete val="1"/></c:valAx><c:valAx><c:axId val="4"/></c:valAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn value_axis_delete_zero_matches_an_omitted_option() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:delete val="0"/></c:valAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
     }
 
     #[test]

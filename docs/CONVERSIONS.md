@@ -189,7 +189,11 @@ spacing in both orientations, with bounded tick generation from `span/1000`
 and magnitude-aware minimum steps that guarantee floating-point progress;
 invalid or omitted values retain automatic spacing. Bounded endpoint ticks use
 a tolerance bounded by both step and span so fractional accumulation cannot drop
-the exact axis minimum or maximum or admit distant grid lines.
+the exact axis minimum or maximum or admit distant grid lines. Single-axis 2D
+plots also honour `c:valAx/c:delete`: a deleted value axis omits its tick labels,
+axis stroke and title without removing grid lines, category labels or data.
+Explicit `delete=0`, multi-axis and combination plots retain their previous
+rendering.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

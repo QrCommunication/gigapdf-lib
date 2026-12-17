@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.47] - 2026-12-17
+
+### Fixed
+
+- Honour `c:valAx/c:delete` in native single-axis 2D chart rendering. Deleted
+  value axes no longer emit tick labels, an axis stroke or an axis title, while
+  grid lines, category labels and plotted data remain visible. The default
+  `delete` value of true is supported. Explicit `delete=0`, multi-axis charts and
+  combinations retain their previous rendering; the public SDK API is unchanged.
+
 ## [0.126.46] - 2026-12-17
 
 ### Fixed
