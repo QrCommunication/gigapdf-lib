@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.45] - 2026-12-17
+
+### Added
+
+- Honour positive finite `c:valAx/c:majorUnit` values in native 2D bar and
+  column charts, in both orientations and with automatic or explicit bounds.
+  Keep every tick inside the plot and bound tick generation with `span/1000`
+  and magnitude-aware minimum steps that guarantee floating-point progress.
+  Invalid values, multi-axis and combination charts retain automatic tick
+  spacing; charts without `majorUnit` and every other chart type are unchanged.
+
 ## [0.126.44] - 2026-12-17
 
 ### Added

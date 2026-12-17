@@ -248,6 +248,7 @@ pub(crate) struct Chart {
     value_axis_max: Option<f64>,
     value_axis_scaling_invalid: bool,
     value_axis_count: usize,
+    value_axis_major_unit: Option<f64>,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
     /// `c:sizeRepresents` — `true` when the file maps bubble size to *width*
@@ -1276,6 +1277,11 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             chart.value_axis_scaling_invalid = true;
                         }
                     }
+                    "majorUnit" if axis_scope == TitleScope::ValAxis => {
+                        chart.value_axis_major_unit = attr(&attrs, "val")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite() && *v > 0.0);
+                    }
                     "catAx" if !sc => axis_scope = TitleScope::CatAxis,
                     "valAx" if !sc => {
                         axis_scope = TitleScope::ValAxis;
@@ -1646,6 +1652,25 @@ fn explicit_bar_value_range(chart: &Chart, automatic: (f64, f64)) -> Option<(f64
     let lo = chart.value_axis_min.unwrap_or(automatic.0);
     let hi = chart.value_axis_max.unwrap_or(automatic.1);
     (lo < hi).then_some((lo, hi))
+}
+
+fn explicit_bar_major_unit(chart: &Chart, range: (f64, f64)) -> Option<f64> {
+    if chart.value_axis_count != 1
+        || !matches!(chart.kind, ChartKind::Column | ChartKind::Bar)
+        || combo_plot_kinds(chart).len() != 1
+    {
+        return None;
+    }
+    let span = (range.1 - range.0).abs();
+    let magnitude_step = range.0.abs().max(range.1.abs()) * f64::EPSILON * 2.0;
+    chart
+        .value_axis_major_unit
+        .filter(|unit| unit.is_finite() && *unit > 0.0)
+        .map(|unit| {
+            unit.max(span / 1000.0)
+                .max(magnitude_step)
+                .max(f64::MIN_POSITIVE)
+        })
 }
 
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
@@ -2461,9 +2486,12 @@ pub(crate) fn draw_value_axis_in(
     side: AxisLabelSide,
     bound_ticks: bool,
 ) -> f64 {
-    let bound_ticks = bound_ticks || explicit_bar_value_range(chart, (lo, hi)).is_some();
+    let major_unit = explicit_bar_major_unit(chart, (lo, hi));
+    let bound_ticks = bound_ticks
+        || major_unit.is_some()
+        || explicit_bar_value_range(chart, (lo, hi)).is_some();
     let (x0, y0, w, h) = rect;
-    let step = nice_step(hi - lo, 5);
+    let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
     // First tick at or below `lo`, last at or above `hi`.
     let start = (lo / step).floor() * step;
     let mut t = start;
@@ -2561,8 +2589,10 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         // Horizontal bars: value runs along X, categories down Y.
         // Draw a vertical grid + value labels along the bottom, category labels at
         // the left.
-        let bound_ticks = explicit_bar_value_range(chart, (lo, hi)).is_some();
-        let step = nice_step(hi - lo, 5);
+        let major_unit = explicit_bar_major_unit(chart, (lo, hi));
+        let bound_ticks = major_unit.is_some()
+            || explicit_bar_value_range(chart, (lo, hi)).is_some();
+        let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
         let start = (lo / step).floor() * step;
         let mut t = start;
         while t <= hi + step * 0.5 {
@@ -5058,6 +5088,101 @@ mod tests {
                <c:valAx><c:axId val="4"/><c:scaling><c:max val="5"/></c:scaling></c:valAx>"#,
         );
         assert_eq!(value_range(&parse_chart_xml(&xml)), (0.0, 25.0));
+    }
+
+    #[test]
+    fn bar_major_unit_controls_tick_spacing() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="0"/><c:max val="20"/></c:scaling><c:majorUnit val="2"/></c:valAx>"#,
+        );
+        let blocks = parse_chart(&xml);
+        let (_, y0, _, h) = plot_rect();
+        let mut ticks: Vec<f64> = shapes(&blocks)
+            .into_iter()
+            .filter(|shape| shape.stroke == Some(GRID_RGB))
+            .filter_map(|shape| match shape.segments.first() {
+                Some(PathSeg::Move(_, y)) => Some(*y),
+                _ => None,
+            })
+            .collect();
+        ticks.sort_by(f64::total_cmp);
+        let expected: Vec<f64> = (0..=10)
+            .map(|index| map_value_y(index as f64 * 2.0, 0.0, 20.0, y0, h))
+            .collect();
+        assert_eq!(ticks.len(), expected.len(), "two-point major ticks");
+        for (actual, expected) in ticks.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn bar_major_unit_horizontal_ticks_match_explicit_step() {
+        let xml = BAR_CHART
+            .replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#)
+            .replace(
+                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="0"/><c:max val="20"/></c:scaling><c:majorUnit val="2"/></c:valAx>"#,
+            );
+        let blocks = parse_chart(&xml);
+        let (x0, _, w, _) = plot_rect();
+        let mut ticks: Vec<f64> = shapes(&blocks)
+            .into_iter()
+            .filter(|shape| shape.stroke == Some(GRID_RGB))
+            .filter_map(|shape| match shape.segments.first() {
+                Some(PathSeg::Move(x, _)) => Some(*x),
+                _ => None,
+            })
+            .collect();
+        ticks.sort_by(f64::total_cmp);
+        let expected: Vec<f64> = (0..=10)
+            .map(|index| map_value_x(index as f64 * 2.0, 0.0, 20.0, x0, w))
+            .collect();
+        assert_eq!(ticks.len(), expected.len());
+        for (actual, expected) in ticks.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn bar_major_unit_invalid_values_match_omitted_option() {
+        let reference = parse_chart(BAR_CHART);
+        for value in ["NaN", "inf", "0", "-2"] {
+            let axis = format!(
+                r#"<c:valAx><c:axId val="2"/><c:majorUnit val="{value}"/></c:valAx>"#
+            );
+            let xml = BAR_CHART.replace(
+                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                &axis,
+            );
+            assert_eq!(reference, parse_chart(&xml), "invalid major unit {value}");
+        }
+    }
+
+    #[test]
+    fn bar_major_unit_tiny_value_is_bounded_to_one_thousand_intervals() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="0"/><c:max val="20"/></c:scaling><c:majorUnit val="1e-300"/></c:valAx>"#,
+        );
+        let blocks = parse_chart(&xml);
+        let tick_count = shapes(&blocks)
+            .into_iter()
+            .filter(|shape| shape.stroke == Some(GRID_RGB))
+            .count();
+        assert!((900..=1002).contains(&tick_count), "bounded ticks: {tick_count}");
+    }
+
+    #[test]
+    fn bar_major_unit_step_advances_at_large_magnitudes() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="1e15"/><c:max val="1000000000000001"/></c:scaling><c:majorUnit val="0.001"/></c:valAx>"#,
+        );
+        let chart = parse_chart_xml(&xml);
+        let (lo, hi) = value_range(&chart);
+        let step = explicit_bar_major_unit(&chart, (lo, hi)).expect("explicit major unit");
+        assert!(lo + step > lo, "step must advance from {lo}: {step}");
     }
 
     #[test]

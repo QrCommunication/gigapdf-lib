@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.45] - 2026-12-17
+
+### Added
+
+- Apply positive finite Office `majorUnit` values to native 2D bar/column tick
+  spacing with bounded interval count and floating-point progress guarantees.
+  Invalid, multi-axis and combination charts keep automatic spacing; omitted
+  options and other chart types are unchanged. The public SDK API is compatible.
+
 ## [0.126.44] - 2026-12-17
 
 ### Added

@@ -184,7 +184,10 @@ defaults in native 3D and stock plots, exactly as if the options were omitted.
 Native 2D bar/column plots honour valid finite `c:valAx/c:scaling/c:min` and
 `c:max` bounds and clip out-of-range bars to the plot edges. Invalid or
 multi-axis scaling retains automatic bounds; combination plots keep their
-existing scale.
+existing scale. Positive finite `c:majorUnit` values control 2D bar/column tick
+spacing in both orientations, with bounded tick generation from `span/1000`
+and magnitude-aware minimum steps that guarantee floating-point progress;
+invalid or omitted values retain automatic spacing.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
