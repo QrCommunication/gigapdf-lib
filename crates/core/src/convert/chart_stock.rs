@@ -950,6 +950,19 @@ mod tests {
     }
 
     #[test]
+    fn canonical_non_finite_price_falls_back() {
+        let blocks = parse_chart(&stock_xml(
+            &[(14.0, 13.0), (9.0, 8.0), (f64::NAN, 11.0)],
+            "",
+        ));
+        let texts = label_texts(&blocks);
+        assert!(
+            texts.iter().any(|t| t.contains("stockChart")),
+            "canonical stock must reject non-finite prices: {texts:?}"
+        );
+    }
+
+    #[test]
     fn non_finite_price_falls_back() {
         let blocks = parse_chart(&volume_stock_xml(
             true,

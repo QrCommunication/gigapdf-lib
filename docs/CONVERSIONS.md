@@ -158,7 +158,8 @@ caches), `c:grouping`, axes (`c:catAx`/`c:valAx` + their titles) and `c:legend`,
 then **rendered into model `Shape`s and text labels** at a 480×300 pt figure
 size, producing **two** blocks: (1) the figure and (2) a `Table` of the numbers
 (header row = the series names, one body row per category) so the data stays
-accessible. The renderer covers every type:
+accessible. Non-finite cached values, X values and bubble sizes use the same
+zero fallback as other unparseable numeric cache entries. The renderer covers every type:
 
 | Chart type (`c:…`) | Rendered as |
 |--------------------|-------------|
@@ -173,7 +174,7 @@ accessible. The renderer covers every type:
 | `c:radarAreaChart` | filled radar polygons per series over the same spokes/grid rings |
 | `c:bubbleChart` | area- or width-proportional circles at `(c:xVal, c:yVal)` with `c:bubbleSize` / `c:bubbleScale`, multiple series and a Series/X/Y/Size data table; invalid sizes draw no bubble |
 | `c:ofPieChart` / `c:barOfPieChart` | primary pie/bar plus secondary plot with split-by-position/value/percent/custom connectors; non-finite split/size options retain their defaults |
-| `c:stockChart` | canonical HLC/OHLC candles, doji, high-low/drop lines and labels with non-zero value scales |
+| `c:stockChart` | canonical HLC/OHLC candles, doji, high-low/drop lines and labels with non-zero value scales; non-finite prices keep the explicit named fallback |
 | `c:stockChart` + sibling `c:barChart` | canonical Volume-HLC/OHLC combinations: aligned volume and price panes with independent scales and shared categories |
 | `c:surfaceChart` / `c:surface3DChart` | filled or wireframe projected mesh with signed depths, stable painter ordering, axes and Z legend; bounded quad count with safe omission of incomplete cells |
 | `c:line3DChart` / `c:area3DChart` / `c:pie3DChart` | projected vector geometry with documented camera and flat-shading choices; non-finite first-slice angles retain the default |
@@ -204,7 +205,8 @@ in document order). When the **drawing part** (`dsp:drawing` with laid-out
 `dsp:sp` shapes) is available it is **also** lowered — each shape's `a:xfrm`
 box (EMU→pt) becomes a positioned `Shape` block with its `a:solidFill`/`a:ln`
 fill/stroke, and its `txBody` text a centred paragraph over it — so the visual
-survives alongside the outline.
+survives alongside the outline. Shapes with non-finite offsets or extents are
+skipped like shapes without a usable transform.
 
 Both lowerings are **robust**: malformed XML or a missing/empty part yields no
 block (or only what parsed) rather than an error. Coordinates follow the model

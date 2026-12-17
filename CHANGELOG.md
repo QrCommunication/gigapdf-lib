@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.42] - 2026-12-17
+
+### Fixed
+
+- Apply the existing zero fallback to non-finite cached chart values, X values
+  and bubble sizes instead of admitting NaN or infinity into scales and tables.
+  Skip SmartArt shapes whose offsets or extents are non-finite, just like shapes
+  without a usable transform. Canonical stock charts with non-finite prices keep
+  their explicit named fallback instead of drawing NaN geometry. Valid data,
+  layout and the public SDK are unchanged.
+
 ## [0.126.41] - 2026-12-17
 
 ### Fixed

@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.42] - 2026-12-17
+
+### Fixed
+
+- Use the existing zero fallback for non-finite cached chart numbers and skip
+  SmartArt shapes with unusable non-finite transforms. Canonical stock charts
+  reject non-finite prices through their explicit fallback. Valid charts and
+  drawings are unchanged; the public TypeScript SDK API remains compatible.
+
 ## [0.126.41] - 2026-12-17
 
 ### Fixed

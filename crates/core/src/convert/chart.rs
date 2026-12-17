@@ -910,6 +910,10 @@ fn known_plot_kind(ln: &str) -> Option<ChartKind> {
     })
 }
 
+fn cached_number(raw: &str) -> f64 {
+    raw.parse::<f64>().unwrap_or(0.0)
+}
+
 fn parse_chart_xml(xml: &str) -> Chart {
     parse_chart_xml_inner(xml, None)
 }
@@ -1365,11 +1369,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                                     }
                                 }
                                 Field::Cat => ser.categories.push(raw.to_string()),
-                                Field::Val | Field::YVal => {
-                                    ser.values.push(raw.parse::<f64>().unwrap_or(0.0))
-                                }
-                                Field::XVal => ser.x_values.push(raw.parse::<f64>().unwrap_or(0.0)),
-                                Field::Size => ser.sizes.push(raw.parse::<f64>().unwrap_or(0.0)),
+                                Field::Val | Field::YVal => ser.values.push(cached_number(raw)),
+                                Field::XVal => ser.x_values.push(cached_number(raw)),
+                                Field::Size => ser.sizes.push(cached_number(raw)),
                                 Field::None => {}
                             }
                         }
@@ -1482,7 +1484,8 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                 }
                 // Structurally a Volume-* combo but with corrupt values
                 // (non-finite price/volume, negative volume): never invent
-                // NaN geometry — the named fallback preserves the data.
+                // NaN geometry — the named fallback keeps the failure explicit;
+                // cached numeric zero fallback applies after classification.
                 Some(_) => {
                     chart.kind = ChartKind::Unsupported;
                     chart.unsupported_tag =
@@ -1505,13 +1508,31 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
             let n = chart.series.first().map(|s| s.values.len()).unwrap_or(0);
             let canonical = matches!(chart.series.len(), 3 | 4)
                 && n > 0
-                && chart.series.iter().all(|s| s.values.len() == n);
+                && chart.series.iter().all(|s| s.values.len() == n)
+                && chart
+                    .series
+                    .iter()
+                    .all(|s| s.values.iter().all(|v| v.is_finite()));
             if !canonical {
                 chart.kind = ChartKind::Unsupported;
                 chart.unsupported_tag = Some("stockChart".to_string());
             }
         }
         _ => {}
+    }
+    if !matches!(chart.kind, ChartKind::Stock | ChartKind::StockVolume) {
+        for series in &mut chart.series {
+            for value in series
+                .values
+                .iter_mut()
+                .chain(series.x_values.iter_mut())
+                .chain(series.sizes.iter_mut())
+            {
+                if !value.is_finite() {
+                    *value = 0.0;
+                }
+            }
+        }
     }
     chart
 }
@@ -3947,15 +3968,23 @@ fn smartart_drawing_shapes(xml: &str, out: &mut Vec<Block>) {
                     }
                     "xfrm" if in_sp => in_xfrm = true,
                     "off" if in_xfrm => {
-                        let ex = attr(&attrs, "x").and_then(|v| v.parse::<f64>().ok());
-                        let ey = attr(&attrs, "y").and_then(|v| v.parse::<f64>().ok());
+                        let ex = attr(&attrs, "x")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite());
+                        let ey = attr(&attrs, "y")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite());
                         if let (Some(a), Some(b)) = (ex, ey) {
                             off = Some((a, b));
                         }
                     }
                     "ext" if in_xfrm => {
-                        let cx = attr(&attrs, "cx").and_then(|v| v.parse::<f64>().ok());
-                        let cy = attr(&attrs, "cy").and_then(|v| v.parse::<f64>().ok());
+                        let cx = attr(&attrs, "cx")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite());
+                        let cy = attr(&attrs, "cy")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .filter(|v| v.is_finite());
                         if let (Some(a), Some(b)) = (cx, cy) {
                             ext = Some((a, b));
                         }
@@ -4119,6 +4148,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn non_finite_cached_numbers_match_zero_fallback() {
+        let render = |y: &str, x: &str, size: &str| {
+            parse_chart(&format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:bubbleChart><c:ser>
+                  <c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>A</c:v></c:pt><c:pt idx="1"><c:v>B</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                  <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>{x}</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+                  <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>{y}</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+                  <c:bubbleSize><c:numRef><c:numCache><c:pt idx="0"><c:v>{size}</c:v></c:pt><c:pt idx="1"><c:v>8</c:v></c:pt></c:numCache></c:numRef></c:bubbleSize>
+                </c:ser></c:bubbleChart></c:plotArea></c:chart></c:chartSpace>"#
+            ))
+        };
+        for field in ["val", "xVal", "size"] {
+            for invalid in ["NaN", "1e999"] {
+                let (actual, expected) = match field {
+                    "val" => (render(invalid, "1", "4"), render("0", "1", "4")),
+                    "xVal" => (render("10", invalid, "4"), render("10", "0", "4")),
+                    _ => (render("10", "1", invalid), render("10", "1", "0")),
+                };
+                assert_eq!(
+                    actual, expected,
+                    "cached {field}={invalid} must use the existing zero fallback"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smartart_non_finite_transform_is_skipped() {
+        let xml = r#"<dsp:drawing xmlns:dsp="urn:demo" xmlns:a="urn:demo-a">
+          <dsp:sp><a:xfrm><a:off x="NaN" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></dsp:sp>
+          <dsp:sp><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></dsp:sp>
+        </dsp:drawing>"#;
+        let mut blocks = Vec::new();
+        smartart_drawing_shapes(xml, &mut blocks);
+        assert_eq!(blocks.len(), 1, "only the finite shape is emitted");
+        let frame = blocks[0].frame.expect("positioned SmartArt shape");
+        assert!(frame.x.is_finite() && frame.y.is_finite());
+        assert!(frame.w.is_finite() && frame.h.is_finite());
     }
 
     #[test]
