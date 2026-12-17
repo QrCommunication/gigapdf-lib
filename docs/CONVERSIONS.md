@@ -196,7 +196,10 @@ Explicit `delete=0`, multi-axis and combination plots retain their previous
 rendering. Native 2D bars, columns and lines also honour `c:catAx/c:delete`:
 category labels, the category-axis stroke and its title are omitted while value
 ticks, grid lines and plotted data remain visible. Explicit false, multi-axis
-and combination plots are unchanged.
+and combination plots are unchanged. Positive `c:catAx/c:tickLblSkip` values draw
+every Nth category label starting with the first on native 2D bars, columns,
+lines and areas without changing category slots or vector geometry. Invalid,
+multi-axis and combination plots retain every label.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

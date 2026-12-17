@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.51] - 2026-12-17
+
+### Added
+
+- Honour positive `c:catAx/c:tickLblSkip` values in native 2D bar, column, line
+  and area charts. Draw every Nth category label starting with the first while
+  preserving all category slots and vector geometry. Invalid values, multi-axis
+  and combination charts retain every label; the public SDK API is unchanged.
+
 ## [0.126.50] - 2026-12-17
 
 ### Added

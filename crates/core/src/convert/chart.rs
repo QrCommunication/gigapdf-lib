@@ -243,6 +243,7 @@ pub(crate) struct Chart {
     cat_axis_title: String,
     cat_axis_count: usize,
     cat_axis_deleted: bool,
+    cat_axis_label_skip: Option<usize>,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
     /// Explicit 2D bar value-axis bounds from `c:valAx/c:scaling`.
@@ -1280,6 +1281,11 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             chart.value_axis_scaling_invalid = true;
                         }
                     }
+                    "tickLblSkip" if axis_scope == TitleScope::CatAxis => {
+                        chart.cat_axis_label_skip = attr(&attrs, "val")
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .filter(|value| *value > 0);
+                    }
                     "delete" if axis_scope == TitleScope::CatAxis && !in_dlbls => {
                         chart.cat_axis_deleted = xml_bool(attr(&attrs, "val"));
                     }
@@ -1694,6 +1700,20 @@ fn value_axis_is_deleted(chart: &Chart) -> bool {
 
 fn category_axis_is_deleted(chart: &Chart) -> bool {
     chart.cat_axis_deleted && chart.cat_axis_count == 1 && combo_plot_kinds(chart).len() == 1
+}
+
+fn category_label_skip(chart: &Chart) -> usize {
+    if chart.cat_axis_count == 1
+        && matches!(
+            chart.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+        )
+        && combo_plot_kinds(chart).len() == 1
+    {
+        chart.cat_axis_label_skip.unwrap_or(1)
+    } else {
+        1
+    }
 }
 
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
@@ -2583,11 +2603,18 @@ pub(crate) fn draw_value_axis_in(
 /// Place the category labels under the plot, one per category slot, centred in
 /// each slot. Used by column/line/area/radar.
 pub(crate) fn draw_category_labels(cats: &[String], out: &mut Vec<Block>) {
+    draw_category_labels_with_skip(cats, out, 1);
+}
+
+fn draw_category_labels_with_skip(cats: &[String], out: &mut Vec<Block>, skip: usize) {
     let (x0, _y0, w, _h) = plot_rect();
     let n = cats.len().max(1);
     let slot = w / n as f64;
     let y_top = CHART_H - MARGIN_BOTTOM + 3.0;
     for (i, c) in cats.iter().enumerate() {
+        if i % skip != 0 {
+            continue;
+        }
         let cx = x0 + slot * (i as f64 + 0.5);
         out.push(label_block(
             c,
@@ -2598,15 +2625,11 @@ pub(crate) fn draw_category_labels(cats: &[String], out: &mut Vec<Block>) {
             Align::Center,
         ));
     }
-    if !cats.is_empty() {
-        // Category-axis title centred below the labels.
-        // (Looked up by the caller via the chart; passed implicitly through `out`.)
-    }
 }
 
 fn draw_chart_category_labels(chart: &Chart, cats: &[String], out: &mut Vec<Block>) {
     if !category_axis_is_deleted(chart) {
-        draw_category_labels(cats, out);
+        draw_category_labels_with_skip(cats, out, category_label_skip(chart));
     }
 }
 
@@ -2631,6 +2654,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
         let value_axis_deleted = value_axis_is_deleted(chart);
         let category_axis_deleted = category_axis_is_deleted(chart);
+        let category_label_skip = category_label_skip(chart);
         let bound_ticks = major_unit.is_some()
             || explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
@@ -2680,7 +2704,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         for c in 0..n_cat {
             // Category labels at the left, centred in the slot.
             let cy_up = y0 + slot * (n_cat as f64 - 1.0 - c as f64 + 0.5);
-            if !category_axis_deleted {
+            if !category_axis_deleted && c % category_label_skip == 0 {
                 if let Some(label) = cats.get(c) {
                     out.push(label_block(
                         label,
@@ -5212,6 +5236,53 @@ mod tests {
         let xml = BAR_CHART.replace(
             r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
             r#"<c:valAx><c:axId val="2"/><c:delete val="0"/></c:valAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn category_tick_label_skip_thins_labels_without_changing_geometry() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        let area = line
+            .replace("<c:lineChart>", "<c:areaChart>")
+            .replace("</c:lineChart>", "</c:areaChart>");
+        for source in [column, horizontal, line, area] {
+            let reference = parse_chart(&source);
+            let xml = source.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                r#"<c:catAx><c:axId val="1"/><c:tickLblSkip val="2"/></c:catAx>"#,
+            );
+            let blocks = parse_chart(&xml);
+            let texts = label_texts(&blocks);
+            assert!(texts.iter().any(|text| text == "Q1"));
+            assert!(!texts.iter().any(|text| text == "Q2"));
+            assert!(texts.iter().any(|text| text == "Q3"));
+            assert!(texts.iter().any(|text| text == "0"));
+            assert_eq!(shapes(&blocks), shapes(&reference));
+        }
+    }
+
+    #[test]
+    fn category_tick_label_skip_invalid_values_match_an_omitted_option() {
+        for value in ["0", "-2", "NaN"] {
+            let xml = BAR_CHART.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                &format!(r#"<c:catAx><c:axId val="1"/><c:tickLblSkip val="{value}"/></c:catAx>"#),
+            );
+            assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+        }
+    }
+
+    #[test]
+    fn category_tick_label_skip_with_multiple_axes_keeps_existing_rendering() {
+        let xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:tickLblSkip val="2"/></c:catAx><c:catAx><c:axId val="3"/></c:catAx>"#,
         );
         assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
     }
