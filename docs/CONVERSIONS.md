@@ -206,7 +206,12 @@ Valid `c:catAx/c:lblOffset` percentages (0–1000, default 100) scale the distan
 between category labels and their axis on native single-axis 2D bars, columns,
 lines and areas, in both bar orientations. Invalid, multi-axis and combination
 plots retain the default placement; value labels and vector geometry are
-unchanged.
+unchanged. Explicit `c:majorTickMark val="out"` draws outward ticks at category
+boundaries on native single-axis 2D bars, columns, lines and areas. Positive
+`c:tickMarkSkip` values retain every Nth boundary starting with the first;
+invalid intervals use the default 1. Explicit `none`, deleted axes, multi-axis
+and combination plots remain unchanged. Omitting `majorTickMark` and the other
+tick-mark modes preserve the previous rendering.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

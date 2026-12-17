@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.54] - 2026-12-17
+
+### Added
+
+- Honour explicit `c:majorTickMark val="out"` and positive `c:tickMarkSkip` on
+  native single-axis 2D bars, columns, lines and areas. Draw outward ticks at
+  every Nth category boundary starting with the first while preserving labels
+  and all other geometry. Invalid intervals use the default 1; explicit `none`,
+  deleted axes, multi-axis and combination charts remain unchanged. Omitted or
+  other tick-mark modes preserve the previous rendering. The SDK API is unchanged.
+
 ## [0.126.53] - 2026-12-17
 
 ### Added

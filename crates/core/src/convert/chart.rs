@@ -245,6 +245,8 @@ pub(crate) struct Chart {
     cat_axis_deleted: bool,
     cat_axis_label_skip: Option<usize>,
     cat_axis_label_offset: Option<u16>,
+    cat_axis_tick_mark_skip: Option<usize>,
+    cat_axis_major_tick_out: bool,
     cat_axis_tick_labels_hidden: bool,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
@@ -1302,6 +1304,15 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             .and_then(|value| value.parse::<u16>().ok())
                             .filter(|value| *value <= 1000);
                     }
+                    "majorTickMark" if axis_scope == TitleScope::CatAxis => {
+                        chart.cat_axis_major_tick_out = attr(&attrs, "val")
+                            .is_some_and(|value| value == "out");
+                    }
+                    "tickMarkSkip" if axis_scope == TitleScope::CatAxis => {
+                        chart.cat_axis_tick_mark_skip = attr(&attrs, "val")
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .filter(|value| *value > 0);
+                    }
                     "delete" if axis_scope == TitleScope::CatAxis && !in_dlbls => {
                         chart.cat_axis_deleted = xml_bool(attr(&attrs, "val"));
                     }
@@ -1756,6 +1767,18 @@ fn category_label_offset(chart: &Chart) -> f64 {
     } else {
         1.0
     }
+}
+
+fn category_tick_mark_skip(chart: &Chart) -> Option<usize> {
+    (chart.cat_axis_major_tick_out
+        && !category_axis_is_deleted(chart)
+        && chart.cat_axis_count == 1
+        && matches!(
+            chart.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+        )
+        && combo_plot_kinds(chart).len() == 1)
+        .then(|| chart.cat_axis_tick_mark_skip.unwrap_or(1))
 }
 
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
@@ -2681,6 +2704,27 @@ fn draw_chart_category_labels(chart: &Chart, cats: &[String], out: &mut Vec<Bloc
     }
 }
 
+fn draw_category_tick_marks(chart: &Chart, n_cat: usize, horizontal: bool, out: &mut Vec<Block>) {
+    let Some(skip) = category_tick_mark_skip(chart) else {
+        return;
+    };
+    let (x0, y0, w, h) = plot_rect();
+    let slot = if horizontal {
+        h / n_cat as f64
+    } else {
+        w / n_cat as f64
+    };
+    for index in (0..=n_cat).step_by(skip) {
+        if horizontal {
+            let y = y0 + slot * (n_cat - index) as f64;
+            out.push(line_shape(x0, y, x0 - 3.0, y, AXIS_RGB, 1.0));
+        } else {
+            let x = x0 + slot * index as f64;
+            out.push(line_shape(x, y0, x, y0 - 3.0, AXIS_RGB, 1.0));
+        }
+    }
+}
+
 /// Bar / column renderer (clustered and stacked). `horizontal` swaps the axes
 /// (a `c:barChart` with `barDir=bar`). Draws axes, the bars per category/series,
 /// and a legend.
@@ -2694,6 +2738,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
     let percent = matches!(chart.grouping, Grouping::PercentStacked);
     // Data labels placed so far (for the best-effort overlap nudge).
     let mut placed: Vec<Rect> = Vec::new();
+    draw_category_tick_marks(chart, n_cat, horizontal, out);
 
     if horizontal {
         // Horizontal bars: value runs along X, categories down Y.
@@ -3051,6 +3096,7 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
     if !category_axis_is_deleted(chart) {
         draw_cat_axis_title(chart, out, false);
     }
+    draw_category_tick_marks(chart, chart.cat_count().max(1), false, out);
     // Data labels placed so far (for the best-effort overlap nudge).
     let mut placed: Vec<Rect> = Vec::new();
 
@@ -5391,6 +5437,124 @@ mod tests {
             r#"<c:catAx><c:axId val="1"/><c:tickLblSkip val="2"/></c:catAx><c:catAx><c:axId val="3"/></c:catAx>"#,
         );
         assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn category_tick_mark_skip_thins_explicit_outer_ticks() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        let area = line
+            .replace("<c:lineChart>", "<c:areaChart>")
+            .replace("</c:lineChart>", "</c:areaChart>");
+        for (source, is_horizontal) in [
+            (column, false),
+            (horizontal, true),
+            (line, false),
+            (area, false),
+        ] {
+            let reference = parse_chart(&source);
+            let xml = source.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="out"/><c:tickMarkSkip val="2"/></c:catAx>"#,
+            );
+            let blocks = parse_chart(&xml);
+            let reference_shapes = shapes(&reference);
+            let ticks: Vec<_> = shapes(&blocks)
+                .into_iter()
+                .filter(|shape| !reference_shapes.contains(shape))
+                .collect();
+            assert_eq!(ticks.len(), 2, "indices 0 and 2 only");
+            let (x0, y0, w, h) = plot_rect();
+            let expected = if is_horizontal {
+                let slot = h / 3.0;
+                vec![
+                    (x0, y0 + 3.0 * slot, x0 - 3.0, y0 + 3.0 * slot),
+                    (x0, y0 + slot, x0 - 3.0, y0 + slot),
+                ]
+            } else {
+                let slot = w / 3.0;
+                vec![(x0, y0, x0, y0 - 3.0), (x0 + 2.0 * slot, y0, x0 + 2.0 * slot, y0 - 3.0)]
+            };
+            for (x, y, lx, ly) in expected {
+                assert!(ticks.iter().any(|shape| {
+                    shape.stroke == Some(AXIS_RGB)
+                        && matches!(
+                            shape.segments.as_slice(),
+                            [PathSeg::Move(mx, my), PathSeg::Line(tx, ty)]
+                                if (*mx - x).abs() < 1e-9
+                                    && (*my - y).abs() < 1e-9
+                                    && (*tx - lx).abs() < 1e-9
+                                    && (*ty - ly).abs() < 1e-9
+                        )
+                }), "missing outer tick at ({x}, {y})");
+            }
+            assert_eq!(label_texts(&blocks), label_texts(&reference));
+        }
+    }
+
+    #[test]
+    fn category_explicit_outer_ticks_default_to_every_boundary() {
+        let xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="out"/></c:catAx>"#,
+        );
+        let reference = parse_chart(BAR_CHART);
+        let reference_shapes = shapes(&reference);
+        let blocks = parse_chart(&xml);
+        let ticks: Vec<_> = shapes(&blocks)
+            .into_iter()
+            .filter(|shape| !reference_shapes.contains(shape))
+            .collect();
+        assert_eq!(ticks.len(), 4, "three categories have four boundaries");
+        assert_eq!(label_texts(&blocks), label_texts(&reference));
+    }
+
+    #[test]
+    fn category_tick_mark_skip_invalid_values_match_an_omitted_option() {
+        let reference_xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="out"/></c:catAx>"#,
+        );
+        let reference = parse_chart(&reference_xml);
+        for value in ["0", "-2", "NaN"] {
+            let xml = BAR_CHART.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                &format!(r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="out"/><c:tickMarkSkip val="{value}"/></c:catAx>"#),
+            );
+            assert_eq!(parse_chart(&xml), reference);
+        }
+    }
+
+    #[test]
+    fn category_tick_marks_respect_axis_visibility_and_context() {
+        for (axis, reference_axis) in [
+            (
+                r#"<c:axId val="1"/><c:majorTickMark val="none"/><c:tickMarkSkip val="2"/>"#,
+                r#"<c:axId val="1"/>"#,
+            ),
+            (
+                r#"<c:axId val="1"/><c:majorTickMark val="out"/><c:tickMarkSkip val="2"/></c:catAx><c:catAx><c:axId val="3"/>"#,
+                r#"<c:axId val="1"/></c:catAx><c:catAx><c:axId val="3"/>"#,
+            ),
+            (
+                r#"<c:axId val="1"/><c:delete val="1"/><c:majorTickMark val="out"/><c:tickMarkSkip val="2"/>"#,
+                r#"<c:axId val="1"/><c:delete val="1"/>"#,
+            ),
+        ] {
+            let xml = BAR_CHART.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                &format!("<c:catAx>{axis}</c:catAx>"),
+            );
+            let reference = BAR_CHART.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                &format!("<c:catAx>{reference_axis}</c:catAx>"),
+            );
+            assert_eq!(parse_chart(&xml), parse_chart(&reference));
+        }
     }
 
     #[test]
