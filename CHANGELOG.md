@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.56] - 2026-12-17
+
+### Fixed
+
+- Follow Office when `c:majorTickMark` is present without its `val` attribute:
+  use outer ticks instead of the XML schema's `cross` default. Omitting the
+  element entirely still preserves the previous no-tick rendering. Explicit
+  `in`, `out`, `cross` and `none` behavior is unchanged; the public SDK API is
+  unchanged.
+
 ## [0.126.55] - 2026-12-17
 
 ### Added

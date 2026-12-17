@@ -1312,14 +1312,13 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             .filter(|value| *value <= 1000);
                     }
                     "majorTickMark" if axis_scope == TitleScope::CatAxis => {
-                        chart.cat_axis_major_tick_mark = attr(&attrs, "val").and_then(|value| {
-                            match value {
-                                "in" => Some(CategoryTickMark::In),
-                                "out" => Some(CategoryTickMark::Out),
-                                "cross" => Some(CategoryTickMark::Cross),
-                                _ => None,
-                            }
-                        });
+                        chart.cat_axis_major_tick_mark = match attr(&attrs, "val") {
+                            None => Some(CategoryTickMark::Out),
+                            Some("in") => Some(CategoryTickMark::In),
+                            Some("out") => Some(CategoryTickMark::Out),
+                            Some("cross") => Some(CategoryTickMark::Cross),
+                            _ => None,
+                        };
                     }
                     "tickMarkSkip" if axis_scope == TitleScope::CatAxis => {
                         chart.cat_axis_tick_mark_skip = attr(&attrs, "val")
@@ -5517,6 +5516,20 @@ mod tests {
             }
             assert_eq!(label_texts(&blocks), label_texts(&reference));
         }
+    }
+
+    #[test]
+    fn category_major_tick_mark_without_val_uses_office_outer_default() {
+        let xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:majorTickMark/></c:catAx>"#,
+        );
+        let reference = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="out"/></c:catAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(&reference));
+        assert_ne!(parse_chart(&xml), parse_chart(BAR_CHART));
     }
 
     #[test]

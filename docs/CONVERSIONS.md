@@ -211,7 +211,9 @@ inward or axis-crossing ticks at category boundaries on native single-axis 2D
 bars, columns, lines and areas. Positive `c:tickMarkSkip` values retain every Nth
 boundary starting with the first; invalid intervals use the default 1. Explicit
 `none`, deleted axes, multi-axis and combination plots remain unchanged.
-Omitting `majorTickMark` preserves the previous rendering.
+Omitting `majorTickMark` preserves the previous no-tick rendering. A present
+`majorTickMark` without `val` follows Office and uses `out` rather than the XML
+schema's `cross` default.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

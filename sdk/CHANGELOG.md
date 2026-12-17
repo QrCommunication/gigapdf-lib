@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.56] - 2026-12-17
+
+### Fixed
+
+- Apply the Office `majorTickMark=out` default when the category-axis element is
+  present without `val`, rather than the schema's `cross` default. An omitted
+  element remains tick-free and all explicit modes are unchanged. The public
+  TypeScript SDK API remains compatible.
+
 ## [0.126.55] - 2026-12-17
 
 ### Added
