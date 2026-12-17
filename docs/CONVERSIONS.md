@@ -238,6 +238,11 @@ using the shared series/category/value/percentage composition, effective
 separators, number formats and de-collision pass. Without `c:dLbls`, scatter
 charts retain their previous output; markers, axes and data tables are unchanged.
 
+Native radar charts render `c:dLbls` labels above their series vertices after the
+polygon so the text stays in front. They use shared label composition, effective
+separators, number formats and de-collision. Without `c:dLbls`, radar output is
+unchanged; polygons, spokes, grid rings and accessible data tables remain stable.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

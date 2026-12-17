@@ -3616,6 +3616,7 @@ fn render_radar(chart: &Chart, out: &mut Vec<Block>, filled: bool) {
         ));
     }
 
+    let mut placed = Vec::new();
     for (si, s) in chart.series.iter().enumerate() {
         let color = series_color(si);
         let mut segs = Vec::with_capacity(n_cat + 1);
@@ -3639,6 +3640,24 @@ fn render_radar(chart: &Chart, out: &mut Vec<Block>, filled: bool) {
                 Some(color),
                 1.5,
             ));
+        }
+        for i in 0..n_cat {
+            let v = s.values.get(i).copied().unwrap_or(0.0);
+            let r = (v / hi).clamp(0.0, 1.0) * radius;
+            let a = angle(i);
+            let x = cx + r * a.cos();
+            let y = cy + r * a.sin();
+            if let Some(text) = data_label(chart, si, i, v, &cats) {
+                push_data_label(
+                    out,
+                    &mut placed,
+                    &text,
+                    x - 20.0,
+                    CHART_H - y - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    40.0,
+                    Align::Center,
+                );
+            }
         }
     }
 
@@ -4947,6 +4966,21 @@ mod tests {
   </c:plotArea></c:chart>
 </c:chartSpace>"#
         )
+    }
+
+    #[test]
+    fn radar_data_labels_combine_categories_and_values() {
+        let xml = radar_chart_xml("marker").replace(
+            "<c:ser>",
+            "<c:ser><c:dLbls><c:showVal val=\"1\"/><c:showCatName val=\"1\"/><c:separator> → </c:separator></c:dLbls>",
+        );
+        let blocks = parse_chart(&xml);
+        let texts: Vec<String> = data_labels(&blocks)
+            .into_iter()
+            .map(|(t, _)| t)
+            .filter(|t| t.contains(" → "))
+            .collect();
+        assert_eq!(texts, vec!["A → 10", "B → 20", "C → 30"]);
     }
 
     /// The series polygons of a radar rendering: closed shapes with ≥ 3

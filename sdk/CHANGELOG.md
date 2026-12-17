@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.62] - 2026-12-17
+
+### Added
+
+- Render Office radar-chart data labels above series vertices, preserving label
+  composition, separators, number formats and de-collision while keeping labels
+  in front of the polygon. The public TypeScript SDK API remains compatible.
+
 ## [0.126.61] - 2026-12-17
 
 ### Added

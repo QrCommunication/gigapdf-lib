@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.62] - 2026-12-17
+
+### Added
+
+- Render native radar-chart data labels above series vertices after the polygon,
+  using shared label composition, effective separators, number formats and
+  de-collision. Radar geometry, grids, unlabeled charts and the public SDK API
+  remain unchanged.
+
 ## [0.126.61] - 2026-12-17
 
 ### Added
