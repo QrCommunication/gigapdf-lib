@@ -202,6 +202,11 @@ lines and areas without changing category slots or vector geometry. Invalid,
 multi-axis and combination plots retain every label. On native single-axis 2D
 bars, columns and lines, `c:tickLblPos val="none"` suppresses only value or
 category tick labels while preserving axis strokes, titles, grid lines and data.
+Valid `c:catAx/c:lblOffset` percentages (0–1000, default 100) scale the distance
+between category labels and their axis on native single-axis 2D bars, columns,
+lines and areas, in both bar orientations. Invalid, multi-axis and combination
+plots retain the default placement; value labels and vector geometry are
+unchanged.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

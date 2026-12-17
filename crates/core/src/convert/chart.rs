@@ -244,6 +244,7 @@ pub(crate) struct Chart {
     cat_axis_count: usize,
     cat_axis_deleted: bool,
     cat_axis_label_skip: Option<usize>,
+    cat_axis_label_offset: Option<u16>,
     cat_axis_tick_labels_hidden: bool,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
@@ -1296,6 +1297,11 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             .and_then(|value| value.parse::<usize>().ok())
                             .filter(|value| *value > 0);
                     }
+                    "lblOffset" if axis_scope == TitleScope::CatAxis => {
+                        chart.cat_axis_label_offset = attr(&attrs, "val")
+                            .and_then(|value| value.parse::<u16>().ok())
+                            .filter(|value| *value <= 1000);
+                    }
                     "delete" if axis_scope == TitleScope::CatAxis && !in_dlbls => {
                         chart.cat_axis_deleted = xml_bool(attr(&attrs, "val"));
                     }
@@ -1735,6 +1741,20 @@ fn category_label_skip(chart: &Chart) -> usize {
         chart.cat_axis_label_skip.unwrap_or(1)
     } else {
         1
+    }
+}
+
+fn category_label_offset(chart: &Chart) -> f64 {
+    if chart.cat_axis_count == 1
+        && matches!(
+            chart.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+        )
+        && combo_plot_kinds(chart).len() == 1
+    {
+        f64::from(chart.cat_axis_label_offset.unwrap_or(100)) / 100.0
+    } else {
+        1.0
     }
 }
 
@@ -2626,14 +2646,14 @@ pub(crate) fn draw_value_axis_in(
 /// Place the category labels under the plot, one per category slot, centred in
 /// each slot. Used by column/line/area/radar.
 pub(crate) fn draw_category_labels(cats: &[String], out: &mut Vec<Block>) {
-    draw_category_labels_with_skip(cats, out, 1);
+    draw_category_labels_with_skip(cats, out, 1, 1.0);
 }
 
-fn draw_category_labels_with_skip(cats: &[String], out: &mut Vec<Block>, skip: usize) {
+fn draw_category_labels_with_skip(cats: &[String], out: &mut Vec<Block>, skip: usize, offset: f64) {
     let (x0, _y0, w, _h) = plot_rect();
     let n = cats.len().max(1);
     let slot = w / n as f64;
-    let y_top = CHART_H - MARGIN_BOTTOM + 3.0;
+    let y_top = CHART_H - MARGIN_BOTTOM + 3.0 * offset;
     for (i, c) in cats.iter().enumerate() {
         if i % skip != 0 {
             continue;
@@ -2652,7 +2672,12 @@ fn draw_category_labels_with_skip(cats: &[String], out: &mut Vec<Block>, skip: u
 
 fn draw_chart_category_labels(chart: &Chart, cats: &[String], out: &mut Vec<Block>) {
     if !category_axis_is_deleted(chart) && !category_tick_labels_hidden(chart) {
-        draw_category_labels_with_skip(cats, out, category_label_skip(chart));
+        draw_category_labels_with_skip(
+            cats,
+            out,
+            category_label_skip(chart),
+            category_label_offset(chart),
+        );
     }
 }
 
@@ -2680,6 +2705,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         let category_axis_deleted = category_axis_is_deleted(chart);
         let category_tick_labels_hidden = category_tick_labels_hidden(chart);
         let category_label_skip = category_label_skip(chart);
+        let category_label_offset = category_label_offset(chart);
         let bound_ticks = major_unit.is_some()
             || explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
@@ -2738,7 +2764,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                         label,
                         2.0,
                         CHART_H - cy_up - 5.0,
-                        MARGIN_LEFT - 6.0,
+                        (MARGIN_LEFT - 2.0 - 4.0 * category_label_offset).max(1.0),
                         8.0,
                         Align::Right,
                     ));
@@ -5368,6 +5394,65 @@ mod tests {
     }
 
     #[test]
+    fn category_label_offset_moves_only_category_labels() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        let area = line
+            .replace("<c:lineChart>", "<c:areaChart>")
+            .replace("</c:lineChart>", "</c:areaChart>");
+        for (source, is_horizontal) in [
+            (column, false),
+            (horizontal, true),
+            (line, false),
+            (area, false),
+        ] {
+            let reference = parse_chart(&source);
+            let xml = source.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                r#"<c:catAx><c:axId val="1"/><c:lblOffset val="200"/></c:catAx>"#,
+            );
+            let blocks = parse_chart(&xml);
+            let before = label_frame(&reference, "Q1");
+            let after = label_frame(&blocks, "Q1");
+            if is_horizontal {
+                assert!((after.x - before.x).abs() < 1e-9);
+                assert!((after.y - before.y).abs() < 1e-9);
+                assert!((after.w - (before.w - 4.0)).abs() < 1e-9);
+            } else {
+                assert!((after.x - before.x).abs() < 1e-9);
+                assert!((after.y - (before.y + 3.0)).abs() < 1e-9);
+                assert!((after.w - before.w).abs() < 1e-9);
+            }
+            assert_eq!(label_frame(&blocks, "0"), label_frame(&reference, "0"));
+            assert_eq!(shapes(&blocks), shapes(&reference));
+        }
+    }
+
+    #[test]
+    fn category_label_offset_default_and_invalid_values_match_an_omitted_option() {
+        for value in ["100", "1001", "-1", "NaN"] {
+            let xml = BAR_CHART.replace(
+                r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+                &format!(r#"<c:catAx><c:axId val="1"/><c:lblOffset val="{value}"/></c:catAx>"#),
+            );
+            assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+        }
+    }
+
+    #[test]
+    fn category_label_offset_with_multiple_axes_keeps_existing_rendering() {
+        let xml = BAR_CHART.replace(
+            r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
+            r#"<c:catAx><c:axId val="1"/><c:lblOffset val="200"/></c:catAx><c:catAx><c:axId val="3"/></c:catAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
     fn category_axis_delete_hides_only_the_category_axis() {
         let column = BAR_CHART.to_string();
         let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
@@ -6006,6 +6091,24 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn label_frame(blocks: &[Block], text: &str) -> Rect {
+        blocks
+            .iter()
+            .find_map(|b| match (&b.kind, b.frame) {
+                (BlockKind::Paragraph(p), Some(frame)) => {
+                    let mut s = String::new();
+                    for run in &p.runs {
+                        if let Inline::Run(r) = run {
+                            s.push_str(&r.text);
+                        }
+                    }
+                    (s == text).then_some(frame)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected a label {text:?}"))
     }
 
     /// Count fill-less stroked shapes carrying **≥2** `Move` segments: a glyph

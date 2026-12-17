@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.53] - 2026-12-17
+
+### Added
+
+- Apply Office category-axis `lblOffset` percentages to native single-axis 2D
+  bars, columns, lines and areas in both bar orientations. Only category-label
+  placement changes; value labels and vector geometry remain stable. Invalid,
+  multi-axis and combination charts are unchanged. The public TypeScript SDK API
+  remains compatible.
+
 ## [0.126.52] - 2026-12-17
 
 ### Added

@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.53] - 2026-12-17
+
+### Added
+
+- Honour valid `c:catAx/c:lblOffset` percentages (0–1000, default 100) on native
+  single-axis 2D bars, columns, lines and areas. Scale only the category labels'
+  distance from their axis in both bar orientations, preserving value labels and
+  vector geometry. Invalid values, multi-axis and combination charts retain the
+  default placement; the public SDK API is unchanged.
+
 ## [0.126.52] - 2026-12-17
 
 ### Added
