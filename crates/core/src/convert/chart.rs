@@ -189,6 +189,8 @@ struct PointLabel {
     has_flags: bool,
     /// Point-level `c:numFmt@formatCode`, if any.
     format: Option<String>,
+    /// Point-level `c:separator`, if any.
+    separator: Option<String>,
 }
 
 /// Data-label settings from one `c:dLbls` group (series- or chart-group-level).
@@ -365,7 +367,7 @@ impl Chart {
         }
         let mut flags = base.flags;
         let mut format = base.format.as_deref();
-        let separator = base.separator.as_deref().unwrap_or(", ");
+        let mut separator = base.separator.as_deref().unwrap_or(", ");
         if let Some(p) = base.points.get(&idx) {
             if p.deleted {
                 return None;
@@ -375,6 +377,9 @@ impl Chart {
             }
             if let Some(f) = p.format.as_deref() {
                 format = Some(f);
+            }
+            if let Some(s) = p.separator.as_deref() {
+                separator = s;
             }
         }
         flags.any().then_some((flags, format, separator))
@@ -1441,7 +1446,7 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             _ => flags.show_percent = on,
                         }
                     }
-                    "separator" if in_dlbls && !in_dlbl => {
+                    "separator" if in_dlbls => {
                         in_separator = true;
                         separator_buf.clear();
                     }
@@ -1519,7 +1524,12 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     }
                     "separator" if in_separator => {
                         in_separator = false;
-                        dlbls.separator = Some(std::mem::take(&mut separator_buf));
+                        let separator = Some(std::mem::take(&mut separator_buf));
+                        if in_dlbl {
+                            dlbl.separator = separator;
+                        } else {
+                            dlbls.separator = separator;
+                        }
                     }
                     "dLbl" if in_dlbl => {
                         in_dlbl = false;
@@ -2084,9 +2094,10 @@ pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 /// The finished label text for point `ci` of series `si` (raw value `v`), or
 /// `None` when the chart's `c:dLbls` settings show nothing there. Parts join
 /// Office-style — series name, category name, value, percentage — with the
-/// group separator, defaulting to `", "`. The percentage is the point's share
-/// of the series' positive total (the pie convention), formatted by the label's
-/// `numFmt` when that is a `%` code, else as a rounded integer + `%`.
+/// effective group or point separator, defaulting to `", "`. The percentage is
+/// the point's share of the series' positive total (the pie convention),
+/// formatted by the label's `numFmt` when that is a `%` code, else as a rounded
+/// integer + `%`.
 pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
     let (flags, format, separator) = chart.point_label(si, ci)?;
     let mut parts: Vec<String> = Vec::new();
@@ -7017,6 +7028,17 @@ mod tests {
         let blocks = parse_chart(&xml);
         let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
         assert_eq!(texts, vec!["Q1; 10", "Q2; 25", "Q3; 17"]);
+    }
+
+    #[test]
+    fn point_data_label_separator_overrides_the_group_for_that_point_only() {
+        let xml = BAR_CHART_SHOWVAL.replace(
+            "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>",
+            "<c:dLbls><c:dLbl><c:idx val=\"1\"/><c:separator> → </c:separator></c:dLbl><c:showVal val=\"1\"/><c:showCatName val=\"1\"/><c:separator>; </c:separator></c:dLbls>",
+        );
+        let blocks = parse_chart(&xml);
+        let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["Q1; 10", "Q2 → 25", "Q3; 17"]);
     }
 
     #[test]

@@ -223,7 +223,9 @@ uses the Office `out` default.
 Data-label groups preserve custom `c:dLbls/c:separator` text between series,
 category, value and percentage parts, including whitespace. This applies to
 series-level and chart-group-level settings; an omitted separator retains the
-default `", "`. Point-specific visibility, flags and number formats are unchanged.
+default `", "`. A per-point `c:dLbl/c:separator` overrides the group separator
+for that point only, while other points continue to inherit the group setting.
+Point-specific visibility, flags and number formats are unchanged.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
