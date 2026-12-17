@@ -7,6 +7,18 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.48] - 2026-12-17
+
+### Performance
+
+- Resolve every `imageElements(page)` alternate text in one reconstruction pass.
+  Previously each image triggered another image extraction plus a block rebuild
+  of every document page. The batched resolver shares the same target list and
+  stops at the requested page, which cannot alter global figure numbering.
+  Image bytes, geometry, alternate texts and the public SDK API are unchanged.
+  On the real 14-page pitch deck, page 1 extraction drops from 15.6 s to 0.86 s
+  with identical JPEG payloads and metadata.
+
 ## [0.126.47] - 2026-12-17
 
 ### Fixed

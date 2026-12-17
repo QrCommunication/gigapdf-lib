@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.48] - 2026-12-17
+
+### Performance
+
+- Batch alternate-text resolution for `imageElements(page)` and stop rebuilding
+  blocks after the requested page. This removes repeated whole-document work per
+  image while preserving image data, geometry, global figure numbering and all
+  returned alternate texts. The public TypeScript SDK API remains compatible.
+  The real pitch-deck page 1 benchmark improves from 15.6 s to 0.86 s with
+  identical image bytes, dimensions and alternate texts.
+
 ## [0.126.47] - 2026-12-17
 
 ### Fixed

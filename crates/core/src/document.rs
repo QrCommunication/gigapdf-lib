@@ -11482,17 +11482,22 @@ impl Document {
             .sum()
     }
 
-    /// Resolve a page's unified image index to the document-global figure index
-    /// used by [`set_figure_alt`](Self::set_figure_alt), with its current alt.
-    fn image_figure(&self, page_no: u32, index: usize) -> Option<(usize, Option<String>)> {
-        let target = self
-            .page_image_elements(page_no)
-            .into_iter()
-            .find(|image| image.index == index)?;
-        let (_, target_height, _) = self.page_info(page_no).ok()?;
+    /// Resolve unified image indices on a page to document-global figure indices
+    /// used by [`set_figure_alt`](Self::set_figure_alt), with their current alts.
+    fn image_figures(
+        &self,
+        page_no: u32,
+        targets: &[ImageElementInfo],
+    ) -> Vec<Option<(usize, Option<String>)>> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let Ok((_, target_height, _)) = self.page_info(page_no) else {
+            return vec![None; targets.len()];
+        };
+        let mut best: Vec<Option<(f64, usize, Option<String>)>> = vec![None; targets.len()];
         let mut next_figure = 0usize;
-        let mut best: Option<(f64, usize, Option<String>)> = None;
-        for current_page in 1..=self.page_count() as u32 {
+        for current_page in 1..=page_no {
             for block in self.page_blocks(current_page) {
                 visit_image_blocks(&block, &mut |image| {
                     let figure = next_figure;
@@ -11502,25 +11507,62 @@ impl Document {
                     }
                     let Some(frame) = image.frame else { return };
                     let candidate_y = target_height - frame.y - frame.h;
-                    let score = (frame.x - target.x).abs()
-                        + (candidate_y - target.y).abs()
-                        + (frame.w - target.width).abs()
-                        + (frame.h - target.height).abs();
                     let alt = match &image.kind {
                         crate::model::BlockKind::Image(image) => image.alt.clone(),
                         _ => None,
                     };
-                    if best
-                        .as_ref()
-                        .is_none_or(|(best_score, _, _)| score < *best_score)
-                    {
-                        best = Some((score, figure, alt));
+                    for (target, best) in targets.iter().zip(best.iter_mut()) {
+                        let score = (frame.x - target.x).abs()
+                            + (candidate_y - target.y).abs()
+                            + (frame.w - target.width).abs()
+                            + (frame.h - target.height).abs();
+                        if best
+                            .as_ref()
+                            .is_none_or(|(best_score, _, _)| score < *best_score)
+                        {
+                            *best = Some((score, figure, alt.clone()));
+                        }
                     }
                 });
             }
         }
-        let (score, figure, alt) = best?;
-        (score <= 1.0).then_some((figure, alt))
+        best.into_iter()
+            .map(|candidate| {
+                let (score, figure, alt) = candidate?;
+                (score <= 1.0).then_some((figure, alt))
+            })
+            .collect()
+    }
+
+    fn image_figure(&self, page_no: u32, index: usize) -> Option<(usize, Option<String>)> {
+        let target = self
+            .page_image_elements(page_no)
+            .into_iter()
+            .find(|image| image.index == index)?;
+        self.image_figures(page_no, std::slice::from_ref(&target))
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    /// Image placements and their alternate texts, resolving every figure in a
+    /// single reconstruction pass instead of once per image.
+    pub fn page_image_elements_with_alts(
+        &self,
+        page_no: u32,
+    ) -> Vec<(ImageElementInfo, Option<String>)> {
+        let images = self.page_image_elements(page_no);
+        let figures = self.image_figures(page_no, &images);
+        images
+            .into_iter()
+            .zip(figures)
+            .map(|(image, figure)| {
+                let alt = figure.and_then(|(index, existing)| {
+                    self.figure_alt(index).map(str::to_string).or(existing)
+                });
+                (image, alt)
+            })
+            .collect()
     }
 
     /// Set alternate text on the image identified by its page and unified
@@ -27946,6 +27988,32 @@ mod tests {
         // Each reported index resolves to an Image element in the unified model.
         for img in &imgs {
             assert_eq!(elements[img.index].kind, content::ElementKind::Image);
+        }
+    }
+
+    #[test]
+    fn batched_image_alts_match_individual_lookup_across_pages() {
+        let (mut doc, _im0, _im1) = page_with_text_image_path_image();
+        doc.add_page(612.0, 792.0, 1).unwrap();
+        let im2 = register_test_image(&mut doc, 2, 30, 30);
+        doc.set_page_content(
+            2,
+            format!("q 30 0 0 30 50 50 cm /{} Do Q\n", String::from_utf8_lossy(&im2)).into_bytes(),
+        )
+        .unwrap();
+
+        let first_page = doc.page_image_elements(1);
+        let second_page = doc.page_image_elements(2);
+        doc.set_image_alt(1, first_page[1].index, "first page second").unwrap();
+        doc.set_image_alt(2, second_page[0].index, "second page").unwrap();
+
+        for (page, expected_images) in [(1, first_page), (2, second_page)] {
+            let batch = doc.page_image_elements_with_alts(page);
+            assert_eq!(batch.len(), expected_images.len());
+            for ((image, alt), expected) in batch.iter().zip(expected_images.iter()) {
+                assert_eq!(image.index, expected.index);
+                assert_eq!(alt.as_deref(), doc.image_alt(page, image.index).as_deref());
+            }
         }
     }
 

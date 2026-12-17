@@ -1233,8 +1233,9 @@ pub extern "C" fn gp_image_elements_json(
     let fnum = |v: f64| if v.is_finite() { v } else { 0.0 };
     let json = match unsafe { handle.as_ref() } {
         Some(doc) => {
+            let elements = doc.page_image_elements_with_alts(page);
             let mut s = String::from("[");
-            for (i, e) in doc.page_image_elements(page).iter().enumerate() {
+            for (i, (e, alt)) in elements.iter().enumerate() {
                 if i > 0 {
                     s.push(',');
                 }
@@ -1270,8 +1271,8 @@ pub extern "C" fn gp_image_elements_json(
                     fnum(e.skew_y)
                 ));
                 s.push_str(",\"alt\":");
-                match doc.image_alt(page, e.index) {
-                    Some(alt) => json_escape(&alt, &mut s),
+                match alt.as_deref() {
+                    Some(alt) => json_escape(alt, &mut s),
                     None => s.push_str("null"),
                 }
                 s.push_str(",\"clipBounds\":");
