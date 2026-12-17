@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.61] - 2026-12-17
+
+### Added
+
+- Render native scatter-chart data labels above their point markers. Labels use
+  the shared series/category/value/percentage composition, effective separators,
+  number formats and de-collision behavior. Scatter geometry, axes, unlabeled
+  charts and the public SDK API remain unchanged.
+
 ## [0.126.60] - 2026-12-17
 
 ### Added

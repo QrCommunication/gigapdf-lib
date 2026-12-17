@@ -233,6 +233,11 @@ point's value and size using the effective group or point separator and number
 format. Without `c:dLbls`, bubble charts retain their previous label-free output;
 bubble geometry and accessible data tables are unchanged.
 
+Native scatter charts likewise render `c:dLbls` labels above their point markers,
+using the shared series/category/value/percentage composition, effective
+separators, number formats and de-collision pass. Without `c:dLbls`, scatter
+charts retain their previous output; markers, axes and data tables are unchanged.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

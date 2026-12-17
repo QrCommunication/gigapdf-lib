@@ -3509,6 +3509,7 @@ fn render_scatter(chart: &Chart, out: &mut Vec<Block>) {
     // Number of category slots (used to centre points when X is index-based).
     let n_slot = chart.cat_count().max(1);
     let slot = w / n_slot as f64;
+    let mut placed = Vec::new();
     for (si, s) in chart.series.iter().enumerate() {
         let color = series_color(si);
         for (i, &y) in s.values.iter().enumerate() {
@@ -3521,6 +3522,17 @@ fn render_scatter(chart: &Chart, out: &mut Vec<Block>) {
             };
             let cy = map_value_y(y, ylo, yhi, y0, h);
             out.push(marker_shape(cx, cy, 2.5, color));
+            if let Some(text) = data_label(chart, si, i, y, &cats) {
+                push_data_label(
+                    out,
+                    &mut placed,
+                    &text,
+                    cx - 20.0,
+                    CHART_H - cy - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    40.0,
+                    Align::Center,
+                );
+            }
         }
     }
 
@@ -6784,6 +6796,31 @@ mod tests {
                 "scatter without xVal should show category label {want:?}",
             );
         }
+    }
+
+    #[test]
+    fn scatter_data_labels_combine_categories_and_values() {
+        let xml = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea>
+    <c:scatterChart>
+      <c:ser>
+        <c:dLbls><c:showVal val="1"/><c:showCatName val="1"/><c:separator> → </c:separator></c:dLbls>
+        <c:cat><c:strRef><c:strCache>
+          <c:pt idx="0"><c:v>Alpha</c:v></c:pt><c:pt idx="1"><c:v>Beta</c:v></c:pt>
+        </c:strCache></c:strRef></c:cat>
+        <c:xVal><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt>
+        </c:numCache></c:numRef></c:xVal>
+        <c:yVal><c:numRef><c:numCache>
+          <c:pt idx="0"><c:v>10</c:v></c:pt><c:pt idx="1"><c:v>20</c:v></c:pt>
+        </c:numCache></c:numRef></c:yVal>
+      </c:ser>
+    </c:scatterChart>
+  </c:plotArea></c:chart>
+</c:chartSpace>"#;
+        let blocks = parse_chart(xml);
+        let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["Alpha → 10", "Beta → 20"]);
     }
 
     // #113 — a doughnut (a hole + a title) draws a centred label in the hole, so
