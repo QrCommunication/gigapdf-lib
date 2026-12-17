@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.63] - 2026-12-17
+
+### Added
+
+- Honour `c:dLblPos` values `t`, `b`, `l`, `r` and `ctr` on native line and area
+  charts, at series/group level and as per-point overrides. Explicit and omitted
+  top positions preserve the previous placement; other chart types, geometry and
+  the public SDK API remain unchanged.
+
 ## [0.126.62] - 2026-12-17
 
 ### Added

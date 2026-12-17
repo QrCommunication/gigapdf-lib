@@ -243,6 +243,11 @@ polygon so the text stays in front. They use shared label composition, effective
 separators, number formats and de-collision. Without `c:dLbls`, radar output is
 unchanged; polygons, spokes, grid rings and accessible data tables remain stable.
 
+Native line and area charts honour `c:dLblPos` values `t`, `b`, `l`, `r` and `ctr`
+at series/group level and as per-point overrides. Explicit `t` and an omitted
+position preserve the previous above-point placement; a point override leaves its
+neighbours unchanged. Other chart types retain their existing placement behavior.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

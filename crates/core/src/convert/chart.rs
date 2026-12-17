@@ -184,6 +184,15 @@ impl LabelFlags {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataLabelPosition {
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
 /// One per-point `c:dLbl` override inside a `c:dLbls` group.
 #[derive(Debug, Clone, Default)]
 struct PointLabel {
@@ -197,6 +206,8 @@ struct PointLabel {
     format: Option<String>,
     /// Point-level `c:separator`, if any.
     separator: Option<String>,
+    /// Point-level `c:dLblPos`, if supported for the chart type.
+    position: Option<DataLabelPosition>,
 }
 
 /// Data-label settings from one `c:dLbls` group (series- or chart-group-level).
@@ -211,6 +222,8 @@ struct DataLabels {
     format: Option<String>,
     /// Group-level `c:separator` used between label parts.
     separator: Option<String>,
+    /// Group-level `c:dLblPos`, if supported for the chart type.
+    position: Option<DataLabelPosition>,
     /// Per-point `c:dLbl` overrides keyed by their `c:idx@val`.
     points: std::collections::BTreeMap<usize, PointLabel>,
 }
@@ -362,7 +375,11 @@ impl Chart {
     /// series' own `c:dLbls` (falling back to the chart-group default), then
     /// any matching per-point `c:dLbl` override. `None` ⇒ no label for that
     /// point — which is also the Office default when no `c:dLbls` exists.
-    fn point_label(&self, si: usize, idx: usize) -> Option<(LabelFlags, Option<&str>, &str)> {
+    fn point_label(
+        &self,
+        si: usize,
+        idx: usize,
+    ) -> Option<(LabelFlags, Option<&str>, &str, Option<DataLabelPosition>)> {
         let base = self
             .series
             .get(si)
@@ -374,6 +391,7 @@ impl Chart {
         let mut flags = base.flags;
         let mut format = base.format.as_deref();
         let mut separator = base.separator.as_deref().unwrap_or(", ");
+        let mut position = base.position;
         if let Some(p) = base.points.get(&idx) {
             if p.deleted {
                 return None;
@@ -387,8 +405,11 @@ impl Chart {
             if let Some(s) = p.separator.as_deref() {
                 separator = s;
             }
+            if p.position.is_some() {
+                position = p.position;
+            }
         }
-        flags.any().then_some((flags, format, separator))
+        flags.any().then_some((flags, format, separator, position))
     }
 }
 
@@ -1453,6 +1474,21 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             _ => flags.show_bubble_size = on,
                         }
                     }
+                    "dLblPos" if in_dlbls => {
+                        let position = match attr(&attrs, "val") {
+                            Some("ctr") => Some(DataLabelPosition::Center),
+                            Some("l") => Some(DataLabelPosition::Left),
+                            Some("r") => Some(DataLabelPosition::Right),
+                            Some("t") => Some(DataLabelPosition::Top),
+                            Some("b") => Some(DataLabelPosition::Bottom),
+                            _ => None,
+                        };
+                        if in_dlbl {
+                            dlbl.position = position;
+                        } else {
+                            dlbls.position = position;
+                        }
+                    }
                     "separator" if in_dlbls => {
                         in_separator = true;
                         separator_buf.clear();
@@ -2106,7 +2142,7 @@ pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 /// convention), formatted by the label's `numFmt` when that is a `%` code, else
 /// as a rounded integer + `%`. Bubble sizes use the same number format as values.
 pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
-    let (flags, format, separator) = chart.point_label(si, ci)?;
+    let (flags, format, separator, _) = chart.point_label(si, ci)?;
     let mut parts: Vec<String> = Vec::new();
     if flags.show_ser_name {
         if let Some(s) = chart.series.get(si) {
@@ -3259,12 +3295,25 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
         // Data-value labels just above the points.
         for (i, (&(x, y), &v)) in pts.iter().zip(&s.values).enumerate() {
             if let Some(text) = data_label(chart, si, i, v, &cats) {
+                let position = chart
+                    .point_label(si, i)
+                    .and_then(|(_, _, _, position)| position)
+                    .unwrap_or(DataLabelPosition::Top);
+                let label_h = DATA_LABEL_SIZE * 1.4;
+                let point_y = CHART_H - y;
+                let (label_x, label_y) = match position {
+                    DataLabelPosition::Top => (x - 20.0, point_y - 4.0 - label_h),
+                    DataLabelPosition::Bottom => (x - 20.0, point_y + 4.0),
+                    DataLabelPosition::Left => (x - 44.0, point_y - label_h / 2.0),
+                    DataLabelPosition::Right => (x + 4.0, point_y - label_h / 2.0),
+                    DataLabelPosition::Center => (x - 20.0, point_y - label_h / 2.0),
+                };
                 push_data_label(
                     out,
                     &mut placed,
                     &text,
-                    x - 20.0,
-                    CHART_H - y - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    label_x,
+                    label_y,
                     40.0,
                     Align::Center,
                 );
@@ -7185,6 +7234,47 @@ mod tests {
         let f20 = data_label_frame(&blocks, "20");
         let f9 = data_label_frame(&blocks, "9");
         assert!(f20.y < f9.y, "the higher point's label is higher up");
+    }
+
+    #[test]
+    fn line_data_label_positions_follow_dlbl_pos() {
+        let frame = |position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = LINE_CHART.replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls><c:showVal val="1"/>{position}</c:dLbls>"#),
+            );
+            data_label_frame(&parse_chart(&xml), "20")
+        };
+        let omitted = frame(None);
+        let top = frame(Some("t"));
+        let bottom = frame(Some("b"));
+        let left = frame(Some("l"));
+        let right = frame(Some("r"));
+        let center = frame(Some("ctr"));
+        assert_eq!(top, omitted, "explicit top preserves the existing default");
+        assert!(bottom.y > top.y + DATA_LABEL_SIZE, "bottom is below the point");
+        assert!(left.x < top.x, "left is before the point");
+        assert!(right.x > top.x, "right is after the point");
+        assert_eq!(center.x, top.x);
+        assert!(center.y > top.y && center.y < bottom.y, "centre is vertically centred");
+    }
+
+    #[test]
+    fn point_line_data_label_position_overrides_the_group() {
+        let positioned = |point: &str| {
+            let xml = LINE_CHART.replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls>{point}<c:showVal val="1"/><c:dLblPos val="t"/></c:dLbls>"#),
+            );
+            parse_chart(&xml)
+        };
+        let group = positioned("");
+        let point = positioned(r#"<c:dLbl><c:idx val="3"/><c:dLblPos val="b"/></c:dLbl>"#);
+        assert!(data_label_frame(&point, "20").y > data_label_frame(&group, "20").y);
+        assert_eq!(data_label_frame(&point, "9"), data_label_frame(&group, "9"));
     }
 
     // C5 — horizontal bars put the label past the bar's end: a longer bar's
