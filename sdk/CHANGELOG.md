@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.57] - 2026-12-17
+
+### Added
+
+- Apply Office value-axis `majorTickMark=in`, `out` and `cross` to native
+  single-axis 2D bars, columns, lines and areas. Numeric tick positions gain
+  inward, outward or crossing marks in both bar orientations while grids, labels
+  and data stay stable. Hidden, omitted and unsupported contexts retain their
+  existing behavior. The public TypeScript SDK API remains compatible.
+
 ## [0.126.56] - 2026-12-17
 
 ### Fixed

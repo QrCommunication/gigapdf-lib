@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.57] - 2026-12-17
+
+### Added
+
+- Honour `c:valAx/c:majorTickMark` values `in`, `out` and `cross` on native
+  single-axis 2D bars, columns, lines and areas. Draw ticks at every numeric
+  value tick in both bar orientations without changing grids, labels or data.
+  `none`, deleted axes, multi-axis and combination charts retain their previous
+  rendering. An omitted element remains tick-free and a missing `val` uses the
+  Office `out` default. The public SDK API is unchanged.
+
 ## [0.126.56] - 2026-12-17
 
 ### Fixed

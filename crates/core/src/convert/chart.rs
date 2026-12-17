@@ -228,7 +228,7 @@ pub(crate) struct Series {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CategoryTickMark {
+enum TickMark {
     In,
     Out,
     Cross,
@@ -253,7 +253,7 @@ pub(crate) struct Chart {
     cat_axis_label_skip: Option<usize>,
     cat_axis_label_offset: Option<u16>,
     cat_axis_tick_mark_skip: Option<usize>,
-    cat_axis_major_tick_mark: Option<CategoryTickMark>,
+    cat_axis_major_tick_mark: Option<TickMark>,
     cat_axis_tick_labels_hidden: bool,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
@@ -264,6 +264,7 @@ pub(crate) struct Chart {
     value_axis_count: usize,
     value_axis_deleted: bool,
     value_axis_tick_labels_hidden: bool,
+    value_axis_major_tick_mark: Option<TickMark>,
     value_axis_major_unit: Option<f64>,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
@@ -1311,14 +1312,21 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             .and_then(|value| value.parse::<u16>().ok())
                             .filter(|value| *value <= 1000);
                     }
-                    "majorTickMark" if axis_scope == TitleScope::CatAxis => {
-                        chart.cat_axis_major_tick_mark = match attr(&attrs, "val") {
-                            None => Some(CategoryTickMark::Out),
-                            Some("in") => Some(CategoryTickMark::In),
-                            Some("out") => Some(CategoryTickMark::Out),
-                            Some("cross") => Some(CategoryTickMark::Cross),
+                    "majorTickMark"
+                        if matches!(axis_scope, TitleScope::CatAxis | TitleScope::ValAxis) =>
+                    {
+                        let mode = match attr(&attrs, "val") {
+                            None => Some(TickMark::Out),
+                            Some("in") => Some(TickMark::In),
+                            Some("out") => Some(TickMark::Out),
+                            Some("cross") => Some(TickMark::Cross),
                             _ => None,
                         };
+                        match axis_scope {
+                            TitleScope::CatAxis => chart.cat_axis_major_tick_mark = mode,
+                            TitleScope::ValAxis => chart.value_axis_major_tick_mark = mode,
+                            _ => unreachable!(),
+                        }
                     }
                     "tickMarkSkip" if axis_scope == TitleScope::CatAxis => {
                         chart.cat_axis_tick_mark_skip = attr(&attrs, "val")
@@ -1743,6 +1751,18 @@ fn value_tick_labels_hidden(chart: &Chart) -> bool {
         && combo_plot_kinds(chart).len() == 1
 }
 
+fn value_tick_mark(chart: &Chart) -> Option<TickMark> {
+    let mode = chart.value_axis_major_tick_mark?;
+    (!value_axis_is_deleted(chart)
+        && chart.value_axis_count == 1
+        && matches!(
+            chart.kind,
+            ChartKind::Column | ChartKind::Bar | ChartKind::Line | ChartKind::Area
+        )
+        && combo_plot_kinds(chart).len() == 1)
+        .then_some(mode)
+}
+
 fn category_axis_is_deleted(chart: &Chart) -> bool {
     chart.cat_axis_deleted && chart.cat_axis_count == 1 && combo_plot_kinds(chart).len() == 1
 }
@@ -1781,7 +1801,7 @@ fn category_label_offset(chart: &Chart) -> f64 {
     }
 }
 
-fn category_tick_mark(chart: &Chart) -> Option<(CategoryTickMark, usize)> {
+fn category_tick_mark(chart: &Chart) -> Option<(TickMark, usize)> {
     let mode = chart.cat_axis_major_tick_mark?;
     (!category_axis_is_deleted(chart)
         && chart.cat_axis_count == 1
@@ -2611,6 +2631,7 @@ pub(crate) fn draw_value_axis_in(
     let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
     let value_axis_deleted = value_axis_is_deleted(chart);
     let value_tick_labels_hidden = value_tick_labels_hidden(chart);
+    let value_tick_mark = value_tick_mark(chart);
     let bound_ticks = bound_ticks
         || major_unit.is_some()
         || explicit_bar_value_range(chart, (lo, hi)).is_some();
@@ -2630,6 +2651,19 @@ pub(crate) fn draw_value_axis_in(
             let y = map_value_y(t, lo, hi, y0, h);
             // Grid line across the pane.
             out.push(line_shape(x0, y, x0 + w, y, GRID_RGB, 0.5));
+            if let Some(mode) = value_tick_mark {
+                let axis_x = match side {
+                    AxisLabelSide::Left => x0,
+                    AxisLabelSide::Right => x0 + w,
+                };
+                let outward = if side == AxisLabelSide::Left { -3.0 } else { 3.0 };
+                let (tx0, tx1) = match mode {
+                    TickMark::In => (axis_x, axis_x - outward),
+                    TickMark::Out => (axis_x, axis_x + outward),
+                    TickMark::Cross => (axis_x - 3.0, axis_x + 3.0),
+                };
+                out.push(line_shape(tx0, y, tx1, y, AXIS_RGB, 1.0));
+            }
             // Tick label (Y-down top from the Y-up tick).
             if !value_axis_deleted && !value_tick_labels_hidden {
                 let y_top = CHART_H - y - 5.0;
@@ -2730,17 +2764,17 @@ fn draw_category_tick_marks(chart: &Chart, n_cat: usize, horizontal: bool, out: 
         if horizontal {
             let y = y0 + slot * (n_cat - index) as f64;
             let (tx0, tx1) = match mode {
-                CategoryTickMark::In => (x0, x0 + 3.0),
-                CategoryTickMark::Out => (x0, x0 - 3.0),
-                CategoryTickMark::Cross => (x0 - 3.0, x0 + 3.0),
+                TickMark::In => (x0, x0 + 3.0),
+                TickMark::Out => (x0, x0 - 3.0),
+                TickMark::Cross => (x0 - 3.0, x0 + 3.0),
             };
             out.push(line_shape(tx0, y, tx1, y, AXIS_RGB, 1.0));
         } else {
             let x = x0 + slot * index as f64;
             let (ty0, ty1) = match mode {
-                CategoryTickMark::In => (y0, y0 + 3.0),
-                CategoryTickMark::Out => (y0, y0 - 3.0),
-                CategoryTickMark::Cross => (y0 - 3.0, y0 + 3.0),
+                TickMark::In => (y0, y0 + 3.0),
+                TickMark::Out => (y0, y0 - 3.0),
+                TickMark::Cross => (y0 - 3.0, y0 + 3.0),
             };
             out.push(line_shape(x, ty0, x, ty1, AXIS_RGB, 1.0));
         }
@@ -2769,6 +2803,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         let major_unit = explicit_value_axis_major_unit(chart, (lo, hi));
         let value_axis_deleted = value_axis_is_deleted(chart);
         let value_tick_labels_hidden = value_tick_labels_hidden(chart);
+        let value_tick_mark = value_tick_mark(chart);
         let category_axis_deleted = category_axis_is_deleted(chart);
         let category_tick_labels_hidden = category_tick_labels_hidden(chart);
         let category_label_skip = category_label_skip(chart);
@@ -2788,6 +2823,14 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
             if draw {
                 let vx = map_value_x(t, lo, hi, x0, w);
                 out.push(line_shape(vx, y0, vx, y0 + h, GRID_RGB, 0.5));
+                if let Some(mode) = value_tick_mark {
+                    let (ty0, ty1) = match mode {
+                        TickMark::In => (y0, y0 + 3.0),
+                        TickMark::Out => (y0, y0 - 3.0),
+                        TickMark::Cross => (y0 - 3.0, y0 + 3.0),
+                    };
+                    out.push(line_shape(vx, ty0, vx, ty1, AXIS_RGB, 1.0));
+                }
                 if !value_axis_deleted && !value_tick_labels_hidden {
                     out.push(label_block(
                         &fmt_num(t),
@@ -5386,6 +5429,103 @@ mod tests {
                 assert!(texts.iter().any(|text| text == category));
             }
             assert_eq!(shapes(&blocks), shapes(&reference));
+        }
+    }
+
+    #[test]
+    fn value_axis_major_tick_marks_follow_mode_and_plot_orientation() {
+        let column = BAR_CHART.to_string();
+        let horizontal = BAR_CHART.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#);
+        let line = BAR_CHART
+            .replace("<c:barChart>", "<c:lineChart>")
+            .replace("</c:barChart>", "</c:lineChart>")
+            .replace(r#"<c:barDir val="col"/>"#, "");
+        let area = line
+            .replace("<c:lineChart>", "<c:areaChart>")
+            .replace("</c:lineChart>", "</c:areaChart>");
+        for (source, is_horizontal) in [
+            (column, false),
+            (horizontal, true),
+            (line, false),
+            (area, false),
+        ] {
+            for mode in ["in", "out", "cross"] {
+                let reference = parse_chart(&source);
+                let xml = source.replace(
+                    r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                    &format!(r#"<c:valAx><c:axId val="2"/><c:majorTickMark val="{mode}"/></c:valAx>"#),
+                );
+                let blocks = parse_chart(&xml);
+                let reference_shapes = shapes(&reference);
+                let ticks: Vec<_> = shapes(&blocks)
+                    .into_iter()
+                    .filter(|shape| !reference_shapes.contains(shape))
+                    .collect();
+                assert_eq!(ticks.len(), 6, "{mode} ticks at 0,5,…,25");
+                let (x0, y0, _w, _h) = plot_rect();
+                let (x, y, tx, ty) = match (mode, is_horizontal) {
+                    ("in", false) => (x0, y0, x0 + 3.0, y0),
+                    ("out", false) => (x0, y0, x0 - 3.0, y0),
+                    ("cross", false) => (x0 - 3.0, y0, x0 + 3.0, y0),
+                    ("in", true) => (x0, y0, x0, y0 + 3.0),
+                    ("out", true) => (x0, y0, x0, y0 - 3.0),
+                    ("cross", true) => (x0, y0 - 3.0, x0, y0 + 3.0),
+                    _ => unreachable!(),
+                };
+                assert!(ticks.iter().any(|shape| {
+                    matches!(
+                        shape.segments.as_slice(),
+                        [PathSeg::Move(mx, my), PathSeg::Line(lx, ly)]
+                            if (*mx - x).abs() < 1e-9
+                                && (*my - y).abs() < 1e-9
+                                && (*lx - tx).abs() < 1e-9
+                                && (*ly - ty).abs() < 1e-9
+                    )
+                }), "wrong {mode} endpoints, horizontal={is_horizontal}");
+                assert_eq!(label_texts(&blocks), label_texts(&reference));
+            }
+        }
+    }
+
+    #[test]
+    fn value_major_tick_mark_without_val_uses_office_outer_default() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:majorTickMark/></c:valAx>"#,
+        );
+        let reference = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:majorTickMark val="out"/></c:valAx>"#,
+        );
+        assert_eq!(parse_chart(&xml), parse_chart(&reference));
+        assert_ne!(parse_chart(&xml), parse_chart(BAR_CHART));
+    }
+
+    #[test]
+    fn value_tick_marks_respect_axis_visibility_and_context() {
+        for (axis, reference_axis) in [
+            (
+                r#"<c:axId val="2"/><c:majorTickMark val="none"/>"#,
+                r#"<c:axId val="2"/>"#,
+            ),
+            (
+                r#"<c:axId val="2"/><c:majorTickMark val="out"/></c:valAx><c:valAx><c:axId val="4"/>"#,
+                r#"<c:axId val="2"/></c:valAx><c:valAx><c:axId val="4"/>"#,
+            ),
+            (
+                r#"<c:axId val="2"/><c:delete val="1"/><c:majorTickMark val="out"/>"#,
+                r#"<c:axId val="2"/><c:delete val="1"/>"#,
+            ),
+        ] {
+            let xml = BAR_CHART.replace(
+                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                &format!("<c:valAx>{axis}</c:valAx>"),
+            );
+            let reference = BAR_CHART.replace(
+                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                &format!("<c:valAx>{reference_axis}</c:valAx>"),
+            );
+            assert_eq!(parse_chart(&xml), parse_chart(&reference));
         }
     }
 

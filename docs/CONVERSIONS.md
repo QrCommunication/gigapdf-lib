@@ -213,7 +213,12 @@ boundary starting with the first; invalid intervals use the default 1. Explicit
 `none`, deleted axes, multi-axis and combination plots remain unchanged.
 Omitting `majorTickMark` preserves the previous no-tick rendering. A present
 `majorTickMark` without `val` follows Office and uses `out` rather than the XML
-schema's `cross` default.
+schema's `cross` default. Value axes honour the same `in`, `out` and `cross`
+modes at every numeric tick on native single-axis 2D bars, columns, lines and
+areas, in both bar orientations. Value-axis grids, labels and data remain
+unchanged; `none`, deleted axes, multi-axis and combination plots preserve their
+previous rendering. An omitted element remains tick-free and a missing `val`
+uses the Office `out` default.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
