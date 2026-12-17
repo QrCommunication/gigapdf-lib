@@ -181,6 +181,10 @@ zero fallback as other unparseable numeric cache entries. The renderer covers ev
 
 Non-finite `c:gapWidth` and `c:gapDepth` values retain their documented
 defaults in native 3D and stock plots, exactly as if the options were omitted.
+Native 2D bar/column plots honour valid finite `c:valAx/c:scaling/c:min` and
+`c:max` bounds and clip out-of-range bars to the plot edges. Invalid or
+multi-axis scaling retains automatic bounds; combination plots keep their
+existing scale.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.44] - 2026-12-17
+
+### Added
+
+- Apply explicit finite value-axis minimum/maximum bounds to native 2D bars and
+  columns, with edge clipping for out-of-range geometry. Invalid or multi-axis
+  scaling keeps automatic bounds; combinations and other chart types are
+  unchanged. The public TypeScript SDK API remains compatible.
+
 ## [0.126.43] - 2026-12-17
 
 ### Fixed

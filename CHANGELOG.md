@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.44] - 2026-12-17
+
+### Added
+
+- Honour finite `c:valAx/c:scaling/c:min` and `c:max` bounds in native 2D bar
+  and column charts, including stacked plots. Values outside the explicit range
+  are clipped at the plot edges in both orientations. Reversed, degenerate,
+  malformed or multi-axis scaling retains the automatic range; column+line
+  combinations and every other chart type keep their existing scaling behavior.
+
 ## [0.126.43] - 2026-12-17
 
 ### Fixed

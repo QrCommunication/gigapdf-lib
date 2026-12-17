@@ -243,6 +243,11 @@ pub(crate) struct Chart {
     cat_axis_title: String,
     /// Value-axis title text, if any.
     pub(crate) val_axis_title: String,
+    /// Explicit 2D bar value-axis bounds from `c:valAx/c:scaling`.
+    value_axis_min: Option<f64>,
+    value_axis_max: Option<f64>,
+    value_axis_scaling_invalid: bool,
+    value_axis_count: usize,
     /// Chart-group-level `c:dLbls` (the default for series without their own).
     default_labels: Option<DataLabels>,
     /// `c:sizeRepresents` — `true` when the file maps bubble size to *width*
@@ -1249,8 +1254,33 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         }
                     }
                     "legend" => chart.has_legend = true,
+                    "min" if axis_scope == TitleScope::ValAxis => {
+                        if let Some(raw) = attr(&attrs, "val") {
+                            if let Some(value) = raw.parse::<f64>().ok().filter(|v| v.is_finite()) {
+                                chart.value_axis_min = Some(value);
+                            } else {
+                                chart.value_axis_scaling_invalid = true;
+                            }
+                        } else {
+                            chart.value_axis_scaling_invalid = true;
+                        }
+                    }
+                    "max" if axis_scope == TitleScope::ValAxis => {
+                        if let Some(raw) = attr(&attrs, "val") {
+                            if let Some(value) = raw.parse::<f64>().ok().filter(|v| v.is_finite()) {
+                                chart.value_axis_max = Some(value);
+                            } else {
+                                chart.value_axis_scaling_invalid = true;
+                            }
+                        } else {
+                            chart.value_axis_scaling_invalid = true;
+                        }
+                    }
                     "catAx" if !sc => axis_scope = TitleScope::CatAxis,
-                    "valAx" if !sc => axis_scope = TitleScope::ValAxis,
+                    "valAx" if !sc => {
+                        axis_scope = TitleScope::ValAxis;
+                        chart.value_axis_count = chart.value_axis_count.saturating_add(1);
+                    }
                     "title" if !sc => {
                         in_title = true;
                         title_buf.clear();
@@ -1604,6 +1634,20 @@ fn stock_volume_values_valid(chart: &Chart, vol: usize, stock: &[usize]) -> bool
 
 // ─────────────────────────────── value scaling ────────────────────────────────
 
+fn explicit_bar_value_range(chart: &Chart, automatic: (f64, f64)) -> Option<(f64, f64)> {
+    if chart.value_axis_scaling_invalid
+        || (chart.value_axis_min.is_none() && chart.value_axis_max.is_none())
+        || chart.value_axis_count != 1
+        || !matches!(chart.kind, ChartKind::Column | ChartKind::Bar)
+        || combo_plot_kinds(chart).len() != 1
+    {
+        return None;
+    }
+    let lo = chart.value_axis_min.unwrap_or(automatic.0);
+    let hi = chart.value_axis_max.unwrap_or(automatic.1);
+    (lo < hi).then_some((lo, hi))
+}
+
 /// The `[min, max]` of the plotted values, expanded so a baseline of `0` is
 /// always included (charts read against zero). For stacked groupings the per-
 /// category stack total is used as the maximum. Returns a non-degenerate range
@@ -1653,6 +1697,9 @@ pub(crate) fn value_range(chart: &Chart) -> (f64, f64) {
     }
     if (hi - lo).abs() < f64::EPSILON {
         hi = lo + 1.0;
+    }
+    if let Some(explicit) = explicit_bar_value_range(chart, (lo, hi)) {
+        return explicit;
     }
     (lo, hi)
 }
@@ -2414,6 +2461,7 @@ pub(crate) fn draw_value_axis_in(
     side: AxisLabelSide,
     bound_ticks: bool,
 ) -> f64 {
+    let bound_ticks = bound_ticks || explicit_bar_value_range(chart, (lo, hi)).is_some();
     let (x0, y0, w, h) = rect;
     let step = nice_step(hi - lo, 5);
     // First tick at or below `lo`, last at or above `hi`.
@@ -2513,11 +2561,17 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         // Horizontal bars: value runs along X, categories down Y.
         // Draw a vertical grid + value labels along the bottom, category labels at
         // the left.
+        let bound_ticks = explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = nice_step(hi - lo, 5);
         let start = (lo / step).floor() * step;
         let mut t = start;
         while t <= hi + step * 0.5 {
-            if t >= lo - step * 0.5 {
+            let draw = if bound_ticks {
+                t >= lo - f64::EPSILON && t <= hi + f64::EPSILON
+            } else {
+                t >= lo - step * 0.5
+            };
+            if draw {
                 let vx = map_value_x(t, lo, hi, x0, w);
                 out.push(line_shape(vx, y0, vx, y0 + h, GRID_RGB, 0.5));
                 out.push(label_block(
@@ -2565,14 +2619,14 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                 } else {
                     1.0
                 };
-                let mut acc = 0.0;
+                let mut acc: f64 = 0.0;
                 let bh = slot * 0.7;
                 let by = cy_up - bh / 2.0;
                 for (si, s) in chart.series.iter().enumerate() {
                     let raw = s.values.get(c).copied().unwrap_or(0.0);
                     let v = if percent { raw / total } else { raw };
-                    let x_from = map_value_x(acc, lo, hi, x0, w);
-                    let x_to = map_value_x(acc + v, lo, hi, x0, w);
+                    let x_from = map_value_x(acc.clamp(lo, hi), lo, hi, x0, w);
+                    let x_to = map_value_x((acc + v).clamp(lo, hi), lo, hi, x0, w);
                     let bx = x_from.min(x_to);
                     let bw = (x_to - x_from).abs();
                     out.push(rect_shape(
@@ -2603,7 +2657,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                 let bar_h = group_h / n_ser as f64;
                 for (si, s) in chart.series.iter().enumerate() {
                     let v = s.values.get(c).copied().unwrap_or(0.0);
-                    let x_to = map_value_x(v, lo, hi, x0, w);
+                    let x_to = map_value_x(v.clamp(lo, hi), lo, hi, x0, w);
                     let bx = baseline_x.min(x_to);
                     let bw = (x_to - baseline_x).abs();
                     let by = cy_up - group_h / 2.0 + bar_h * si as f64;
@@ -2668,12 +2722,12 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                 };
                 let bw = slot * 0.7;
                 let bx = cx + (slot - bw) / 2.0;
-                let mut acc = 0.0;
+                let mut acc: f64 = 0.0;
                 for (si, s) in chart.series.iter().enumerate() {
                     let raw = s.values.get(c).copied().unwrap_or(0.0);
                     let v = if percent { raw / total } else { raw };
-                    let y_from = map_value_y(acc, lo, hi, y0, h);
-                    let y_to = map_value_y(acc + v, lo, hi, y0, h);
+                    let y_from = map_value_y(acc.clamp(lo, hi), lo, hi, y0, h);
+                    let y_to = map_value_y((acc + v).clamp(lo, hi), lo, hi, y0, h);
                     let by = y_from.min(y_to);
                     let bh = (y_to - y_from).abs();
                     out.push(rect_shape(
@@ -2704,7 +2758,7 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                 let bar_w = group_w / n_ser as f64;
                 for (si, s) in chart.series.iter().enumerate() {
                     let v = s.values.get(c).copied().unwrap_or(0.0);
-                    let y_to = map_value_y(v, lo, hi, y0, h);
+                    let y_to = map_value_y(v.clamp(lo, hi), lo, hi, y0, h);
                     let by = baseline.min(y_to);
                     let bh = (y_to - baseline).abs();
                     let bx = cx + (slot - group_w) / 2.0 + bar_w * si as f64;
@@ -4951,6 +5005,169 @@ mod tests {
     <c:legend><c:legendPos val="b"/></c:legend>
   </c:chart>
 </c:chartSpace>"#;
+
+    fn bar_chart_with_scaling(scaling: &str) -> Chart {
+        let axis = format!(
+            r#"<c:valAx><c:axId val="2"/><c:scaling>{scaling}</c:scaling></c:valAx>"#
+        );
+        parse_chart_xml(&BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            &axis,
+        ))
+    }
+
+    #[test]
+    fn bar_value_axis_explicit_bounds_override_auto_scale() {
+        assert_eq!(
+            value_range(&bar_chart_with_scaling(
+                r#"<c:min val="0"/><c:max val="50"/>"#
+            )),
+            (0.0, 50.0)
+        );
+        assert_eq!(
+            value_range(&bar_chart_with_scaling(
+                r#"<c:min val="10"/><c:max val="20"/>"#
+            )),
+            (10.0, 20.0)
+        );
+    }
+
+    #[test]
+    fn bar_value_axis_invalid_bounds_retain_auto_scale() {
+        for scaling in [
+            r#"<c:min val="50"/><c:max val="10"/>"#,
+            r#"<c:min val="25"/><c:max val="25"/>"#,
+            r#"<c:min val="NaN"/><c:max val="50"/>"#,
+            r#"<c:min val="0"/><c:max val="inf"/>"#,
+            r#"<c:min/><c:max val="50"/>"#,
+            r#"<c:min val="0"/><c:max/>"#,
+        ] {
+            assert_eq!(
+                value_range(&bar_chart_with_scaling(scaling)),
+                (0.0, 25.0),
+                "invalid scaling must retain the automatic range: {scaling}"
+            );
+        }
+    }
+
+    #[test]
+    fn bar_value_axis_multiple_axes_retain_auto_scale() {
+        let xml = BAR_CHART.replace(
+            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+            r#"<c:valAx><c:axId val="2"/><c:scaling><c:max val="50"/></c:scaling></c:valAx>
+               <c:valAx><c:axId val="4"/><c:scaling><c:max val="5"/></c:scaling></c:valAx>"#,
+        );
+        assert_eq!(value_range(&parse_chart_xml(&xml)), (0.0, 25.0));
+    }
+
+    #[test]
+    fn bar_auto_axis_retains_half_step_tick_margin() {
+        let blocks = parse_chart(&BAR_CHART.replace("<c:v>25</c:v>", "<c:v>45</c:v>"));
+        let (_, _, _, h) = plot_rect();
+        let top = MARGIN_BOTTOM + h;
+        let has_margin_tick = shapes(&blocks)
+            .into_iter()
+            .filter(|shape| shape.stroke == Some(GRID_RGB))
+            .any(|shape| {
+                shape.segments.iter().any(|segment| {
+                    matches!(segment, PathSeg::Move(_, y) | PathSeg::Line(_, y)
+                        if *y > top + f64::EPSILON)
+                })
+            });
+        assert!(has_margin_tick, "automatic half-step tick above 45 must remain");
+    }
+
+    #[test]
+    fn bar_explicit_axis_keeps_grid_lines_inside_plot() {
+        for direction in ["col", "bar"] {
+            let xml = BAR_CHART
+                .replace(
+                    r#"<c:barDir val="col"/>"#,
+                    &format!(r#"<c:barDir val="{direction}"/>"#),
+                )
+                .replace(
+                    r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                    r#"<c:valAx><c:axId val="2"/><c:scaling><c:min val="11"/><c:max val="20"/></c:scaling></c:valAx>"#,
+                );
+            let blocks = parse_chart(&xml);
+            let (x0, y0, w, h) = plot_rect();
+            let grids: Vec<_> = shapes(&blocks)
+                .into_iter()
+                .filter(|shape| shape.stroke == Some(GRID_RGB))
+                .collect();
+            assert!(!grids.is_empty(), "grid lines for {direction}");
+            for shape in grids {
+                for segment in &shape.segments {
+                    let (x, y) = match segment {
+                        PathSeg::Move(x, y) | PathSeg::Line(x, y) => (*x, *y),
+                        PathSeg::Close => continue,
+                        other => panic!("unexpected grid segment: {other:?}"),
+                    };
+                    assert!(x >= x0 - 1e-9 && x <= x0 + w + 1e-9);
+                    assert!(y >= y0 - 1e-9 && y <= y0 + h + 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bar_value_axis_bounds_do_not_change_column_line_combinations() {
+        let plot = format!(
+            "<c:barChart>{}</c:barChart><c:lineChart>{}</c:lineChart>\
+             <c:valAx><c:scaling><c:max val=\"10\"/></c:scaling></c:valAx>",
+            one_series(),
+            one_series()
+        );
+        let chart = parse_chart_xml(&chart_xml_with_plot(&plot));
+        assert_eq!(value_range(&chart), (0.0, 95.0));
+    }
+
+    #[test]
+    fn bar_explicit_axis_clips_out_of_range_rectangles() {
+        for direction in ["col", "bar"] {
+            let xml = BAR_CHART
+                .replace(
+                    r#"<c:barDir val="col"/>"#,
+                    &format!(r#"<c:barDir val="{direction}"/>"#),
+                )
+                .replace(
+                    r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
+                    r#"<c:valAx><c:axId val="2"/><c:scaling><c:max val="10"/></c:scaling></c:valAx>"#,
+                );
+            let blocks = parse_chart(&xml);
+            let (x0, y0, w, h) = plot_rect();
+            let bars: Vec<_> = shapes(&blocks)
+                .into_iter()
+                .filter(|shape| {
+                    shape.fill == Some(series_color(0))
+                        && matches!(shape.segments.first(), Some(PathSeg::Move(x, y))
+                            if *x >= x0 - 1e-9 && *y >= y0 - 1e-9)
+                })
+                .collect();
+            assert_eq!(bars.len(), 3, "three native bars for {direction}");
+            for shape in bars {
+                for segment in &shape.segments {
+                    let (x, y) = match segment {
+                        PathSeg::Move(x, y) | PathSeg::Line(x, y) => (*x, *y),
+                        PathSeg::Close => continue,
+                        other => panic!("unexpected bar segment: {other:?}"),
+                    };
+                    assert!(
+                        x >= x0 - 1e-9 && x <= x0 + w + 1e-9,
+                        "clipped {direction} X: {x} not in {}..{}",
+                        x0,
+                        x0 + w
+                    );
+                    assert!(
+                        y >= y0 - 1e-9 && y <= y0 + h + 1e-9,
+                        "clipped {direction} Y: {y} not in {}..{}",
+                        y0,
+                        y0 + h
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn bar_chart_renders_three_bars_and_a_data_table() {
