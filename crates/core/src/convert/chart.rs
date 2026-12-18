@@ -161,6 +161,8 @@ pub(crate) enum Grouping {
 /// `c:dLbls` group or a per-point `c:dLbl`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct LabelFlags {
+    /// `c:showLegendKey` — the series colour swatch beside the label.
+    show_legend_key: bool,
     /// `c:showVal` — the point's numeric value.
     show_val: bool,
     /// `c:showCatName` — the point's category text.
@@ -1464,7 +1466,7 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             dlbls.deleted = on;
                         }
                     }
-                    "showVal" | "showCatName" | "showSerName" | "showPercent" | "showBubbleSize" if in_dlbls => {
+                    "showLegendKey" | "showVal" | "showCatName" | "showSerName" | "showPercent" | "showBubbleSize" if in_dlbls => {
                         let on = xml_bool(attr(&attrs, "val"));
                         let flags = if in_dlbl {
                             dlbl.has_flags = true;
@@ -1473,6 +1475,7 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             &mut dlbls.flags
                         };
                         match ln {
+                            "showLegendKey" => flags.show_legend_key = on,
                             "showVal" => flags.show_val = on,
                             "showCatName" => flags.show_cat_name = on,
                             "showSerName" => flags.show_ser_name = on,
@@ -3397,6 +3400,10 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
         // Data-value labels just above the points.
         for (i, (&(x, y), &v)) in pts.iter().zip(&s.values).enumerate() {
             if let Some(text) = data_label(chart, si, i, v, &cats) {
+                let show_legend_key = chart
+                    .point_label(si, i)
+                    .map(|(flags, _, _, _)| flags.show_legend_key)
+                    .unwrap_or(false);
                 let position = chart
                     .point_label(si, i)
                     .and_then(|(_, _, _, position)| position)
@@ -3407,7 +3414,7 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
                     position
                 };
                 let (label_x, label_y) = data_label_coordinates(x, y, position);
-                push_data_label(
+                let frame = push_data_label(
                     out,
                     &mut placed,
                     &text,
@@ -3416,6 +3423,19 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
                     40.0,
                     Align::Center,
                 );
+                if !area && show_legend_key && !text.is_empty() {
+                    let label = out.pop().expect("the data label was just pushed");
+                    out.push(rect_shape(
+                        frame.x - 7.0,
+                        CHART_H - frame.y - frame.h / 2.0 - 2.5,
+                        5.0,
+                        5.0,
+                        Some(color),
+                        None,
+                        0.0,
+                    ));
+                    out.push(label);
+                }
             }
         }
     }
@@ -7658,6 +7678,54 @@ mod tests {
         assert!(right.x > top.x, "right is after the point");
         assert_eq!(center.x, top.x);
         assert!(center.y > top.y && center.y < bottom.y, "centre is vertically centred");
+    }
+
+    #[test]
+    fn line_data_labels_show_legend_keys_next_to_the_final_frame() {
+        fn legend_keys(blocks: &[Block]) -> Vec<(f64, f64)> {
+            shapes(blocks)
+                .into_iter()
+                .filter_map(|shape| {
+                    if shape.fill != Some(PALETTE[0]) || shape.segments.len() != 5 {
+                        return None;
+                    }
+                    let (PathSeg::Move(x, y), PathSeg::Line(x2, _), PathSeg::Line(_, y2)) =
+                        (&shape.segments[0], &shape.segments[1], &shape.segments[2])
+                    else {
+                        return None;
+                    };
+                    ((x2 - x - 5.0).abs() < 1e-6 && (y2 - y - 5.0).abs() < 1e-6)
+                        .then_some((*x, *y))
+                })
+                .collect()
+        }
+        let render = |text: bool, key: Option<&str>| {
+            let flags = if text {
+                r#"<c:showVal val="1"/><c:showCatName val="1"/><c:separator> → </c:separator>"#
+            } else {
+                ""
+            };
+            let key = key
+                .map(|value| format!(r#"<c:showLegendKey val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = LINE_CHART.replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls>{flags}{key}</c:dLbls>"#),
+            );
+            parse_chart(&xml)
+        };
+
+        let blocks = render(true, Some("1"));
+        let keys = legend_keys(&blocks);
+        assert_eq!(keys.len(), 4, "one series-coloured key per data label");
+        let frame = data_label_frame(&blocks, "Thu → 20");
+        let expected = (frame.x - 7.0, CHART_H - frame.y - frame.h / 2.0 - 2.5);
+        assert!(keys.iter().any(|key| {
+            (key.0 - expected.0).abs() < 1e-6 && (key.1 - expected.1).abs() < 1e-6
+        }));
+        assert!(legend_keys(&render(true, None)).is_empty());
+        assert!(legend_keys(&render(true, Some("0"))).is_empty());
+        assert!(legend_keys(&render(false, Some("1"))).is_empty());
     }
 
     #[test]

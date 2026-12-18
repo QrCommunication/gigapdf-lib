@@ -281,6 +281,10 @@ interior labels and doughnut charts remain line-free.
 Native radar charts honour `c:dLblPos val="ctr"` by centring labels on their
 plotted points. Omitted and unsupported positions retain the above-point default.
 
+Native line-chart labels also honour `c:showLegendKey`: a 5 pt square in the series
+colour sits beside the final de-collided text frame. Disabled/omitted keys and
+settings without label text emit no shape; other chart types remain unchanged.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

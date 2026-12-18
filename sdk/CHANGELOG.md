@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.72] - 2026-12-18
+
+### Added
+
+- Draw Office series-colour legend keys beside native line-chart data labels after
+  collision handling. Preserve key-free defaults, text-free labels, other chart
+  types and the public TypeScript SDK API.
+
 ## [0.126.71] - 2026-12-18
 
 ### Fixed

@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.72] - 2026-12-18
+
+### Added
+
+- Honour `c:showLegendKey` on native line-chart data labels with a 5 pt square in
+  the series colour beside the final de-collided text frame. Disabled, omitted and
+  text-free settings emit no key; other chart types and the SDK API stay unchanged.
+
 ## [0.126.71] - 2026-12-18
 
 ### Fixed
