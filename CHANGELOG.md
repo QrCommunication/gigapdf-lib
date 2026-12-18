@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.70] - 2026-12-18
+
+### Added
+
+- Honour `c:dLblPos val="ctr"` on native radar charts by centring each data label
+  on its plotted point. Omitted and unsupported positions retain the previous
+  above-point default; radar geometry and the public SDK API remain unchanged.
+
 ## [0.126.69] - 2026-12-18
 
 ### Added

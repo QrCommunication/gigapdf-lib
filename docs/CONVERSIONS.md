@@ -276,6 +276,9 @@ With `c:showLeaderLines`, outside-end pie labels also receive a native connector
 from the slice rim to their final de-collided frame. Omitted/disabled leader lines,
 interior labels and doughnut charts remain line-free.
 
+Native radar charts honour `c:dLblPos val="ctr"` by centring labels on their
+plotted points. Omitted and unsupported positions retain the above-point default.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

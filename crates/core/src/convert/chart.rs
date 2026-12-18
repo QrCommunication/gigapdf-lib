@@ -3802,12 +3802,21 @@ fn render_radar(chart: &Chart, out: &mut Vec<Block>, filled: bool) {
             let x = cx + r * a.cos();
             let y = cy + r * a.sin();
             if let Some(text) = data_label(chart, si, i, v, &cats) {
+                let position = chart
+                    .point_label(si, i)
+                    .and_then(|(_, _, _, position)| position);
+                let position = if position == Some(DataLabelPosition::Center) {
+                    DataLabelPosition::Center
+                } else {
+                    DataLabelPosition::Top
+                };
+                let (label_x, label_y) = data_label_coordinates(x, y, position);
                 push_data_label(
                     out,
                     &mut placed,
                     &text,
-                    x - 20.0,
-                    CHART_H - y - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    label_x,
+                    label_y,
                     40.0,
                     Align::Center,
                 );
@@ -5188,6 +5197,33 @@ mod tests {
             .filter(|t| t.contains(" → "))
             .collect();
         assert_eq!(texts, vec!["A → 10", "B → 20", "C → 30"]);
+    }
+
+    #[test]
+    fn radar_data_label_position_center_follows_the_point() {
+        let frame = |position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = radar_chart_xml("marker").replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls><c:showVal val="1"/><c:showCatName val="1"/><c:separator> → </c:separator>{position}</c:dLbls>"#),
+            );
+            data_label_frame(&parse_chart(&xml), "A → 10")
+        };
+        let default = frame(None);
+        for position in ["t", "b", "l", "r", "inEnd", "inBase", "outEnd", "bestFit"] {
+            assert_eq!(frame(Some(position)), default);
+        }
+        let centered = frame(Some("ctr"));
+        assert!(centered.y > default.y, "centre moves below the default top slot");
+
+        let (x0, y0, w, h) = plot_rect();
+        let (cx, cy) = (x0 + w / 2.0, y0 + h / 2.0);
+        let radius = w.min(h) / 2.0 * 0.85;
+        let point_y = cy + radius / 3.0;
+        assert!((centered.x + centered.w / 2.0 - cx).abs() < 1e-6);
+        assert!((CHART_H - (centered.y + centered.h / 2.0) - point_y).abs() < 1e-6);
     }
 
     /// The series polygons of a radar rendering: closed shapes with ≥ 3

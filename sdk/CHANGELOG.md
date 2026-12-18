@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.70] - 2026-12-18
+
+### Added
+
+- Apply Office centred data-label placement to native radar points. Preserve the
+  existing above-point fallback for omitted and unsupported positions, radar
+  geometry and the public TypeScript SDK API.
+
 ## [0.126.69] - 2026-12-18
 
 ### Added
