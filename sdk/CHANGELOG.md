@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.71] - 2026-12-18
+
+### Fixed
+
+- Honour only Office-supported centred labels on native area charts, with the
+  previous above-point fallback for omitted and unsupported values. Line-chart
+  positions, geometry and the public TypeScript SDK API remain unchanged.
+
 ## [0.126.70] - 2026-12-18
 
 ### Added

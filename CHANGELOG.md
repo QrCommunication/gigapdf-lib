@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.71] - 2026-12-18
+
+### Fixed
+
+- Restrict native area-chart `c:dLblPos` handling to Office's supported `ctr`
+  placement. Omitted and unsupported positions retain the above-point fallback;
+  line charts keep all existing positions, and geometry and the SDK API stay stable.
+
 ## [0.126.70] - 2026-12-18
 
 ### Added

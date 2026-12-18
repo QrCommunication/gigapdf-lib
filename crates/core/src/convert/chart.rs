@@ -3401,6 +3401,11 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
                     .point_label(si, i)
                     .and_then(|(_, _, _, position)| position)
                     .unwrap_or(DataLabelPosition::Top);
+                let position = if area && position != DataLabelPosition::Center {
+                    DataLabelPosition::Top
+                } else {
+                    position
+                };
                 let (label_x, label_y) = data_label_coordinates(x, y, position);
                 push_data_label(
                     out,
@@ -7653,6 +7658,34 @@ mod tests {
         assert!(right.x > top.x, "right is after the point");
         assert_eq!(center.x, top.x);
         assert!(center.y > top.y && center.y < bottom.y, "centre is vertically centred");
+    }
+
+    #[test]
+    fn area_data_label_positions_only_honour_center() {
+        let frame = |area: bool, position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = LINE_CHART.replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls><c:showVal val="1"/><c:showCatName val="1"/><c:separator> → </c:separator>{position}</c:dLbls>"#),
+            );
+            let xml = if area {
+                xml.replace("<c:lineChart>", "<c:areaChart>")
+                    .replace("</c:lineChart>", "</c:areaChart>")
+            } else {
+                xml
+            };
+            data_label_frame(&parse_chart(&xml), "Thu → 20")
+        };
+        let default = frame(true, None);
+        for position in ["t", "b", "l", "r", "inEnd", "inBase", "outEnd", "bestFit"] {
+            assert_eq!(frame(true, Some(position)), default);
+        }
+        let center = frame(true, Some("ctr"));
+        assert!(center.y > default.y, "centre remains supported on area charts");
+        assert!(frame(false, Some("l")).x < frame(false, None).x);
+        assert!(frame(false, Some("r")).x > frame(false, None).x);
     }
 
     #[test]
