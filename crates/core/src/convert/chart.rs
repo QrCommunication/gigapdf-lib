@@ -228,6 +228,8 @@ struct DataLabels {
     separator: Option<String>,
     /// Group-level `c:dLblPos`, if supported for the chart type.
     position: Option<DataLabelPosition>,
+    /// Group-level `c:showLeaderLines` for outside pie labels.
+    leader_lines: bool,
     /// Per-point `c:dLbl` overrides keyed by their `c:idx@val`.
     points: std::collections::BTreeMap<usize, PointLabel>,
 }
@@ -1478,6 +1480,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             _ => flags.show_bubble_size = on,
                         }
                     }
+                    "showLeaderLines" if in_dlbls && !in_dlbl => {
+                        dlbls.leader_lines = xml_bool(attr(&attrs, "val"));
+                    }
                     "dLblPos" if in_dlbls => {
                         let position = match attr(&attrs, "val") {
                             Some("ctr") => Some(DataLabelPosition::Center),
@@ -2221,11 +2226,10 @@ pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[St
     (!parts.is_empty()).then(|| parts.join(separator))
 }
 
-/// Push one data label at `(x, y_top, w)` (top-left / Y-down canvas frame),
-/// **nudging it upward** when it would overlap an already-placed label of this
-/// chart by more than half a label height. A best-effort de-collision only —
-/// labels hop above the blocker, never sideways, and give up after a few hops
-/// (no full avoidance engine).
+/// Push one data label at `(x, y_top, w)` (top-left / Y-down canvas frame) and
+/// return its final frame after best-effort de-collision: overlapping labels hop
+/// above their blocker, never sideways, and give up after a few hops (no full
+/// avoidance engine).
 pub(crate) fn push_data_label(
     out: &mut Vec<Block>,
     placed: &mut Vec<Rect>,
@@ -2234,11 +2238,11 @@ pub(crate) fn push_data_label(
     mut y_top: f64,
     w: f64,
     align: Align,
-) {
-    if text.is_empty() {
-        return;
-    }
+) -> Rect {
     let h = DATA_LABEL_SIZE * 1.4;
+    if text.is_empty() {
+        return Rect::new(x, y_top, w, h);
+    }
     for _ in 0..8 {
         let mut moved = false;
         for r in placed.iter() {
@@ -2253,8 +2257,10 @@ pub(crate) fn push_data_label(
             break;
         }
     }
-    placed.push(Rect::new(x, y_top, w, h));
+    let frame = Rect::new(x, y_top, w, h);
+    placed.push(frame);
     out.push(label_block(text, x, y_top, w, DATA_LABEL_SIZE, align));
+    frame
 }
 
 /// Wrap a [`Table`] in a block.
@@ -3839,6 +3845,12 @@ fn render_pie(chart: &Chart, out: &mut Vec<Block>) {
 
     // Wedges sweep clockwise from the top (12 o'clock), as Office draws them.
     let mut placed: Vec<Rect> = Vec::new();
+    let leader_lines = series
+        .labels
+        .as_ref()
+        .or(chart.default_labels.as_ref())
+        .map(|labels| labels.leader_lines)
+        .unwrap_or(false);
     let mut a0 = std::f64::consts::FRAC_PI_2;
     for (i, &v) in series.values.iter().enumerate() {
         let frac = v.max(0.0) / total;
@@ -3873,7 +3885,7 @@ fn render_pie(chart: &Chart, out: &mut Vec<Block>) {
             };
             let lx = cx + lr * am.cos();
             let ly = cy + lr * am.sin();
-            push_data_label(
+            let frame = push_data_label(
                 out,
                 &mut placed,
                 &text,
@@ -3882,6 +3894,19 @@ fn render_pie(chart: &Chart, out: &mut Vec<Block>) {
                 60.0,
                 Align::Center,
             );
+            if leader_lines
+                && inner == 0.0
+                && position == Some(DataLabelPosition::OutsideEnd)
+                && !text.is_empty()
+            {
+                let sx = cx + radius * am.cos();
+                let sy = cy + radius * am.sin();
+                let ex = sx.clamp(frame.x, frame.x + frame.w);
+                let ey = sy.clamp(CHART_H - frame.y - frame.h, CHART_H - frame.y);
+                let label = out.pop().expect("the data label was just pushed");
+                out.push(line_shape(sx, sy, ex, ey, AXIS_RGB, 0.5));
+                out.push(label);
+            }
         }
         a0 = a1;
     }
@@ -7390,6 +7415,62 @@ mod tests {
         for position in ["ctr", "bestFit", "inEnd", "inBase", "outEnd"] {
             assert_eq!(frame(true, Some(position)), doughnut);
         }
+    }
+
+    #[test]
+    fn pie_leader_lines_connect_only_outside_labels() {
+        fn straight_lines(blocks: &[Block]) -> Vec<(f64, f64, f64, f64)> {
+            shapes(blocks)
+                .into_iter()
+                .filter_map(|shape| {
+                    if shape.fill.is_some() || shape.segments.len() != 2 {
+                        return None;
+                    }
+                    match (&shape.segments[0], &shape.segments[1]) {
+                        (PathSeg::Move(x1, y1), PathSeg::Line(x2, y2)) => {
+                            Some((*x1, *y1, *x2, *y2))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        }
+        let render = |doughnut: bool, position: Option<&str>, leader: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let leader = leader
+                .map(|value| format!(r#"<c:showLeaderLines val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = PIE_CHART.replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls><c:showVal val="1"/>{position}{leader}</c:dLbls>"#),
+            );
+            let xml = if doughnut {
+                xml.replace("<c:pieChart>", "<c:doughnutChart>")
+                    .replace("</c:pieChart>", "</c:doughnutChart>")
+            } else {
+                xml
+            };
+            parse_chart(&xml)
+        };
+
+        let blocks = render(false, Some("outEnd"), Some("1"));
+        let leaders = straight_lines(&blocks);
+        assert_eq!(leaders.len(), 3, "one leader per outside label");
+        let (x0, y0, w, h) = plot_rect();
+        let (cx, cy) = (x0 + w / 2.0, y0 + h / 2.0);
+        let radius = w.min(h) / 2.0 * 0.9;
+        for (sx, sy, ex, ey) in leaders {
+            let start = ((sx - cx).powi(2) + (sy - cy).powi(2)).sqrt();
+            let end = ((ex - cx).powi(2) + (ey - cy).powi(2)).sqrt();
+            assert!((start - radius).abs() < 1e-6, "leader starts on the rim");
+            assert!(end > radius, "leader ends at the outside label");
+        }
+        assert!(straight_lines(&render(false, Some("outEnd"), None)).is_empty());
+        assert!(straight_lines(&render(false, Some("outEnd"), Some("0"))).is_empty());
+        assert!(straight_lines(&render(false, Some("inEnd"), Some("1"))).is_empty());
+        assert!(straight_lines(&render(true, Some("outEnd"), Some("1"))).is_empty());
     }
 
     // C5 — a per-point `c:dLbl` with `c:delete` suppresses exactly that

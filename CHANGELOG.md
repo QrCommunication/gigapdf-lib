@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.69] - 2026-12-18
+
+### Added
+
+- Honour `c:showLeaderLines` on native 2D pie charts with `outEnd` data labels.
+  Each connector starts at the slice rim and ends at the label's final frame after
+  collision handling. Disabled, omitted, interior and doughnut labels remain
+  line-free; chart geometry and the public SDK API are otherwise unchanged.
+
 ## [0.126.68] - 2026-12-18
 
 ### Added

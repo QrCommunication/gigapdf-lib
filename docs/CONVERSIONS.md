@@ -272,6 +272,10 @@ positions. Best-fit/inside-end labels sit just inside the rim and outside-end
 labels clear the circle; default and centred labels retain their prior placement.
 Doughnut labels stay centred in the ring, and unsupported positions are fallbacks.
 
+With `c:showLeaderLines`, outside-end pie labels also receive a native connector
+from the slice rim to their final de-collided frame. Omitted/disabled leader lines,
+interior labels and doughnut charts remain line-free.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the
