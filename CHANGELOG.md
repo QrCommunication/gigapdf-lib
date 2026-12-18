@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.68] - 2026-12-18
+
+### Added
+
+- Honour `c:dLblPos` values `bestFit`, `inEnd`, `outEnd` and `ctr` on native 2D
+  pie charts. Best-fit and inside-end labels move just inside the rim, outside-end
+  labels clear the circle, and centred/default output keeps its previous placement.
+  Doughnut labels remain centred in their ring; geometry and the SDK API are stable.
+
 ## [0.126.67] - 2026-12-18
 
 ### Added

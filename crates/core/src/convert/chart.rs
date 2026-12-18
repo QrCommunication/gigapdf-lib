@@ -187,6 +187,7 @@ impl LabelFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DataLabelPosition {
     Center,
+    BestFit,
     Left,
     Right,
     Top,
@@ -1480,6 +1481,7 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     "dLblPos" if in_dlbls => {
                         let position = match attr(&attrs, "val") {
                             Some("ctr") => Some(DataLabelPosition::Center),
+                            Some("bestFit") => Some(DataLabelPosition::BestFit),
                             Some("l") => Some(DataLabelPosition::Left),
                             Some("r") => Some(DataLabelPosition::Right),
                             Some("t") => Some(DataLabelPosition::Top),
@@ -2154,6 +2156,7 @@ fn data_label_coordinates_with_gap(
     let point_y = CHART_H - y_up;
     match position {
         DataLabelPosition::Top
+        | DataLabelPosition::BestFit
         | DataLabelPosition::InsideEnd
         | DataLabelPosition::InsideBase
         | DataLabelPosition::OutsideEnd => (x - 20.0, point_y - gap - label_h),
@@ -3850,14 +3853,23 @@ fn render_pie(chart: &Chart, out: &mut Vec<Block>) {
             Some([1.0, 1.0, 1.0]),
             0.75,
         ));
-        // Data label at the middle of the wedge's arc: ~0.7 of the radius for
-        // a solid pie, the ring's midpoint for a doughnut.
+        // Solid pies honour their Office radial label positions. Doughnut labels
+        // stay centred in the ring, the only position Excel exposes for them.
         if let Some(text) = data_label(chart, 0, i, v, &cats) {
             let am = (a0 + a1) / 2.0;
+            let position = chart
+                .point_label(0, i)
+                .and_then(|(_, _, _, position)| position);
             let lr = if inner > 0.0 {
                 (inner + radius) / 2.0
             } else {
-                radius * 0.7
+                match position {
+                    Some(DataLabelPosition::BestFit | DataLabelPosition::InsideEnd) => {
+                        radius * 0.85
+                    }
+                    Some(DataLabelPosition::OutsideEnd) => radius + 34.0,
+                    _ => radius * 0.7,
+                }
             };
             let lx = cx + lr * am.cos();
             let ly = cy + lr * am.sin();
@@ -7333,6 +7345,50 @@ mod tests {
                 dist < radius,
                 "label {t:?} should sit inside the pie (dist {dist:.1} ≥ r {radius:.1})",
             );
+        }
+    }
+
+    #[test]
+    fn pie_data_label_positions_follow_dlbl_pos() {
+        let frame = |doughnut: bool, position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = PIE_CHART.replace(
+                "<c:ser>",
+                &format!(r#"<c:ser><c:dLbls><c:showVal val="1"/>{position}</c:dLbls>"#),
+            );
+            let xml = if doughnut {
+                xml.replace("<c:pieChart>", "<c:doughnutChart>")
+                    .replace("</c:pieChart>", "</c:doughnutChart>")
+            } else {
+                xml
+            };
+            data_label_frame(&parse_chart(&xml), "5")
+        };
+        let (x0, y0, w, h) = plot_rect();
+        let (cx, cy) = (x0 + w / 2.0, y0 + h / 2.0);
+        let radius = w.min(h) / 2.0 * 0.9;
+        let distance = |frame: Rect| {
+            let lx = frame.x + frame.w / 2.0;
+            let ly_up = CHART_H - (frame.y + frame.h / 2.0);
+            ((lx - cx).powi(2) + (ly_up - cy).powi(2)).sqrt()
+        };
+
+        let default = frame(false, None);
+        assert_eq!(frame(false, Some("ctr")), default);
+        assert_eq!(frame(false, Some("inBase")), default);
+        assert!(distance(frame(false, Some("inEnd"))) > distance(default));
+        assert_eq!(
+            frame(false, Some("bestFit")),
+            frame(false, Some("inEnd"))
+        );
+        assert!(distance(frame(false, Some("inEnd"))) < radius);
+        assert!(distance(frame(false, Some("outEnd"))) > radius);
+
+        let doughnut = frame(true, None);
+        for position in ["ctr", "bestFit", "inEnd", "inBase", "outEnd"] {
+            assert_eq!(frame(true, Some(position)), doughnut);
         }
     }
 

@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.68] - 2026-12-18
+
+### Added
+
+- Apply Office best-fit, inside-end, outside-end and centred data-label positions
+  to native 2D pie charts. Preserve centred/default output, doughnut ring labels,
+  chart geometry and the public TypeScript SDK API.
+
 ## [0.126.67] - 2026-12-18
 
 ### Added
