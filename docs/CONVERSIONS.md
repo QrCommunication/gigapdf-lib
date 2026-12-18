@@ -253,6 +253,11 @@ Native scatter charts honour the same `c:dLblPos` values `t`, `b`, `l`, `r` and
 the previous above-marker placement; per-point overrides, markers, axes and data
 tables remain compatible.
 
+Native bubble charts honour the same five positions with radius-aware spacing:
+top, bottom, left and right clear the actual bubble radius plus 4 pt, while `ctr`
+centres the label. Explicit `t` and omission retain the previous placement; the
+shared line/area/scatter calculation keeps its original 4 pt point gap.
+
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced
 through `0`), per-series colours from a default qualitative **palette**, the

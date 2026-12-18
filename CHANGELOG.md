@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.65] - 2026-12-18
+
+### Added
+
+- Honour `c:dLblPos` values `t`, `b`, `l`, `r` and `ctr` on native bubble charts.
+  Exterior positions clear the actual bubble radius plus the shared 4 pt gap;
+  `ctr` centres the label and default/top output remains unchanged. Line, area,
+  scatter and public SDK behavior stay compatible.
+
 ## [0.126.64] - 2026-12-18
 
 ### Added

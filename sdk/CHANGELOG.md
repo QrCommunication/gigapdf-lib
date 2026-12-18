@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.65] - 2026-12-18
+
+### Added
+
+- Apply Office bubble data-label positions with radius-aware exterior spacing.
+  Top, bottom, left and right clear the bubble, centre stays centred, and the
+  existing default/top behavior and public TypeScript SDK API remain compatible.
+
 ## [0.126.64] - 2026-12-18
 
 ### Added

@@ -2135,13 +2135,22 @@ pub(crate) fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, 
 pub(crate) const DATA_LABEL_SIZE: f64 = 7.0;
 
 fn data_label_coordinates(x: f64, y_up: f64, position: DataLabelPosition) -> (f64, f64) {
+    data_label_coordinates_with_gap(x, y_up, position, 4.0)
+}
+
+fn data_label_coordinates_with_gap(
+    x: f64,
+    y_up: f64,
+    position: DataLabelPosition,
+    gap: f64,
+) -> (f64, f64) {
     let label_h = DATA_LABEL_SIZE * 1.4;
     let point_y = CHART_H - y_up;
     match position {
-        DataLabelPosition::Top => (x - 20.0, point_y - 4.0 - label_h),
-        DataLabelPosition::Bottom => (x - 20.0, point_y + 4.0),
-        DataLabelPosition::Left => (x - 44.0, point_y - label_h / 2.0),
-        DataLabelPosition::Right => (x + 4.0, point_y - label_h / 2.0),
+        DataLabelPosition::Top => (x - 20.0, point_y - gap - label_h),
+        DataLabelPosition::Bottom => (x - 20.0, point_y + gap),
+        DataLabelPosition::Left => (x - gap - 40.0, point_y - label_h / 2.0),
+        DataLabelPosition::Right => (x + gap, point_y - label_h / 2.0),
         DataLabelPosition::Center => (x - 20.0, point_y - label_h / 2.0),
     }
 }
@@ -3476,12 +3485,18 @@ fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
                 1.0,
             ));
             if let Some(text) = data_label(chart, si, i, y, &cats) {
+                let position = chart
+                    .point_label(si, i)
+                    .and_then(|(_, _, _, position)| position)
+                    .unwrap_or(DataLabelPosition::Top);
+                let (label_x, label_y) =
+                    data_label_coordinates_with_gap(cx, cy, position, r + 4.0);
                 push_data_label(
                     out,
                     &mut placed,
                     &text,
-                    cx - 20.0,
-                    CHART_H - cy - r - 4.0 - DATA_LABEL_SIZE * 1.4,
+                    label_x,
+                    label_y,
                     40.0,
                     Align::Center,
                 );
@@ -4834,6 +4849,31 @@ mod tests {
         ));
         let texts: Vec<String> = data_labels(&blocks).into_iter().map(|(t, _)| t).collect();
         assert_eq!(texts, vec!["10; 5", "20; 50", "30; 95"]);
+    }
+
+    #[test]
+    fn bubble_data_label_positions_follow_dlbl_pos_and_clear_the_radius() {
+        let frame = |position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let blocks = parse_chart(&bubble_chart_xml(&format!(
+                r#"<c:dLbls><c:showVal val="1"/>{position}</c:dLbls>"#
+            )));
+            data_label_frame(&blocks, "30")
+        };
+        let omitted = frame(None);
+        let top = frame(Some("t"));
+        let bottom = frame(Some("b"));
+        let left = frame(Some("l"));
+        let right = frame(Some("r"));
+        let center = frame(Some("ctr"));
+        assert_eq!(top, omitted);
+        assert!(bottom.y > top.y + DATA_LABEL_SIZE + 2.0 * BUBBLE_MAX_RADIUS);
+        assert!(left.x < top.x - BUBBLE_MAX_RADIUS);
+        assert!(right.x > top.x + BUBBLE_MAX_RADIUS);
+        assert_eq!(center.x, top.x);
+        assert!(center.y > top.y && center.y < bottom.y);
     }
 
     #[test]
