@@ -191,6 +191,9 @@ enum DataLabelPosition {
     Right,
     Top,
     Bottom,
+    InsideEnd,
+    InsideBase,
+    OutsideEnd,
 }
 
 /// One per-point `c:dLbl` override inside a `c:dLbls` group.
@@ -1481,6 +1484,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             Some("r") => Some(DataLabelPosition::Right),
                             Some("t") => Some(DataLabelPosition::Top),
                             Some("b") => Some(DataLabelPosition::Bottom),
+                            Some("inEnd") => Some(DataLabelPosition::InsideEnd),
+                            Some("inBase") => Some(DataLabelPosition::InsideBase),
+                            Some("outEnd") => Some(DataLabelPosition::OutsideEnd),
                             _ => None,
                         };
                         if in_dlbl {
@@ -2147,7 +2153,10 @@ fn data_label_coordinates_with_gap(
     let label_h = DATA_LABEL_SIZE * 1.4;
     let point_y = CHART_H - y_up;
     match position {
-        DataLabelPosition::Top => (x - 20.0, point_y - gap - label_h),
+        DataLabelPosition::Top
+        | DataLabelPosition::InsideEnd
+        | DataLabelPosition::InsideBase
+        | DataLabelPosition::OutsideEnd => (x - 20.0, point_y - gap - label_h),
         DataLabelPosition::Bottom => (x - 20.0, point_y + gap),
         DataLabelPosition::Left => (x - gap - 40.0, point_y - label_h / 2.0),
         DataLabelPosition::Right => (x + gap, point_y - label_h / 2.0),
@@ -3046,33 +3055,44 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                         None,
                         0.0,
                     ));
-                    // Value label just past the bar's free end (right of a
-                    // positive bar, left of a negative one), on the bar's row.
+                    // Place the value label according to `c:dLblPos`; the
+                    // default remains just past the bar's free end.
                     if let Some(text) = data_label(chart, si, c, v, &cats) {
                         let y_top = CHART_H - (by + bar_h * 0.45) - DATA_LABEL_SIZE * 0.7;
-                        // Clamp inside the canvas: a full-width bar's label
-                        // falls back to sitting over the bar end (inside-end).
-                        if v >= 0.0 {
-                            push_data_label(
-                                out,
-                                &mut placed,
-                                &text,
+                        // Exterior labels keep the previous canvas clamp.
+                        let position = chart
+                            .point_label(si, c)
+                            .and_then(|(_, _, _, position)| position)
+                            .unwrap_or(DataLabelPosition::OutsideEnd);
+                        let (label_x, align) = match position {
+                            DataLabelPosition::InsideEnd if v >= 0.0 => {
+                                (x_to - 49.0, Align::Right)
+                            }
+                            DataLabelPosition::InsideEnd => (x_to + 3.0, Align::Left),
+                            DataLabelPosition::InsideBase if v >= 0.0 => {
+                                (baseline_x + 3.0, Align::Left)
+                            }
+                            DataLabelPosition::InsideBase => {
+                                (baseline_x - 49.0, Align::Right)
+                            }
+                            DataLabelPosition::Center => {
+                                ((baseline_x + x_to) / 2.0 - 23.0, Align::Center)
+                            }
+                            _ if v >= 0.0 => (
                                 (x_to + 3.0).min(CHART_W - 48.0),
-                                y_top,
-                                46.0,
                                 Align::Left,
-                            );
-                        } else {
-                            push_data_label(
-                                out,
-                                &mut placed,
-                                &text,
-                                (x_to - 49.0).max(2.0),
-                                y_top,
-                                46.0,
-                                Align::Right,
-                            );
-                        }
+                            ),
+                            _ => ((x_to - 49.0).max(2.0), Align::Right),
+                        };
+                        push_data_label(
+                            out,
+                            &mut placed,
+                            &text,
+                            label_x,
+                            y_top,
+                            46.0,
+                            align,
+                        );
                     }
                 }
             }
@@ -3149,13 +3169,26 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                         None,
                         0.0,
                     ));
-                    // Value label just past the column's free end (above a
-                    // positive column, below a negative one), centred on it.
+                    // Place the value label according to `c:dLblPos`; the
+                    // default remains just past the column's free end.
                     if let Some(text) = data_label(chart, si, c, v, &cats) {
-                        let y_top = if v >= 0.0 {
-                            CHART_H - y_to - 2.0 - DATA_LABEL_SIZE * 1.4
-                        } else {
-                            CHART_H - y_to + 2.0
+                        let position = chart
+                            .point_label(si, c)
+                            .and_then(|(_, _, _, position)| position)
+                            .unwrap_or(DataLabelPosition::OutsideEnd);
+                        let label_h = DATA_LABEL_SIZE * 1.4;
+                        let end_y = CHART_H - y_to;
+                        let base_y = CHART_H - baseline;
+                        let y_top = match position {
+                            DataLabelPosition::InsideEnd if v >= 0.0 => end_y + 2.0,
+                            DataLabelPosition::InsideEnd => end_y - label_h - 2.0,
+                            DataLabelPosition::InsideBase if v >= 0.0 => base_y - label_h - 2.0,
+                            DataLabelPosition::InsideBase => base_y + 2.0,
+                            DataLabelPosition::Center => {
+                                CHART_H - (baseline + y_to) / 2.0 - label_h / 2.0
+                            }
+                            _ if v >= 0.0 => end_y - 2.0 - label_h,
+                            _ => end_y + 2.0,
                         };
                         push_data_label(
                             out,
@@ -7165,6 +7198,42 @@ mod tests {
                 "label {t:?} must sit above the plot baseline",
             );
         }
+    }
+
+    #[test]
+    fn unstacked_bar_data_label_positions_follow_dlbl_pos() {
+        let frame = |horizontal: bool, position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = BAR_CHART_SHOWVAL.replace(
+                "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>",
+                &format!(r#"<c:dLbls><c:showVal val="1"/>{position}</c:dLbls>"#),
+            );
+            let xml = if horizontal {
+                xml.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#)
+            } else {
+                xml
+            };
+            data_label_frame(&parse_chart(&xml), "25")
+        };
+        let column_out = frame(false, None);
+        assert_eq!(frame(false, Some("outEnd")), column_out);
+        let column_in_end = frame(false, Some("inEnd"));
+        let column_in_base = frame(false, Some("inBase"));
+        let column_center = frame(false, Some("ctr"));
+        assert!(column_in_end.y > column_out.y);
+        assert!(column_in_base.y > column_in_end.y);
+        assert!(column_center.y > column_in_end.y && column_center.y < column_in_base.y);
+
+        let bar_out = frame(true, None);
+        assert_eq!(frame(true, Some("outEnd")), bar_out);
+        let bar_in_end = frame(true, Some("inEnd"));
+        let bar_in_base = frame(true, Some("inBase"));
+        let bar_center = frame(true, Some("ctr"));
+        assert!(bar_in_end.x < bar_out.x);
+        assert!(bar_in_base.x < bar_in_end.x);
+        assert!(bar_center.x > bar_in_base.x && bar_center.x < bar_in_end.x);
     }
 
     // C5 — `c:showPercent` on a pie labels each slice with its integer share

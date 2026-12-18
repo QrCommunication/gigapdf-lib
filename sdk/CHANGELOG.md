@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.66] - 2026-12-18
+
+### Added
+
+- Apply Office unstacked bar/column data-label positions `outEnd`, `inEnd`,
+  `inBase` and `ctr` in both orientations. Existing outside-end defaults, stacked
+  labels and the public TypeScript SDK API remain compatible.
+
 ## [0.126.65] - 2026-12-18
 
 ### Added

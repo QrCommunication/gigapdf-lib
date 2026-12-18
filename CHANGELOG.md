@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.66] - 2026-12-18
+
+### Added
+
+- Honour `c:dLblPos` values `outEnd`, `inEnd`, `inBase` and `ctr` on native
+  unstacked 2D bars and columns in both orientations. Explicit and omitted
+  `outEnd` preserve the previous placement; stacked labels, other chart types,
+  geometry and the public SDK API remain unchanged.
+
 ## [0.126.65] - 2026-12-18
 
 ### Added
