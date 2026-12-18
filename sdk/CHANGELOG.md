@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.67] - 2026-12-18
+
+### Added
+
+- Apply Office stacked bar/column `inEnd`, `inBase` and `ctr` label positions in
+  both orientations. Existing segment-centred defaults, including outside-end
+  fallback, and the public TypeScript SDK API remain compatible.
+
 ## [0.126.66] - 2026-12-18
 
 ### Added

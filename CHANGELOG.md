@@ -7,6 +7,15 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.67] - 2026-12-18
+
+### Added
+
+- Honour `c:dLblPos` values `inEnd`, `inBase` and `ctr` on native stacked 2D bars
+  and columns in both orientations. Omitted, centred and unsupported outside-end
+  placement retain the previous segment-centred default; geometry and the public
+  SDK API remain unchanged.
+
 ## [0.126.66] - 2026-12-18
 
 ### Added

@@ -260,8 +260,12 @@ shared line/area/scatter calculation keeps its original 4 pt point gap.
 
 Native unstacked 2D bars and columns honour `c:dLblPos` values `outEnd`, `inEnd`,
 `inBase` and `ctr` in both orientations. Explicit `outEnd` and omission preserve
-the previous outside-end placement and canvas clamp. Stacked segment labels keep
-their existing centred placement; other chart types retain their current behavior.
+the previous outside-end placement and canvas clamp. Other chart types retain
+their current behavior.
+
+Native stacked 2D bars and columns now honour `inEnd`, `inBase` and `ctr` in both
+orientations. Omission, explicit `ctr` and `outEnd` retain the previous centred
+segment fallback. Unstacked outside-end and interior positions remain unchanged.
 
 The figure also draws the **axes** (axis lines, "nice"-stepped grid lines and
 numeric tick labels derived from the data min/max, with a baseline forced

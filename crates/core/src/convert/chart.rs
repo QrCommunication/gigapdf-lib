@@ -3023,16 +3023,34 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                         Some([1.0, 1.0, 1.0]),
                         0.5,
                     ));
-                    // Segment label centred inside the stacked segment.
+                    // Segment labels default to the centre and honour the
+                    // inside-end/inside-base positions of stacked bars.
                     if let Some(text) = data_label(chart, si, c, raw, &cats) {
+                        let position = chart
+                            .point_label(si, c)
+                            .and_then(|(_, _, _, position)| position)
+                            .unwrap_or(DataLabelPosition::Center);
+                        let (label_x, align) = match position {
+                            DataLabelPosition::InsideEnd if v >= 0.0 => {
+                                (x_to - 43.0, Align::Right)
+                            }
+                            DataLabelPosition::InsideEnd => (x_to + 3.0, Align::Left),
+                            DataLabelPosition::InsideBase if v >= 0.0 => {
+                                (x_from + 3.0, Align::Left)
+                            }
+                            DataLabelPosition::InsideBase => {
+                                (x_from - 43.0, Align::Right)
+                            }
+                            _ => ((x_from + x_to) / 2.0 - 20.0, Align::Center),
+                        };
                         push_data_label(
                             out,
                             &mut placed,
                             &text,
-                            (x_from + x_to) / 2.0 - 20.0,
+                            label_x,
                             CHART_H - cy_up - DATA_LABEL_SIZE * 0.7,
                             40.0,
-                            Align::Center,
+                            align,
                         );
                     }
                     acc += v;
@@ -3137,14 +3155,35 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                         Some([1.0, 1.0, 1.0]),
                         0.5,
                     ));
-                    // Segment label centred inside the stacked segment.
+                    // Segment labels default to the centre and honour the
+                    // inside-end/inside-base positions of stacked columns.
                     if let Some(text) = data_label(chart, si, c, raw, &cats) {
+                        let position = chart
+                            .point_label(si, c)
+                            .and_then(|(_, _, _, position)| position)
+                            .unwrap_or(DataLabelPosition::Center);
+                        let label_h = DATA_LABEL_SIZE * 1.4;
+                        let label_y = match position {
+                            DataLabelPosition::InsideEnd if v >= 0.0 => {
+                                CHART_H - y_to + 2.0
+                            }
+                            DataLabelPosition::InsideEnd => {
+                                CHART_H - y_to - label_h - 2.0
+                            }
+                            DataLabelPosition::InsideBase if v >= 0.0 => {
+                                CHART_H - y_from - label_h - 2.0
+                            }
+                            DataLabelPosition::InsideBase => CHART_H - y_from + 2.0,
+                            _ => {
+                                CHART_H - (y_from + y_to) / 2.0 - DATA_LABEL_SIZE * 0.7
+                            }
+                        };
                         push_data_label(
                             out,
                             &mut placed,
                             &text,
                             bx + bw / 2.0 - 20.0,
-                            CHART_H - (y_from + y_to) / 2.0 - DATA_LABEL_SIZE * 0.7,
+                            label_y,
                             40.0,
                             Align::Center,
                         );
@@ -7234,6 +7273,38 @@ mod tests {
         assert!(bar_in_end.x < bar_out.x);
         assert!(bar_in_base.x < bar_in_end.x);
         assert!(bar_center.x > bar_in_base.x && bar_center.x < bar_in_end.x);
+    }
+
+    #[test]
+    fn stacked_bar_data_label_positions_follow_dlbl_pos() {
+        let frame = |horizontal: bool, position: Option<&str>| {
+            let position = position
+                .map(|value| format!(r#"<c:dLblPos val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = BAR_CHART_SHOWVAL
+                .replace("<c:barChart>", "<c:barChart><c:grouping val=\"stacked\"/>")
+                .replace(
+                    "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>",
+                    &format!(r#"<c:dLbls><c:showVal val="1"/>{position}</c:dLbls>"#),
+                );
+            let xml = if horizontal {
+                xml.replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="bar"/>"#)
+            } else {
+                xml
+            };
+            data_label_frame(&parse_chart(&xml), "25")
+        };
+        let column_center = frame(false, None);
+        assert_eq!(frame(false, Some("ctr")), column_center);
+        assert_eq!(frame(false, Some("outEnd")), column_center);
+        assert!(frame(false, Some("inEnd")).y < column_center.y);
+        assert!(frame(false, Some("inBase")).y > column_center.y);
+
+        let bar_center = frame(true, None);
+        assert_eq!(frame(true, Some("ctr")), bar_center);
+        assert_eq!(frame(true, Some("outEnd")), bar_center);
+        assert!(frame(true, Some("inEnd")).x > bar_center.x);
+        assert!(frame(true, Some("inBase")).x < bar_center.x);
     }
 
     // C5 — `c:showPercent` on a pie labels each slice with its integer share
