@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.73] - 2026-12-18
+
+### Added
+
+- Draw Office series-colour legend keys beside native scatter data labels using
+  the shared line/scatter renderer. Preserve point markers, key-free defaults,
+  geometry and the public TypeScript SDK API.
+
 ## [0.126.72] - 2026-12-18
 
 ### Added

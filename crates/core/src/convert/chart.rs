@@ -2266,6 +2266,34 @@ pub(crate) fn push_data_label(
     frame
 }
 
+/// Push a centred data label and, when requested, its series-colour legend key.
+/// The key follows the final text frame produced by the de-collision pass.
+fn push_centered_data_label_with_key(
+    out: &mut Vec<Block>,
+    placed: &mut Vec<Rect>,
+    text: &str,
+    x: f64,
+    y_top: f64,
+    w: f64,
+    legend_key: Option<[f64; 3]>,
+) -> Rect {
+    let frame = push_data_label(out, placed, text, x, y_top, w, Align::Center);
+    if let Some(color) = legend_key.filter(|_| !text.is_empty()) {
+        let label = out.pop().expect("the data label was just pushed");
+        out.push(rect_shape(
+            frame.x - 7.0,
+            CHART_H - frame.y - frame.h / 2.0 - 2.5,
+            5.0,
+            5.0,
+            Some(color),
+            None,
+            0.0,
+        ));
+        out.push(label);
+    }
+    frame
+}
+
 /// Wrap a [`Table`] in a block.
 fn table_block(table: Table) -> Block {
     Block {
@@ -3414,28 +3442,15 @@ fn render_line_or_area(chart: &Chart, out: &mut Vec<Block>, area: bool) {
                     position
                 };
                 let (label_x, label_y) = data_label_coordinates(x, y, position);
-                let frame = push_data_label(
+                push_centered_data_label_with_key(
                     out,
                     &mut placed,
                     &text,
                     label_x,
                     label_y,
                     40.0,
-                    Align::Center,
+                    (!area && show_legend_key).then_some(color),
                 );
-                if !area && show_legend_key && !text.is_empty() {
-                    let label = out.pop().expect("the data label was just pushed");
-                    out.push(rect_shape(
-                        frame.x - 7.0,
-                        CHART_H - frame.y - frame.h / 2.0 - 2.5,
-                        5.0,
-                        5.0,
-                        Some(color),
-                        None,
-                        0.0,
-                    ));
-                    out.push(label);
-                }
             }
         }
     }
@@ -3697,19 +3712,23 @@ fn render_scatter(chart: &Chart, out: &mut Vec<Block>) {
             let cy = map_value_y(y, ylo, yhi, y0, h);
             out.push(marker_shape(cx, cy, 2.5, color));
             if let Some(text) = data_label(chart, si, i, y, &cats) {
+                let show_legend_key = chart
+                    .point_label(si, i)
+                    .map(|(flags, _, _, _)| flags.show_legend_key)
+                    .unwrap_or(false);
                 let position = chart
                     .point_label(si, i)
                     .and_then(|(_, _, _, position)| position)
                     .unwrap_or(DataLabelPosition::Top);
                 let (label_x, label_y) = data_label_coordinates(cx, cy, position);
-                push_data_label(
+                push_centered_data_label_with_key(
                     out,
                     &mut placed,
                     &text,
                     label_x,
                     label_y,
                     40.0,
-                    Align::Center,
+                    show_legend_key.then_some(color),
                 );
             }
         }
@@ -7154,6 +7173,51 @@ mod tests {
         assert!(right.x > top.x);
         assert_eq!(center.x, top.x);
         assert!(center.y > top.y && center.y < bottom.y);
+    }
+
+    #[test]
+    fn scatter_data_labels_show_legend_keys_next_to_the_final_frame() {
+        let render = |key: Option<&str>| {
+            let key = key
+                .map(|value| format!(r#"<c:showLegendKey val="{value}"/>"#))
+                .unwrap_or_default();
+            let xml = format!(
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+  <c:chart><c:plotArea><c:scatterChart><c:ser>
+    <c:dLbls><c:showVal val="1"/>{key}</c:dLbls>
+    <c:xVal><c:numRef><c:numCache><c:pt idx="0"><c:v>1</c:v></c:pt></c:numCache></c:numRef></c:xVal>
+    <c:yVal><c:numRef><c:numCache><c:pt idx="0"><c:v>10</c:v></c:pt></c:numCache></c:numRef></c:yVal>
+  </c:ser></c:scatterChart></c:plotArea></c:chart>
+</c:chartSpace>"#
+            );
+            parse_chart(&xml)
+        };
+        let keys = |blocks: &[Block]| {
+            shapes(blocks)
+                .into_iter()
+                .filter(|shape| {
+                    if shape.fill != Some(PALETTE[0]) || shape.segments.len() != 5 {
+                        return false;
+                    }
+                    match (&shape.segments[0], &shape.segments[1], &shape.segments[2]) {
+                        (PathSeg::Move(x, y), PathSeg::Line(x2, _), PathSeg::Line(_, y2)) => {
+                            (x2 - x - 5.0).abs() < 1e-6 && (y2 - y - 5.0).abs() < 1e-6
+                        }
+                        _ => false,
+                    }
+                })
+                .count()
+        };
+        let blocks = render(Some("1"));
+        assert_eq!(keys(&blocks), 2, "point marker plus one series-coloured key");
+        assert_eq!(keys(&render(None)), 1, "point marker only");
+        assert_eq!(keys(&render(Some("0"))), 1, "point marker only");
+        let frame = data_label_frame(&blocks, "10");
+        let expected = (frame.x - 7.0, CHART_H - frame.y - frame.h / 2.0 - 2.5);
+        assert!(shapes(&blocks).iter().any(|shape| {
+            matches!(shape.segments.first(), Some(PathSeg::Move(x, y)) if
+                (x - expected.0).abs() < 1e-6 && (y - expected.1).abs() < 1e-6)
+        }));
     }
 
     // #113 — a doughnut (a hole + a title) draws a centred label in the hole, so

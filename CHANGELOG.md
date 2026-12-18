@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.126.73] - 2026-12-18
+
+### Added
+
+- Honour `c:showLegendKey` on native scatter data labels through the same shared
+  renderer as line charts. The 5 pt series-colour square follows the final label
+  frame; point markers, key-free defaults and the public SDK API remain unchanged.
+
 ## [0.126.72] - 2026-12-18
 
 ### Added
