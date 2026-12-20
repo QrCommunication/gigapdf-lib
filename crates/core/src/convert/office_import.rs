@@ -19152,6 +19152,12 @@ fn pptx_run_props_with_base(attrs: &[(String, String)], base: &RunStyle) -> RunS
     {
         run.letter_spacing = Some(spacing);
     }
+    if let Some(kern) = attr(attrs, "kern")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|c| c / 100.0)
+    {
+        run.kern_min_pt = Some(kern);
+    }
     if let Some(cap) = attr(attrs, "cap") {
         run.caps = cap == "all";
         run.small_caps = cap == "small";
@@ -36848,7 +36854,8 @@ mod tests {
         assert_eq!(run.style.size_pt, 12.5, "20pt × 62.5% = 12.5pt");
     }
 
-    /// `a:rPr@spc` (hundredths of a point) lowers to letter spacing;
+    /// `a:rPr@spc` and `@kern` (hundredths of a point) lower to letter spacing
+    /// and the minimum kerning size;
     /// `a:rPr@cap="all"` rides the style as the `caps` display transform (the
     /// run text keeps its ORIGINAL casing so a host can edit it), and
     /// `cap="small"` lowers to `small_caps`.
@@ -36858,7 +36865,7 @@ mod tests {
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
               <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2540000" cy="1270000"/></a:xfrm></p:spPr>
                 <p:txBody><a:bodyPr/>
-                  <a:p><a:r><a:rPr spc="300" cap="all"/><a:t>Wide caps</a:t></a:r></a:p>
+                  <a:p><a:r><a:rPr spc="300" kern="1400" cap="all"/><a:t>Wide caps</a:t></a:r></a:p>
                   <a:p><a:r><a:rPr cap="small"/><a:t>Petites Caps</a:t></a:r></a:p>
                 </p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
@@ -36879,6 +36886,7 @@ mod tests {
         assert!(run.style.caps, "cap=all → CharStyle::caps");
         assert!(!run.style.small_caps);
         assert_eq!(run.style.letter_spacing_pt, 3.0, "spc=300 → 3pt");
+        assert_eq!(run.style.kern_min_pt, Some(14.0), "kern=1400 → 14pt");
         let BlockKind::Paragraph(p1) = &tb.blocks[1].kind else {
             panic!("expected the small-caps Paragraph");
         };

@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.93] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` now preserves PPTX `a:rPr@kern` in `kern_min_pt`, including
+  inherited defaults. `modelToPptx()` and `modelToDocx()` re-emit the threshold.
+
 ## [0.126.92] - 2026-12-20
 
 ### Fixed
