@@ -12959,11 +12959,13 @@ impl RunStyle {
         }
         // Underline and strike-through share `text-decoration` (the engine reads
         // each keyword independently, so both can ride in one declaration).
-        match (self.underline, self.strike) {
-            (true, true) => css.push_str("text-decoration:underline line-through;"),
-            (true, false) => css.push_str("text-decoration:underline;"),
-            (false, true) => css.push_str("text-decoration:line-through;"),
-            (false, false) => {}
+        match (self.underline, self.strike, self.dstrike) {
+            (true, true, true) => css.push_str("text-decoration:underline line-through double;"),
+            (true, true, false) => css.push_str("text-decoration:underline line-through;"),
+            (false, true, true) => css.push_str("text-decoration:line-through double;"),
+            (false, true, false) => css.push_str("text-decoration:line-through;"),
+            (true, false, _) => css.push_str("text-decoration:underline;"),
+            (false, false, _) => {}
         }
         // Superscript/subscript runs shrink like Word paints them (~65% of the
         // base size) and shift via `vertical-align:super/sub`.
@@ -34563,6 +34565,23 @@ mod tests {
         assert!(double.dstrike, "strike=\"dblStrike\" → dstrike");
         let plain = style(" plain");
         assert!(!plain.underline && !plain.strike && !plain.dstrike && plain.background.is_none());
+    }
+
+    #[test]
+    fn pptx_direct_html_double_strike_uses_double_decoration() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:rPr strike="dblStrike"/><a:t>Double</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("text-decoration:line-through double;"), "{body}");
     }
 
     #[test]

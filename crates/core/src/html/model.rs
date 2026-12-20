@@ -591,6 +591,7 @@ fn char_style(style: &Style) -> CharStyle {
         italic: style.italic,
         underline: style.underline,
         strike: style.strike,
+        dstrike: style.strike && style.double_strike,
         color: Some(style.color),
         background: style.background,
         vertical_align: match style.valign {
@@ -601,7 +602,7 @@ fn char_style(style: &Style) -> CharStyle {
         letter_spacing_pt: style.letter_spacing,
         hidden: style.hidden || style.display == Display::None,
         // Additive display-transform / metrics fields (caps, small_caps,
-        // dstrike, baseline shift, char scale, kerning) default off — the HTML
+        // baseline shift, char scale, kerning) default off — the HTML
         // importer's computed Style has no counterparts for them yet.
         ..CharStyle::default()
     }

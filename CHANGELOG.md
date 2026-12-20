@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.92] - 2026-12-20
+
+### Fixed
+
+- Render PPTX `dblStrike` as two actual vector rules in direct PDF output instead
+  of the single-line fallback. HTML `text-decoration: line-through double` and
+  `text-decoration-style: double` are inherited and painted as two separated
+  rules; HTML-to-model import also recovers `CharStyle.dstrike`.
+
 ## [0.126.91] - 2026-12-20
 
 ### Fixed

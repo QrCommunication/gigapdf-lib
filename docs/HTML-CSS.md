@@ -255,7 +255,8 @@ inline `style`**. Inheritance works for the inherited properties below.
 | `font-family` | family list | first family wins; generics map to bundled faces — see [fonts](#fonts) |
 | `font` | shorthand | size / line-height / family are parsed |
 | `text-align` | `left`, `center`, `right`, `justify` | |
-| `text-decoration` / `text-decoration-line` | any of `underline`, `line-through`, `overline` (space-separated) | thin rules over the run |
+| `text-decoration` / `text-decoration-line` | any of `underline`, `line-through`, `overline`, plus `double` for double line-through | thin rules over the run; double strike emits two separated rules |
+| `text-decoration-style` | `double` for double line-through | two separated vector rules; other styles use the solid fallback |
 | `text-transform` | `uppercase`, `lowercase`, `capitalize`, `none` | |
 | `text-indent` | length or `%` | indents the first line of a block |
 | `letter-spacing` | length | extra space between characters |

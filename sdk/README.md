@@ -175,7 +175,7 @@ Paragraph `a:defRPr` supplies default character formatting to every run, with
 field-level `a:rPr` overrides and no stale state for runs without properties.
 Shape level styles provide the next-lower character defaults in the same cascade.
 PPTX `dblStrike` is preserved as `CharStyle.dstrike` for model-based re-export;
-the direct HTML/PDF renderer currently uses its single-line visual fallback.
+the direct HTML/PDF renderer paints it as two separated vector rules.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

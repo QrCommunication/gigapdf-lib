@@ -503,6 +503,8 @@ pub struct Style {
     // ── decorations / visibility (inherited) ──
     /// `text-decoration: line-through` — struck-through text.
     pub strike: bool,
+    /// `text-decoration: line-through double` / `text-decoration-style: double`.
+    pub double_strike: bool,
     /// `text-decoration: overline`.
     pub overline: bool,
     /// `visibility: hidden` — occupies space but isn't painted.
@@ -836,6 +838,7 @@ impl Default for Style {
             grid_template_areas: Vec::new(),
             grid_area_name: None,
             strike: false,
+            double_strike: false,
             overline: false,
             hidden: false,
             opacity: 1.0,
@@ -2859,6 +2862,7 @@ fn inherit(parent: &Style) -> Style {
         grid_area_name: None,
         // Inherited:
         strike: parent.strike,
+        double_strike: parent.double_strike,
         overline: parent.overline,
         hidden: parent.hidden,
         opacity: parent.opacity,
@@ -4238,8 +4242,10 @@ fn apply_one(style: &mut Style, prop: &str, value: &str) {
         "text-decoration" | "text-decoration-line" => {
             style.underline = v.contains("underline");
             style.strike = v.contains("line-through");
+            style.double_strike = v.split_whitespace().any(|token| token == "double");
             style.overline = v.contains("overline");
         }
+        "text-decoration-style" => style.double_strike = v == "double",
         "visibility" => style.hidden = v == "hidden" || v == "collapse",
         "opacity" => {
             // Recorded as the element's OWN opacity; `Stylesheet::computed`

@@ -1382,7 +1382,13 @@ fn paint_text_decorations(
         draw(baseline + size * 0.12); // just under the baseline
     }
     if style.strike {
-        draw(baseline - size * 0.30); // mid-height, through the text
+        let center = baseline - size * 0.30;
+        if style.double_strike {
+            draw(center - size * 0.10);
+            draw(center + size * 0.10);
+        } else {
+            draw(center); // mid-height, through the text
+        }
     }
     if style.overline {
         draw(size * 0.02); // near the top of the em box
@@ -3273,6 +3279,21 @@ mod tests {
             "strike (PDF y {}) sits above underline ({under})",
             ys[0]
         );
+    }
+
+    #[test]
+    fn double_line_through_draws_two_separated_rules() {
+        let style = Style {
+            strike: true,
+            double_strike: true,
+            font_size: 20.0,
+            ..Style::default()
+        };
+        let ys = rect_ys(&style, 800.0);
+        assert_eq!(ys.len(), 2, "double strike emits two rules");
+        let mean = (ys[0] + ys[1]) / 2.0;
+        assert!((mean - 690.0).abs() < 0.5, "rules stay centred at mid-height");
+        assert!((ys[0] - ys[1]).abs() >= 3.5, "rules are visibly separated");
     }
 
     #[test]
