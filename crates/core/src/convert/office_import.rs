@@ -7452,7 +7452,7 @@ enum PptxBullet {
 ///
 /// Distances are EMU (`@marL`/`@marR`/`@indent`) or hundredths-of-a-point (`a:spcPts@val`,
 /// → points); `a:spcPct@val` is thousandths of a percent (`100000` = 100%).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PptxParaPr {
     /// `a:pPr@algn`: `l`/`ctr`/`r`/`just`(/`dist`/`justLow`) → model alignment.
     align: Option<MAlign>,
@@ -7465,7 +7465,7 @@ struct PptxParaPr {
     /// `a:pPr@lvl` (0-based nesting level; default 0).
     level: u8,
     /// `a:pPr@rtl="1"`: right-to-left paragraph flow.
-    rtl: bool,
+    rtl: Option<bool>,
     /// Space before, from `a:spcBef/a:spcPts@val` (points). `a:spcPct` (relative)
     /// has no absolute value without the font size, so it is not lowered.
     space_before: Option<f64>,
@@ -7493,7 +7493,7 @@ impl PptxParaPr {
             level: attr(attrs, "lvl")
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(0),
-            rtl: matches!(attr(attrs, "rtl"), Some("1") | Some("true")),
+            rtl: attr(attrs, "rtl").map(|v| matches!(v, "1" | "true")),
             ..PptxParaPr::default()
         }
     }
@@ -7552,6 +7552,18 @@ impl PptxParaPr {
         }
     }
 
+    /// Inherit only paragraph formatting; bullets and nesting keep their existing cascade.
+    fn inherit(&mut self, base: &Self) {
+        self.align = self.align.or(base.align);
+        self.indent_left = self.indent_left.or(base.indent_left);
+        self.indent_right = self.indent_right.or(base.indent_right);
+        self.first_line = self.first_line.or(base.first_line);
+        self.rtl = self.rtl.or(base.rtl);
+        self.space_before = self.space_before.or(base.space_before);
+        self.space_after = self.space_after.or(base.space_after);
+        self.line_height = self.line_height.or(base.line_height);
+    }
+
     /// Lower the collected properties into a model [`ParagraphStyle`].
     fn to_style(&self) -> ParagraphStyle {
         ParagraphStyle {
@@ -7562,7 +7574,7 @@ impl PptxParaPr {
             indent_right_pt: self.indent_right.unwrap_or(0.0),
             first_line_pt: self.first_line.unwrap_or(0.0),
             line_height: self.line_height.unwrap_or_default(),
-            direction: self.rtl.then_some(model::Direction::Rtl),
+            direction: (self.rtl == Some(true)).then_some(model::Direction::Rtl),
             ..Default::default()
         }
     }
@@ -7573,9 +7585,17 @@ struct PptxShapeListStyle {
     active: bool,
     level: Option<(u8, PptxParaPr)>,
     bullets: BTreeMap<u8, PptxBullet>,
+    paragraphs: BTreeMap<u8, PptxParaPr>,
 }
 
 impl PptxShapeListStyle {
+    fn record(&mut self, level: u8, ppr: PptxParaPr) {
+        if let Some(bullet) = ppr.bullet {
+            self.bullets.insert(level, bullet);
+        }
+        self.paragraphs.insert(level, ppr);
+    }
+
     fn on_open(&mut self, ln: &str, attrs: &[(String, String)], self_closing: bool) {
         if ln == "lstStyle" {
             self.active = !self_closing;
@@ -7587,9 +7607,12 @@ impl PptxShapeListStyle {
         }
         if let Some((_, ppr)) = &mut self.level {
             ppr.on_open(ln, attrs);
-        } else if !self_closing {
-            if let Some(level) = pptx_list_level(ln) {
-                self.level = Some((level, PptxParaPr::from_attrs(attrs)));
+        } else if let Some(level) = pptx_list_level(ln) {
+            let ppr = PptxParaPr::from_attrs(attrs);
+            if self_closing {
+                self.record(level, ppr);
+            } else {
+                self.level = Some((level, ppr));
             }
         }
     }
@@ -7605,9 +7628,7 @@ impl PptxShapeListStyle {
         };
         if pptx_list_level(ln) == Some(*level) {
             let (level, ppr) = self.level.take().expect("level just matched");
-            if let Some(bullet) = ppr.bullet {
-                self.bullets.insert(level, bullet);
-            }
+            self.record(level, ppr);
         } else if let Some((_, ppr)) = &mut self.level {
             ppr.on_close(ln);
         }
@@ -7615,6 +7636,10 @@ impl PptxShapeListStyle {
 
     fn bullet(&self, level: u8) -> Option<PptxBullet> {
         self.bullets.get(&level).copied()
+    }
+
+    fn paragraph(&self, level: u8) -> Option<PptxParaPr> {
+        self.paragraphs.get(&level).cloned()
     }
 }
 
@@ -7869,6 +7894,9 @@ fn pptx_shape_or_textbox(
                 ln if in_ppr => ppr.on_close(ln),
                 "p" => {
                     if in_para && !para_runs.is_empty() {
+                        if let Some(base) = shape_list_style.paragraph(ppr.level) {
+                            ppr.inherit(&base);
+                        }
                         let bullet = ppr
                             .bullet
                             .or_else(|| shape_list_style.bullet(ppr.level))
@@ -18047,7 +18075,7 @@ fn pptx_shape(
                             x,
                             theme,
                             font_scale,
-                            Some(&shape_list_style.bullets),
+                            Some(&shape_list_style),
                             inheritance,
                         )
                     {
@@ -18657,7 +18685,7 @@ fn pptx_content_paragraph_data(
     x: &mut Xml,
     theme: &PptxTheme,
     font_scale: Option<f64>,
-    local_bullets: Option<&BTreeMap<u8, PptxBullet>>,
+    local_style: Option<&PptxShapeListStyle>,
     inheritance: Option<(&PhKey, &PptxPlaceholderGeom)>,
 ) -> Option<PptxHtmlPara> {
     let mut para = String::new();
@@ -18717,9 +18745,12 @@ fn pptx_content_paragraph_data(
     if para.trim().is_empty() {
         return None;
     }
+    if let Some(base) = local_style.and_then(|style| style.paragraph(ppr.level)) {
+        ppr.inherit(&base);
+    }
     let bullet = ppr
         .bullet
-        .or_else(|| local_bullets.and_then(|levels| levels.get(&ppr.level).copied()))
+        .or_else(|| local_style.and_then(|style| style.bullet(ppr.level)))
         .or_else(|| {
             inheritance.and_then(|(key, inherit)| inherit.bullet(key, ppr.level))
         });
@@ -33529,6 +33560,62 @@ mod tests {
         assert!(body.contains("<p>Plain</p>"), "{body}");
         assert!(body.contains("▪ Direct"), "{body}");
         assert!(body.contains("▪ Deep"), "{body}");
+    }
+
+    #[test]
+    fn pptx_model_shape_list_style_paragraph_properties_with_direct_overrides() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:lstStyle><a:lvl1pPr algn="r" marL="457200" marR="228600" indent="-114300"><a:lnSpc><a:spcPct val="125000"/></a:lnSpc><a:spcBef><a:spcPts val="200"/></a:spcBef><a:spcAft><a:spcPts val="400"/></a:spcAft><a:buNone/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Inherited</a:t></a:r></a:p><a:p><a:pPr algn="ctr" marL="914400"><a:buNone/></a:pPr><a:r><a:t>Direct</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let BlockKind::TextBox(tb) = &slide.shapes[0].kind else {
+            panic!("expected a TextBox");
+        };
+        let para = |index: usize| match &tb.blocks[index].kind {
+            BlockKind::Paragraph(p) => p,
+            other => panic!("expected a Paragraph, got {other:?}"),
+        };
+        let inherited = &para(0).style;
+        assert_eq!(inherited.align, MAlign::Right);
+        assert_eq!(inherited.indent_left_pt, 36.0);
+        assert_eq!(inherited.indent_right_pt, 18.0);
+        assert_eq!(inherited.first_line_pt, -9.0);
+        assert_eq!(inherited.space_before_pt, 2.0);
+        assert_eq!(inherited.space_after_pt, 4.0);
+        assert_eq!(inherited.line_height, MLineHeight::Multiple(1.25));
+        let direct = &para(1).style;
+        assert_eq!(direct.align, MAlign::Center);
+        assert_eq!(direct.indent_left_pt, 72.0);
+        assert_eq!(direct.indent_right_pt, 18.0);
+        assert_eq!(direct.first_line_pt, -9.0);
+    }
+
+    #[test]
+    fn pptx_direct_html_shape_list_style_paragraph_properties_with_direct_overrides() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:lstStyle><a:lvl1pPr algn="r" marL="457200" marR="228600" indent="-114300"><a:lnSpc><a:spcPct val="125000"/></a:lnSpc><a:spcBef><a:spcPts val="200"/></a:spcBef><a:spcAft><a:spcPts val="400"/></a:spcAft><a:buNone/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Inherited</a:t></a:r></a:p><a:p><a:pPr algn="ctr" marL="914400"><a:buNone/></a:pPr><a:r><a:t>Direct</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        for expected in [
+            "margin-left:36pt",
+            "margin-left:72pt",
+            "margin-right:18pt",
+            "text-indent:-9pt",
+            "margin-top:2pt",
+            "margin-bottom:4pt",
+            "line-height:1.25",
+            "text-align:right",
+            "text-align:center",
+        ] {
+            assert!(body.contains(expected), "missing {expected}: {body}");
+        }
     }
 
     #[test]

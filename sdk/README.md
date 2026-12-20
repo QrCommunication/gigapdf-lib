@@ -165,6 +165,8 @@ has no usable transform on the slide, so inherited bullets and geometry share
 the same box as the editable model. Direct PDF output also retains paragraph
 alignment, left/right/first-line indents, point spacing, proportional or fixed leading,
 and RTL direction from `a:pPr`; bullet indentation is added to authored indents.
+The shape's own `a:lstStyle` supplies missing paragraph formatting in both model
+and direct output, with direct `a:pPr` values overriding individual fields.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
