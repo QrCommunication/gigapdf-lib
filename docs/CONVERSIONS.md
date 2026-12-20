@@ -131,8 +131,22 @@ the canonical family and aliases. The selected face is used for line measurement
 and glyph painting, then embedded in the new PDF. The JSON reader also accepts
 models produced before `resources.fonts` and `font_weight` existed.
 
+`modelToPptx(model)` carries the same programs through the standard
+PresentationML `p:embeddedFontLst`, font relationships and `.fntdata` parts.
+`officeToModel()` retains embedded Office faces in the same resource table, and
+`officeToPdf()` reads the raw `.fntdata` parts emitted by the engine, so the
+original glyphs and metrics remain available offline. PowerPoint-authored EOT
+parts compressed with MicroType Express remain an explicit unsupported case.
+PresentationML offers regular/bold/italic/bold-italic slots per family; when a
+model contains additional weights, the closest face to each slot's canonical
+weight is selected without deleting any resource from the model.
+
 Positioned paragraphs and headings keep their reconstructed line breaks and do
-not automatically rewrap inside their source frames. Identical prepared rasters
+not automatically rewrap inside their source frames. PDF-sourced PPTX headings
+of at least 20 pt carry `a:bodyPr wrap="none"`; the importer maps it to CSS
+`white-space:nowrap` so restoring original font metrics cannot add title line
+breaks. Smaller labels and body paragraphs retain normal Office wrapping.
+Identical prepared rasters
 share one PDF image XObject across placements and pages. Opaque JPEG resources
 keep their original DCT bytes; images with transparency still use PNG so their
 alpha survives.

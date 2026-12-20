@@ -4050,8 +4050,10 @@ Target=\"worksheets/sheet{n}.xml\"/>",
 /// Serialize a [`Document`]'s [`Slide`]s (from every [`BlockKind::Slide`]) to a
 /// **slide-structured** presentation (`.pptx`): one slide per [`Slide`], with
 /// title/body placeholders, free text boxes, images and shapes positioned by
-/// their frames. A document with no slide blocks falls back to one slide per
-/// page whose blocks flow into a single body text box.
+/// their frames. Embedded font resources are carried through PresentationML's
+/// `p:embeddedFontLst` and `.fntdata` parts so a later PDF render can use the
+/// original glyphs and metrics. A document with no slide blocks falls back to
+/// one slide per page whose blocks flow into a single body text box.
 pub fn pptx_from_model(doc: &Document) -> Vec<u8> {
     use crate::convert::office::{PPTX_LAYOUT, PPTX_MASTER, PPTX_THEME};
 
@@ -4074,6 +4076,7 @@ pub fn pptx_from_model(doc: &Document) -> Vec<u8> {
     // when the slide carries no notes (so no `notesSlide` part is emitted).
     let mut notes_xmls: Vec<Option<String>> = Vec::new();
     let slide_count = model_slides.len();
+    let fonts = pptx_font_resources(doc);
     for slide in &model_slides {
         let mut rels = PptxSlideRels::default();
         slide_xmls.push(pptx_slide_from_model(
@@ -4102,7 +4105,13 @@ pub fn pptx_from_model(doc: &Document) -> Vec<u8> {
 
     zip.add_deflated(
         "[Content_Types].xml",
-        pptx_model_content_types(slide_xmls.len(), &media_exts, &notes_slides).as_bytes(),
+        pptx_model_content_types(
+            slide_xmls.len(),
+            &media_exts,
+            &notes_slides,
+            !fonts.is_empty(),
+        )
+        .as_bytes(),
     );
     zip.add_deflated(
         "_rels/.rels",
@@ -4118,11 +4127,11 @@ Target=\"ppt/presentation.xml\"/>{OOXML_DOCPROPS_RELS}</Relationships>"
     zip.add_deflated("docProps/app.xml", ooxml_app_props(&doc.meta).as_bytes());
     zip.add_deflated(
         "ppt/presentation.xml",
-        pptx_model_presentation(slide_xmls.len(), sw, sh).as_bytes(),
+        pptx_model_presentation(slide_xmls.len(), sw, sh, &fonts).as_bytes(),
     );
     zip.add_deflated(
         "ppt/_rels/presentation.xml.rels",
-        pptx_model_presentation_rels(slide_xmls.len()).as_bytes(),
+        pptx_model_presentation_rels(slide_xmls.len(), fonts.len()).as_bytes(),
     );
     zip.add_deflated("ppt/theme/theme1.xml", PPTX_THEME.as_bytes());
     zip.add_deflated("ppt/slideMasters/slideMaster1.xml", PPTX_MASTER.as_bytes());
@@ -4168,6 +4177,9 @@ Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>",
     }
     for (i, (bytes, ext)) in media.iter().enumerate() {
         zip.add_deflated(&format!("ppt/media/image{}.{ext}", i + 1), bytes);
+    }
+    for (i, font) in fonts.iter().enumerate() {
+        zip.add_deflated(&format!("ppt/fonts/font{}.fntdata", i + 1), &font.bytes);
     }
     zip.finish()
 }
@@ -4381,6 +4393,12 @@ fn pptx_optional_shape_paint(shape: Option<&Shape>) -> String {
     format!("{fill}{}{effects}", dml_line(&placed))
 }
 
+fn pptx_pdf_sourced_heading(block: &Block) -> bool {
+    matches!(&block.kind, BlockKind::Heading(heading) if heading.para.runs.iter().any(|inline| {
+        matches!(inline, Inline::Run(run) if run.first_source_index().is_some() && run_size(&run.style) >= 20.0)
+    }))
+}
+
 fn pptx_slide_from_model(
     slide: &Slide,
     doc: &Document,
@@ -4415,7 +4433,7 @@ fn pptx_slide_from_model(
             let mut built = pptx_struct_body(std::slice::from_ref(&ph.block), &mut rctx);
             let tables = std::mem::take(&mut built.tables);
             let pics = std::mem::take(&mut rctx.pending_pics);
-            (built.into_txbody(), tables, pics)
+            (built.into_txbody(false), tables, pics)
         };
         tree.push_str(&format!(
             "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"ph{id}\"/><p:cNvSpPr/>\
@@ -4526,7 +4544,7 @@ fn pptx_slide_from_model(
                     let mut built = pptx_struct_body(std::slice::from_ref(sh), &mut rctx);
                     let tables = std::mem::take(&mut built.tables);
                     let pics = std::mem::take(&mut rctx.pending_pics);
-                    (built.into_txbody(), tables, pics)
+                    (built.into_txbody(pptx_pdf_sourced_heading(sh)), tables, pics)
                 };
                 tree.push_str(&format!(
                     "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"t{id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>\
@@ -4719,13 +4737,18 @@ impl PptxBody {
 
     /// Wrap the accumulated paragraphs in a `<p:txBody>` (with the empty-body
     /// stub when nothing structural was produced).
-    fn into_txbody(self) -> String {
+    fn into_txbody(self, no_wrap: bool) -> String {
         let inner = if self.any {
             self.paras
         } else {
             "<a:p/>".to_string()
         };
-        format!("<p:txBody><a:bodyPr/><a:lstStyle/>{inner}</p:txBody>")
+        let body_pr = if no_wrap {
+            "<a:bodyPr wrap=\"none\"/>"
+        } else {
+            "<a:bodyPr/>"
+        };
+        format!("<p:txBody>{body_pr}<a:lstStyle/>{inner}</p:txBody>")
     }
 }
 
@@ -5435,13 +5458,19 @@ fn pptx_model_content_types(
     slide_count: usize,
     image_exts: &[&str],
     notes_slides: &[usize],
+    has_fonts: bool,
 ) -> String {
     let png = ooxml_image_defaults(image_exts);
+    let font = if has_fonts {
+        "<Default Extension=\"fntdata\" ContentType=\"application/x-fontdata\"/>"
+    } else {
+        ""
+    };
     let mut s = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-<Default Extension=\"xml\" ContentType=\"application/xml\"/>{png}\
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>{png}{font}\
 <Override PartName=\"/ppt/presentation.xml\" \
 ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>\
 <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" \
@@ -5469,7 +5498,79 @@ ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notes
     s
 }
 
-fn pptx_model_presentation(slide_count: usize, sw: f64, sh: f64) -> String {
+fn pptx_font_resources(doc: &Document) -> Vec<&crate::model::FontResource> {
+    doc.resources
+        .fonts
+        .values()
+        .filter(|font| !font.family.trim().is_empty() && !font.bytes.is_empty())
+        .collect()
+}
+
+fn pptx_embedded_font_list(
+    fonts: &[&crate::model::FontResource],
+    slide_count: usize,
+) -> String {
+    if fonts.is_empty() {
+        return String::new();
+    }
+    let mut families: std::collections::BTreeMap<
+        String,
+        Vec<(usize, &crate::model::FontResource)>,
+    > = std::collections::BTreeMap::new();
+    for (index, font) in fonts.iter().copied().enumerate() {
+        families
+            .entry(font.family.to_ascii_lowercase())
+            .or_default()
+            .push((index, font));
+    }
+    let mut out = String::from("<p:embeddedFontLst>");
+    for faces in families.values() {
+        let family = faces[0].1.family.clone();
+        let mut escaped = String::new();
+        esc(&family, &mut escaped);
+        out.push_str(&format!(
+            "<p:embeddedFont><p:font typeface=\"{escaped}\" pitchFamily=\"2\" charset=\"0\"/>"
+        ));
+        let mut slots: std::collections::BTreeMap<
+            &'static str,
+            (u16, usize, &crate::model::FontResource),
+        > = std::collections::BTreeMap::new();
+        for &(index, font) in faces {
+            let bold = font.weight >= 600;
+            let (slot, target_weight) = match (bold, font.italic) {
+                (false, false) => ("regular", 400),
+                (true, false) => ("bold", 700),
+                (false, true) => ("italic", 400),
+                (true, true) => ("boldItalic", 700),
+            };
+            let rank = font.weight.abs_diff(target_weight);
+            match slots.get(slot) {
+                Some((current, _, _)) if *current <= rank => {}
+                _ => {
+                    slots.insert(slot, (rank, index, font));
+                }
+            }
+        }
+        for slot in ["regular", "bold", "italic", "boldItalic"] {
+            if let Some((_, index, _)) = slots.get(slot) {
+                out.push_str(&format!(
+                    "<p:{slot} r:id=\"rId{}\"/>",
+                    slide_count + 2 + index
+                ));
+            }
+        }
+        out.push_str("</p:embeddedFont>");
+    }
+    out.push_str("</p:embeddedFontLst>");
+    out
+}
+
+fn pptx_model_presentation(
+    slide_count: usize,
+    sw: f64,
+    sh: f64,
+    fonts: &[&crate::model::FontResource],
+) -> String {
     let mut ids = String::new();
     for i in 0..slide_count {
         ids.push_str(&format!(
@@ -5478,20 +5579,26 @@ fn pptx_model_presentation(slide_count: usize, sw: f64, sh: f64) -> String {
             2 + i
         ));
     }
+    let font_attrs = if fonts.is_empty() {
+        ""
+    } else {
+        " embedTrueTypeFonts=\"1\" saveSubsetFonts=\"0\""
+    };
+    let embedded_fonts = pptx_embedded_font_list(fonts, slide_count);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <p:presentation xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
-xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\">\
+xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"{font_attrs}>\
 <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
 <p:sldIdLst>{ids}</p:sldIdLst>\
-<p:sldSz cx=\"{cx}\" cy=\"{cy}\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>",
+<p:sldSz cx=\"{cx}\" cy=\"{cy}\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/>{embedded_fonts}</p:presentation>",
         cx = emu(sw),
         cy = emu(sh),
     )
 }
 
-fn pptx_model_presentation_rels(slide_count: usize) -> String {
+fn pptx_model_presentation_rels(slide_count: usize, font_count: usize) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
@@ -5504,6 +5611,13 @@ Target=\"slideMasters/slideMaster1.xml\"/>",
 Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" \
 Target=\"slides/slide{}.xml\"/>",
             2 + i,
+            i + 1
+        ));
+    }
+    for i in 0..font_count {
+        s.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/font\" Target=\"fonts/font{}.fntdata\"/>",
+            slide_count + 2 + i,
             i + 1
         ));
     }
@@ -12307,6 +12421,100 @@ mod tests {
             })
             .expect("reimported image");
         assert_eq!(image.alt.as_deref(), Some(alt), "round-trip RTF: {rtf}");
+    }
+
+    #[test]
+    fn pptx_embedded_font_list_groups_variants_in_schema_order() {
+        let regular = crate::model::FontResource {
+            family: "NotoSansSC".into(),
+            weight: 400,
+            bytes: crate::font::bundled::FALLBACK_TTF.to_vec(),
+            ..Default::default()
+        };
+        let bold = crate::model::FontResource {
+            weight: 700,
+            ..regular.clone()
+        };
+        let xml = pptx_embedded_font_list(&[&regular, &bold], 2);
+        assert_eq!(
+            xml,
+            "<p:embeddedFontLst><p:embeddedFont><p:font typeface=\"NotoSansSC\" pitchFamily=\"2\" charset=\"0\"/><p:regular r:id=\"rId4\"/><p:bold r:id=\"rId5\"/></p:embeddedFont></p:embeddedFontLst>"
+        );
+    }
+
+    #[test]
+    fn pptx_from_model_embeds_font_resources_for_fidelity() {
+        let mut doc = sample_doc();
+        let BlockKind::Heading(heading) = &mut doc.sections[0].pages[0].blocks[0].kind else {
+            panic!("sample starts with a heading");
+        };
+        heading.para.runs[0] = crate::model::Inline::Run(InlineRun {
+            text: "Parents who saw the problem".into(),
+            style: crate::model::CharStyle {
+                family: "NotoSansSC".into(),
+                bold: true,
+                font_weight: Some(700),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        doc.resources.fonts.insert(
+            "font-bold".into(),
+            crate::model::FontResource {
+                family: "NotoSansSC".into(),
+                aliases: vec!["NotoSansSC-Bold".into()],
+                weight: 700,
+                italic: false,
+                bytes: crate::font::bundled::FALLBACK_TTF.to_vec(),
+            },
+        );
+
+        let bytes = pptx_from_model(&doc);
+        assert_pptx_opc_invariants(&bytes);
+        let zip = read_zip(&bytes);
+        assert_eq!(
+            zip.get("ppt/fonts/font1.fntdata").map(Vec::as_slice),
+            Some(crate::font::bundled::FALLBACK_TTF)
+        );
+        let content_types = String::from_utf8(zip["[Content_Types].xml"].clone()).unwrap();
+        assert!(content_types.contains(
+            "<Default Extension=\"fntdata\" ContentType=\"application/x-fontdata\"/>"
+        ));
+        let presentation = String::from_utf8(zip["ppt/presentation.xml"].clone()).unwrap();
+        assert!(presentation.contains("embedTrueTypeFonts=\"1\""));
+        assert!(presentation.contains("saveSubsetFonts=\"0\""));
+        assert!(presentation.contains(
+            "<p:font typeface=\"NotoSansSC\" pitchFamily=\"2\" charset=\"0\"/><p:bold r:id=\"rId3\"/>"
+        ));
+        let rels = String::from_utf8(zip["ppt/_rels/presentation.xml.rels"].clone()).unwrap();
+        assert!(rels.contains(
+            "Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/font\" Target=\"fonts/font1.fntdata\""
+        ));
+
+        let pdf = crate::convert::reverse::office_to_pdf(&bytes).expect("PPTX renders to PDF");
+        let rendered = crate::Document::open(&pdf).expect("reopen rendered PDF");
+        assert!(
+            rendered.embedded_fonts().iter().any(|font| font
+                .base_font
+                .to_ascii_lowercase()
+                .contains("notosanssc")),
+            "PPTX must supply its own embedded face to the PDF renderer"
+        );
+
+        let model = crate::convert::office_to_model(&bytes).expect("reopen PPTX as model");
+        assert_eq!(model.resources.fonts.len(), 1, "model keeps the font bytes");
+        assert_eq!(
+            model.resources.fonts.values().next().unwrap().family,
+            "NotoSansSC"
+        );
+        let repacked = pptx_from_model(&model);
+        assert_eq!(
+            read_zip(&repacked)
+                .get("ppt/fonts/font1.fntdata")
+                .map(Vec::as_slice),
+            Some(crate::font::bundled::FALLBACK_TTF),
+            "PPTX → model → PPTX preserves the embedded program"
+        );
     }
 
     #[test]
@@ -19737,6 +19945,63 @@ draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""
             slide.contains(&format!("cy=\"{}\"", emu(43.2))),
             "two 15pt lines + default vertical insets need 43.2pt: {slide}"
         );
+    }
+
+    #[test]
+    fn pptx_small_pdf_heading_keeps_office_wrapping() {
+        let block = Block {
+            kind: BlockKind::Heading(Heading {
+                level: 3,
+                para: Paragraph {
+                    runs: vec![Inline::Run(crate::model::InlineRun {
+                        text: "Small card label".into(),
+                        source_index: Some(vec![0]),
+                        style: crate::model::CharStyle {
+                            size_pt: 18.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })],
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        };
+        assert!(!pptx_pdf_sourced_heading(&block));
+    }
+
+    #[test]
+    fn pptx_pdf_sourced_heading_keeps_its_single_line_on_reimport() {
+        let sourced = crate::model::InlineRun {
+            text: "A PDF line that must never wrap inside its narrow source frame".into(),
+            source_index: Some(vec![0]),
+            style: crate::model::CharStyle {
+                size_pt: 24.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let doc = doc_with(Block {
+            frame: Some(crate::model::Rect::new(20.0, 40.0, 80.0, 24.0)),
+            kind: BlockKind::Heading(Heading {
+                level: 1,
+                para: Paragraph {
+                    runs: vec![Inline::Run(sourced)],
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        });
+        let bytes = pptx_from_model(&doc);
+        let slide = String::from_utf8(entry(&bytes, "ppt/slides/slide1.xml").unwrap()).unwrap();
+        assert!(
+            slide.contains("<a:bodyPr wrap=\"none\"/>"),
+            "PDF-sourced text must disable Office rewrapping: {slide}"
+        );
+        let pdf = crate::convert::reverse::office_to_pdf(&bytes).expect("render PPTX");
+        let rendered = crate::Document::open(&pdf).expect("reopen PDF");
+        let lines = rendered.structured_text(1);
+        assert_eq!(lines.len(), 1, "the source line stays intact: {lines:?}");
     }
 
     #[test]

@@ -4702,7 +4702,7 @@ impl Document {
 
     /// The stable content identity of a decoded font program: the first 8 hex
     /// chars (4 bytes) of its SHA-256.
-    fn font_id_of(bytes: &[u8]) -> String {
+    pub(crate) fn font_id_of(bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let digest = crate::crypto::sha256(bytes);
         let mut out = String::with_capacity(8);

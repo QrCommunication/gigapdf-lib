@@ -4,6 +4,18 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.77] - 2026-12-20
+
+### Fixed
+
+- Preserve `resources.fonts` through `toPptx()`, `officeToModel()` and
+  `officeToPdf()` using standard PresentationML embedded-font parts, so original
+  glyphs and metrics survive offline PDF/PPTX/model round-trips. Raw `.fntdata`
+  is supported; PowerPoint-authored EOT/MicroType Express compression is not.
+- Keep PDF-sourced headings at 20 pt or larger on their authored lines after
+  restoring real font metrics, without disabling wrapping for smaller labels or
+  body paragraphs.
+
 ## [0.126.76] - 2026-12-20
 
 ### Fixed

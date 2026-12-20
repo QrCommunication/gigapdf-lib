@@ -15,6 +15,20 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.77] - 2026-12-20
+
+### Fixed
+
+- Carry embedded model font programs through standard PresentationML
+  `embeddedFontLst` relationships and raw `.fntdata` parts. PDF → PPTX → PDF and
+  Office → model round-trips now retain original glyphs and metrics offline,
+  including regular/bold/italic variants. PowerPoint-authored EOT compressed
+  with MicroType Express remains an explicit unsupported input.
+- Prevent large PDF-sourced headings (20 pt and above) from acquiring new line
+  breaks when their original font metrics are restored. Smaller labels and body
+  paragraphs retain normal Office wrapping; the importer maps the title-only
+  `wrap="none"` marker to CSS `nowrap`.
+
 ## [0.126.76] - 2026-12-20
 
 ### Fixed

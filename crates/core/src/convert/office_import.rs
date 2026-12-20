@@ -583,7 +583,9 @@ fn run_char_style(run: &RunStyle) -> CharStyle {
 
 /// Auto-detect an Office container and lower it to the unified
 /// [`Document`] model, or `None` for an unrecognized archive (or a legacy OLE2
-/// file with no readable text). Dispatch mirrors [`office_to_pdf`].
+/// file with no readable text). Dispatch mirrors [`office_to_pdf`]. Embedded
+/// Office font programs are retained in `Document.resources.fonts` for later
+/// model exports and faithful PDF rendering.
 pub fn office_to_model(bytes: &[u8]) -> Option<Document> {
     // Legacy OLE2 Compound File (.doc/.xls/.ppt) — text-only paragraphs.
     if bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
@@ -591,37 +593,39 @@ pub fn office_to_model(bytes: &[u8]) -> Option<Document> {
     }
 
     let zip = read_zip(bytes);
-    if zip.contains_key("word/document.xml") {
-        Some(docx_to_model(&zip))
+    let mut doc = if zip.contains_key("word/document.xml") {
+        docx_to_model(&zip)
     } else if zip.contains_key("ppt/presentation.xml") {
-        Some(pptx_to_model(&zip))
+        pptx_to_model(&zip)
     } else if zip.contains_key("xl/workbook.xml") {
-        Some(xlsx_to_model(&zip))
+        xlsx_to_model(&zip)
     } else if let Some(kind) = zip
         .get("mimetype")
         .and_then(|m| odf_kind(&String::from_utf8_lossy(m)))
     {
-        Some(match kind {
+        match kind {
             OdfKind::Text => odt_to_model(&zip),
             OdfKind::Spreadsheet => ods_to_model(&zip),
             // `.odp` and `.odg` share the slide/drawing lowering: a drawing's
             // `draw:page`s are walked by `odp_to_model` exactly like presentation
             // pages (it dispatches on `draw:page`, not the body element).
             OdfKind::Presentation | OdfKind::Drawing => odp_to_model(&zip),
-        })
+        }
     } else if let Some((kind, parts)) = flat_odf_parts(bytes) {
         // Flat single-file ODF (`.fodt`/`.fods`/`.fodp`/`.fodg`): the body, styles
         // and metadata all live in the one `<office:document>` document. Synthesize
         // a part map pointing each ODF part name at that document so the EXISTING
         // builders read their subtrees unchanged.
-        Some(match kind {
+        return Some(match kind {
             OdfKind::Text => odt_to_model(&parts),
             OdfKind::Spreadsheet => ods_to_model(&parts),
             OdfKind::Presentation | OdfKind::Drawing => odp_to_model(&parts),
-        })
+        });
     } else {
-        None
-    }
+        return None;
+    };
+    doc.resources.fonts = embedded_font_resources(&zip);
+    Some(doc)
 }
 
 /// The four ODF document classes the importer lowers. `Drawing` (`.odg`) reuses
@@ -11431,12 +11435,15 @@ fn resolve_rel_part(from_dir: &str, target: &str) -> String {
 // drift) and the painter draws their *real* glyphs (not the Liberation
 // fallback).
 //
-// Two embedding schemes:
-//   • OOXML (DOCX/PPTX): `word|ppt/fontTable.xml` lists `<w:font w:name="…">`
-//     with `<w:embedRegular|Bold|Italic|BoldItalic r:id w:fontKey>`. Each `r:id`
+// Three embedding schemes:
+//   • Word OOXML: `word/fontTable.xml` lists `<w:font w:name="…">` with
+//     `<w:embedRegular|Bold|Italic|BoldItalic r:id w:fontKey>`. Each `r:id`
 //     resolves (via the sibling `_rels`) to `…/fonts/fontN.odttf` — an
 //     **obfuscated** TTF/OTF whose first 32 bytes are XORed with the GUID
 //     (ECMA-376 §17.8.1). We de-obfuscate, then validate as a font program.
+//   • PresentationML: `ppt/presentation.xml` lists `p:embeddedFont` entries;
+//     their `p:regular|bold|italic|boldItalic` relationships resolve to plain
+//     `ppt/fonts/fontN.fntdata` programs without Word's obfuscation.
 //   • ODF (ODT/ODS/ODP): `Fonts/*` holds plain TTF/OTF; `content.xml`/`styles.xml`
 //     `<style:font-face><svg:font-face-src><svg:font-face-uri xlink:href="…">`
 //     names the family and points at the file.
@@ -11446,9 +11453,37 @@ fn resolve_rel_part(from_dir: &str, target: &str) -> String {
 /// against the run `font-family` the HTML carries); `weight`/`italic` pick the
 /// nearest face for a styled run. Empty when the document embeds no fonts (the
 /// common case) — then referenced families are resolved by the host instead.
+fn embedded_font_resources(
+    zip: &BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<String, crate::model::FontResource> {
+    extract_embedded_fonts(zip)
+        .into_iter()
+        .map(|font| {
+            let id = crate::Document::font_id_of(&font.ttf);
+            (
+                id,
+                crate::model::FontResource {
+                    family: font.family.clone(),
+                    aliases: vec![font.family],
+                    weight: font.weight,
+                    italic: font.italic,
+                    bytes: font.ttf,
+                },
+            )
+        })
+        .collect()
+}
+
 fn extract_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> {
     if zip.contains_key("word/fontTable.xml") {
         ooxml_embedded_fonts(zip, "word")
+    } else if zip.contains_key("ppt/presentation.xml") {
+        let fonts = pptx_embedded_fonts(zip);
+        if fonts.is_empty() && zip.contains_key("ppt/fontTable.xml") {
+            ooxml_embedded_fonts(zip, "ppt")
+        } else {
+            fonts
+        }
     } else if zip.contains_key("ppt/fontTable.xml") {
         ooxml_embedded_fonts(zip, "ppt")
     } else if zip.contains_key("xl/fontTable.xml") {
@@ -11459,6 +11494,72 @@ fn extract_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> 
     } else {
         Vec::new()
     }
+}
+
+/// PresentationML stores embedded faces directly on `presentation.xml`, unlike
+/// Word's `fontTable.xml`. Each `p:embeddedFont` declares one typeface and up to
+/// four variant relationships to plain `ppt/fonts/*.fntdata` programs.
+fn pptx_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> {
+    let presentation = part(zip, "ppt/presentation.xml");
+    if presentation.is_empty() {
+        return Vec::new();
+    }
+    let rels = zip
+        .get("ppt/_rels/presentation.xml.rels")
+        .map(|bytes| parse_rels(&String::from_utf8_lossy(bytes)))
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut in_embedded_font = false;
+    let mut family: Option<String> = None;
+    let mut xml = Xml::new(&presentation);
+    while let Some(token) = xml.next() {
+        match token {
+            Tok::Open(name, attrs, _) => match local(&name) {
+                "embeddedFont" => {
+                    in_embedded_font = true;
+                    family = None;
+                }
+                "font" if in_embedded_font => {
+                    family = attr(&attrs, "typeface").map(str::to_string);
+                }
+                slot @ ("regular" | "bold" | "italic" | "boldItalic")
+                    if in_embedded_font =>
+                {
+                    let (Some(family), Some(rel_id)) = (
+                        family.as_ref(),
+                        attr(&attrs, "id").or_else(|| attr(&attrs, "rid")),
+                    ) else {
+                        continue;
+                    };
+                    let Some(target) = rels.get(rel_id) else {
+                        continue;
+                    };
+                    let key = resolve_target("ppt", target);
+                    let Some(program) = zip.get(&key) else {
+                        continue;
+                    };
+                    let (bold, italic) = match slot {
+                        "bold" => (true, false),
+                        "italic" => (false, true),
+                        "boldItalic" => (true, true),
+                        _ => (false, false),
+                    };
+                    if let Some(font) =
+                        make_provided_font(family, bold, italic, program.clone())
+                    {
+                        out.push(font);
+                    }
+                }
+                _ => {}
+            },
+            Tok::Close(name) if local(&name) == "embeddedFont" => {
+                in_embedded_font = false;
+                family = None;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The renderer's face-key for de-duplication: `(family lowercased, bold,
@@ -17681,6 +17782,7 @@ fn pptx_shape(
     // `a:bodyPr/a:normAutofit@fontScale` — shrink-to-fit factor for the
     // shape's runs (the bodyPr precedes the paragraphs in a `p:txBody`).
     let mut font_scale: Option<f64> = None;
+    let mut no_wrap = false;
     let mut shape_style = PptxShapeStyle::default();
     let mut has_text = false;
     // A `p:graphicFrame` whose `a:graphicData` payload is a chart
@@ -17699,6 +17801,7 @@ fn pptx_shape(
                     have_xfrm = true;
                 }
                 "normAutofit" => font_scale = pptx_font_scale(attrs),
+                "bodyPr" => no_wrap = attr(attrs, "wrap") == Some("none"),
                 "t" if !sc => has_text = true,
                 "spPr" if !sc => {
                     let (box_xfrm, has_xfrm, parsed) = pptx_parse_sp_pr(x, "spPr", theme);
@@ -17811,9 +17914,14 @@ fn pptx_shape(
         ));
     }
     if have_xfrm && xfrm.is_placed() {
+        let positioned = if no_wrap {
+            format!("{};white-space:nowrap;", xfrm.abs_style())
+        } else {
+            xfrm.abs_style()
+        };
         out.push_str(&format!(
             "<div style=\"{}{}\">{}</div>",
-            xfrm.abs_style(),
+            positioned,
             paint,
             body
         ));
@@ -24421,6 +24529,22 @@ mod tests {
         // Absent → 16:9 fallback.
         let fb = pptx_page_geom("<p:presentation/>");
         assert!((fb.w - SLIDE_W).abs() < 0.01 && (fb.h - SLIDE_H).abs() < 0.01);
+    }
+
+    #[test]
+    fn pptx_body_pr_wrap_none_reaches_html() {
+        let mut body = String::new();
+        pptx_slide(
+            r#"<p:sld xmlns:a="y" xmlns:p="z"><p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr wrap="none"/><a:p><a:r><a:t>A long line that must not wrap</a:t></a:r></a:p></p:txBody></p:sp></p:sld>"#,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &PptxTheme::default(),
+            &mut body,
+        );
+        assert!(
+            body.contains("height:72pt;white-space:nowrap"),
+            "body: {body}"
+        );
     }
 
     #[test]

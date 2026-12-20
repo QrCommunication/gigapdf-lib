@@ -140,6 +140,15 @@ supplied faces by `modelToPdf()`, including families named Arial, Helvetica, Tim
 or Courier. This preserves every glyph covered by the original program (for
 example `≠`) instead of silently substituting a base-14 face. The direct
 `embedFont()` API keeps its base-14 size optimisation for newly added text.
+`modelToPptx()` writes those programs as standard PresentationML embedded fonts;
+`officeToModel()` keeps them in `resources.fonts`, while `officeToPdf()` reads
+the engine's raw `.fntdata` parts, so their glyphs and metrics survive offline
+round-trips. PowerPoint-authored EOT/MicroType Express compression is still
+unsupported. PPTX has four variant slots per family and selects the closest
+available regular/bold face weights. PDF-sourced headings of at least 20 pt also
+use `bodyPr wrap="none"`, mapped back to CSS `nowrap`, to prevent font-metric
+restoration from changing authored title line breaks; smaller labels and body
+paragraphs retain normal Office wrapping.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
