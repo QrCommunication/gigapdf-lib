@@ -4,6 +4,20 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.75] - 2026-12-20
+
+### Fixed
+
+- Preserve fully keyed PDF paint order in `toPptx()` page-fallback slides, so
+  full-slide background images no longer cover titles painted later. Model
+  reading order, incomplete-key pages, authored slides and the SDK API stay stable.
+- Normalize Inter's documented private-use `.case` punctuation and single-arrow
+  aliases to base Unicode during PDF decoding, preventing tofu in text extraction
+  and Office exports while preserving other fonts' private-use mappings. Web-font
+  coverage retains both the legacy private-use slot and its normalized alias.
+- Provide `↘`, `→` and `↗` Unicode fallbacks for Material Icons trending glyphs,
+  with the original icon slots retained in Web-font coverage.
+
 ## [0.126.74] - 2026-12-20
 
 ### Performance

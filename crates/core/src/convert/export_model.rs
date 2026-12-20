@@ -8604,7 +8604,10 @@ fn collect_slides(doc: &Document) -> Vec<Slide> {
             }
             let (framed, flow): (Vec<&Block>, Vec<&Block>) =
                 content.into_iter().partition(|b| b.frame.is_some());
-            let shapes: Vec<Block> = framed.into_iter().map(slide_shape_block).collect();
+            let mut shapes: Vec<Block> = framed.into_iter().map(slide_shape_block).collect();
+            if !shapes.is_empty() && shapes.iter().all(|block| block.paint_order.is_some()) {
+                shapes.sort_by_key(|block| block.paint_order.unwrap_or(u32::MAX));
+            }
             let placeholders = if flow.is_empty() {
                 Vec::new()
             } else {
@@ -16965,6 +16968,56 @@ style:print-orientation=\"landscape\""
         assert!(
             xml.contains("<wp:inline ") && !xml.contains("<wp:anchor "),
             "frameless image stays inline: {xml}"
+        );
+    }
+
+    #[test]
+    fn pdf_fallback_slides_respect_complete_paint_order() {
+        let mut title = para("THE SOLUTION");
+        title.frame = Some(crate::model::Rect::new(72.0, 80.0, 400.0, 60.0));
+        title.paint_order = Some(5);
+        let image = Block {
+            frame: Some(crate::model::Rect::new(0.0, 0.0, 960.0, 540.0)),
+            paint_order: Some(1),
+            kind: BlockKind::Image(ImageRef {
+                resource: 9,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut closing = para("Visible after the background");
+        closing.frame = Some(crate::model::Rect::new(72.0, 400.0, 500.0, 40.0));
+        closing.paint_order = Some(9);
+        let mut doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    // PDF reconstruction keeps reading order here; paint_order
+                    // alone records that the full-page image was painted first.
+                    blocks: vec![title, image, closing],
+                    absolute: true,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        doc.resources.images.insert(
+            9,
+            crate::model::ImageResource {
+                bytes: crate::raster::png::encode_png(1, 1, &[0, 0, 0, 255]),
+                format: "png".to_string(),
+            },
+        );
+
+        let bytes = pptx_from_model(&doc);
+        let slide = String::from_utf8(entry(&bytes, "ppt/slides/slide1.xml").unwrap()).unwrap();
+        let image_at = slide.find("<p:pic>").expect("background image");
+        let title_at = slide.find("THE SOLUTION").expect("title");
+        let closing_at = slide
+            .find("Visible after the background")
+            .expect("closing text");
+        assert!(
+            image_at < title_at && title_at < closing_at,
+            "DrawingML shape-tree order must be the source paint order: {slide}"
         );
     }
 

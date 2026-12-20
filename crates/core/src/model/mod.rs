@@ -178,8 +178,8 @@ pub struct Block {
     /// stream (its first painted element's unified index), when the block
     /// comes from a PDF reconstruction. `None` for authored/imported content.
     /// Purely additive metadata — it NEVER reorders [`Page::blocks`] (that
-    /// list stays in reading order for Office export); positioned exporters
-    /// (HTML) use it to re-emit the page in true paint order.
+    /// list stays in reading order); positioned exporters use it to re-emit
+    /// the page in true paint order.
     pub paint_order: Option<u32>,
     pub kind: BlockKind,
 }

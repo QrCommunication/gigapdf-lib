@@ -4527,6 +4527,10 @@ impl Document {
                 .as_ref()
                 .map(|m| m.keys().map(|&c| c as u32).collect())
                 .unwrap_or_default();
+            let base_font = font
+                .get(b"BaseFont")
+                .and_then(Object::as_name)
+                .unwrap_or(b"");
             let to_unicode = font
                 .get(b"ToUnicode")
                 .map(|o| self.resolve(o))
@@ -4542,6 +4546,8 @@ impl Document {
                     // a no-op for well-formed CMaps. `reserved` keeps it from
                     // overwriting `/Differences`-owned ASCII slots.
                     cmap.infer_ascii_gaps(doc_delta, &reserved);
+                    cmap.normalize_inter_private_use(base_font);
+                    cmap.normalize_material_icons_private_use(base_font);
                     cmap
                 });
             let widths = if two_byte {
@@ -14187,6 +14193,15 @@ impl Document {
             t.infer_ascii_gaps(self.document_ascii_offset(), &BTreeSet::new());
             t
         });
+        let normalized = raw.clone().map(|mut t| {
+            let base_font = font
+                .get(b"BaseFont")
+                .and_then(Object::as_name)
+                .unwrap_or(b"");
+            t.normalize_inter_private_use(base_font);
+            t.normalize_material_icons_private_use(base_font);
+            t
+        });
         let code_to_cid = self.composite_code_to_cid(font);
         let cid_to_gid = self.composite_cid_to_gid(font, Some(program));
         let num_glyphs = match program {
@@ -14250,6 +14265,19 @@ impl Document {
             }
             if seen.insert(scalar) {
                 bucket.push((scalar, gid));
+            }
+            if from_raw.is_some() {
+                if let Some(alias) = normalized
+                    .as_ref()
+                    .and_then(|t| t.decode(code))
+                    .and_then(|s| s.chars().next())
+                    .map(|c| c as u32)
+                    .filter(|alias| *alias != scalar && *alias >= 0x20)
+                {
+                    if seen_explicit.insert(alias) {
+                        explicit.push((alias, gid));
+                    }
+                }
             }
         }
         (explicit, inferred)
@@ -40764,6 +40792,112 @@ mod tests {
         ])
     }
 
+    fn inter_case_pua_fixture() -> Vec<u8> {
+        let codes = "000100020003000400050006";
+        let content = format!(
+            "BT /F1 12 Tf 20 120 Td <{codes}> Tj ET\nBT /F2 12 Tf 20 80 Td <{codes}> Tj ET"
+        );
+        let tounicode = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap \
+            1 begincodespacerange <0000> <FFFF> endcodespacerange \
+            6 beginbfchar <0001> <E081> <0002> <E09D> <0003> <E098> \
+            <0004> <E092> <0005> <E1D7> <0006> <E088> endbfchar \
+            endcmap end end";
+        raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] \
+                 /Resources << /Font << /F1 5 0 R /F2 8 0 R >> >> /Contents 4 0 R >>"
+                    .into(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >> stream\n{content}\nendstream",
+                    content.len()
+                ),
+            ),
+            (
+                5,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /AAAAAA+Inter-Regular \
+                 /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>"
+                    .into(),
+            ),
+            (
+                6,
+                format!(
+                    "<< /Length {} >> stream\n{tounicode}\nendstream",
+                    tounicode.len()
+                ),
+            ),
+            (
+                7,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /AAAAAA+Inter-Regular \
+                 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                 /CIDToGIDMap /Identity >>"
+                    .into(),
+            ),
+            (
+                8,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /BBBBBB+Custom-Regular \
+                 /Encoding /Identity-H /DescendantFonts [10 0 R] /ToUnicode 9 0 R >>"
+                    .into(),
+            ),
+            (
+                9,
+                format!(
+                    "<< /Length {} >> stream\n{tounicode}\nendstream",
+                    tounicode.len()
+                ),
+            ),
+            (
+                10,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /BBBBBB+Custom-Regular \
+                 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+                 /CIDToGIDMap /Identity >>"
+                    .into(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn extraction_normalizes_inter_case_pua_only_for_inter() {
+        let doc = Document::open(&inter_case_pua_fixture()).unwrap();
+        let runs = doc.page_text_runs(1).unwrap();
+        assert!(
+            runs.iter().any(|run| run.text == "(+>:→-"),
+            "Inter's documented case variants become their base Unicode: {runs:?}"
+        );
+        let custom = "\u{e081}\u{e09d}\u{e098}\u{e092}\u{e1d7}\u{e088}";
+        assert!(
+            runs.iter().any(|run| run.text == custom),
+            "another font's private-use mapping stays authoritative: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn extraction_normalizes_material_trending_down() {
+        let mut bytes = inter_case_pua_fixture();
+        let replace = |bytes: &mut [u8], from: &[u8], to: &[u8]| {
+            assert_eq!(from.len(), to.len());
+            let mut offset = 0;
+            while let Some(found) = bytes[offset..].windows(from.len()).position(|w| w == from) {
+                let at = offset + found;
+                bytes[at..at + from.len()].copy_from_slice(to);
+                offset = at + from.len();
+            }
+        };
+        replace(&mut bytes, b"Custom-Regular", b"MaterialIconsX");
+        replace(&mut bytes, b"E081", b"E8E3");
+        let doc = Document::open(&bytes).unwrap();
+        let runs = doc.page_text_runs(1).unwrap();
+        assert!(
+            runs.iter().any(|run| run.text.starts_with('↘')),
+            "Material trending_down has a readable Unicode fallback: {runs:?}"
+        );
+    }
+
     #[test]
     fn extraction_recovers_broken_tounicode_and_macroman() {
         let doc = Document::open(&tofu_fixture()).unwrap();
@@ -43384,6 +43518,51 @@ mod tests {
         assert!(doc.web_font_coverage("00000000").is_none());
     }
 
+    #[test]
+    fn inter_web_font_coverage_contains_pua_and_normalized_alias() {
+        let mut bytes = shared_glyphless_fixture_named("AAAAAA+Inter-Regular", "BBBBBB+Inter-Regular");
+        let replace = |bytes: &mut [u8], from: &[u8], to: &[u8]| {
+            assert_eq!(from.len(), to.len());
+            let mut offset = 0;
+            while let Some(found) = bytes[offset..].windows(from.len()).position(|w| w == from) {
+                let at = offset + found;
+                bytes[at..at + from.len()].copy_from_slice(to);
+                offset = at + from.len();
+            }
+        };
+        replace(&mut bytes, b"0061", b"E09D");
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(doc.page_text_elements(1)[0].text, "+");
+        let font_id = &doc.embedded_fonts_v2()[0].font_id;
+        let coverage = doc.web_font_coverage(font_id).unwrap();
+        assert!(coverage.contains(&0xE09D), "legacy private-use slot retained");
+        assert!(coverage.contains(&0x2B), "normalized '+' alias added");
+    }
+
+    #[test]
+    fn material_web_font_coverage_contains_icon_and_arrow_alias() {
+        let mut bytes = shared_glyphless_fixture_named(
+            "AAAAAA+MaterialIcons-Regular",
+            "BBBBBB+MaterialIcons-Regular",
+        );
+        let replace = |bytes: &mut [u8], from: &[u8], to: &[u8]| {
+            assert_eq!(from.len(), to.len());
+            let mut offset = 0;
+            while let Some(found) = bytes[offset..].windows(from.len()).position(|w| w == from) {
+                let at = offset + found;
+                bytes[at..at + from.len()].copy_from_slice(to);
+                offset = at + from.len();
+            }
+        };
+        replace(&mut bytes, b"0061", b"E8E3");
+        let doc = Document::open(&bytes).unwrap();
+        assert_eq!(doc.page_text_elements(1)[0].text, "↘");
+        let font_id = &doc.embedded_fonts_v2()[0].font_id;
+        let coverage = doc.web_font_coverage(font_id).unwrap();
+        assert!(coverage.contains(&0xE8E3), "original icon slot retained");
+        assert!(coverage.contains(&0x2198), "readable arrow alias added");
+    }
+
     // ── replace_text_run: encode through the inverse of the run's own decode
     //    maps + the sibling-wrapper union; never mutilate on failure ──
 
@@ -43395,6 +43574,10 @@ mod tests {
     /// then the ONLY mapping, so re-encoding through `gid_for_unicode` (the old
     /// path) can only write `.notdef` (emptied run) or stale codes (mojibake).
     fn shared_glyphless_fixture() -> Vec<u8> {
+        shared_glyphless_fixture_named("AAAAAA+Shared", "BBBBBB+Shared")
+    }
+
+    fn shared_glyphless_fixture_named(base1: &str, base2: &str) -> Vec<u8> {
         let type0 = |base: &str, cid_obj: u32, tu_obj: u32| {
             format!(
                 "<< /Type /Font /Subtype /Type0 /BaseFont /{base} /Encoding /Identity-H \
@@ -43426,15 +43609,16 @@ mod tests {
             (4, content_obj),
             (
                 5,
-                b"<< /Type /FontDescriptor /FontName /AAAAAA+Shared /Flags 4 \
-                   /FontFile2 12 0 R >>"
-                    .to_vec(),
+                format!(
+                    "<< /Type /FontDescriptor /FontName /{base1} /Flags 4 /FontFile2 12 0 R >>"
+                )
+                .into_bytes(),
             ),
-            (6, type0("AAAAAA+Shared", 7, 8)),
-            (7, cid("AAAAAA+Shared")),
+            (6, type0(base1, 7, 8)),
+            (7, cid(base1)),
             (8, tounicode_obj("1 beginbfchar <0001> <0061> endbfchar")),
-            (9, type0("BBBBBB+Shared", 10, 11)),
-            (10, cid("BBBBBB+Shared")),
+            (9, type0(base2, 10, 11)),
+            (10, cid(base2)),
             (
                 11,
                 tounicode_obj("2 beginbfchar <0002> <0062> <0003> <0061> endbfchar"),

@@ -15,6 +15,25 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.75] - 2026-12-20
+
+### Fixed
+
+- Preserve PDF source paint order in the PPTX page fallback when every
+  positioned block carries `paint_order`. Full-slide background images now stay
+  behind titles painted later, while incomplete-key and authored-slide order is
+  unchanged. On the real 14-page pitch deck, page 4's significantly changed
+  pixel area drops from 28.69% to 4.33%; pages 2, 11, 12 and 14 match the
+  Poppler source render exactly at the comparison resolution.
+- Decode Inter's documented private-use `.case` punctuation and single-arrow
+  aliases as their base Unicode characters. PDF text extraction and Office
+  conversion now emit `+`, `(`, `:`, `>` and `→` instead of private-use tofu;
+  private-use mappings for every other font remain unchanged. Rebuilt Web-font
+  cmaps expose both the legacy private-use slot and its normalized alias.
+- Map Material Icons `trending_down`, `trending_flat` and `trending_up` to the
+  readable Unicode fallbacks `↘`, `→` and `↗` when no Material font is available.
+  Web-font cmaps retain the original icon slots alongside those aliases.
+
 ## [0.126.74] - 2026-12-20
 
 ### Performance

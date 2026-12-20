@@ -405,6 +405,22 @@ content. Fully clipped zero-area text stays addressable in the deep-element view
 but is omitted from reconstructed blocks and converted content instead of
 reappearing as visible text.
 
+**Paint order vs reading order:** reconstructed blocks retain their reading order
+and expose an optional `paint_order` key for their original content-stream z-order.
+The PDF-to-PPTX page fallback stably sorts positioned shapes by this key only when
+every shape has one. Full-slide backgrounds therefore remain behind titles painted
+later; mixed-key pages and authored slide models preserve their existing order.
+
+**Inter private-use punctuation:** [Inter's documented `.case` glyph aliases](https://github.com/rsms/inter/issues/541)
+and single-arrow aliases decode to their base Unicode characters. Text extraction,
+search and Office exports therefore preserve `+`, parentheses, `:`, comparisons
+and `→` instead of leaking font-specific private-use code points. Rebuilt Web
+fonts expose both the legacy private-use slot and its normalized alias, keeping
+old canvas sessions compatible. Unknown aliases and every other font's private-use
+mapping remain untouched. [Material Icons](https://github.com/google/material-design-icons/blob/master/font/MaterialIcons-Regular.codepoints)
+trending down/flat/up use `↘`, `→` and `↗` as readable fallbacks when the Material
+face is unavailable; Web fonts retain both the original icons and these aliases.
+
 **Pattern and shading fidelity:** axial (type 2) and supported radial (type 3)
 shadings stay vector gradients, including both radial radii and `/Extend`.
 Function-based 2-D (type 1) and Gouraud/Coons/tensor mesh (types 4–7) shadings

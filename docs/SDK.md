@@ -420,6 +420,11 @@ reconstructed tables for spreadsheets) — not a rasterised image.
 | `toPdfA()` | PDF/A-2b archival PDF |
 | `toTagged({ pdfUa? })` | tagged (accessible) PDF — `/StructTreeRoot` + marked content + `/MarkInfo`/`/Lang`/`/RoleMap`/`/Alt`, without PDF/A; `pdfUa` adds the PDF/UA-1 identifier. Figures carry the author `/Alt` from `setFigureAlt` when set, else a placeholder |
 
+`toPptx()` preserves the source PDF's paint order when every positioned block
+has reconstruction metadata. Reading order stays unchanged in the model, while
+the DrawingML shape tree places backgrounds, text and vectors at their original
+z-order. Pages with incomplete metadata retain their existing model order.
+
 ### The unified editable model
 
 A **format-neutral document tree** ([`GigaDocument`](#types): sections → pages →

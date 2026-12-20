@@ -190,8 +190,13 @@ Every paint graph is checked with the OpenType boundedness rules. A solid or
 gradient without `PaintGlyph` is sampled over a frame bounded by its composite
 or root `ClipBox`; genuinely unbounded glyphs and empty-only graphs emit nothing.
 Reconstructed blocks also expose an optional `paint_order`; positioned
-exports use it to preserve text/image/vector z-order without changing the reading
-order consumed by Office exporters.
+exports use it to preserve text/image/vector z-order without changing the model's
+reading order. The PDF-to-PPTX fallback emits a fully keyed page in that order,
+so an early full-slide background cannot cover titles painted later. Inter's
+documented private-use case punctuation and single arrows are decoded to their
+base Unicode characters, preventing font-specific tofu in Office conversion.
+Material trending icons use `↘`, `→` and `↗` fallbacks while Web fonts preserve
+the original icon glyphs alongside those aliases.
 
 ## Recipes
 

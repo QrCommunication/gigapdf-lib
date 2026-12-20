@@ -65,6 +65,48 @@ impl ToUnicode {
         self.map.is_empty()
     }
 
+    /// Replace Inter's documented private-use aliases for case-sensitive
+    /// punctuation and arrows with their base Unicode characters. Other fonts'
+    /// private-use mappings remain authoritative.
+    pub fn normalize_inter_private_use(&mut self, base_font: &[u8]) {
+        let base_font = String::from_utf8_lossy(base_font);
+        let name = base_font
+            .rsplit_once('+')
+            .map_or(base_font.as_ref(), |(_, name)| name)
+            .to_ascii_lowercase();
+        if name != "inter" && !name.starts_with("inter-") {
+            return;
+        }
+        self.map_single_chars(inter_private_use_base);
+    }
+
+    /// Use readable Unicode arrow fallbacks for Material Icons' three trending
+    /// glyphs. The original private-use glyph remains available in Web fonts.
+    pub fn normalize_material_icons_private_use(&mut self, base_font: &[u8]) {
+        let base_font = String::from_utf8_lossy(base_font);
+        let name = base_font
+            .rsplit_once('+')
+            .map_or(base_font.as_ref(), |(_, name)| name)
+            .to_ascii_lowercase();
+        if name.starts_with("materialicons") {
+            self.map_single_chars(material_icons_private_use_base);
+        }
+    }
+
+    fn map_single_chars(&mut self, mapper: fn(char) -> Option<char>) {
+        for text in self.map.values_mut() {
+            let mut chars = text.chars();
+            let Some(ch) = chars.next() else {
+                continue;
+            };
+            if chars.next().is_none() {
+                if let Some(base) = mapper(ch) {
+                    *text = base.to_string();
+                }
+            }
+        }
+    }
+
     /// Accumulate this CMap's affine offsets (`unicode - code`) over its
     /// single-scalar, printable-ASCII entries into `acc`. Drives the
     /// document-wide offset used by [`Self::infer_ascii_gaps`] to recover sparse
@@ -747,6 +789,59 @@ impl VerticalMetrics {
                 vy: self.dw2_vy,
             },
         }
+    }
+}
+
+fn inter_private_use_base(ch: char) -> Option<char> {
+    let base = match ch {
+        '\u{E081}' => '(',
+        '\u{E082}' => ')',
+        '\u{E083}' => '[',
+        '\u{E084}' => ']',
+        '\u{E085}' => '{',
+        '\u{E086}' => '}',
+        '\u{E087}' => '@',
+        '\u{E088}' => '-',
+        '\u{E089}' => '\u{2013}',
+        '\u{E08A}' => '\u{2012}',
+        '\u{E08B}' => '\u{2014}',
+        '\u{E08C}' => '\u{2022}',
+        '\u{E08D}' => '\u{25E6}',
+        '\u{E08E}' => '\u{2043}',
+        '\u{E08F}' => '\u{2023}',
+        '\u{E090}' => '\u{25C4}',
+        '\u{E091}' => '\u{25BA}',
+        '\u{E092}' => ':',
+        '\u{E097}' => '<',
+        '\u{E098}' => '>',
+        '\u{E099}' => '\u{2264}',
+        '\u{E09A}' => '\u{2265}',
+        '\u{E09B}' => '=',
+        '\u{E09C}' => '\u{2260}',
+        '\u{E09D}' => '+',
+        '\u{E09E}' => '\u{2212}',
+        '\u{E09F}' => '\u{00D7}',
+        '\u{E0A0}' => '\u{00F7}',
+        '\u{E0A1}' => '\u{00B1}',
+        '\u{E0A2}' => '\u{2248}',
+        '\u{E0A3}' => '~',
+        '\u{E0A4}' => '*',
+        '\u{E1C3}' => '\u{25AA}',
+        '\u{E1D2}' => '\u{2190}',
+        '\u{E1D7}' => '\u{2192}',
+        '\u{E1DC}' => '\u{2194}',
+        '\u{E1E1}' => '\u{00A1}',
+        _ => return None,
+    };
+    Some(base)
+}
+
+fn material_icons_private_use_base(ch: char) -> Option<char> {
+    match ch {
+        '\u{E8E3}' => Some('\u{2198}'),
+        '\u{E8E4}' => Some('\u{2192}'),
+        '\u{E8E5}' => Some('\u{2197}'),
+        _ => None,
     }
 }
 
