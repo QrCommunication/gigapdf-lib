@@ -18478,6 +18478,58 @@ struct PptxHtmlPara {
     html: String,
     bullet: Option<PptxBullet>,
     level: u8,
+    style: ParagraphStyle,
+}
+
+fn pptx_html_paragraph_css(para: &PptxHtmlPara, bulleted: bool) -> String {
+    let mut css = String::new();
+    let margin_left = para.style.indent_left_pt
+        + if bulleted {
+            18.0 * (f64::from(para.level) + 1.0)
+        } else {
+            0.0
+        };
+    let first_line = para.style.first_line_pt + if bulleted { -18.0 } else { 0.0 };
+    if margin_left != 0.0 {
+        css.push_str(&format!("margin-left:{}pt;", fmt_pt(margin_left)));
+    }
+    if first_line != 0.0 {
+        css.push_str(&format!("text-indent:{}pt;", fmt_pt(first_line)));
+    }
+    if para.style.space_before_pt != 0.0 {
+        css.push_str(&format!("margin-top:{}pt;", fmt_pt(para.style.space_before_pt)));
+    }
+    if para.style.space_after_pt != 0.0 {
+        css.push_str(&format!("margin-bottom:{}pt;", fmt_pt(para.style.space_after_pt)));
+    }
+    match para.style.line_height {
+        MLineHeight::Normal => {}
+        MLineHeight::Multiple(value) => css.push_str(&format!("line-height:{};", fmt_pt(value))),
+        MLineHeight::Points(value) => css.push_str(&format!("line-height:{}pt;", fmt_pt(value))),
+    }
+    let align = match para.style.align {
+        MAlign::Left => None,
+        MAlign::Center => Some("center"),
+        MAlign::Right => Some("right"),
+        MAlign::Justify => Some("justify"),
+    };
+    if let Some(align) = align {
+        css.push_str(&format!("text-align:{align};"));
+    }
+    if para.style.direction == Some(model::Direction::Rtl) {
+        css.push_str("direction:rtl;");
+    }
+    css
+}
+
+fn push_pptx_html_para_open(out: &mut String, css: String) {
+    if css.is_empty() {
+        out.push_str("<p>");
+    } else {
+        out.push_str("<p style=\"");
+        out.push_str(&css);
+        out.push_str("\">");
+    }
 }
 
 fn flush_pptx_html_paras(paras: &mut Vec<PptxHtmlPara>, out: &mut String) {
@@ -18490,7 +18542,9 @@ fn flush_pptx_html_paras(paras: &mut Vec<PptxHtmlPara>, out: &mut String) {
     let mut i = 0;
     while i < paras.len() {
         let Some((ordered, marker, start_at)) = classify(paras[i].bullet) else {
-            out.push_str(&format!("<p>{}</p>", paras[i].html));
+            push_pptx_html_para_open(out, pptx_html_paragraph_css(&paras[i], false));
+            out.push_str(&paras[i].html);
+            out.push_str("</p>");
             i += 1;
             continue;
         };
@@ -18512,9 +18566,7 @@ fn flush_pptx_html_paras(paras: &mut Vec<PptxHtmlPara>, out: &mut String) {
             let level = usize::from(para.level.min(8));
             counts[level] += 1;
             let label = pptx_html_marker(marker, counts[level]);
-            out.push_str("<p style=\"margin-left:");
-            out.push_str(&fmt_pt(18.0 * (f64::from(para.level) + 1.0)));
-            out.push_str("pt;text-indent:-18pt\">");
+            push_pptx_html_para_open(out, pptx_html_paragraph_css(para, true));
             esc(&label, out);
             out.push_str(&para.html);
             out.push_str("</p>");
@@ -18666,6 +18718,7 @@ fn pptx_content_paragraph_data(
         html: para.trim().to_string(),
         bullet,
         level: ppr.level,
+        style: ppr.to_style(),
     })
 }
 
@@ -33584,6 +33637,51 @@ mod tests {
         let (body, _) = pptx_body_geom(&zip);
         assert!(body.contains("c. Third"), "{body}");
         assert!(body.contains("d. Fourth"), "{body}");
+    }
+
+    #[test]
+    fn pptx_direct_html_paragraph_properties_reach_style() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            br#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr algn="ctr" marL="457200" indent="-228600" rtl="1"><a:lnSpc><a:spcPct val="150000"/></a:lnSpc><a:spcBef><a:spcPts val="600"/></a:spcBef><a:spcAft><a:spcPts val="1200"/></a:spcAft></a:pPr><a:r><a:t>Styled</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        for expected in [
+            "margin-left:36pt",
+            "text-indent:-18pt",
+            "margin-top:6pt",
+            "margin-bottom:12pt",
+            "line-height:1.5",
+            "text-align:center",
+            "direction:rtl",
+        ] {
+            assert!(body.contains(expected), "missing {expected}: {body}");
+        }
+    }
+
+    #[test]
+    fn pptx_direct_html_bullet_combines_authored_and_marker_indents() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr marL="457200"><a:buChar char="▪"/></a:pPr><a:r><a:t>Indented bullet</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("margin-left:54pt"), "{body}");
+        assert!(body.contains("text-indent:-18pt"), "{body}");
     }
 
     #[test]

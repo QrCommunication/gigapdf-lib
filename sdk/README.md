@@ -162,7 +162,9 @@ counters, including explicit restarts; accepted starts are bounded to
 1…1,000,000. Direct PDF
 rendering also applies the matching layout/master `a:xfrm` when a placeholder
 has no usable transform on the slide, so inherited bullets and geometry share
-the same box as the editable model.
+the same box as the editable model. Direct PDF output also retains paragraph
+alignment, left/first-line indents, point spacing, proportional or fixed leading,
+and RTL direction from `a:pPr`; bullet indentation is added to authored indents.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

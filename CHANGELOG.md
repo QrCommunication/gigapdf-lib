@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.84] - 2026-12-20
+
+### Fixed
+
+- Preserve direct PPTX `a:pPr` paragraph formatting in the direct HTML/PDF path:
+  alignment, left/first-line indents, point spacing, proportional or fixed
+  leading, and right-to-left direction now match the editable model. Bullet
+  marker indents are added to authored indents instead of replacing them.
+
 ## [0.126.83] - 2026-12-20
 
 ### Fixed

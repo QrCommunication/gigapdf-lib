@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.84] - 2026-12-20
+
+### Fixed
+
+- `officeToPdf()` now preserves PPTX `a:pPr` alignment, indents, spacing,
+  line-height and RTL direction in direct HTML/PDF output. Bullet marker
+  indents combine with the authored paragraph indents rather than discarding them.
+
 ## [0.126.83] - 2026-12-20
 
 ### Fixed
