@@ -171,6 +171,8 @@ Layout/master placeholders and master text styles supply the remaining inherited
 paragraph properties using the same priority and idx/type matching as bullets.
 Sparse layout entries merge with master properties field by field, and master
 text styles fill any remaining values; self-closing level entries are supported.
+Paragraph `a:defRPr` supplies default character formatting to every run, with
+field-level `a:rPr` overrides and no stale state for runs without properties.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

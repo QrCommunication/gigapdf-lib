@@ -7820,6 +7820,9 @@ fn pptx_shape_or_textbox(
     let mut in_para = false;
     let mut run = RunStyle::default();
     let mut rpr = PptxRunPr::default();
+    let mut para_default_run = RunStyle::default();
+    let mut def_rpr = PptxRunPr::default();
+    let mut in_def_rpr = false;
     let mut in_text = false;
     // The current paragraph's `a:pPr` (alignment / indent / spacing / bullet),
     // collected while `in_ppr`. Reset at every `a:p`.
@@ -7853,6 +7856,9 @@ fn pptx_shape_or_textbox(
                     in_para = true;
                     para_runs = Vec::new();
                     ppr = PptxParaPr::default();
+                    para_default_run = RunStyle::default();
+                    run = RunStyle::default();
+                    in_def_rpr = false;
                 }
                 // The paragraph properties: alignment/indent/spacing on the open
                 // tag, bullet/spacing in nested children (routed while `in_ppr`).
@@ -7863,8 +7869,20 @@ fn pptx_shape_or_textbox(
                 }
                 "t" if !sc => in_text = true,
                 "br" => para_runs.push(Inline::LineBreak),
+                "r" if !sc => {
+                    run = para_default_run.clone();
+                    pptx_scale_run_size(&mut run, font_scale);
+                }
+                "defRPr" if in_ppr => {
+                    para_default_run = pptx_run_props(&attrs);
+                    def_rpr = PptxRunPr::open();
+                    in_def_rpr = !sc;
+                    if sc {
+                        def_rpr.close(&mut para_default_run, theme, rels);
+                    }
+                }
                 "rPr" => {
-                    run = pptx_run_props(&attrs);
+                    run = pptx_run_props_with_base(&attrs, &para_default_run);
                     pptx_scale_run_size(&mut run, font_scale);
                     rpr = PptxRunPr::open();
                     // A self-closing `<a:rPr/>` carries no colour/link children.
@@ -7872,6 +7890,7 @@ fn pptx_shape_or_textbox(
                         rpr.close(&mut run, theme, rels);
                     }
                 }
+                ln if in_def_rpr => def_rpr.on_open(ln, &attrs),
                 // Any other tag inside an open `a:rPr` (colour / latin / hlink).
                 ln if rpr.active => rpr.on_open(ln, &attrs),
                 // A child of the paragraph properties (bullet / spacing).
@@ -7887,7 +7906,14 @@ fn pptx_shape_or_textbox(
                 "lstStyle" => shape_list_style.on_close("lstStyle"),
                 ln if shape_list_style.active => shape_list_style.on_close(ln),
                 "t" => in_text = false,
+                "defRPr" if in_def_rpr => {
+                    def_rpr.close(&mut para_default_run, theme, rels);
+                    in_def_rpr = false;
+                }
                 "pPr" => in_ppr = false,
+                ln if in_def_rpr => {
+                    def_rpr.on_close(ln);
+                }
                 // Inside an open `a:rPr`: update fill nesting; fold on `</a:rPr>`.
                 ln if rpr.active && rpr.on_close(ln) => rpr.close(&mut run, theme, rels),
                 // Inside the paragraph properties: close a spacing element.
@@ -18807,6 +18833,9 @@ fn pptx_content_paragraph_data(
 ) -> Option<PptxHtmlPara> {
     let mut para = String::new();
     let mut run = RunStyle::default();
+    let mut para_default_run = RunStyle::default();
+    let mut def_rpr = PptxRunPr::default();
+    let mut in_def_rpr = false;
     let mut in_rpr = false;
     let mut in_text = false;
     let mut ppr = PptxParaPr::default();
@@ -18817,13 +18846,28 @@ fn pptx_content_paragraph_data(
             Tok::Open(name, attrs, sc) => match local(&name) {
                 "pPr" => {
                     ppr = PptxParaPr::from_attrs(&attrs);
+                    para_default_run = RunStyle::default();
+                    run = RunStyle::default();
                     in_ppr = !sc;
+                }
+                "r" if !sc => {
+                    run = para_default_run.clone();
+                    pptx_scale_run_size(&mut run, font_scale);
+                }
+                "defRPr" if in_ppr => {
+                    para_default_run = pptx_run_props(&attrs);
+                    def_rpr = PptxRunPr::open();
+                    in_def_rpr = !sc;
+                    if sc {
+                        def_rpr.close(&mut para_default_run, theme, &BTreeMap::new());
+                    }
                 }
                 "rPr" => {
                     in_rpr = !sc;
-                    run = pptx_run_props(&attrs);
+                    run = pptx_run_props_with_base(&attrs, &para_default_run);
                     pptx_scale_run_size(&mut run, font_scale);
                 }
+                ln if in_def_rpr => def_rpr.on_open(ln, &attrs),
                 "srgbClr" if in_rpr => {
                     if let Some(v) = attr(&attrs, "val") {
                         if is_hex6(v) {
@@ -18852,8 +18896,15 @@ fn pptx_content_paragraph_data(
             Tok::Close(name) => match local(&name) {
                 "t" => in_text = false,
                 "rPr" => in_rpr = false,
+                "defRPr" if in_def_rpr => {
+                    def_rpr.close(&mut para_default_run, theme, &BTreeMap::new());
+                    in_def_rpr = false;
+                }
                 "pPr" => in_ppr = false,
                 "p" => break,
+                ln if in_def_rpr => {
+                    def_rpr.on_close(ln);
+                }
                 ln if in_ppr => ppr.on_close(ln),
                 _ => {}
             },
@@ -18882,7 +18933,7 @@ fn pptx_content_paragraph_data(
     })
 }
 
-/// Streaming state for one PPTX `a:rPr` run-properties subtree: the run's fill
+/// Streaming state for one PPTX `a:rPr` / `a:defRPr` run-properties subtree: the run's fill
 /// colour (the `a:solidFill`, or — as a graceful fallback — the FIRST stop of an
 /// `a:gradFill`), its `a:highlight` colour, its `a:latin` typeface, and its
 /// `a:hlinkClick` target. A child `a:srgbClr`/`a:schemeClr` is only taken when it
@@ -19007,26 +19058,43 @@ impl PptxRunPr {
 /// any value other than `none` underlines; `a:rPr@strike` is `ST_TextStrikeType`
 /// (`sngStrike`/`dblStrike`), both folding to the model's single strike flag.
 fn pptx_run_props(attrs: &[(String, String)]) -> RunStyle {
-    RunStyle {
-        bold: matches!(attr(attrs, "b"), Some("1")),
-        italic: matches!(attr(attrs, "i"), Some("1")),
-        underline: matches!(attr(attrs, "u"), Some(u) if !u.eq_ignore_ascii_case("none")),
-        strike: matches!(attr(attrs, "strike"), Some("sngStrike" | "dblStrike")),
-        size_half_pt: attr(attrs, "sz")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|sz| sz / 50.0), // hundredths-pt → half-pt
-        vertical_align: pptx_vert_align(attr(attrs, "baseline")),
-        // `a:rPr@spc` is letter spacing in hundredths of a point.
-        letter_spacing: attr(attrs, "spc")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .map(|c| c / 100.0),
-        // `a:rPr@cap`: `all` → the CharStyle `caps` display transform (the
-        // model run keeps its original casing; the HTML string path still
-        // uppercases at push, see `push_run_text`); `small` → `small_caps`.
-        caps: matches!(attr(attrs, "cap"), Some("all")),
-        small_caps: matches!(attr(attrs, "cap"), Some("small")),
-        ..RunStyle::default()
+    pptx_run_props_with_base(attrs, &RunStyle::default())
+}
+
+fn pptx_run_props_with_base(attrs: &[(String, String)], base: &RunStyle) -> RunStyle {
+    let mut run = base.clone();
+    if let Some(value) = attr(attrs, "b") {
+        run.bold = matches!(value, "1" | "true");
     }
+    if let Some(value) = attr(attrs, "i") {
+        run.italic = matches!(value, "1" | "true");
+    }
+    if let Some(value) = attr(attrs, "u") {
+        run.underline = !value.eq_ignore_ascii_case("none");
+    }
+    if let Some(value) = attr(attrs, "strike") {
+        run.strike = matches!(value, "sngStrike" | "dblStrike");
+    }
+    if let Some(size) = attr(attrs, "sz")
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(|sz| sz / 50.0)
+    {
+        run.size_half_pt = Some(size);
+    }
+    if attr(attrs, "baseline").is_some() {
+        run.vertical_align = pptx_vert_align(attr(attrs, "baseline"));
+    }
+    if let Some(spacing) = attr(attrs, "spc")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .map(|c| c / 100.0)
+    {
+        run.letter_spacing = Some(spacing);
+    }
+    if let Some(cap) = attr(attrs, "cap") {
+        run.caps = cap == "all";
+        run.small_caps = cap == "small";
+    }
+    run
 }
 
 /// Parse an `a:normAutofit@fontScale` value — the shrink-to-fit factor
@@ -19044,10 +19112,9 @@ fn pptx_font_scale(attrs: &[(String, String)]) -> Option<f64> {
     (scale > 0.0 && scale != 1.0).then_some(scale)
 }
 
-/// Apply a text body's `normAutofit` font scale to one run's explicit size
-/// (PowerPoint renders every run of the shape at `size × scale`). A run with
-/// no explicit `@sz` keeps the inherited/default size unscaled — a lean
-/// approximation, since the walkers don't resolve placeholder-inherited sizes.
+/// Apply a text body's `normAutofit` font scale to the resolved run size, whether
+/// it came from `a:rPr` or the paragraph's `a:defRPr`. Deeper placeholder-inherited
+/// sizes remain unscaled — a lean approximation, since those sizes are not resolved.
 fn pptx_scale_run_size(run: &mut RunStyle, scale: Option<f64>) {
     if let (Some(s), Some(sz)) = (scale, run.size_half_pt.as_mut()) {
         *sz *= s;
@@ -34212,6 +34279,49 @@ mod tests {
             BlockKind::Paragraph(p) => &p.runs,
             other => panic!("expected a Paragraph, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pptx_model_paragraph_default_run_properties_with_explicit_overrides() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr><a:defRPr b="1" i="1" sz="3200" spc="150" cap="all"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:latin typeface="Arial"/></a:defRPr></a:pPr><a:r><a:t>Default</a:t></a:r><a:r><a:rPr b="0" sz="1800"/><a:t>Explicit</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let runs = first_textbox_runs(&slide.shapes[0]);
+        let Inline::Run(default) = &runs[0] else { panic!("expected a run") };
+        assert!(default.style.bold);
+        assert!(default.style.italic);
+        assert_eq!(default.style.size_pt, 32.0);
+        assert_eq!(default.style.color, Some([17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0]));
+        assert_eq!(default.style.family, "Arial");
+        assert_eq!(default.style.letter_spacing_pt, 1.5);
+        assert!(default.style.caps);
+        let Inline::Run(explicit) = &runs[1] else { panic!("expected a run") };
+        assert!(!explicit.style.bold);
+        assert!(explicit.style.italic);
+        assert_eq!(explicit.style.size_pt, 18.0);
+        assert_eq!(explicit.style.color, default.style.color);
+        assert_eq!(explicit.style.family, "Arial");
+        assert!(explicit.style.caps);
+    }
+
+    #[test]
+    fn pptx_direct_html_paragraph_default_run_properties_with_explicit_overrides() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr><a:defRPr b="1" i="1" sz="3200" spc="150" cap="all"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:latin typeface="Arial"/></a:defRPr></a:pPr><a:r><a:t>Default</a:t></a:r><a:r><a:rPr b="0" sz="1800"/><a:t>Explicit</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("font-weight:bold;font-style:italic;font-size:32pt;color:#112233;letter-spacing:1.5pt;font-family:Arial;"), "{body}");
+        assert!(body.contains("font-style:italic;font-size:18pt;color:#112233;letter-spacing:1.5pt;font-family:Arial;"), "{body}");
+        assert!(body.contains("DEFAULT</span>"), "{body}");
+        assert!(body.contains("EXPLICIT</span>"), "{body}");
     }
 
     #[test]

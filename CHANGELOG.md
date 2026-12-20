@@ -15,6 +15,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.89] - 2026-12-20
+
+### Fixed
+
+- Apply PPTX paragraph `a:pPr/a:defRPr` character defaults in editable-model and
+  direct-PDF imports. Runs without `a:rPr` start from those defaults instead of
+  stale state; partial run properties override only declared fields, including
+  explicit false booleans, while colour, highlight, typeface, spacing and cap
+  settings survive. Resolved default sizes receive the body autofit scale once.
+
 ## [0.126.88] - 2026-12-20
 
 ### Fixed
