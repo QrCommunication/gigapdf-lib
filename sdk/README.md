@@ -196,7 +196,8 @@ so an early full-slide background cannot cover titles painted later. Inter's
 documented private-use case punctuation and single arrows are decoded to their
 base Unicode characters, preventing font-specific tofu in Office conversion.
 Material trending icons use `↘`, `→` and `↗` fallbacks while Web fonts preserve
-the original icon glyphs alongside those aliases.
+the original icon glyphs alongside those aliases. Angle-only DrawingML diagonal
+gradients use their full projected anchor-rectangle range during PDF rendering.
 
 ## Recipes
 

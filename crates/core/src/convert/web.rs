@@ -904,7 +904,10 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
     // natively, so every stop renders instead of the flat first-stop fallback.
     // Ids are scoped per inline `<svg>`, so a fixed `g` is collision-free.
     let (defs, fill) = match shape.fill_gradient.as_ref().filter(|g| g.stops.len() >= 2) {
-        Some(g) => (svg_gradient_defs(g), " fill=\"url(#g)\"".to_string()),
+        Some(g) => (
+            svg_gradient_defs(g, width, height),
+            " fill=\"url(#g)\"".to_string(),
+        ),
         None => (String::new(), format!(" fill=\"{}\"", svg_fill(shape.fill))),
     };
     let mut paint = fill;
@@ -1029,13 +1032,16 @@ fn css_linear_gradient(g: &crate::model::Gradient) -> String {
 
 /// A model [`Gradient`](crate::model::Gradient) as an SVG
 /// `<defs><linearGradient id="g">…</linearGradient></defs>` block for an inline
-/// shape `<svg>`. The gradient axis uses objectBoundingBox units (the SVG
-/// default), so it needs no box size: the direction comes from the model angle —
-/// DrawingML degrees clockwise from +X (`0` = left→right, `90` = top→bottom),
-/// which matches the shape SVG's own Y-down orientation, so the unit direction is
-/// `(cos θ, sin θ)` and the line is centred and spans the box. Each stop keeps
-/// its position (as a fraction) and colour, with `stop-opacity` for alpha < 1.
-fn svg_gradient_defs(g: &crate::model::Gradient) -> String {
+/// shape `<svg>`. The serialized axis uses objectBoundingBox fractions; the
+/// physical box size is still needed to derive DrawingML's projected range.
+/// The direction comes from the model angle — DrawingML degrees clockwise from
+/// +X (`0` = left→right, `90` = top→bottom), which matches the shape SVG's own
+/// Y-down orientation, so the unit direction is `(cos θ, sin θ)`. Without an
+/// exact axis, a centred parallel line extends to the anchor rectangle corners'
+/// minimum/maximum projections on that direction.
+/// Each stop keeps its position (as a fraction) and colour, with `stop-opacity`
+/// for alpha < 1.
+fn svg_gradient_defs(g: &crate::model::Gradient, width: f64, height: f64) -> String {
     if let Some(radial) = &g.radial {
         let mut stops = String::new();
         for s in &g.stops {
@@ -1067,7 +1073,33 @@ fn svg_gradient_defs(g: &crate::model::Gradient) -> String {
         None => {
             let theta = g.angle_deg.to_radians();
             let (dx, dy) = (theta.cos(), theta.sin());
-            (0.5 - 0.5 * dx, 0.5 - 0.5 * dy, 0.5 + 0.5 * dx, 0.5 + 0.5 * dy)
+            let w = width.max(1.0);
+            let h = height.max(1.0);
+            let mut min_projection = f64::INFINITY;
+            let mut max_projection = f64::NEG_INFINITY;
+            for (x, y) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                let projection = x * dx + y * dy;
+                min_projection = min_projection.min(projection);
+                max_projection = max_projection.max(projection);
+            }
+            let center = (w * 0.5, h * 0.5);
+            let center_projection = center.0 * dx + center.1 * dy;
+            let start_offset = min_projection - center_projection;
+            let end_offset = max_projection - center_projection;
+            let start = (
+                center.0 + dx * start_offset,
+                center.1 + dy * start_offset,
+            );
+            let end = (center.0 + dx * end_offset, center.1 + dy * end_offset);
+            let clean_zero = |value: f64| {
+                if value.abs() < 1e-9 { 0.0 } else { value }
+            };
+            (
+                clean_zero(start.0 / w),
+                clean_zero(start.1 / h),
+                clean_zero(end.0 / w),
+                clean_zero(end.1 / h),
+            )
         }
     };
     let mut stops = String::new();
@@ -2301,6 +2333,90 @@ mod tests {
         assert!(
             content.contains("scn"),
             "gradient renders as a pattern fill (multiple colours):\n{content}"
+        );
+    }
+
+    #[test]
+    fn diagonal_gradient_axis_covers_drawingml_anchor_rectangle() {
+        use crate::model::{Gradient, GradientStop, Shape};
+        let shape = Shape {
+            segments: vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(100.0, 100.0),
+                PathSeg::Line(0.0, 100.0),
+                PathSeg::Close,
+            ],
+            fill: Some([1.0, 0.0, 0.0]),
+            fill_gradient: Some(Gradient {
+                axis: None,
+                angle_deg: 315.0,
+                stops: vec![
+                    GradientStop {
+                        pos: 0.0,
+                        color: [1.0, 0.0, 0.0],
+                        alpha: 1.0,
+                    },
+                    GradientStop {
+                        pos: 1.0,
+                        color: [0.0, 0.0, 1.0],
+                        alpha: 1.0,
+                    },
+                ],
+                radial: None,
+            }),
+            ..Shape::default()
+        };
+        let doc = doc_with_blocks(vec![Block {
+            kind: BlockKind::Shape(shape),
+            ..Default::default()
+        }]);
+        let html = html_from_model(&doc);
+        assert!(
+            html.contains("<linearGradient id=\"g\" x1=\"0\" y1=\"1\" x2=\"1\" y2=\"0\">"),
+            "315° spans the bottom-left → top-right anchor corners: {html}"
+        );
+    }
+
+    #[test]
+    fn shallow_gradient_axis_preserves_angle_on_wide_rectangle() {
+        use crate::model::{Gradient, GradientStop, Shape};
+        let shape = Shape {
+            segments: vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(200.0, 0.0),
+                PathSeg::Line(200.0, 100.0),
+                PathSeg::Line(0.0, 100.0),
+                PathSeg::Close,
+            ],
+            fill: Some([1.0, 0.0, 0.0]),
+            fill_gradient: Some(Gradient {
+                axis: None,
+                angle_deg: 30.0,
+                stops: vec![
+                    GradientStop {
+                        pos: 0.0,
+                        color: [1.0, 0.0, 0.0],
+                        alpha: 1.0,
+                    },
+                    GradientStop {
+                        pos: 1.0,
+                        color: [0.0, 0.0, 1.0],
+                        alpha: 1.0,
+                    },
+                ],
+                radial: None,
+            }),
+            ..Shape::default()
+        };
+        let doc = doc_with_blocks(vec![Block {
+            kind: BlockKind::Shape(shape),
+            ..Default::default()
+        }]);
+        let html = html_from_model(&doc);
+        assert!(
+            html.contains("x1=\"0.017\" y1=\"-0.058\" x2=\"0.983\" y2=\"1.058\""),
+            "30° stays parallel to DrawingML and covers the projected range: {html}"
         );
     }
 

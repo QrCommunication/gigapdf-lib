@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.76] - 2026-12-20
+
+### Fixed
+
+- Restore DrawingML diagonal-gradient geometry using projected anchor-rectangle
+  corners and the shape aspect ratio. Angle-only PPTX imports no longer shorten
+  the SVG gradient axis; captured PDF axes and stop colours stay stable.
+
 ## [0.126.75] - 2026-12-20
 
 ### Fixed

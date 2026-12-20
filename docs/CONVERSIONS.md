@@ -436,6 +436,11 @@ editable vector meshes, parametric colour functions, or repeated vector tiles.
 A failed rasterisation keeps the representative flat paint rather than dropping
 the path.
 
+Angle-only DrawingML linear gradients use the anchor rectangle's projected
+minimum/maximum corners as their SVG axis, with physical aspect ratio preserved.
+This matches PowerPoint's diagonal range instead of shortening the axis around
+the centre. An exact PDF shading axis still takes precedence.
+
 **Dash and line fidelity:** `/d` arrays and phase are evaluated continuously
 across each subpath, so on/off runs and gaps survive instead of becoming a solid
 stroke. Nonzero phase is stored as optional `Shape.dash_phase` and
