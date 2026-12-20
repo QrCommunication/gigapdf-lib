@@ -597,13 +597,19 @@ fn char_style(style: &Style) -> CharStyle {
         vertical_align: match style.valign {
             crate::html::css::VShift::Super => crate::model::VAlign::Super,
             crate::html::css::VShift::Sub => crate::model::VAlign::Sub,
+            crate::html::css::VShift::Points(v) if v > 0.0 => crate::model::VAlign::Super,
+            crate::html::css::VShift::Points(v) if v < 0.0 => crate::model::VAlign::Sub,
             _ => crate::model::VAlign::Baseline,
+        },
+        baseline_shift_pt: match style.valign {
+            crate::html::css::VShift::Points(v) if v.is_finite() && v != 0.0 => Some(v),
+            _ => None,
         },
         letter_spacing_pt: style.letter_spacing,
         hidden: style.hidden || style.display == Display::None,
-        // Additive display-transform / metrics fields (caps, small_caps,
-        // baseline shift, char scale, kerning) default off — the HTML
-        // importer's computed Style has no counterparts for them yet.
+        // Remaining additive display-transform / metrics fields (caps,
+        // small_caps, char scale, kerning) default off — the HTML importer's
+        // computed Style has no counterparts for them yet.
         ..CharStyle::default()
     }
 }
@@ -823,7 +829,7 @@ mod tests {
         let doc = model_of(
             "<table><colgroup><col style=\"width:42pt\"><col span=\"2\" width=\"24\"></colgroup>\
              <tr><td><p><span style=\"letter-spacing:2pt\">wide</span><sup>2</sup>\
-             <sub>x</sub><span style=\"visibility:hidden\">hide</span></p></td></tr></table>",
+             <sub>x</sub><span style=\"font-size:20pt;vertical-align:8.5pt\">up</span><span style=\"font-size:20pt;vertical-align:-37.5%\">down</span><span style=\"visibility:hidden\">hide</span></p></td></tr></table>",
         );
         let t = match &blocks(&doc)[0].kind {
             BlockKind::Table(t) => t,
@@ -845,6 +851,20 @@ mod tests {
         assert!(
             para.runs.iter().any(|i| matches!(i, Inline::Run(r) if r.text == "x" && r.style.vertical_align == crate::model::VAlign::Sub)),
             "sub survives in CharStyle"
+        );
+        assert!(
+            para.runs.iter().any(|i| matches!(i, Inline::Run(r)
+                if r.text == "up"
+                    && r.style.vertical_align == crate::model::VAlign::Super
+                    && r.style.baseline_shift_pt == Some(8.5))),
+            "point vertical-align survives with its sign and magnitude"
+        );
+        assert!(
+            para.runs.iter().any(|i| matches!(i, Inline::Run(r)
+                if r.text == "down"
+                    && r.style.vertical_align == crate::model::VAlign::Sub
+                    && r.style.baseline_shift_pt == Some(-7.5))),
+            "percentage vertical-align resolves against the run font size"
         );
         assert!(
             para.runs

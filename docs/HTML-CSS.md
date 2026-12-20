@@ -262,7 +262,7 @@ inline `style`**. Inheritance works for the inherited properties below.
 | `letter-spacing` | length | extra space between characters |
 | `word-spacing` | length | extra space between words |
 | `line-height` | unitless multiplier, length, or `%` | |
-| `vertical-align` | `super`, `sub`, length (inline); `top`, `middle`, `bottom` (table cells) | |
+| `vertical-align` | `super`, `sub`, length or percentage (inline; retained as `baseline_shift_pt` by `htmlToModel()`); `top`, `middle`, `bottom` (table cells) | |
 | `direction` | `ltr` (default), `rtl` | line-level reordering + right alignment; no mixed/bidirectional reflow |
 | `white-space` | `pre*` preserves whitespace/newlines; else collapses | |
 

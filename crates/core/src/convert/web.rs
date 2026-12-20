@@ -30,7 +30,7 @@ use crate::content::vector::PathSeg;
 use crate::model::CellValue;
 use crate::model::{
     Align, Block, BlockKind, Cell, CellVAlign, CharStyle, CodeBlock, Document, ImageRef, Inline,
-    LinkTarget, List, ListMarker, Paragraph, Shape, Sheet, SheetBlock, Slide, SlideBlock, Table,
+    LinkTarget, List, ListMarker, Paragraph, Shape, Sheet, SheetBlock, Slide, SlideBlock, Table, VAlign,
 };
 
 /// Convert a unified [`Document`] to **semantic, reflowable** HTML: headings
@@ -579,6 +579,18 @@ fn char_style_css(style: &CharStyle) -> String {
             q(g),
             q(b)
         ));
+    }
+    if let Some(shift) = style
+        .baseline_shift_pt
+        .filter(|v| v.is_finite() && *v != 0.0)
+    {
+        css.push_str(&format!(";vertical-align:{}pt", n(shift)));
+    } else {
+        match style.vertical_align {
+            VAlign::Super => css.push_str(";vertical-align:super"),
+            VAlign::Sub => css.push_str(";vertical-align:sub"),
+            VAlign::Baseline => {}
+        }
     }
     if style.letter_spacing_pt != 0.0 {
         css.push_str(&format!(";letter-spacing:{}pt", n(style.letter_spacing_pt)));
@@ -2793,6 +2805,79 @@ mod tests {
             "decorations: {css}"
         );
         assert!(css.contains("color:#"), "colour: {css}");
+    }
+
+    #[test]
+    fn model_html_and_pdf_preserve_exact_baseline_shift() {
+        let positioned = |text: &str, shift: f64, vertical_align| {
+            Inline::Run(InlineRun {
+                text: text.to_string(),
+                style: CharStyle {
+                    size_pt: 20.0,
+                    vertical_align,
+                    baseline_shift_pt: Some(shift),
+                    ..CharStyle::default()
+                },
+                source_index: None,
+                width_pt: None,
+            })
+        };
+        let mut base = para("Base ");
+        let BlockKind::Paragraph(paragraph) = &mut base.kind else {
+            unreachable!()
+        };
+        if let Inline::Run(run) = &mut paragraph.runs[0] {
+            run.style.size_pt = 20.0;
+        }
+        paragraph.runs.push(positioned(
+            "Raised",
+            8.5,
+            crate::model::VAlign::Super,
+        ));
+        paragraph.runs.push(positioned(
+            " Lowered",
+            -7.5,
+            crate::model::VAlign::Sub,
+        ));
+        let doc = doc_with_blocks(vec![base]);
+        let html = html_from_model(&doc);
+        assert!(html.contains("vertical-align:8.5pt"), "{html}");
+        assert!(html.contains("vertical-align:-7.5pt"), "{html}");
+        assert!(!html.contains("vertical-align:super"), "{html}");
+        assert!(!html.contains("vertical-align:sub"), "{html}");
+        let back = crate::convert::html_to_model(&html);
+        let json = back.to_json();
+        assert!(json.contains("\"baseline_shift_pt\":8.5"), "{json}");
+        assert!(json.contains("\"baseline_shift_pt\":-7.5"), "{json}");
+
+        let pdf = crate::convert::reverse::html_to_pdf(&html);
+        let opened = crate::Document::open(&pdf).expect("valid pdf");
+        let elements = opened.page_text_elements(1);
+        let find = |needle: &str| {
+            elements
+                .iter()
+                .find(|element| element.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {elements:?}"))
+        };
+        let base_y = find("Base").y;
+        let raised_y = find("Raised").y;
+        let lowered_y = find("Lowered").y;
+        assert!((raised_y - base_y - 8.5).abs() < 0.75, "{base_y} {raised_y}");
+        assert!((base_y - lowered_y - 7.5).abs() < 0.75, "{base_y} {lowered_y}");
+    }
+
+    #[test]
+    fn char_style_css_preserves_categorical_baseline_fallback() {
+        let raised = char_style_css(&CharStyle {
+            vertical_align: crate::model::VAlign::Super,
+            ..CharStyle::default()
+        });
+        assert!(raised.contains("vertical-align:super"), "{raised}");
+        let lowered = char_style_css(&CharStyle {
+            vertical_align: crate::model::VAlign::Sub,
+            ..CharStyle::default()
+        });
+        assert!(lowered.contains("vertical-align:sub"), "{lowered}");
     }
 
     #[test]

@@ -184,6 +184,9 @@ it, direct HTML paints the point displacement without shrinking the authored
 font, and PPTX/DOCX/ODT/ODP exports re-emit it without stacking categorical and
 precise offsets. Numeric ODF `style:text-position` percentages re-import as the
 same point displacement, with `100%` glyph scale preserved on export.
+`modelToHtml()` and `modelToPdf()` apply the exact offset (or the categorical
+super/subscript fallback), while `htmlToModel()` retains CSS point and
+percentage `vertical-align` values through the editable round-trip.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

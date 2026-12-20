@@ -15,6 +15,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.96] - 2026-12-20
+
+### Fixed
+
+- Preserve `baseline_shift_pt` through semantic `modelToHtml()` and
+  `modelToPdf()`, with categorical super/subscript fallbacks when no precise
+  offset exists. `htmlToModel()` now retains point and percentage
+  `vertical-align` values as signed point displacements, closing the editable
+  model → HTML → model round-trip.
+
 ## [0.126.95] - 2026-12-20
 
 ### Fixed

@@ -131,6 +131,45 @@ describe("model importers (production WASM)", () => {
     }
   });
 
+  it("HTML and PDF preserve exact model baseline shifts through production WASM", () => {
+    const model = giga.txtToModel("Base ");
+    const block = model.sections[0]?.pages[0]?.blocks[0];
+    expect(block?.kind.t).toBe("paragraph");
+    if (block?.kind.t !== "paragraph") throw new Error("paragraph expected");
+    const base = block.kind.v.runs[0];
+    expect(base?.t).toBe("run");
+    if (base?.t !== "run") throw new Error("run expected");
+    base.v.style.size_pt = 20;
+    const raised = structuredClone(base);
+    raised.v.text = "Raised";
+    raised.v.style.valign = "super";
+    raised.v.style.baseline_shift_pt = 8.5;
+    const lowered = structuredClone(base);
+    lowered.v.text = " Lowered";
+    lowered.v.style.valign = "sub";
+    lowered.v.style.baseline_shift_pt = -7.5;
+    block.kind.v.runs = [base, raised, lowered];
+
+    const html = giga.modelToHtml(model);
+    expect(html).toContain("vertical-align:8.5pt");
+    expect(html).toContain("vertical-align:-7.5pt");
+    const json = JSON.stringify(giga.htmlToModel(html));
+    expect(json).toContain('"baseline_shift_pt":8.5');
+    expect(json).toContain('"baseline_shift_pt":-7.5');
+
+    const doc = giga.open(giga.modelToPdf(model));
+    const elements = doc.textElements(1);
+    const baseY = elements.find((element) => element.text.includes("Base"))?.y;
+    const raisedY = elements.find((element) => element.text.includes("Raised"))?.y;
+    const loweredY = elements.find((element) => element.text.includes("Lowered"))?.y;
+    expect(baseY).toBeDefined();
+    expect(raisedY).toBeDefined();
+    expect(loweredY).toBeDefined();
+    expect(raisedY! - baseY!).toBeCloseTo(8.5, 0);
+    expect(baseY! - loweredY!).toBeCloseTo(7.5, 0);
+    doc.close();
+  });
+
   it("gradients expose the exact PDF axis alongside the angle fallback", () => {
     const gradient: GigaGradient = {
       stops: [
