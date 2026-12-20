@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.85] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` now preserves PPTX `a:pPr@marR` in `indent_right_pt`, and
+  `officeToPdf()` applies the same value as `margin-right` in direct output.
+
 ## [0.126.84] - 2026-12-20
 
 ### Fixed

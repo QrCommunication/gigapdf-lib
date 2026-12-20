@@ -7450,7 +7450,7 @@ enum PptxBullet {
 /// `a:lnSpc`/`a:buChar`/`a:buAutoNum`/`a:buNone` refine it). Folded into a model
 /// [`ParagraphStyle`] (+ a level and an optional [`PptxBullet`]) on close.
 ///
-/// Distances are EMU (`@marL`/`@indent`) or hundredths-of-a-point (`a:spcPts@val`,
+/// Distances are EMU (`@marL`/`@marR`/`@indent`) or hundredths-of-a-point (`a:spcPts@val`,
 /// → points); `a:spcPct@val` is thousandths of a percent (`100000` = 100%).
 #[derive(Default)]
 struct PptxParaPr {
@@ -7458,6 +7458,8 @@ struct PptxParaPr {
     align: Option<MAlign>,
     /// `a:pPr@marL` (EMU → points): the paragraph's left indent.
     indent_left: Option<f64>,
+    /// `a:pPr@marR` (EMU → points): the paragraph's right indent.
+    indent_right: Option<f64>,
     /// `a:pPr@indent` (EMU → points): the first-line indent (negative = hanging).
     first_line: Option<f64>,
     /// `a:pPr@lvl` (0-based nesting level; default 0).
@@ -7481,11 +7483,12 @@ struct PptxParaPr {
 }
 
 impl PptxParaPr {
-    /// Seed from the `a:pPr` open-tag attributes (`@algn`/`@marL`/`@indent`/`@lvl`).
+    /// Seed from the `a:pPr` open-tag attributes (`@algn`/`@marL`/`@marR`/`@indent`/`@lvl`).
     fn from_attrs(attrs: &[(String, String)]) -> Self {
         PptxParaPr {
             align: attr(attrs, "algn").and_then(pptx_align),
             indent_left: attr(attrs, "marL").and_then(emu_to_pt),
+            indent_right: attr(attrs, "marR").and_then(emu_to_pt),
             first_line: attr(attrs, "indent").and_then(emu_to_pt),
             level: attr(attrs, "lvl")
                 .and_then(|v| v.trim().parse::<u8>().ok())
@@ -7556,7 +7559,7 @@ impl PptxParaPr {
             space_before_pt: self.space_before.unwrap_or(0.0),
             space_after_pt: self.space_after.unwrap_or(0.0),
             indent_left_pt: self.indent_left.unwrap_or(0.0),
-            indent_right_pt: 0.0,
+            indent_right_pt: self.indent_right.unwrap_or(0.0),
             first_line_pt: self.first_line.unwrap_or(0.0),
             line_height: self.line_height.unwrap_or_default(),
             direction: self.rtl.then_some(model::Direction::Rtl),
@@ -18492,6 +18495,12 @@ fn pptx_html_paragraph_css(para: &PptxHtmlPara, bulleted: bool) -> String {
     let first_line = para.style.first_line_pt + if bulleted { -18.0 } else { 0.0 };
     if margin_left != 0.0 {
         css.push_str(&format!("margin-left:{}pt;", fmt_pt(margin_left)));
+    }
+    if para.style.indent_right_pt != 0.0 {
+        css.push_str(&format!(
+            "margin-right:{}pt;",
+            fmt_pt(para.style.indent_right_pt)
+        ));
     }
     if first_line != 0.0 {
         css.push_str(&format!("text-indent:{}pt;", fmt_pt(first_line)));
@@ -33649,12 +33658,13 @@ mod tests {
         );
         z.add_stored(
             "ppt/slides/slide1.xml",
-            br#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr algn="ctr" marL="457200" indent="-228600" rtl="1"><a:lnSpc><a:spcPct val="150000"/></a:lnSpc><a:spcBef><a:spcPts val="600"/></a:spcBef><a:spcAft><a:spcPts val="1200"/></a:spcAft></a:pPr><a:r><a:t>Styled</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            br#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr algn="ctr" marL="457200" marR="228600" indent="-228600" rtl="1"><a:lnSpc><a:spcPct val="150000"/></a:lnSpc><a:spcBef><a:spcPts val="600"/></a:spcBef><a:spcAft><a:spcPts val="1200"/></a:spcAft></a:pPr><a:r><a:t>Styled</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
         );
         let zip = read_zip(&z.finish());
         let (body, _) = pptx_body_geom(&zip);
         for expected in [
             "margin-left:36pt",
+            "margin-right:18pt",
             "text-indent:-18pt",
             "margin-top:6pt",
             "margin-bottom:12pt",
@@ -34039,13 +34049,13 @@ mod tests {
 
     #[test]
     fn pptx_model_paragraph_align_indent_spacing_reach_style() {
-        // `a:pPr@algn="ctr"`/`@marL`/`@indent` and `a:spcBef`/`a:spcAft`/`a:lnSpc`
+        // `a:pPr@algn="ctr"`/`@marL`/`@marR`/`@indent` and `a:spcBef`/`a:spcAft`/`a:lnSpc`
         // lower onto the paragraph's `ParagraphStyle` — it is no longer the default.
         let slide = pptx_model_slide(
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
               <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm></p:spPr>
                 <p:txBody><a:p>
-                  <a:pPr algn="ctr" marL="457200" indent="-228600">
+                  <a:pPr algn="ctr" marL="457200" marR="228600" indent="-228600">
                     <a:lnSpc><a:spcPct val="150000"/></a:lnSpc>
                     <a:spcBef><a:spcPts val="600"/></a:spcBef>
                     <a:spcAft><a:spcPts val="1200"/></a:spcAft>
@@ -34066,6 +34076,11 @@ mod tests {
             (para.style.indent_left_pt - 36.0).abs() < 1e-6,
             "marL 457200 EMU → 36pt, got {}",
             para.style.indent_left_pt
+        );
+        assert!(
+            (para.style.indent_right_pt - 18.0).abs() < 1e-6,
+            "marR 228600 EMU → 18pt, got {}",
+            para.style.indent_right_pt
         );
         assert!(
             (para.style.first_line_pt + 18.0).abs() < 1e-6,
