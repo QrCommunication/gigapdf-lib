@@ -155,7 +155,10 @@ PPTX paragraphs without an explicit bullet inherit it from their matching layout
 placeholder's `a:lstStyle`, then the master placeholder or `p:txStyles`
 title/body/other style. Resolution covers all nine levels, with layout entries
 winning per level before index/type specificity. Direct `a:buChar`/`a:buAutoNum`
-wins, and `a:buNone` deliberately suppresses the inherited marker.
+wins, and `a:buNone` deliberately suppresses the inherited marker. Direct PDF
+rendering also applies the matching layout/master `a:xfrm` when a placeholder
+has no usable transform on the slide, so inherited bullets and geometry share
+the same box as the editable model.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

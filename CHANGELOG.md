@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.81] - 2026-12-20
+
+### Fixed
+
+- Apply inherited layout/master placeholder geometry in the direct PPTX HTML/PDF
+  renderer when the slide shape has no usable transform of its own. The editable
+  model and direct output now use the same absolute box; explicit slide geometry
+  remains authoritative.
+
 ## [0.126.80] - 2026-12-20
 
 ### Fixed

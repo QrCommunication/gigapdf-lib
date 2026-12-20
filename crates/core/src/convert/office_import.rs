@@ -18003,6 +18003,13 @@ fn pptx_shape(
         }
     }
 
+    if have_ph && (!have_xfrm || !xfrm.is_placed()) {
+        if let Some(inherited) = ph.as_ref().and_then(|key| inherit.lookup(key)) {
+            xfrm = inherited;
+            have_xfrm = true;
+        }
+    }
+
     flush_pptx_html_paras(&mut pending_paras, &mut body);
 
     // A chart graphic frame: lower the chart part to its native vector figure
@@ -33314,6 +33321,38 @@ mod tests {
         let (body, _) = pptx_body_geom(&zip);
         assert_eq!(body.matches('▪').count(), 2, "inherited direct markers: {body}");
         assert!(body.contains("First") && body.contains("Second"));
+    }
+
+    #[test]
+    fn pptx_direct_html_placeholder_inherits_layout_geometry() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        for (path, xml) in [
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:p><a:r><a:t>Positioned</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="1828800"/><a:ext cx="4572000" cy="1828800"/></a:xfrm></p:spPr><p:txBody><a:lstStyle/></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+            ),
+        ] {
+            z.add_stored(path, xml.as_bytes());
+        }
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        for expected in ["left:72pt", "top:144pt", "width:360pt", "height:144pt"] {
+            assert!(body.contains(expected), "missing {expected}: {body}");
+        }
+        assert!(body.contains("Positioned"));
     }
 
     #[test]

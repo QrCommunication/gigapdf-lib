@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.81] - 2026-12-20
+
+### Fixed
+
+- `officeToPdf()` now positions direct-rendered placeholders with their inherited
+  layout/master box when the slide shape has no usable `a:xfrm`, matching
+  `officeToModel()` and preserving explicit slide geometry.
+
 ## [0.126.80] - 2026-12-20
 
 ### Fixed
