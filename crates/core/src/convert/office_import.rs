@@ -7586,6 +7586,11 @@ struct PptxShapeListStyle {
     level: Option<(u8, PptxParaPr)>,
     bullets: BTreeMap<u8, PptxBullet>,
     paragraphs: BTreeMap<u8, PptxParaPr>,
+    run_defaults: BTreeMap<u8, RunStyle>,
+    def_rpr_level: Option<u8>,
+    default_run: RunStyle,
+    def_rpr: PptxRunPr,
+    in_def_rpr: bool,
 }
 
 impl PptxShapeListStyle {
@@ -7596,13 +7601,46 @@ impl PptxShapeListStyle {
         self.paragraphs.insert(level, ppr);
     }
 
-    fn on_open(&mut self, ln: &str, attrs: &[(String, String)], self_closing: bool) {
+    fn finish_def_rpr(&mut self, theme: &PptxTheme, rels: &BTreeMap<String, String>) {
+        self.def_rpr.close(&mut self.default_run, theme, rels);
+        if let Some(level) = self.def_rpr_level.take() {
+            self.run_defaults.insert(level, self.default_run.clone());
+        }
+        self.in_def_rpr = false;
+    }
+
+    fn on_open(
+        &mut self,
+        ln: &str,
+        attrs: &[(String, String)],
+        self_closing: bool,
+        theme: &PptxTheme,
+        rels: &BTreeMap<String, String>,
+    ) {
         if ln == "lstStyle" {
             self.active = !self_closing;
             self.level = None;
+            self.def_rpr_level = None;
+            self.in_def_rpr = false;
             return;
         }
         if !self.active {
+            return;
+        }
+        if self.in_def_rpr {
+            self.def_rpr.on_open(ln, attrs);
+            return;
+        }
+        if ln == "defRPr" {
+            if let Some((level, _)) = &self.level {
+                self.def_rpr_level = Some(*level);
+                self.default_run = pptx_run_props(attrs);
+                self.def_rpr = PptxRunPr::open();
+                self.in_def_rpr = !self_closing;
+                if self_closing {
+                    self.finish_def_rpr(theme, rels);
+                }
+            }
             return;
         }
         if let Some((_, ppr)) = &mut self.level {
@@ -7617,7 +7655,15 @@ impl PptxShapeListStyle {
         }
     }
 
-    fn on_close(&mut self, ln: &str) {
+    fn on_close(&mut self, ln: &str, theme: &PptxTheme, rels: &BTreeMap<String, String>) {
+        if self.in_def_rpr {
+            if ln == "defRPr" {
+                self.finish_def_rpr(theme, rels);
+            } else {
+                self.def_rpr.on_close(ln);
+            }
+            return;
+        }
         if ln == "lstStyle" {
             self.active = false;
             self.level = None;
@@ -7640,6 +7686,10 @@ impl PptxShapeListStyle {
 
     fn paragraph(&self, level: u8) -> Option<PptxParaPr> {
         self.paragraphs.get(&level).cloned()
+    }
+
+    fn run_default(&self, level: u8) -> RunStyle {
+        self.run_defaults.get(&level).cloned().unwrap_or_default()
     }
 }
 
@@ -7835,8 +7885,10 @@ fn pptx_shape_or_textbox(
     while let Some(tok) = x.next() {
         match tok {
             Tok::Open(name, attrs, sc) => match local(&name) {
-                "lstStyle" => shape_list_style.on_open("lstStyle", &attrs, sc),
-                ln if shape_list_style.active => shape_list_style.on_open(ln, &attrs, sc),
+                "lstStyle" => shape_list_style.on_open("lstStyle", &attrs, sc, theme, rels),
+                ln if shape_list_style.active => {
+                    shape_list_style.on_open(ln, &attrs, sc, theme, rels)
+                }
                 "ph" => {
                     have_ph = true;
                     ph = Some(PhKey::from_attrs(&attrs));
@@ -7856,7 +7908,7 @@ fn pptx_shape_or_textbox(
                     in_para = true;
                     para_runs = Vec::new();
                     ppr = PptxParaPr::default();
-                    para_default_run = RunStyle::default();
+                    para_default_run = shape_list_style.run_default(0);
                     run = RunStyle::default();
                     in_def_rpr = false;
                 }
@@ -7864,6 +7916,7 @@ fn pptx_shape_or_textbox(
                 // tag, bullet/spacing in nested children (routed while `in_ppr`).
                 "pPr" => {
                     ppr = PptxParaPr::from_attrs(&attrs);
+                    para_default_run = shape_list_style.run_default(ppr.level);
                     // A non-self-closing `a:pPr` keeps collecting its children.
                     in_ppr = !sc;
                 }
@@ -7874,7 +7927,7 @@ fn pptx_shape_or_textbox(
                     pptx_scale_run_size(&mut run, font_scale);
                 }
                 "defRPr" if in_ppr => {
-                    para_default_run = pptx_run_props(&attrs);
+                    para_default_run = pptx_run_props_with_base(&attrs, &para_default_run);
                     def_rpr = PptxRunPr::open();
                     in_def_rpr = !sc;
                     if sc {
@@ -7903,8 +7956,8 @@ fn pptx_shape_or_textbox(
                 }
             }
             Tok::Close(name) => match local(&name) {
-                "lstStyle" => shape_list_style.on_close("lstStyle"),
-                ln if shape_list_style.active => shape_list_style.on_close(ln),
+                "lstStyle" => shape_list_style.on_close("lstStyle", theme, rels),
+                ln if shape_list_style.active => shape_list_style.on_close(ln, theme, rels),
                 "t" => in_text = false,
                 "defRPr" if in_def_rpr => {
                     def_rpr.close(&mut para_default_run, theme, rels);
@@ -18182,8 +18235,10 @@ fn pptx_shape(
     while let Some(tok) = x.next() {
         match &tok {
             Tok::Open(name, attrs, sc) => match local(name) {
-                "lstStyle" => shape_list_style.on_open("lstStyle", attrs, *sc),
-                ln if shape_list_style.active => shape_list_style.on_open(ln, attrs, *sc),
+                "lstStyle" => shape_list_style.on_open("lstStyle", attrs, *sc, theme, rels),
+                ln if shape_list_style.active => {
+                    shape_list_style.on_open(ln, attrs, *sc, theme, rels)
+                }
                 // The shape transform: take the first one (its own), then keep
                 // scanning the rest of the shape for its body content.
                 "xfrm" if !sc && !have_xfrm => {
@@ -18250,7 +18305,7 @@ fn pptx_shape(
             Tok::Close(name) => {
                 let ln = local(name);
                 if ln == "lstStyle" || shape_list_style.active {
-                    shape_list_style.on_close(ln);
+                    shape_list_style.on_close(ln, theme, rels);
                 }
                 if ln == tag {
                     break;
@@ -18833,7 +18888,9 @@ fn pptx_content_paragraph_data(
 ) -> Option<PptxHtmlPara> {
     let mut para = String::new();
     let mut run = RunStyle::default();
-    let mut para_default_run = RunStyle::default();
+    let mut para_default_run = local_style
+        .map(|style| style.run_default(0))
+        .unwrap_or_default();
     let mut def_rpr = PptxRunPr::default();
     let mut in_def_rpr = false;
     let mut in_rpr = false;
@@ -18846,7 +18903,9 @@ fn pptx_content_paragraph_data(
             Tok::Open(name, attrs, sc) => match local(&name) {
                 "pPr" => {
                     ppr = PptxParaPr::from_attrs(&attrs);
-                    para_default_run = RunStyle::default();
+                    para_default_run = local_style
+                        .map(|style| style.run_default(ppr.level))
+                        .unwrap_or_default();
                     run = RunStyle::default();
                     in_ppr = !sc;
                 }
@@ -18855,7 +18914,7 @@ fn pptx_content_paragraph_data(
                     pptx_scale_run_size(&mut run, font_scale);
                 }
                 "defRPr" if in_ppr => {
-                    para_default_run = pptx_run_props(&attrs);
+                    para_default_run = pptx_run_props_with_base(&attrs, &para_default_run);
                     def_rpr = PptxRunPr::open();
                     in_def_rpr = !sc;
                     if sc {
@@ -34279,6 +34338,44 @@ mod tests {
             BlockKind::Paragraph(p) => &p.runs,
             other => panic!("expected a Paragraph, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pptx_model_shape_level_default_run_properties() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:lstStyle><a:lvl1pPr><a:defRPr b="1" i="1" sz="2800" cap="all"><a:solidFill><a:srgbClr val="445566"/></a:solidFill><a:latin typeface="Verdana"/></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Shape</a:t></a:r><a:r><a:rPr b="0" sz="1600"/><a:t>Override</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let runs = first_textbox_runs(&slide.shapes[0]);
+        let Inline::Run(shape) = &runs[0] else { panic!("expected a run") };
+        assert!(shape.style.bold && shape.style.italic && shape.style.caps);
+        assert_eq!(shape.style.size_pt, 28.0);
+        assert_eq!(shape.style.family, "Verdana");
+        assert_eq!(shape.style.color, Some([68.0 / 255.0, 85.0 / 255.0, 102.0 / 255.0]));
+        let Inline::Run(explicit) = &runs[1] else { panic!("expected a run") };
+        assert!(!explicit.style.bold && explicit.style.italic && explicit.style.caps);
+        assert_eq!(explicit.style.size_pt, 16.0);
+        assert_eq!(explicit.style.family, "Verdana");
+        assert_eq!(explicit.style.color, shape.style.color);
+    }
+
+    #[test]
+    fn pptx_direct_html_shape_level_default_run_properties() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:lstStyle><a:lvl1pPr><a:defRPr b="1" i="1" sz="2800" cap="all"><a:solidFill><a:srgbClr val="445566"/></a:solidFill><a:latin typeface="Verdana"/></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Shape</a:t></a:r><a:r><a:rPr b="0" sz="1600"/><a:t>Override</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("font-weight:bold;font-style:italic;font-size:28pt;color:#445566;font-family:Verdana;"), "{body}");
+        assert!(body.contains("font-style:italic;font-size:16pt;color:#445566;font-family:Verdana;"), "{body}");
+        assert!(body.contains("SHAPE</span>"), "{body}");
+        assert!(body.contains("OVERRIDE</span>"), "{body}");
     }
 
     #[test]

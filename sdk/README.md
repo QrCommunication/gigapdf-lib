@@ -173,6 +173,7 @@ Sparse layout entries merge with master properties field by field, and master
 text styles fill any remaining values; self-closing level entries are supported.
 Paragraph `a:defRPr` supplies default character formatting to every run, with
 field-level `a:rPr` overrides and no stale state for runs without properties.
+Shape level styles provide the next-lower character defaults in the same cascade.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
