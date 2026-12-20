@@ -25,6 +25,20 @@ recognizers from `deepghs/paddleocr` (Hugging Face) and convert each ONNX → `.
 PaddleOCR PP-OCRv4/v5 covers 100+ scripts — add one by dropping `<subdir>/{model.rten,dict.txt}` in
 the models dir + an entry in `REC_MODELS` (`src/lib.rs`).
 
+## Native server release
+
+Build the persistent server with speed optimization and RTen model-file decoding:
+
+```bash
+CARGO_PROFILE_RELEASE_OPT_LEVEL=3 cargo build --release --bin ocr_serve \
+  --features rten/rten_format
+```
+
+The `ocr-rten-v2` GitHub release contains this binary and the same 14-language
+model set as v1. On the dense 151-line DIETRICH page, forced Latin recognition
+runs in 6.66 seconds instead of 177.53 seconds, with byte-identical NDJSON
+content (text, coordinates, confidence and ordering).
+
 ## Validated
 - `rec_probe`: Chinese line `深度学习模型测试2026` decoded **100% correct** (conf 0.999).
 - `ocr_auto` (det + auto script selection, 13 printed recognizers): KR→`ko`, JA→`ja`, FR→`latin`,

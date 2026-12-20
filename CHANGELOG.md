@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [Unreleased]
+
+### Performance
+
+- Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.
+  On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
+  the complete NDJSON output is identical, including boxes and confidences.
+
 ## [0.126.73] - 2026-12-18
 
 ### Added
