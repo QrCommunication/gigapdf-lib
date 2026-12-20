@@ -11442,8 +11442,9 @@ fn resolve_rel_part(from_dir: &str, target: &str) -> String {
 //     **obfuscated** TTF/OTF whose first 32 bytes are XORed with the GUID
 //     (ECMA-376 §17.8.1). We de-obfuscate, then validate as a font program.
 //   • PresentationML: `ppt/presentation.xml` lists `p:embeddedFont` entries;
-//     their `p:regular|bold|italic|boldItalic` relationships resolve to plain
-//     `ppt/fonts/fontN.fntdata` programs without Word's obfuscation.
+//     their `p:regular|bold|italic|boldItalic` relationships resolve to
+//     `ppt/fonts/fontN.fntdata` parts holding either plain sfnt bytes or an EOT
+//     container (XOR obfuscation and MicroType Express are decoded internally).
 //   • ODF (ODT/ODS/ODP): `Fonts/*` holds plain TTF/OTF; `content.xml`/`styles.xml`
 //     `<style:font-face><svg:font-face-src><svg:font-face-uri xlink:href="…">`
 //     names the family and points at the file.
@@ -11498,7 +11499,21 @@ fn extract_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> 
 
 /// PresentationML stores embedded faces directly on `presentation.xml`, unlike
 /// Word's `fontTable.xml`. Each `p:embeddedFont` declares one typeface and up to
-/// four variant relationships to plain `ppt/fonts/*.fntdata` programs.
+/// four variant relationships to `ppt/fonts/*.fntdata` programs. Parts may hold
+/// a plain sfnt or an EOT container, optionally compressed with MicroType Express.
+fn decode_pptx_font_program(program: &[u8]) -> Vec<u8> {
+    let eot_size = program
+        .get(..4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes);
+    if eot_size == u32::try_from(program.len()).ok() {
+        if let Some(face) = crate::font::eot::decode(program) {
+            return face.data;
+        }
+    }
+    program.to_vec()
+}
+
 fn pptx_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> {
     let presentation = part(zip, "ppt/presentation.xml");
     if presentation.is_empty() {
@@ -11544,9 +11559,8 @@ fn pptx_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> {
                         "boldItalic" => (true, true),
                         _ => (false, false),
                     };
-                    if let Some(font) =
-                        make_provided_font(family, bold, italic, program.clone())
-                    {
+                    let program = decode_pptx_font_program(program);
+                    if let Some(font) = make_provided_font(family, bold, italic, program) {
                         out.push(font);
                     }
                 }
@@ -24254,6 +24268,33 @@ mod tests {
                 .iter()
                 .any(|f| f.base_font.to_ascii_lowercase().contains("calibri")),
             "the document's own Calibri face is embedded in the output: {fonts:?}"
+        );
+    }
+
+    #[test]
+    fn pptx_eot_microtype_express_font_is_decoded_and_provided() {
+        let zip = BTreeMap::from([
+            (
+                "ppt/presentation.xml".to_string(),
+                br#"<p:presentation xmlns:p="x" xmlns:r="y"><p:embeddedFontLst><p:embeddedFont><p:font typeface="Silkscreen"/><p:regular r:id="rId3"/></p:embeddedFont></p:embeddedFontLst></p:presentation>"#.to_vec(),
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels".to_string(),
+                br#"<Relationships><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/font" Target="fonts/font1.fntdata"/></Relationships>"#.to_vec(),
+            ),
+            (
+                "ppt/fonts/font1.fntdata".to_string(),
+                include_bytes!("../font/fixtures/silkscreen-regular.eot").to_vec(),
+            ),
+        ]);
+        let fonts = extract_embedded_fonts(&zip);
+        assert_eq!(fonts.len(), 1, "the EOT face must be decoded");
+        assert_eq!(fonts[0].family, "Silkscreen");
+        assert_eq!(fonts[0].weight, 400);
+        assert_eq!(fonts[0].ttf.len(), 20_640);
+        assert!(
+            crate::font::truetype::TrueTypeFont::parse(&fonts[0].ttf).is_some(),
+            "the decoded face is a valid TrueType program"
         );
     }
 

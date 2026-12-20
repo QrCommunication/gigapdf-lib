@@ -4,14 +4,27 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.78] - 2026-12-20
+
+### Added
+
+- Decode PowerPoint EOT `.fntdata` protected by XOR or MicroType Express,
+  reconstructing valid TrueType outlines and checksums. Original glyphs and
+  metrics now survive `officeToModel()` and `officeToPdf()` offline.
+- Include the MPL-2.0 notice for the ported eotrs/libeot decoder in the package.
+
+### Security
+
+- Reject malformed EOT structures and cap run-length expansion at 256 MiB.
+
 ## [0.126.77] - 2026-12-20
 
 ### Fixed
 
 - Preserve `resources.fonts` through `toPptx()`, `officeToModel()` and
   `officeToPdf()` using standard PresentationML embedded-font parts, so original
-  glyphs and metrics survive offline PDF/PPTX/model round-trips. Raw `.fntdata`
-  is supported; PowerPoint-authored EOT/MicroType Express compression is not.
+  glyphs and metrics survive offline PDF/PPTX/model round-trips with raw
+  `.fntdata` programs.
 - Keep PDF-sourced headings at 20 pt or larger on their authored lines after
   restoring real font metrics, without disabling wrapping for smaller labels or
   body paragraphs.

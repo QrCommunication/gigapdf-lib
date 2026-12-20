@@ -19,6 +19,7 @@ pub mod shape;
 pub mod truetype;
 pub mod type1;
 
+pub(crate) mod eot;
 mod brotli;
 mod brotli_dict;
 mod brotli_tables;

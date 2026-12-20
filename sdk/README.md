@@ -142,10 +142,11 @@ example `≠`) instead of silently substituting a base-14 face. The direct
 `embedFont()` API keeps its base-14 size optimisation for newly added text.
 `modelToPptx()` writes those programs as standard PresentationML embedded fonts;
 `officeToModel()` keeps them in `resources.fonts`, while `officeToPdf()` reads
-the engine's raw `.fntdata` parts, so their glyphs and metrics survive offline
-round-trips. PowerPoint-authored EOT/MicroType Express compression is still
-unsupported. PPTX has four variant slots per family and selects the closest
-available regular/bold face weights. PDF-sourced headings of at least 20 pt also
+raw `.fntdata` and PowerPoint-authored EOT/MicroType Express parts, including
+XOR obfuscation, so glyphs and metrics survive offline round-trips. Run-length
+expansion is capped at 256 MiB per compressed block and malformed data fails
+closed. PPTX has four variant slots per family and selects the closest available
+regular/bold face weights. PDF-sourced headings of at least 20 pt also
 use `bodyPr wrap="none"`, mapped back to CSS `nowrap`, to prevent font-metric
 restoration from changing authored title line breaks; smaller labels and body
 paragraphs retain normal Office wrapping.

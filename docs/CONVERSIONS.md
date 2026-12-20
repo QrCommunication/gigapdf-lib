@@ -134,9 +134,10 @@ models produced before `resources.fonts` and `font_weight` existed.
 `modelToPptx(model)` carries the same programs through the standard
 PresentationML `p:embeddedFontLst`, font relationships and `.fntdata` parts.
 `officeToModel()` retains embedded Office faces in the same resource table, and
-`officeToPdf()` reads the raw `.fntdata` parts emitted by the engine, so the
-original glyphs and metrics remain available offline. PowerPoint-authored EOT
-parts compressed with MicroType Express remain an explicit unsupported case.
+`officeToPdf()` reads raw `.fntdata` and PowerPoint-authored EOT containers,
+including XOR obfuscation and MicroType Express compression. Original glyphs and
+metrics therefore remain available offline. Run-length expansion is bounded to
+256 MiB per compressed block and malformed inputs fail closed.
 PresentationML offers regular/bold/italic/bold-italic slots per family; when a
 model contains additional weights, the closest face to each slot's canonical
 weight is selected without deleting any resource from the model.
