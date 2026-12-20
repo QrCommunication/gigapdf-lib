@@ -12936,9 +12936,13 @@ struct RunStyle {
     /// (which importers keep set alongside as the display fallback). Surfaced
     /// as [`CharStyle::dstrike`].
     dstrike: bool,
-    /// Baseline shift in points from `w:position` (half-points ÷ 2; positive
-    /// raises). Surfaced as [`CharStyle::baseline_shift_pt`].
+    /// Baseline shift in points from DOCX `w:position` (half-points ÷ 2) or a
+    /// resolved PPTX `a:rPr@baseline` percentage (positive raises). Surfaced as
+    /// [`CharStyle::baseline_shift_pt`].
     baseline_shift_pt: Option<f64>,
+    /// Authored PPTX baseline percentage, retained internally so a run-level
+    /// font-size override can recompute an inherited point shift.
+    baseline_pct: Option<f64>,
     /// Horizontal character scaling in percent from `w:w` (`100` = normal).
     /// Surfaced as [`CharStyle::char_scale_pct`].
     char_scale_pct: Option<f64>,
@@ -12967,9 +12971,11 @@ impl RunStyle {
             (true, false, _) => css.push_str("text-decoration:underline;"),
             (false, false, _) => {}
         }
-        // Superscript/subscript runs shrink like Word paints them (~65% of the
-        // base size) and shift via `vertical-align:super/sub`.
-        let sup_sub = !matches!(self.vertical_align, model::VAlign::Baseline);
+        // Word's categorical superscript/subscript runs shrink like Word paints
+        // them (~65% of the base size). A PPTX `baseline` offset is only a
+        // displacement and keeps the authored font size.
+        let sup_sub = !matches!(self.vertical_align, model::VAlign::Baseline)
+            && self.baseline_pct.is_none();
         match (self.size_half_pt, sup_sub) {
             (Some(half), false) => css.push_str(&format!("font-size:{}pt;", half / 2.0)),
             (Some(half), true) => {
@@ -12978,10 +12984,18 @@ impl RunStyle {
             (None, true) => css.push_str("font-size:0.65em;"),
             (None, false) => {}
         }
-        match self.vertical_align {
-            model::VAlign::Super => css.push_str("vertical-align:super;"),
-            model::VAlign::Sub => css.push_str("vertical-align:sub;"),
-            model::VAlign::Baseline => {}
+        if let Some(shift) = self.baseline_shift_pt.filter(|v| {
+            *v != 0.0
+                && (self.baseline_pct.is_some()
+                    || matches!(self.vertical_align, model::VAlign::Baseline))
+        }) {
+            css.push_str(&format!("vertical-align:{}pt;", fmt_pt(shift)));
+        } else {
+            match self.vertical_align {
+                model::VAlign::Super => css.push_str("vertical-align:super;"),
+                model::VAlign::Sub => css.push_str("vertical-align:sub;"),
+                model::VAlign::Baseline => {}
+            }
         }
         if let Some(c) = &self.color {
             css.push_str(&format!("color:#{c};"));
@@ -19111,9 +19125,10 @@ impl PptxRunPr {
 }
 
 /// Read a PPTX `a:rPr` open-tag's run attributes (`b`/`i`/`u`/`strike`/`sz`/
-/// `baseline`) into a [`RunStyle`]. Colour, typeface and `a:highlight` arrive as
-/// child elements, set by the caller. `a:rPr@baseline` is a per-mille integer:
-/// `>0` ⇒ superscript, `<0` ⇒ subscript, `0`/absent/unparsable ⇒ baseline.
+/// `baseline`/`spc`/`kern`/`cap`) into a [`RunStyle`]. Colour, typeface and
+/// `a:highlight` arrive as child elements, set by the caller. `a:rPr@baseline`
+/// is in thousandths of a percent: its sign selects super/subscript and, when
+/// the run size is resolved, its magnitude becomes `baseline_shift_pt`.
 ///
 /// `a:rPr@u` is `ST_TextUnderlineType` (`sng`/`dbl`/`heavy`/`dotted`/`wavy`/…) —
 /// any value other than `none` underlines; `a:rPr@strike` is `ST_TextStrikeType`
@@ -19145,6 +19160,16 @@ fn pptx_run_props_with_base(attrs: &[(String, String)], base: &RunStyle) -> RunS
     }
     if attr(attrs, "baseline").is_some() {
         run.vertical_align = pptx_vert_align(attr(attrs, "baseline"));
+        run.baseline_pct = attr(attrs, "baseline")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v as f64);
+        run.baseline_shift_pt = None;
+    }
+    if let Some(percent) = run.baseline_pct {
+        run.baseline_shift_pt = run
+            .size_half_pt
+            .map(|half| (half / 2.0) * percent / 100_000.0)
+            .filter(|shift| *shift != 0.0);
     }
     if let Some(spacing) = attr(attrs, "spc")
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -19181,15 +19206,22 @@ fn pptx_font_scale(attrs: &[(String, String)]) -> Option<f64> {
 }
 
 /// Apply a text body's `normAutofit` font scale to the resolved run size, whether
-/// it came from `a:rPr` or the paragraph's `a:defRPr`. Deeper placeholder-inherited
-/// sizes remain unscaled — a lean approximation, since those sizes are not resolved.
+/// it came from `a:rPr` or the paragraph's `a:defRPr`, and to a percentage-based
+/// baseline shift so it remains the same fraction of the autoscaled font size.
+/// Deeper placeholder-inherited sizes remain unscaled — a lean approximation,
+/// since those sizes are not resolved.
 fn pptx_scale_run_size(run: &mut RunStyle, scale: Option<f64>) {
     if let (Some(s), Some(sz)) = (scale, run.size_half_pt.as_mut()) {
         *sz *= s;
     }
+    if run.baseline_pct.is_some() {
+        if let (Some(s), Some(shift)) = (scale, run.baseline_shift_pt.as_mut()) {
+            *shift *= s;
+        }
+    }
 }
 
-/// Map a PPTX `a:rPr@baseline` (per-mille integer) to the model
+/// Map a PPTX `a:rPr@baseline` (thousandths of a percent) to the model
 /// [`VAlign`](model::VAlign): a positive value ⇒ `Super`, a negative value ⇒
 /// `Sub`, and `0` / a missing / an unparsable value ⇒ `Baseline`.
 fn pptx_vert_align(val: Option<&str>) -> model::VAlign {
@@ -34487,38 +34519,107 @@ mod tests {
 
     #[test]
     fn pptx_model_run_baseline_super_sub_and_zero() {
-        // `a:rPr@baseline` (per-mille): 30000 → Super, -25000 → Sub, 0 → Baseline,
-        // and a run with no `@baseline` stays Baseline. The trailing `baseline="0"`
-        // and plain runs share the default style and coalesce into one Baseline
-        // run ("flatplain").
+        // `a:rPr@baseline` (thousandths of a percent): 42500 → Super with an
+        // exact 8.5pt raise on 20pt text, -25000 → Sub with a 5pt lowering,
+        // and 0/absent → Baseline. The trailing `baseline="0"` and plain runs
+        // share the default style and coalesce into one Baseline run.
         let slide = pptx_model_slide(
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
               <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm></p:spPr>
                 <p:txBody><a:p>
-                  <a:r><a:rPr baseline="30000"/><a:t>up</a:t></a:r>
-                  <a:r><a:rPr baseline="-25000"/><a:t>down</a:t></a:r>
+                  <a:r><a:rPr sz="2000" baseline="42500"/><a:t>up</a:t></a:r>
+                  <a:r><a:rPr sz="2000" baseline="-25000"/><a:t>down</a:t></a:r>
                   <a:r><a:rPr baseline="0"/><a:t>flat</a:t></a:r>
                   <a:r><a:rPr/><a:t>plain</a:t></a:r>
                 </a:p></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
         let runs = first_textbox_runs(&slide.shapes[0]);
-        let va = |text: &str| {
+        let style = |text: &str| {
             runs.iter()
                 .find_map(|i| match i {
-                    Inline::Run(r) if r.text == text => Some(r.style.vertical_align),
+                    Inline::Run(r) if r.text == text => Some(&r.style),
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("the {text:?} run"))
         };
-        assert_eq!(va("up"), model::VAlign::Super, "baseline 30000 → Super");
-        assert_eq!(va("down"), model::VAlign::Sub, "baseline -25000 → Sub");
-        // `baseline="0"` and the plain run both default → one coalesced run.
+        assert_eq!(style("up").vertical_align, model::VAlign::Super);
+        assert_eq!(style("up").baseline_shift_pt, Some(8.5));
+        assert_eq!(style("down").vertical_align, model::VAlign::Sub);
+        assert_eq!(style("down").baseline_shift_pt, Some(-5.0));
         assert_eq!(
-            va("flatplain"),
+            style("flatplain").vertical_align,
             model::VAlign::Baseline,
             "baseline 0 + no baseline → Baseline"
         );
+    }
+
+    #[test]
+    fn pptx_model_baseline_percentage_rescales_with_size_override() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+              <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm></p:spPr>
+                <p:txBody><a:p>
+                  <a:pPr><a:defRPr sz="2000" baseline="30000"/></a:pPr>
+                  <a:r><a:rPr sz="4000"/><a:t>scaled</a:t></a:r>
+                </a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld></p:sld>"#,
+        );
+        let runs = first_textbox_runs(&slide.shapes[0]);
+        let Inline::Run(run) = &runs[0] else {
+            panic!("expected the scaled run")
+        };
+        assert_eq!(run.style.size_pt, 40.0);
+        assert_eq!(run.style.vertical_align, model::VAlign::Super);
+        assert_eq!(run.style.baseline_shift_pt, Some(12.0));
+    }
+
+    #[test]
+    fn pptx_direct_run_baseline_uses_exact_point_shift() {
+        let run = pptx_run_props(&[
+            ("sz".to_string(), "2000".to_string()),
+            ("baseline".to_string(), "42500".to_string()),
+        ]);
+        let span = run.open_span();
+        assert!(
+            span.contains("vertical-align:8.5pt"),
+            "42.5% of 20pt must paint an 8.5pt raise: {span}"
+        );
+        assert!(
+            !span.contains("vertical-align:super"),
+            "the categorical fallback must not replace the exact shift: {span}"
+        );
+        assert!(
+            span.contains("font-size:20pt"),
+            "PPTX baseline offsets do not shrink the authored font: {span}"
+        );
+        assert!(!span.contains("font-size:13pt"), "{span}");
+    }
+
+    #[test]
+    fn docx_direct_combined_position_keeps_legacy_categorical_rendering() {
+        let run = RunStyle {
+            size_half_pt: Some(40.0),
+            vertical_align: model::VAlign::Super,
+            baseline_shift_pt: Some(3.0),
+            ..RunStyle::default()
+        };
+        let span = run.open_span();
+        assert!(span.contains("font-size:13pt"), "{span}");
+        assert!(span.contains("vertical-align:super"), "{span}");
+        assert!(!span.contains("vertical-align:3pt"), "{span}");
+    }
+
+    #[test]
+    fn pptx_baseline_rejects_non_finite_values() {
+        for value in ["NaN", "inf", "-inf"] {
+            let run = pptx_run_props(&[
+                ("sz".to_string(), "2000".to_string()),
+                ("baseline".to_string(), value.to_string()),
+            ]);
+            assert_eq!(run.vertical_align, model::VAlign::Baseline, "{value}");
+            assert_eq!(run.baseline_shift_pt, None, "{value}");
+        }
     }
 
     /// The first text-box block as a [`Paragraph`] (panics otherwise) — for the
@@ -36838,7 +36939,7 @@ mod tests {
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
               <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="2540000" cy="1270000"/></a:xfrm></p:spPr>
                 <p:txBody><a:bodyPr><a:normAutofit fontScale="62500"/></a:bodyPr>
-                  <a:p><a:r><a:rPr sz="2000"/><a:t>shrunk</a:t></a:r></a:p>
+                  <a:p><a:r><a:rPr sz="2000" baseline="40000"/><a:t>shrunk</a:t></a:r></a:p>
                 </p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
@@ -36852,6 +36953,11 @@ mod tests {
             panic!("expected a Run");
         };
         assert_eq!(run.style.size_pt, 12.5, "20pt × 62.5% = 12.5pt");
+        assert_eq!(
+            run.style.baseline_shift_pt,
+            Some(5.0),
+            "40% of the autoscaled 12.5pt size = 5pt"
+        );
     }
 
     /// `a:rPr@spc` and `@kern` (hundredths of a point) lower to letter spacing

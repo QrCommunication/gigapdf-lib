@@ -1660,10 +1660,14 @@ fn docx_rpr(style: &CharStyle) -> String {
     } else if style.strike {
         p.push_str("<w:strike/>");
     }
-    match style.vertical_align {
-        VAlign::Super => p.push_str("<w:vertAlign w:val=\"superscript\"/>"),
-        VAlign::Sub => p.push_str("<w:vertAlign w:val=\"subscript\"/>"),
-        VAlign::Baseline => {}
+    // A precise position already owns the vertical displacement; emitting a
+    // categorical super/subscript as well would apply two offsets in Word.
+    if style.baseline_shift_pt.filter(|v| *v != 0.0).is_none() {
+        match style.vertical_align {
+            VAlign::Super => p.push_str("<w:vertAlign w:val=\"superscript\"/>"),
+            VAlign::Sub => p.push_str("<w:vertAlign w:val=\"subscript\"/>"),
+            VAlign::Baseline => {}
+        }
     }
     if let Some(c) = visible_color(style) {
         p.push_str(&format!("<w:color w:val=\"{c}\"/>"));
@@ -2738,10 +2742,14 @@ fn docx_named_rpr(style: &CharStyle) -> String {
     } else if style.strike {
         p.push_str("<w:strike/>");
     }
-    match style.vertical_align {
-        VAlign::Super => p.push_str("<w:vertAlign w:val=\"superscript\"/>"),
-        VAlign::Sub => p.push_str("<w:vertAlign w:val=\"subscript\"/>"),
-        VAlign::Baseline => {}
+    // A precise position already owns the vertical displacement; emitting a
+    // categorical super/subscript as well would apply two offsets in Word.
+    if style.baseline_shift_pt.filter(|v| *v != 0.0).is_none() {
+        match style.vertical_align {
+            VAlign::Super => p.push_str("<w:vertAlign w:val=\"superscript\"/>"),
+            VAlign::Sub => p.push_str("<w:vertAlign w:val=\"subscript\"/>"),
+            VAlign::Baseline => {}
+        }
     }
     if let Some(c) = visible_color(style) {
         p.push_str(&format!("<w:color w:val=\"{c}\"/>"));
@@ -5388,25 +5396,24 @@ fn pptx_rpr(style: &CharStyle, link: Option<PptxHlink>) -> String {
         attrs.push_str(&format!(" kern=\"{}\"", (v * 100.0).round() as i64));
     }
     // Run superscript/subscript → `a:rPr@baseline` (ECMA-376 §21.1.2.3.9), the
-    // PPTX analogue of DOCX `w:vertAlign` and ODF `style:text-position`. The value
-    // is a percentage of the line in 1000ths; PowerPoint's defaults are +30% for
-    // superscript and -25% for subscript, so 30000 / -25000 mirror the importer's
-    // `baseline > 0` / `< 0` → `VAlign::Super` / `Sub`. A point-precise
-    // `baseline_shift_pt` (only meaningful on an otherwise-baseline run)
-    // converts to the same percent-of-font-size scale.
-    match style.vertical_align {
-        VAlign::Super => attrs.push_str(" baseline=\"30000\""),
-        VAlign::Sub => attrs.push_str(" baseline=\"-25000\""),
-        VAlign::Baseline => {
-            if let Some(shift) = style.baseline_shift_pt.filter(|v| *v != 0.0) {
-                let size = run_size(style);
-                if size > 0.0 {
-                    attrs.push_str(&format!(
-                        " baseline=\"{}\"",
-                        (shift / size * 100_000.0).round() as i64
-                    ));
-                }
-            }
+    // PPTX analogue of DOCX `w:vertAlign` and ODF `style:text-position`. A
+    // point-precise `baseline_shift_pt` takes priority so imported percentages
+    // round-trip exactly; otherwise PowerPoint's categorical defaults are +30%
+    // for superscript and -25% for subscript.
+    let precise_baseline = style
+        .baseline_shift_pt
+        .filter(|v| *v != 0.0)
+        .and_then(|shift| {
+            let size = run_size(style);
+            (size > 0.0).then_some((shift / size * 100_000.0).round() as i64)
+        });
+    if let Some(baseline) = precise_baseline {
+        attrs.push_str(&format!(" baseline=\"{baseline}\""));
+    } else {
+        match style.vertical_align {
+            VAlign::Super => attrs.push_str(" baseline=\"30000\""),
+            VAlign::Sub => attrs.push_str(" baseline=\"-25000\""),
+            VAlign::Baseline => {}
         }
     }
     let mut inner = String::new();
@@ -16811,6 +16818,48 @@ style:print-orientation=\"landscape\""
         assert!(
             slide.contains("baseline=\"-25000\""),
             "PPTX subscript baseline: {slide}"
+        );
+    }
+
+    #[test]
+    fn pptx_precise_baseline_shift_overrides_categorical_default() {
+        let precise = |text: &str, vertical_align: VAlign, shift: f64| {
+            Inline::Run(InlineRun {
+                text: text.to_string(),
+                style: CharStyle {
+                    size_pt: 20.0,
+                    vertical_align,
+                    baseline_shift_pt: Some(shift),
+                    ..Default::default()
+                },
+                source_index: None,
+                width_pt: None,
+            })
+        };
+        let para = Block {
+            kind: BlockKind::Paragraph(Paragraph {
+                runs: vec![
+                    precise("up", VAlign::Super, 8.5),
+                    precise("down", VAlign::Sub, -7.5),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pptx = pptx_from_model(&one_slide_doc(para.clone()));
+        let slide = String::from_utf8(entry(&pptx, "ppt/slides/slide1.xml").unwrap()).unwrap();
+        assert!(slide.contains("baseline=\"42500\""), "{slide}");
+        assert!(slide.contains("baseline=\"-37500\""), "{slide}");
+        assert!(!slide.contains("baseline=\"30000\""), "{slide}");
+        assert!(!slide.contains("baseline=\"-25000\""), "{slide}");
+
+        let docx = docx_from_model(&doc_with(para));
+        let document = String::from_utf8(entry(&docx, "word/document.xml").unwrap()).unwrap();
+        assert!(document.contains("<w:position w:val=\"17\"/>"), "{document}");
+        assert!(document.contains("<w:position w:val=\"-15\"/>"), "{document}");
+        assert!(
+            !document.contains("<w:vertAlign"),
+            "a precise position must not be combined with a categorical offset: {document}"
         );
     }
 

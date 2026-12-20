@@ -15,6 +15,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.94] - 2026-12-20
+
+### Fixed
+
+- Preserve PPTX `a:rPr@baseline` magnitude as `CharStyle.baseline_shift_pt`, not
+  only its super/subscript sign. Inherited font-size overrides and `normAutofit`
+  rescale the point displacement; direct HTML paints the exact `vertical-align`
+  without shrinking the authored font, and model-based PPTX/DOCX exports re-emit
+  the displacement without stacking categorical and precise DOCX offsets.
+
 ## [0.126.93] - 2026-12-20
 
 ### Fixed

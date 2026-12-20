@@ -118,8 +118,9 @@ pub struct CharStyle {
     /// consumer unaware of the flag still draws one line through the run.
     pub dstrike: bool,
     /// Baseline shift in points — positive raises, negative lowers (`w:position`
-    /// in DOCX, half-points ÷ 2). Finer-grained than the categorical
-    /// [`vertical_align`](Self::vertical_align). `None` = no shift.
+    /// in DOCX, half-points ÷ 2; a resolved `a:rPr@baseline` percentage in PPTX).
+    /// Finer-grained than the categorical [`vertical_align`](Self::vertical_align).
+    /// `None` = no shift.
     pub baseline_shift_pt: Option<f64>,
     /// Horizontal character scaling in percent (`w:w` in DOCX; `100` = normal,
     /// `200` = double-width). `None` = normal (100 %).
