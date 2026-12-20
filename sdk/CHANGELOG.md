@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.88] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` and `officeToPdf()` merge sparse PPTX layout overrides with
+  master paragraph properties and master text-style fallbacks field by field.
+  Self-closing layout/master level entries are now retained.
+
 ## [0.126.87] - 2026-12-20
 
 ### Fixed

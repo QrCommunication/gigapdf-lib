@@ -169,6 +169,8 @@ The shape's own `a:lstStyle` supplies missing paragraph formatting in both model
 and direct output, with direct `a:pPr` values overriding individual fields.
 Layout/master placeholders and master text styles supply the remaining inherited
 paragraph properties using the same priority and idx/type matching as bullets.
+Sparse layout entries merge with master properties field by field, and master
+text styles fill any remaining values; self-closing level entries are supported.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

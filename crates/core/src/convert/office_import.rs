@@ -8649,6 +8649,75 @@ impl PptxPlaceholderGeom {
         }
     }
 
+    fn insert_paragraph(
+        levels: &mut BTreeMap<u8, (u8, PptxParaPr)>,
+        priority: u8,
+        level: u8,
+        ppr: PptxParaPr,
+    ) {
+        levels
+            .entry(level)
+            .and_modify(|(old_priority, old)| {
+                if priority >= *old_priority {
+                    let mut merged = ppr.clone();
+                    merged.inherit(old);
+                    *old = merged;
+                    *old_priority = priority;
+                }
+            })
+            .or_insert((priority, ppr));
+    }
+
+    fn record_level(
+        &mut self,
+        cur: &Option<PhKey>,
+        global_kind: Option<u8>,
+        priority: u8,
+        level: u8,
+        ppr: PptxParaPr,
+    ) {
+        if let Some(k) = cur {
+            if let Some(idx) = &k.idx {
+                Self::insert_paragraph(
+                    self.paragraphs_by_idx.entry(idx.clone()).or_default(),
+                    priority,
+                    level,
+                    ppr.clone(),
+                );
+            }
+            if let Some(ty) = &k.ty {
+                Self::insert_paragraph(
+                    self.paragraphs_by_type.entry(ty.clone()).or_default(),
+                    priority,
+                    level,
+                    ppr.clone(),
+                );
+            }
+        }
+        if let Some(kind) = global_kind {
+            self.global_paragraphs_mut(kind).insert(level, ppr.clone());
+        }
+        if let Some(bullet) = ppr.bullet {
+            if let Some(k) = cur {
+                if let Some(idx) = &k.idx {
+                    self.bullets_by_idx
+                        .entry(idx.clone())
+                        .or_default()
+                        .insert(level, (priority, bullet));
+                }
+                if let Some(ty) = &k.ty {
+                    self.bullets_by_type
+                        .entry(ty.clone())
+                        .or_default()
+                        .insert(level, (priority, bullet));
+                }
+            }
+            if let Some(kind) = global_kind {
+                self.global_bullets_mut(kind).insert(level, bullet);
+            }
+        }
+    }
+
     /// Scan one layout/master XML, recording placeholder geometry, per-level
     /// paragraph properties and bullets. Master `p:txStyles` supplies global fallbacks.
     fn collect(&mut self, xml: &str, priority: u8) {
@@ -8693,9 +8762,14 @@ impl PptxPlaceholderGeom {
                                 _ => 3,
                             });
                         }
-                        _ if !sc && (in_lst_style || global_kind.is_some()) => {
+                        _ if in_lst_style || global_kind.is_some() => {
                             if let Some(level) = pptx_list_level(ln) {
-                                list_level = Some((level, PptxParaPr::from_attrs(attrs)));
+                                let ppr = PptxParaPr::from_attrs(attrs);
+                                if *sc {
+                                    self.record_level(&cur, global_kind, priority, level, ppr);
+                                } else {
+                                    list_level = Some((level, ppr));
+                                }
                             }
                         }
                         _ => {}
@@ -8706,42 +8780,7 @@ impl PptxPlaceholderGeom {
                     if let Some((level, _)) = &list_level {
                         if pptx_list_level(ln) == Some(*level) {
                             let (level, ppr) = list_level.take().expect("level just matched");
-                            if let Some(k) = &cur {
-                                if let Some(idx) = &k.idx {
-                                    self.paragraphs_by_idx
-                                        .entry(idx.clone())
-                                        .or_default()
-                                        .insert(level, (priority, ppr.clone()));
-                                }
-                                if let Some(ty) = &k.ty {
-                                    self.paragraphs_by_type
-                                        .entry(ty.clone())
-                                        .or_default()
-                                        .insert(level, (priority, ppr.clone()));
-                                }
-                            }
-                            if let Some(kind) = global_kind {
-                                self.global_paragraphs_mut(kind).insert(level, ppr.clone());
-                            }
-                            if let Some(bullet) = ppr.bullet {
-                                if let Some(k) = &cur {
-                                    if let Some(idx) = &k.idx {
-                                        self.bullets_by_idx
-                                            .entry(idx.clone())
-                                            .or_default()
-                                            .insert(level, (priority, bullet));
-                                    }
-                                    if let Some(ty) = &k.ty {
-                                        self.bullets_by_type
-                                            .entry(ty.clone())
-                                            .or_default()
-                                            .insert(level, (priority, bullet));
-                                    }
-                                }
-                                if let Some(kind) = global_kind {
-                                    self.global_bullets_mut(kind).insert(level, bullet);
-                                }
-                            }
+                            self.record_level(&cur, global_kind, priority, level, ppr);
                             continue;
                         }
                         if let Some((_, ppr)) = &mut list_level {
@@ -8800,14 +8839,18 @@ impl PptxPlaceholderGeom {
                 }
             }
         }
-        if let Some((_, _, paragraph)) = candidate {
-            return Some(paragraph.clone());
-        }
         let global = match key.ty.as_deref() {
             Some("title") | Some("ctrTitle") => &self.title_paragraphs,
             Some("body") | Some("subTitle") | None => &self.body_paragraphs,
             _ => &self.other_paragraphs,
         };
+        if let Some((_, _, paragraph)) = candidate {
+            let mut merged = paragraph.clone();
+            if let Some(base) = global.get(&level) {
+                merged.inherit(base);
+            }
+            return Some(merged);
+        }
         global.get(&level).cloned()
     }
 
@@ -33637,6 +33680,48 @@ mod tests {
         assert!(body.contains("<p>Plain</p>"), "{body}");
         assert!(body.contains("▪ Direct"), "{body}");
         assert!(body.contains("▪ Deep"), "{body}");
+    }
+
+    #[test]
+    fn pptx_model_layout_paragraph_merges_master_and_text_style_fallbacks() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Merged</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr algn="r"/></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+                (
+                    "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideMasters/slideMaster1.xml",
+                    r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr marR="228600" indent="-114300"><a:spcAft><a:spcPts val="400"/></a:spcAft><a:buNone/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld><p:txStyles><p:bodyStyle><a:lvl1pPr marL="457200"><a:lnSpc><a:spcPct val="125000"/></a:lnSpc><a:spcBef><a:spcPts val="200"/></a:spcBef></a:lvl1pPr></p:bodyStyle></p:txStyles></p:sldMaster>"#,
+                ),
+            ],
+            &[],
+        );
+        let BlockKind::TextBox(tb) = &slide.placeholders[0].block.kind else {
+            panic!("expected a TextBox");
+        };
+        let BlockKind::Paragraph(para) = &tb.blocks[0].kind else {
+            panic!("expected a Paragraph");
+        };
+        assert_eq!(para.style.align, MAlign::Right);
+        assert_eq!(para.style.indent_left_pt, 36.0);
+        assert_eq!(para.style.indent_right_pt, 18.0);
+        assert_eq!(para.style.first_line_pt, -9.0);
+        assert_eq!(para.style.space_before_pt, 2.0);
+        assert_eq!(para.style.space_after_pt, 4.0);
+        assert_eq!(para.style.line_height, MLineHeight::Multiple(1.25));
     }
 
     #[test]

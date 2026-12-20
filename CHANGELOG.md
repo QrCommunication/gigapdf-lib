@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.88] - 2026-12-20
+
+### Fixed
+
+- Merge PPTX layout and master paragraph properties field by field instead of
+  replacing the whole master entry with a sparse layout override. Master
+  `p:txStyles` now fills remaining fields even when a placeholder style exists,
+  and self-closing layout/master `a:lvlNpPr` entries are parsed.
+
 ## [0.126.87] - 2026-12-20
 
 ### Fixed
