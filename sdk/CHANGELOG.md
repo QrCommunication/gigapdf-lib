@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.91] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` preserves PPTX `dblStrike` in `CharStyle.dstrike`, allowing
+  `modelToPptx()` and `modelToDocx()` to re-emit it. Direct PDF keeps the existing
+  single-line fallback for this style.
+
 ## [0.126.90] - 2026-12-20
 
 ### Fixed

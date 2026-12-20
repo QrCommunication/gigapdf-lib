@@ -19133,6 +19133,7 @@ fn pptx_run_props_with_base(attrs: &[(String, String)], base: &RunStyle) -> RunS
     }
     if let Some(value) = attr(attrs, "strike") {
         run.strike = matches!(value, "sngStrike" | "dblStrike");
+        run.dstrike = value == "dblStrike";
     }
     if let Some(size) = attr(attrs, "sz")
         .and_then(|v| v.parse::<f64>().ok())
@@ -34535,6 +34536,7 @@ mod tests {
               <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm></p:spPr>
                 <p:txBody><a:p>
                   <a:r><a:rPr u="sng" strike="sngStrike"><a:highlight><a:srgbClr val="FFFF00"/></a:highlight></a:rPr><a:t>marked</a:t></a:r>
+                  <a:r><a:rPr strike="dblStrike"/><a:t>double</a:t></a:r>
                   <a:r><a:rPr/><a:t> plain</a:t></a:r>
                 </a:p></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
@@ -34556,8 +34558,11 @@ mod tests {
             Some([1.0, 1.0, 0.0]),
             "a:highlight FFFF00 → yellow background"
         );
+        let double = style("double");
+        assert!(double.strike, "dblStrike keeps the single-line fallback");
+        assert!(double.dstrike, "strike=\"dblStrike\" → dstrike");
         let plain = style(" plain");
-        assert!(!plain.underline && !plain.strike && plain.background.is_none());
+        assert!(!plain.underline && !plain.strike && !plain.dstrike && plain.background.is_none());
     }
 
     #[test]

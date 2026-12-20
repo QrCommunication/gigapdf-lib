@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.91] - 2026-12-20
+
+### Fixed
+
+- Preserve PPTX `a:rPr@strike="dblStrike"` as both `CharStyle.dstrike` and the
+  single-strike fallback, including through default/run inheritance. Model-based
+  PPTX/DOCX exports can now re-emit the double strike instead of losing it; the
+  direct HTML/PDF path retains its existing single-line visual fallback.
+
 ## [0.126.90] - 2026-12-20
 
 ### Fixed
