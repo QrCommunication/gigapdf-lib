@@ -15,6 +15,14 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.74] - 2026-12-20
+
+### Performance
+
+- Skip figure-model reconstruction for untagged image placements with no
+  session-authored alternate text. Tagged documents and authored alts retain the
+  batched resolver; image bytes, bounds and `alt=null` results are unchanged.
+
 ## [0.126.73] - 2026-12-18
 
 ### Added

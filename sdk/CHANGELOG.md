@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.74] - 2026-12-20
+
+### Performance
+
+- Return `alt=null` directly for untagged image placements when no session-authored
+  alternate text exists. Avoid unnecessary figure reconstruction while preserving
+  tagged-document and author-alt resolution, image bytes and geometry.
+
 ## [0.126.73] - 2026-12-18
 
 ### Added

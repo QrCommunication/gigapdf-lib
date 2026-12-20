@@ -11545,6 +11545,18 @@ impl Document {
             .flatten()
     }
 
+    fn needs_image_alt_reconstruction(&self) -> bool {
+        if !self.figure_alt.is_empty() {
+            return true;
+        }
+        self.trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .and_then(|id| self.objects.get(&id))
+            .and_then(Object::as_dict)
+            .is_some_and(|catalog| catalog.contains(b"StructTreeRoot"))
+    }
+
     /// Image placements and their alternate texts, resolving every figure in a
     /// single reconstruction pass instead of once per image.
     pub fn page_image_elements_with_alts(
@@ -11552,6 +11564,9 @@ impl Document {
         page_no: u32,
     ) -> Vec<(ImageElementInfo, Option<String>)> {
         let images = self.page_image_elements(page_no);
+        if !self.needs_image_alt_reconstruction() {
+            return images.into_iter().map(|image| (image, None)).collect();
+        }
         let figures = self.image_figures(page_no, &images);
         images
             .into_iter()
@@ -27989,6 +28004,20 @@ mod tests {
         for img in &imgs {
             assert_eq!(elements[img.index].kind, content::ElementKind::Image);
         }
+    }
+
+    #[test]
+    fn untagged_images_skip_alt_reconstruction_until_author_alt_exists() {
+        let (mut doc, _im0, _im1) = page_with_text_image_path_image();
+        assert!(!doc.needs_image_alt_reconstruction());
+        assert!(
+            doc.page_image_elements_with_alts(1)
+                .into_iter()
+                .all(|(_, alt)| alt.is_none())
+        );
+
+        doc.set_figure_alt(0, "authored").unwrap();
+        assert!(doc.needs_image_alt_reconstruction());
     }
 
     #[test]
