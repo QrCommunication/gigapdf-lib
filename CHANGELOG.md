@@ -15,6 +15,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.83] - 2026-12-20
+
+### Fixed
+
+- Preserve PPTX `a:buAutoNum@startAt` through direct, shape, layout and master
+  declarations. Editable lists carry the authored `List.start`, direct PDF
+  counters emit the correct decimal/alpha/roman ordinals, and a new explicit
+  start restarts numbering while an omitted value continues it. Accepted starts
+  are bounded to 1…1,000,000 to prevent pathological marker expansion.
+
 ## [0.126.82] - 2026-12-20
 
 ### Fixed

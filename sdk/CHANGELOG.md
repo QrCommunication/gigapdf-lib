@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.83] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` preserves PPTX `buAutoNum@startAt` in `List.start` and
+  `officeToPdf()` offsets its direct counters accordingly, including inherited
+  declarations and explicit restarts. Values are bounded to 1…1,000,000.
+
 ## [0.126.82] - 2026-12-20
 
 ### Fixed

@@ -7440,8 +7440,9 @@ enum PptxBullet {
     None,
     /// `a:buChar@char` — an unordered bullet with this marker glyph.
     Char(char),
-    /// `a:buAutoNum@type` — an ordered list with this numbering style.
-    AutoNum(ListMarker),
+    /// `a:buAutoNum@type` — an ordered list with this numbering style and
+    /// optional `@startAt` (1-based, bounded to 1,000,000).
+    AutoNum(ListMarker, Option<u32>),
 }
 
 /// Streaming accumulator for one DrawingML `a:pPr` paragraph-properties subtree
@@ -7531,7 +7532,10 @@ impl PptxParaPr {
             }
             "buAutoNum" => {
                 let marker = pptx_buautonum_marker(attr(attrs, "type"));
-                self.bullet = Some(PptxBullet::AutoNum(marker));
+                let start_at = attr(attrs, "startAt")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|n| (1..=1_000_000).contains(n));
+                self.bullet = Some(PptxBullet::AutoNum(marker, start_at));
             }
             _ => {}
         }
@@ -7648,29 +7652,33 @@ struct PptxPara {
     level: u8,
 }
 
+struct PptxOpenList {
+    ordered: bool,
+    marker: ListMarker,
+    start_at: Option<u32>,
+    items: Vec<ListItem>,
+}
+
 /// Group a slide text body's lowered paragraphs into model blocks, folding
 /// **consecutive** bulleted/numbered paragraphs into [`List`] blocks and leaving
 /// plain paragraphs (no bullet, or an explicit `a:buNone`) as standalone
 /// paragraph blocks. A run of adjacent list paragraphs whose ordered-ness matches
-/// becomes one [`List`]; its `ordered`/`marker` come from the run's first item,
-/// and each item keeps its own nesting `level`. A change of ordered-ness (or a
-/// plain paragraph) starts a fresh group, so a bullet list followed by a numbered
-/// list yields two lists.
+/// becomes one [`List`]; its `ordered`/`marker`/`start` come from the run's first
+/// item, and each item keeps its own nesting `level`. A new explicit `startAt`
+/// restarts the group; an absent value continues the current numbering.
 fn pptx_group_paras_to_blocks(paras: Vec<PptxPara>) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
-    // The list currently being accumulated: its (ordered, marker) and items.
-    let mut cur: Option<(bool, ListMarker, Vec<ListItem>)> = None;
+    let mut cur: Option<PptxOpenList> = None;
 
-    // Flush the in-progress list (if any) into `out`.
-    fn flush(out: &mut Vec<Block>, cur: &mut Option<(bool, ListMarker, Vec<ListItem>)>) {
-        if let Some((ordered, marker, items)) = cur.take() {
-            if !items.is_empty() {
+    fn flush(out: &mut Vec<Block>, cur: &mut Option<PptxOpenList>) {
+        if let Some(open) = cur.take() {
+            if !open.items.is_empty() {
                 out.push(Block {
                     kind: BlockKind::List(List {
-                        ordered,
-                        marker,
-                        items,
-
+                        ordered: open.ordered,
+                        marker: open.marker,
+                        start: open.start_at.unwrap_or(0),
+                        items: open.items,
                         ..Default::default()
                     }),
                     ..Block::default()
@@ -7680,32 +7688,32 @@ fn pptx_group_paras_to_blocks(paras: Vec<PptxPara>) -> Vec<Block> {
     }
 
     for p in paras {
-        // Resolve this paragraph's list shape: a real bullet/number → an item;
-        // a plain paragraph (or `a:buNone`) → a standalone paragraph.
         let item = match p.bullet {
-            Some(PptxBullet::Char(c)) => Some((false, ListMarker::Bullet(c))),
-            Some(PptxBullet::AutoNum(marker)) => Some((true, marker)),
+            Some(PptxBullet::Char(c)) => Some((false, ListMarker::Bullet(c), None)),
+            Some(PptxBullet::AutoNum(marker, start_at)) => Some((true, marker, start_at)),
             Some(PptxBullet::None) | None => None,
         };
         match item {
-            Some((ordered, marker)) => {
+            Some((ordered, marker, start_at)) => {
                 let item = ListItem {
                     blocks: vec![p.block],
                     level: p.level,
                     label: None,
                 };
-                match &mut cur {
-                    // Extend the open list when the ordered-ness still matches; the
-                    // first item's marker wins for the whole list.
-                    Some((cur_ordered, _, items)) if *cur_ordered == ordered => {
-                        items.push(item);
-                    }
-                    // A different ordered-ness ends the previous list and opens a new
-                    // one (a bullet list then a numbered list → two lists).
-                    _ => {
-                        flush(&mut out, &mut cur);
-                        cur = Some((ordered, marker, vec![item]));
-                    }
+                let extend = cur.as_ref().is_some_and(|open| {
+                    open.ordered == ordered
+                        && (start_at.is_none() || start_at == open.start_at)
+                });
+                if extend {
+                    cur.as_mut().expect("open list just matched").items.push(item);
+                } else {
+                    flush(&mut out, &mut cur);
+                    cur = Some(PptxOpenList {
+                        ordered,
+                        marker,
+                        start_at,
+                        items: vec![item],
+                    });
                 }
             }
             None => {
@@ -18475,25 +18483,31 @@ struct PptxHtmlPara {
 fn flush_pptx_html_paras(paras: &mut Vec<PptxHtmlPara>, out: &mut String) {
     let paras = std::mem::take(paras);
     let classify = |bullet| match bullet {
-        Some(PptxBullet::Char(c)) => Some((false, ListMarker::Bullet(c))),
-        Some(PptxBullet::AutoNum(marker)) => Some((true, marker)),
+        Some(PptxBullet::Char(c)) => Some((false, ListMarker::Bullet(c), None)),
+        Some(PptxBullet::AutoNum(marker, start_at)) => Some((true, marker, start_at)),
         Some(PptxBullet::None) | None => None,
     };
     let mut i = 0;
     while i < paras.len() {
-        let Some((ordered, marker)) = classify(paras[i].bullet) else {
+        let Some((ordered, marker, start_at)) = classify(paras[i].bullet) else {
             out.push_str(&format!("<p>{}</p>", paras[i].html));
             i += 1;
             continue;
         };
         let mut end = i + 1;
         while end < paras.len()
-            && classify(paras[end].bullet)
-                .is_some_and(|(next_ordered, _)| next_ordered == ordered)
+            && classify(paras[end].bullet).is_some_and(
+                |(next_ordered, _, next_start)| {
+                    next_ordered == ordered
+                        && (next_start.is_none() || next_start == start_at)
+                },
+            )
         {
             end += 1;
         }
         let mut counts = [0_usize; 9];
+        let first_level = usize::from(paras[i].level.min(8));
+        counts[first_level] = (start_at.unwrap_or(1) - 1) as usize;
         for para in &paras[i..end] {
             let level = usize::from(para.level.min(8));
             counts[level] += 1;
@@ -33511,6 +33525,65 @@ mod tests {
         assert!(body.contains("◆ Shape style"), "{body}");
         assert!(!body.contains("▪ Shape style"), "{body}");
         assert!(body.contains("<p>Plain</p>"), "{body}");
+    }
+
+    #[test]
+    fn pptx_model_autonum_start_at_sets_list_start() {
+        let slide = pptx_model_slide(
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr><a:buAutoNum type="arabicPeriod" startAt="3"/></a:pPr><a:r><a:t>Third</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="arabicPeriod"/></a:pPr><a:r><a:t>Fourth</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="arabicPeriod" startAt="1"/></a:pPr><a:r><a:t>Restart</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let blocks = match &slide.shapes[0].kind {
+            BlockKind::TextBox(tb) => &tb.blocks,
+            other => panic!("expected a TextBox, got {other:?}"),
+        };
+        let list = match &blocks[0].kind {
+            BlockKind::List(list) => list,
+            other => panic!("expected a List, got {other:?}"),
+        };
+        assert_eq!(list.start, 3);
+        assert_eq!(list.items.len(), 2);
+        let restarted = match &blocks[1].kind {
+            BlockKind::List(list) => list,
+            other => panic!("expected a restarted List, got {other:?}"),
+        };
+        assert_eq!(restarted.start, 1);
+    }
+
+    #[test]
+    fn pptx_direct_html_autonum_start_at_offsets_continuous_roman_numbering() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            br#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr><a:buAutoNum type="romanUcPeriod" startAt="4"/></a:pPr><a:r><a:t>Fourth</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="romanUcPeriod"/></a:pPr><a:r><a:t>Fifth</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="romanUcPeriod" startAt="1"/></a:pPr><a:r><a:t>Restart</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("IV. Fourth"), "{body}");
+        assert!(body.contains("V. Fifth"), "{body}");
+        assert!(body.contains("I. Restart"), "{body}");
+    }
+
+    #[test]
+    fn pptx_direct_html_inherits_autonum_start_at_from_shape_list_style() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            br#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:lstStyle><a:lvl1pPr><a:buAutoNum type="alphaLcPeriod" startAt="3"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Third</a:t></a:r></a:p><a:p><a:r><a:t>Fourth</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("c. Third"), "{body}");
+        assert!(body.contains("d. Fourth"), "{body}");
     }
 
     #[test]
