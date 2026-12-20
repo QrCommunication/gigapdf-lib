@@ -167,6 +167,8 @@ alignment, left/right/first-line indents, point spacing, proportional or fixed l
 and RTL direction from `a:pPr`; bullet indentation is added to authored indents.
 The shape's own `a:lstStyle` supplies missing paragraph formatting in both model
 and direct output, with direct `a:pPr` values overriding individual fields.
+Layout/master placeholders and master text styles supply the remaining inherited
+paragraph properties using the same priority and idx/type matching as bullets.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

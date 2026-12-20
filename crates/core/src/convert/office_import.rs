@@ -7897,6 +7897,14 @@ fn pptx_shape_or_textbox(
                         if let Some(base) = shape_list_style.paragraph(ppr.level) {
                             ppr.inherit(&base);
                         }
+                        if have_ph {
+                            if let Some(base) = ph
+                                .as_ref()
+                                .and_then(|key| inherit.paragraph(key, ppr.level))
+                            {
+                                ppr.inherit(&base);
+                            }
+                        }
                         let bullet = ppr
                             .bullet
                             .or_else(|| shape_list_style.bullet(ppr.level))
@@ -8576,7 +8584,7 @@ impl PhKey {
     }
 }
 
-/// Placeholder geometry and list defaults inherited from the slide's layout →
+/// Placeholder geometry and paragraph/list defaults inherited from the slide's layout →
 /// master chain, keyed by `p:ph` `@idx` (preferred) then `@type`. Built once per
 /// slide; empty when the layout/master can't be resolved.
 #[derive(Default)]
@@ -8585,9 +8593,14 @@ struct PptxPlaceholderGeom {
     by_type: BTreeMap<String, XfrmBox>,
     bullets_by_idx: BTreeMap<String, BTreeMap<u8, (u8, PptxBullet)>>,
     bullets_by_type: BTreeMap<String, BTreeMap<u8, (u8, PptxBullet)>>,
+    paragraphs_by_idx: BTreeMap<String, BTreeMap<u8, (u8, PptxParaPr)>>,
+    paragraphs_by_type: BTreeMap<String, BTreeMap<u8, (u8, PptxParaPr)>>,
     title_bullets: BTreeMap<u8, PptxBullet>,
     body_bullets: BTreeMap<u8, PptxBullet>,
     other_bullets: BTreeMap<u8, PptxBullet>,
+    title_paragraphs: BTreeMap<u8, PptxParaPr>,
+    body_paragraphs: BTreeMap<u8, PptxParaPr>,
+    other_paragraphs: BTreeMap<u8, PptxParaPr>,
 }
 
 impl PptxPlaceholderGeom {
@@ -8628,8 +8641,16 @@ impl PptxPlaceholderGeom {
         }
     }
 
-    /// Scan one layout/master XML, recording placeholder geometry and per-level
-    /// bullets. Master `p:txStyles` supplies the global title/body/other fallback.
+    fn global_paragraphs_mut(&mut self, kind: u8) -> &mut BTreeMap<u8, PptxParaPr> {
+        match kind {
+            1 => &mut self.title_paragraphs,
+            2 => &mut self.body_paragraphs,
+            _ => &mut self.other_paragraphs,
+        }
+    }
+
+    /// Scan one layout/master XML, recording placeholder geometry, per-level
+    /// paragraph properties and bullets. Master `p:txStyles` supplies global fallbacks.
     fn collect(&mut self, xml: &str, priority: u8) {
         let mut x = Xml::new(xml);
         let mut cur: Option<PhKey> = None;
@@ -8685,6 +8706,23 @@ impl PptxPlaceholderGeom {
                     if let Some((level, _)) = &list_level {
                         if pptx_list_level(ln) == Some(*level) {
                             let (level, ppr) = list_level.take().expect("level just matched");
+                            if let Some(k) = &cur {
+                                if let Some(idx) = &k.idx {
+                                    self.paragraphs_by_idx
+                                        .entry(idx.clone())
+                                        .or_default()
+                                        .insert(level, (priority, ppr.clone()));
+                                }
+                                if let Some(ty) = &k.ty {
+                                    self.paragraphs_by_type
+                                        .entry(ty.clone())
+                                        .or_default()
+                                        .insert(level, (priority, ppr.clone()));
+                                }
+                            }
+                            if let Some(kind) = global_kind {
+                                self.global_paragraphs_mut(kind).insert(level, ppr.clone());
+                            }
                             if let Some(bullet) = ppr.bullet {
                                 if let Some(k) = &cur {
                                     if let Some(idx) = &k.idx {
@@ -8735,6 +8773,42 @@ impl PptxPlaceholderGeom {
             .and_then(|i| self.by_idx.get(i))
             .or_else(|| key.ty.as_ref().and_then(|t| self.by_type.get(t)))
             .copied()
+    }
+
+    fn paragraph(&self, key: &PhKey, level: u8) -> Option<PptxParaPr> {
+        let mut candidate = None;
+        for (specificity, levels) in [
+            (
+                2_u8,
+                key.idx
+                    .as_ref()
+                    .and_then(|idx| self.paragraphs_by_idx.get(idx)),
+            ),
+            (
+                1_u8,
+                key.ty
+                    .as_ref()
+                    .and_then(|ty| self.paragraphs_by_type.get(ty)),
+            ),
+        ] {
+            if let Some((priority, paragraph)) = levels.and_then(|levels| levels.get(&level)) {
+                let wins = candidate.is_none_or(|(best_priority, best_specificity, _)| {
+                    (*priority, specificity) > (best_priority, best_specificity)
+                });
+                if wins {
+                    candidate = Some((*priority, specificity, paragraph));
+                }
+            }
+        }
+        if let Some((_, _, paragraph)) = candidate {
+            return Some(paragraph.clone());
+        }
+        let global = match key.ty.as_deref() {
+            Some("title") | Some("ctrTitle") => &self.title_paragraphs,
+            Some("body") | Some("subTitle") | None => &self.body_paragraphs,
+            _ => &self.other_paragraphs,
+        };
+        global.get(&level).cloned()
     }
 
     fn bullet(&self, key: &PhKey, level: u8) -> Option<PptxBullet> {
@@ -18746,6 +18820,9 @@ fn pptx_content_paragraph_data(
         return None;
     }
     if let Some(base) = local_style.and_then(|style| style.paragraph(ppr.level)) {
+        ppr.inherit(&base);
+    }
+    if let Some(base) = inheritance.and_then(|(key, inherit)| inherit.paragraph(key, ppr.level)) {
         ppr.inherit(&base);
     }
     let bullet = ppr
@@ -33560,6 +33637,87 @@ mod tests {
         assert!(body.contains("<p>Plain</p>"), "{body}");
         assert!(body.contains("▪ Direct"), "{body}");
         assert!(body.contains("▪ Deep"), "{body}");
+    }
+
+    #[test]
+    fn pptx_model_placeholder_layout_paragraph_properties() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Inherited</a:t></a:r></a:p><a:p><a:pPr algn="ctr" marL="914400"><a:buNone/></a:pPr><a:r><a:t>Direct</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr algn="r" marL="457200" marR="228600" indent="-114300"><a:lnSpc><a:spcPct val="125000"/></a:lnSpc><a:spcBef><a:spcPts val="200"/></a:spcBef><a:spcAft><a:spcPts val="400"/></a:spcAft><a:buNone/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+            ],
+            &[],
+        );
+        let BlockKind::TextBox(tb) = &slide.placeholders[0].block.kind else {
+            panic!("expected a TextBox");
+        };
+        let para = |index: usize| match &tb.blocks[index].kind {
+            BlockKind::Paragraph(p) => p,
+            other => panic!("expected a Paragraph, got {other:?}"),
+        };
+        let inherited = &para(0).style;
+        assert_eq!(inherited.align, MAlign::Right);
+        assert_eq!(inherited.indent_left_pt, 36.0);
+        assert_eq!(inherited.indent_right_pt, 18.0);
+        assert_eq!(inherited.first_line_pt, -9.0);
+        assert_eq!(inherited.space_before_pt, 2.0);
+        assert_eq!(inherited.space_after_pt, 4.0);
+        assert_eq!(inherited.line_height, MLineHeight::Multiple(1.25));
+        let direct = &para(1).style;
+        assert_eq!(direct.align, MAlign::Center);
+        assert_eq!(direct.indent_left_pt, 72.0);
+        assert_eq!(direct.indent_right_pt, 18.0);
+    }
+
+    #[test]
+    fn pptx_direct_html_placeholder_layout_paragraph_properties() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        for (path, xml) in [
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Inherited</a:t></a:r></a:p><a:p><a:pPr algn="ctr" marL="914400"><a:buNone/></a:pPr><a:r><a:t>Direct</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr algn="r" marL="457200" marR="228600" indent="-114300"><a:lnSpc><a:spcPct val="125000"/></a:lnSpc><a:spcBef><a:spcPts val="200"/></a:spcBef><a:spcAft><a:spcPts val="400"/></a:spcAft><a:buNone/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+            ),
+        ] {
+            z.add_stored(path, xml.as_bytes());
+        }
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        for expected in [
+            "margin-left:36pt",
+            "margin-left:72pt",
+            "margin-right:18pt",
+            "text-indent:-9pt",
+            "margin-top:2pt",
+            "margin-bottom:4pt",
+            "line-height:1.25",
+            "text-align:right",
+            "text-align:center",
+        ] {
+            assert!(body.contains(expected), "missing {expected}: {body}");
+        }
     }
 
     #[test]

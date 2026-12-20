@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.87] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` and `officeToPdf()` now inherit PPTX placeholder paragraph
+  formatting from layout/master list styles and master text-style fallbacks,
+  behind direct paragraph and shape declarations.
+
 ## [0.126.86] - 2026-12-20
 
 ### Fixed
