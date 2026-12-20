@@ -186,7 +186,9 @@ precise offsets. Numeric ODF `style:text-position` percentages re-import as the
 same point displacement, with `100%` glyph scale preserved on export.
 `modelToHtml()` and `modelToPdf()` apply the exact offset (or the categorical
 super/subscript fallback), while `htmlToModel()` retains CSS point and
-percentage `vertical-align` values through the editable round-trip.
+percentage `vertical-align` values through the editable round-trip. Non-finite
+PPTX `a:rPr@sz` overrides are ignored in favour of the inherited size, keeping
+baseline offsets and autofit geometry finite in both model and direct-PDF paths.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

@@ -19170,6 +19170,7 @@ fn pptx_run_props_with_base(attrs: &[(String, String)], base: &RunStyle) -> RunS
     }
     if let Some(size) = attr(attrs, "sz")
         .and_then(|v| v.parse::<f64>().ok())
+        .filter(|sz| sz.is_finite())
         .map(|sz| sz / 50.0)
     {
         run.size_half_pt = Some(size);
@@ -34644,6 +34645,55 @@ mod tests {
         assert!(span.contains("font-size:13pt"), "{span}");
         assert!(span.contains("vertical-align:super"), "{span}");
         assert!(!span.contains("vertical-align:3pt"), "{span}");
+    }
+
+    #[test]
+    fn pptx_run_size_rejects_non_finite_values_and_preserves_inheritance() {
+        for value in ["NaN", "inf", "-inf"] {
+            let base = RunStyle {
+                size_half_pt: Some(40.0),
+                vertical_align: model::VAlign::Super,
+                baseline_pct: Some(30_000.0),
+                baseline_shift_pt: Some(6.0),
+                ..RunStyle::default()
+            };
+            let mut run = pptx_run_props_with_base(
+                &[("sz".to_string(), value.to_string())],
+                &base,
+            );
+            assert_eq!(run.size_half_pt, Some(40.0), "{value}");
+            assert_eq!(run.baseline_shift_pt, Some(6.0), "{value}");
+            let span = run.open_span();
+            assert!(span.contains("font-size:20pt"), "{value}: {span}");
+            assert!(!span.contains("NaN") && !span.contains("inf"), "{value}: {span}");
+            pptx_scale_run_size(&mut run, Some(0.5));
+            assert_eq!(run.size_half_pt, Some(20.0), "{value}");
+            assert_eq!(run.baseline_shift_pt, Some(3.0), "{value}");
+        }
+    }
+
+    #[test]
+    fn pptx_model_non_finite_size_falls_back_to_paragraph_default() {
+        for value in ["NaN", "inf", "-inf"] {
+            let xml = format!(
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                  <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm></p:spPr>
+                    <p:txBody><a:p>
+                      <a:pPr><a:defRPr sz="2000" baseline="30000"/></a:pPr>
+                      <a:r><a:rPr sz="{value}"/><a:t>stable</a:t></a:r>
+                    </a:p></p:txBody></p:sp>
+                </p:spTree></p:cSld></p:sld>"#
+            );
+            let slide = pptx_model_slide(&xml);
+            let runs = first_textbox_runs(&slide.shapes[0]);
+            let Inline::Run(run) = &runs[0] else {
+                panic!("expected the stable run")
+            };
+            assert_eq!(run.style.size_pt, 20.0, "{value}");
+            assert_eq!(run.style.baseline_shift_pt, Some(6.0), "{value}");
+            assert!(run.style.size_pt.is_finite(), "{value}");
+            assert!(run.style.baseline_shift_pt.unwrap().is_finite(), "{value}");
+        }
     }
 
     #[test]
