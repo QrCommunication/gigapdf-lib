@@ -193,7 +193,10 @@ Non-finite `a:rPr@spc` and `a:rPr@kern` overrides likewise retain their inherite
 values; non-finite `a:normAutofit@fontScale` values leave size and baseline
 unchanged instead of collapsing the run's geometry. Non-finite paragraph
 `marL`/`marR`/`indent`, `a:spcPts` and `a:spcPct` values fall back to the
-shape/layout/master defaults for indents, spacing and line height.
+shape/layout/master defaults for indents, spacing and line height. Office EMU
+positions and extents are accepted only when finite; non-finite PPTX simple and
+group `a:xfrm@rot` values likewise use the zero-rotation fallback, preserving
+finite model frames and direct-PDF content.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

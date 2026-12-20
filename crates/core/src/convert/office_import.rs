@@ -5981,7 +5981,10 @@ fn parse_group_xfrm(
     xfrm_attrs: &[(String, String)],
 ) -> (XfrmBox, (f64, f64), (f64, f64)) {
     let mut b = XfrmBox::default();
-    if let Some(r) = attr(xfrm_attrs, "rot").and_then(|v| v.trim().parse::<f64>().ok()) {
+    if let Some(r) = attr(xfrm_attrs, "rot")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    {
         b.rot_deg = r / 60000.0;
     }
     let mut ch_off = (0.0, 0.0);
@@ -18045,7 +18048,11 @@ fn pptx_page_geom(presentation_xml: &str) -> PageGeom {
 
 /// EMU (`1/914400` inch) attribute string → points (`emu / 12700`).
 fn emu_to_pt(v: &str) -> Option<f64> {
-    v.trim().parse::<f64>().ok().map(|e| e / EMU_PER_PT)
+    v.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|e| e / EMU_PER_PT)
 }
 
 /// A shape's absolute placement from its `a:xfrm`: offset (`a:off@x,@y`), extent
@@ -18109,7 +18116,10 @@ impl XfrmBox {
 /// skipped; only the FIRST `a:off`/`a:ext` are taken (the shape's own).
 fn parse_xfrm(x: &mut Xml, xfrm_attrs: &[(String, String)]) -> XfrmBox {
     let mut b = XfrmBox::default();
-    if let Some(r) = attr(xfrm_attrs, "rot").and_then(|v| v.trim().parse::<f64>().ok()) {
+    if let Some(r) = attr(xfrm_attrs, "rot")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+    {
         b.rot_deg = r / 60000.0;
     }
     b.flip_h = matches!(attr(xfrm_attrs, "flipH"), Some("1") | Some("true"));
@@ -34656,6 +34666,34 @@ mod tests {
         assert!(span.contains("font-size:13pt"), "{span}");
         assert!(span.contains("vertical-align:super"), "{span}");
         assert!(!span.contains("vertical-align:3pt"), "{span}");
+    }
+
+    #[test]
+    fn emu_to_pt_rejects_non_finite_values() {
+        assert_eq!(emu_to_pt("914400"), Some(72.0));
+        for value in ["NaN", "inf", "-inf"] {
+            assert_eq!(emu_to_pt(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn pptx_xfrm_rejects_non_finite_geometry_and_rotation() {
+        for value in ["NaN", "inf", "-inf"] {
+            let xml = format!(
+                r#"<a:off x="{value}" y="{value}"/><a:ext cx="{value}" cy="{value}"/>
+                   <a:chOff x="{value}" y="{value}"/><a:chExt cx="{value}" cy="{value}"/></a:xfrm>"#
+            );
+            let attrs = [("rot".to_string(), value.to_string())];
+            let direct = parse_xfrm(&mut Xml::new(&xml), &attrs);
+            assert_eq!((direct.x, direct.y, direct.w, direct.h), (0.0, 0.0, 0.0, 0.0), "{value}");
+            assert_eq!(direct.rot_deg, 0.0, "{value}");
+            let (group, child_off, child_ext) =
+                parse_group_xfrm(&mut Xml::new(&xml), &attrs);
+            assert_eq!((group.x, group.y, group.w, group.h), (0.0, 0.0, 0.0, 0.0), "{value}");
+            assert_eq!(group.rot_deg, 0.0, "{value}");
+            assert_eq!(child_off, (0.0, 0.0), "{value}");
+            assert_eq!(child_ext, (0.0, 0.0), "{value}");
+        }
     }
 
     #[test]
