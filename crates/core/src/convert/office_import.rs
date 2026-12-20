@@ -7487,9 +7487,15 @@ impl PptxParaPr {
     fn from_attrs(attrs: &[(String, String)]) -> Self {
         PptxParaPr {
             align: attr(attrs, "algn").and_then(pptx_align),
-            indent_left: attr(attrs, "marL").and_then(emu_to_pt),
-            indent_right: attr(attrs, "marR").and_then(emu_to_pt),
-            first_line: attr(attrs, "indent").and_then(emu_to_pt),
+            indent_left: attr(attrs, "marL")
+                .and_then(emu_to_pt)
+                .filter(|v| v.is_finite()),
+            indent_right: attr(attrs, "marR")
+                .and_then(emu_to_pt)
+                .filter(|v| v.is_finite()),
+            first_line: attr(attrs, "indent")
+                .and_then(emu_to_pt)
+                .filter(|v| v.is_finite()),
             level: attr(attrs, "lvl")
                 .and_then(|v| v.trim().parse::<u8>().ok())
                 .unwrap_or(0),
@@ -7510,6 +7516,7 @@ impl PptxParaPr {
                 // Hundredths of a point.
                 let pts = attr(attrs, "val")
                     .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
                     .map(|v| v / 100.0);
                 match self.spc_ctx {
                     1 => self.space_before = pts,
@@ -7520,7 +7527,9 @@ impl PptxParaPr {
             }
             "spcPct" => {
                 // Thousandths of a percent (100000 = 100%).
-                let pct = attr(attrs, "val").and_then(|v| v.trim().parse::<f64>().ok());
+                let pct = attr(attrs, "val")
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite());
                 // Only the line spacing has a meaningful relative form here.
                 if self.spc_ctx == 3 {
                     self.line_height = pct.map(|p| MLineHeight::Multiple(p / 100_000.0));
@@ -34862,6 +34871,54 @@ mod tests {
             .expect("the off run");
         assert!(!off.underline, "u=\"none\" is not underline");
         assert!(!off.strike, "strike=\"noStrike\" is not strike");
+    }
+
+    #[test]
+    fn pptx_model_non_finite_paragraph_properties_fall_back_to_shape_defaults() {
+        for value in ["NaN", "inf", "-inf"] {
+            let xml = format!(
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                  <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm></p:spPr>
+                    <p:txBody><a:lstStyle><a:lvl1pPr marL="457200" marR="228600" indent="-114300">
+                      <a:lnSpc><a:spcPct val="150000"/></a:lnSpc>
+                      <a:spcBef><a:spcPts val="600"/></a:spcBef>
+                      <a:spcAft><a:spcPts val="1200"/></a:spcAft>
+                    </a:lvl1pPr></a:lstStyle><a:p>
+                      <a:pPr marL="{value}" marR="{value}" indent="{value}">
+                        <a:lnSpc><a:spcPct val="{value}"/></a:lnSpc>
+                        <a:spcBef><a:spcPts val="{value}"/></a:spcBef>
+                        <a:spcAft><a:spcPts val="{value}"/></a:spcAft>
+                      </a:pPr><a:r><a:rPr sz="2000"/><a:t>stable</a:t></a:r>
+                    </a:p></p:txBody></p:sp>
+                </p:spTree></p:cSld></p:sld>"#
+            );
+            let slide = pptx_model_slide(&xml);
+            let para = first_textbox_paragraph(&slide.shapes[0]);
+            assert_eq!(para.style.indent_left_pt, 36.0, "{value}");
+            assert_eq!(para.style.indent_right_pt, 18.0, "{value}");
+            assert_eq!(para.style.first_line_pt, -9.0, "{value}");
+            assert_eq!(para.style.space_before_pt, 6.0, "{value}");
+            assert_eq!(para.style.space_after_pt, 12.0, "{value}");
+            assert_eq!(para.style.line_height, MLineHeight::Multiple(1.5), "{value}");
+        }
+    }
+
+    #[test]
+    fn pptx_model_non_finite_fixed_line_height_falls_back_to_shape_default() {
+        for value in ["NaN", "inf", "-inf"] {
+            let xml = format!(
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                  <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/></a:xfrm></p:spPr>
+                    <p:txBody><a:lstStyle><a:lvl1pPr><a:lnSpc><a:spcPct val="150000"/></a:lnSpc></a:lvl1pPr></a:lstStyle>
+                      <a:p><a:pPr><a:lnSpc><a:spcPts val="{value}"/></a:lnSpc></a:pPr>
+                        <a:r><a:rPr sz="2000"/><a:t>stable</a:t></a:r></a:p>
+                    </p:txBody></p:sp>
+                </p:spTree></p:cSld></p:sld>"#
+            );
+            let slide = pptx_model_slide(&xml);
+            let para = first_textbox_paragraph(&slide.shapes[0]);
+            assert_eq!(para.style.line_height, MLineHeight::Multiple(1.5), "{value}");
+        }
     }
 
     #[test]

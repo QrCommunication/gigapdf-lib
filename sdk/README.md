@@ -191,7 +191,9 @@ PPTX `a:rPr@sz` overrides are ignored in favour of the inherited size, keeping
 baseline offsets and autofit geometry finite in both model and direct-PDF paths.
 Non-finite `a:rPr@spc` and `a:rPr@kern` overrides likewise retain their inherited
 values; non-finite `a:normAutofit@fontScale` values leave size and baseline
-unchanged instead of collapsing the run's geometry.
+unchanged instead of collapsing the run's geometry. Non-finite paragraph
+`marL`/`marR`/`indent`, `a:spcPts` and `a:spcPct` values fall back to the
+shape/layout/master defaults for indents, spacing and line height.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.99] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` and `officeToPdf()` ignore non-finite PPTX paragraph
+  indents, point/percentage spacing and line heights, retaining inherited
+  shape/layout/master properties and finite PDF geometry.
+
 ## [0.126.98] - 2026-12-20
 
 ### Fixed
