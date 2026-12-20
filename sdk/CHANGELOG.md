@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.82] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` and `officeToPdf()` now honor the slide shape's own
+  `a:lstStyle` before layout/master bullets. Direct paragraph properties and
+  `buNone` remain authoritative over the complete shape/layout/master cascade.
+
 ## [0.126.81] - 2026-12-20
 
 ### Fixed

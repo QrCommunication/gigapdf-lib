@@ -7561,6 +7561,56 @@ impl PptxParaPr {
     }
 }
 
+#[derive(Default)]
+struct PptxShapeListStyle {
+    active: bool,
+    level: Option<(u8, PptxParaPr)>,
+    bullets: BTreeMap<u8, PptxBullet>,
+}
+
+impl PptxShapeListStyle {
+    fn on_open(&mut self, ln: &str, attrs: &[(String, String)], self_closing: bool) {
+        if ln == "lstStyle" {
+            self.active = !self_closing;
+            self.level = None;
+            return;
+        }
+        if !self.active {
+            return;
+        }
+        if let Some((_, ppr)) = &mut self.level {
+            ppr.on_open(ln, attrs);
+        } else if !self_closing {
+            if let Some(level) = pptx_list_level(ln) {
+                self.level = Some((level, PptxParaPr::from_attrs(attrs)));
+            }
+        }
+    }
+
+    fn on_close(&mut self, ln: &str) {
+        if ln == "lstStyle" {
+            self.active = false;
+            self.level = None;
+            return;
+        }
+        let Some((level, _)) = &self.level else {
+            return;
+        };
+        if pptx_list_level(ln) == Some(*level) {
+            let (level, ppr) = self.level.take().expect("level just matched");
+            if let Some(bullet) = ppr.bullet {
+                self.bullets.insert(level, bullet);
+            }
+        } else if let Some((_, ppr)) = &mut self.level {
+            ppr.on_close(ln);
+        }
+    }
+
+    fn bullet(&self, level: u8) -> Option<PptxBullet> {
+        self.bullets.get(&level).copied()
+    }
+}
+
 /// Map a DrawingML `a:pPr@algn` token to the model [`Align`](MAlign):
 /// `l`→Left, `ctr`→Center, `r`→Right, `just`/`justLow`/`dist`→Justify. An
 /// unknown/absent value ⇒ `None` (the model default, Left).
@@ -7727,6 +7777,7 @@ fn pptx_shape_or_textbox(
     let mut have_xfrm = false;
     let mut style = PptxShapeStyle::default();
     let mut paras: Vec<PptxPara> = Vec::new();
+    let mut shape_list_style = PptxShapeListStyle::default();
 
     // Per-paragraph scratch.
     let mut para_runs: Vec<Inline> = Vec::new();
@@ -7745,6 +7796,8 @@ fn pptx_shape_or_textbox(
     while let Some(tok) = x.next() {
         match tok {
             Tok::Open(name, attrs, sc) => match local(&name) {
+                "lstStyle" => shape_list_style.on_open("lstStyle", &attrs, sc),
+                ln if shape_list_style.active => shape_list_style.on_open(ln, &attrs, sc),
                 "ph" => {
                     have_ph = true;
                     ph = Some(PhKey::from_attrs(&attrs));
@@ -7795,6 +7848,8 @@ fn pptx_shape_or_textbox(
                 }
             }
             Tok::Close(name) => match local(&name) {
+                "lstStyle" => shape_list_style.on_close("lstStyle"),
+                ln if shape_list_style.active => shape_list_style.on_close(ln),
                 "t" => in_text = false,
                 "pPr" => in_ppr = false,
                 // Inside an open `a:rPr`: update fill nesting; fold on `</a:rPr>`.
@@ -7803,13 +7858,16 @@ fn pptx_shape_or_textbox(
                 ln if in_ppr => ppr.on_close(ln),
                 "p" => {
                     if in_para && !para_runs.is_empty() {
-                        let bullet = ppr.bullet.or_else(|| {
-                            if have_ph {
-                                ph.as_ref().and_then(|key| inherit.bullet(key, ppr.level))
-                            } else {
-                                None
-                            }
-                        });
+                        let bullet = ppr
+                            .bullet
+                            .or_else(|| shape_list_style.bullet(ppr.level))
+                            .or_else(|| {
+                                if have_ph {
+                                    ph.as_ref().and_then(|key| inherit.bullet(key, ppr.level))
+                                } else {
+                                    None
+                                }
+                            });
                         paras.push(PptxPara {
                             block: Block {
                                 kind: BlockKind::Paragraph(Paragraph {
@@ -17920,6 +17978,7 @@ fn pptx_shape(
     let mut ph: Option<PhKey> = None;
     let mut have_ph = false;
     let mut pending_paras = Vec::new();
+    let mut shape_list_style = PptxShapeListStyle::default();
     // Image rel targets, resolved to zip keys. Deferred: in a `p:pic` the
     // `p:blipFill/a:blip` precedes the `p:spPr/a:xfrm`, so the shape's box is
     // unknown when the blip streams by — the `<img>` is emitted after the walk,
@@ -17941,6 +18000,8 @@ fn pptx_shape(
     while let Some(tok) = x.next() {
         match &tok {
             Tok::Open(name, attrs, sc) => match local(name) {
+                "lstStyle" => shape_list_style.on_open("lstStyle", attrs, *sc),
+                ln if shape_list_style.active => shape_list_style.on_open(ln, attrs, *sc),
                 // The shape transform: take the first one (its own), then keep
                 // scanning the rest of the shape for its body content.
                 "xfrm" if !sc && !have_xfrm => {
@@ -17971,7 +18032,13 @@ fn pptx_shape(
                         None
                     };
                     if let Some(para) =
-                        pptx_content_paragraph_data(x, theme, font_scale, inheritance)
+                        pptx_content_paragraph_data(
+                            x,
+                            theme,
+                            font_scale,
+                            Some(&shape_list_style.bullets),
+                            inheritance,
+                        )
                     {
                         pending_paras.push(para);
                     }
@@ -17998,7 +18065,15 @@ fn pptx_shape(
                 }
                 _ => {}
             },
-            Tok::Close(name) if local(name) == tag => break,
+            Tok::Close(name) => {
+                let ln = local(name);
+                if ln == "lstStyle" || shape_list_style.active {
+                    shape_list_style.on_close(ln);
+                }
+                if ln == tag {
+                    break;
+                }
+            }
             _ => {}
         }
     }
@@ -18498,7 +18573,7 @@ fn pptx_content_paragraph(
     font_scale: Option<f64>,
     out: &mut String,
 ) {
-    if let Some(para) = pptx_content_paragraph_data(x, theme, font_scale, None) {
+    if let Some(para) = pptx_content_paragraph_data(x, theme, font_scale, None, None) {
         flush_pptx_html_paras(&mut vec![para], out);
     }
 }
@@ -18507,6 +18582,7 @@ fn pptx_content_paragraph_data(
     x: &mut Xml,
     theme: &PptxTheme,
     font_scale: Option<f64>,
+    local_bullets: Option<&BTreeMap<u8, PptxBullet>>,
     inheritance: Option<(&PhKey, &PptxPlaceholderGeom)>,
 ) -> Option<PptxHtmlPara> {
     let mut para = String::new();
@@ -18566,9 +18642,12 @@ fn pptx_content_paragraph_data(
     if para.trim().is_empty() {
         return None;
     }
-    let bullet = ppr.bullet.or_else(|| {
-        inheritance.and_then(|(key, inherit)| inherit.bullet(key, ppr.level))
-    });
+    let bullet = ppr
+        .bullet
+        .or_else(|| local_bullets.and_then(|levels| levels.get(&ppr.level).copied()))
+        .or_else(|| {
+            inheritance.and_then(|(key, inherit)| inherit.bullet(key, ppr.level))
+        });
     Some(PptxHtmlPara {
         html: para.trim().to_string(),
         bullet,
@@ -33374,6 +33453,64 @@ mod tests {
         assert!(body.contains("<p>Plain</p>"), "{body}");
         assert!(body.contains("▪ Direct"), "{body}");
         assert!(body.contains("▪ Deep"), "{body}");
+    }
+
+    #[test]
+    fn pptx_model_shape_list_style_overrides_layout_bullet() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="◆"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Shape style</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>Plain</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="▪"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+            ],
+            &[],
+        );
+        let blocks = match &slide.placeholders[0].block.kind {
+            BlockKind::TextBox(tb) => &tb.blocks,
+            other => panic!("expected a TextBox, got {other:?}"),
+        };
+        assert!(matches!(&blocks[0].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('◆')));
+        assert!(matches!(blocks[1].kind, BlockKind::Paragraph(_)));
+    }
+
+    #[test]
+    fn pptx_direct_html_shape_list_style_overrides_layout_bullet() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        for (path, xml) in [
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="◆"/></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Shape style</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>Plain</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="▪"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+            ),
+        ] {
+            z.add_stored(path, xml.as_bytes());
+        }
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("◆ Shape style"), "{body}");
+        assert!(!body.contains("▪ Shape style"), "{body}");
+        assert!(body.contains("<p>Plain</p>"), "{body}");
     }
 
     #[test]

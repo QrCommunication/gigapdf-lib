@@ -151,7 +151,8 @@ use `bodyPr wrap="none"`, mapped back to CSS `nowrap`, to prevent font-metric
 restoration from changing authored title line breaks; smaller labels and body
 paragraphs retain normal Office wrapping.
 
-PPTX paragraphs without an explicit bullet inherit it from their matching layout
+PPTX paragraphs without an explicit bullet use the shape's own `a:lstStyle`
+first, then inherit from their matching layout
 placeholder's `a:lstStyle`, then the master placeholder or `p:txStyles`
 title/body/other style. Resolution covers all nine levels, with layout entries
 winning per level before index/type specificity. Direct `a:buChar`/`a:buAutoNum`
