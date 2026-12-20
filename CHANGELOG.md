@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.80] - 2026-12-20
+
+### Fixed
+
+- Resolve missing PPTX bullet declarations through the slide → layout → master
+  placeholder chain for all nine levels. Layout entries win before index/type
+  specificity, master title/body/other text styles provide fallbacks, and direct
+  declarations or `buNone` remain authoritative.
+- Emit explicit and inherited bullet/auto-number markers in the direct PPTX
+  HTML/PDF path, with continuous per-level counters and literal custom glyphs.
+  Plain paragraphs and all other slide content retain their previous output.
+
 ## [0.126.79] - 2026-12-20
 
 ### Security

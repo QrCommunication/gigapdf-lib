@@ -7432,9 +7432,8 @@ fn pptx_custom_segments(
 
 /// The bullet declaration on a DrawingML `a:pPr`: a literal bullet character
 /// (`a:buChar`), an auto-numbered marker (`a:buAutoNum`, mapped to its
-/// [`ListMarker`]), or an explicit "no bullet" (`a:buNone`). `None` (absent) ⇒ the
-/// paragraph inherits its bullet from the placeholder/layout — treated as a plain
-/// paragraph here, since that inheritance is out of scope.
+/// [`ListMarker`]), or an explicit "no bullet" (`a:buNone`). An absent declaration
+/// is resolved from the matching layout placeholder or master text style.
 #[derive(Clone, Copy, PartialEq)]
 enum PptxBullet {
     /// `a:buNone` — explicitly unbulleted (a plain paragraph).
@@ -7804,6 +7803,13 @@ fn pptx_shape_or_textbox(
                 ln if in_ppr => ppr.on_close(ln),
                 "p" => {
                     if in_para && !para_runs.is_empty() {
+                        let bullet = ppr.bullet.or_else(|| {
+                            if have_ph {
+                                ph.as_ref().and_then(|key| inherit.bullet(key, ppr.level))
+                            } else {
+                                None
+                            }
+                        });
                         paras.push(PptxPara {
                             block: Block {
                                 kind: BlockKind::Paragraph(Paragraph {
@@ -7813,7 +7819,7 @@ fn pptx_shape_or_textbox(
                                 }),
                                 ..Block::default()
                             },
-                            bullet: ppr.bullet,
+                            bullet,
                             level: ppr.level,
                         });
                     }
@@ -8473,19 +8479,25 @@ impl PhKey {
     }
 }
 
-/// Placeholder geometry inherited from the slide's layout → master chain, keyed
-/// by `p:ph` `@idx` (preferred — unique per layout) then by `@type`. Built once
-/// per slide; empty when the layout/master can't be resolved.
+/// Placeholder geometry and list defaults inherited from the slide's layout →
+/// master chain, keyed by `p:ph` `@idx` (preferred) then `@type`. Built once per
+/// slide; empty when the layout/master can't be resolved.
 #[derive(Default)]
 struct PptxPlaceholderGeom {
     by_idx: BTreeMap<String, XfrmBox>,
     by_type: BTreeMap<String, XfrmBox>,
+    bullets_by_idx: BTreeMap<String, BTreeMap<u8, (u8, PptxBullet)>>,
+    bullets_by_type: BTreeMap<String, BTreeMap<u8, (u8, PptxBullet)>>,
+    title_bullets: BTreeMap<u8, PptxBullet>,
+    body_bullets: BTreeMap<u8, PptxBullet>,
+    other_bullets: BTreeMap<u8, PptxBullet>,
 }
 
 impl PptxPlaceholderGeom {
     /// Resolve the layout (`ppt/slides/_rels/slideN.xml.rels` → `slideLayout`)
     /// then the master (`…/slideLayoutM.xml.rels` → `slideMaster`), collecting
-    /// each `p:sp`'s placeholder `a:xfrm`. Layout entries win over master ones.
+    /// each `p:sp`'s placeholder `a:xfrm` and `a:lstStyle`. Layout entries win
+    /// over master ones independently for each paragraph level.
     fn resolve(
         zip: &BTreeMap<String, Vec<u8>>,
         rels: &BTreeMap<String, String>,
@@ -8503,44 +8515,116 @@ impl PptxPlaceholderGeom {
         };
         // Master is reached through the *layout's* rels.
         if let Some(master_xml) = layout_rels_master(zip, &layout_key) {
-            geom.collect(&master_xml); // master first (lower priority)
+            geom.collect(&master_xml, 0); // master first (lower priority)
         }
         if let Some(bytes) = zip.get(&layout_key) {
-            geom.collect(&String::from_utf8_lossy(bytes)); // layout overrides
+            geom.collect(&String::from_utf8_lossy(bytes), 1); // layout overrides
         }
         geom
     }
 
-    /// Scan one layout/master XML, recording every placeholder shape's
-    /// `a:xfrm` under its `@idx` and `@type`.
-    fn collect(&mut self, xml: &str) {
+    fn global_bullets_mut(&mut self, kind: u8) -> &mut BTreeMap<u8, PptxBullet> {
+        match kind {
+            1 => &mut self.title_bullets,
+            2 => &mut self.body_bullets,
+            _ => &mut self.other_bullets,
+        }
+    }
+
+    /// Scan one layout/master XML, recording placeholder geometry and per-level
+    /// bullets. Master `p:txStyles` supplies the global title/body/other fallback.
+    fn collect(&mut self, xml: &str, priority: u8) {
         let mut x = Xml::new(xml);
         let mut cur: Option<PhKey> = None;
         let mut in_sp = false;
+        let mut in_lst_style = false;
+        let mut global_kind: Option<u8> = None;
+        let mut list_level: Option<(u8, PptxParaPr)> = None;
         while let Some(tok) = x.next() {
             match &tok {
-                Tok::Open(name, attrs, sc) => match local(name) {
-                    "sp" if !sc => {
-                        in_sp = true;
-                        cur = None;
+                Tok::Open(name, attrs, sc) => {
+                    let ln = local(name);
+                    if let Some((_, ppr)) = &mut list_level {
+                        ppr.on_open(ln, attrs);
+                        continue;
                     }
-                    "ph" if in_sp => cur = Some(PhKey::from_attrs(attrs)),
-                    "xfrm" if in_sp && !sc => {
-                        let b = parse_xfrm(&mut x, attrs);
-                        if b.is_placed() {
-                            if let Some(k) = &cur {
-                                if let Some(idx) = &k.idx {
-                                    self.by_idx.insert(idx.clone(), b);
-                                }
-                                if let Some(ty) = &k.ty {
-                                    self.by_type.insert(ty.clone(), b);
+                    match ln {
+                        "sp" if !sc => {
+                            in_sp = true;
+                            cur = None;
+                        }
+                        "ph" if in_sp => cur = Some(PhKey::from_attrs(attrs)),
+                        "xfrm" if in_sp && !sc => {
+                            let b = parse_xfrm(&mut x, attrs);
+                            if b.is_placed() {
+                                if let Some(k) = &cur {
+                                    if let Some(idx) = &k.idx {
+                                        self.by_idx.insert(idx.clone(), b);
+                                    }
+                                    if let Some(ty) = &k.ty {
+                                        self.by_type.insert(ty.clone(), b);
+                                    }
                                 }
                             }
                         }
+                        "lstStyle" if in_sp => in_lst_style = !sc,
+                        "titleStyle" | "bodyStyle" | "otherStyle" => {
+                            global_kind = (!sc).then_some(match ln {
+                                "titleStyle" => 1,
+                                "bodyStyle" => 2,
+                                _ => 3,
+                            });
+                        }
+                        _ if !sc && (in_lst_style || global_kind.is_some()) => {
+                            if let Some(level) = pptx_list_level(ln) {
+                                list_level = Some((level, PptxParaPr::from_attrs(attrs)));
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                },
-                Tok::Close(name) if local(name) == "sp" => in_sp = false,
+                }
+                Tok::Close(name) => {
+                    let ln = local(name);
+                    if let Some((level, _)) = &list_level {
+                        if pptx_list_level(ln) == Some(*level) {
+                            let (level, ppr) = list_level.take().expect("level just matched");
+                            if let Some(bullet) = ppr.bullet {
+                                if let Some(k) = &cur {
+                                    if let Some(idx) = &k.idx {
+                                        self.bullets_by_idx
+                                            .entry(idx.clone())
+                                            .or_default()
+                                            .insert(level, (priority, bullet));
+                                    }
+                                    if let Some(ty) = &k.ty {
+                                        self.bullets_by_type
+                                            .entry(ty.clone())
+                                            .or_default()
+                                            .insert(level, (priority, bullet));
+                                    }
+                                }
+                                if let Some(kind) = global_kind {
+                                    self.global_bullets_mut(kind).insert(level, bullet);
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some((_, ppr)) = &mut list_level {
+                            ppr.on_close(ln);
+                            continue;
+                        }
+                    }
+                    match ln {
+                        "sp" => {
+                            in_sp = false;
+                            cur = None;
+                            in_lst_style = false;
+                        }
+                        "lstStyle" => in_lst_style = false,
+                        "titleStyle" | "bodyStyle" | "otherStyle" => global_kind = None,
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -8554,6 +8638,50 @@ impl PptxPlaceholderGeom {
             .and_then(|i| self.by_idx.get(i))
             .or_else(|| key.ty.as_ref().and_then(|t| self.by_type.get(t)))
             .copied()
+    }
+
+    fn bullet(&self, key: &PhKey, level: u8) -> Option<PptxBullet> {
+        let mut candidate = None;
+        for (specificity, levels) in [
+            (
+                2_u8,
+                key.idx
+                    .as_ref()
+                    .and_then(|idx| self.bullets_by_idx.get(idx)),
+            ),
+            (
+                1_u8,
+                key.ty
+                    .as_ref()
+                    .and_then(|ty| self.bullets_by_type.get(ty)),
+            ),
+        ] {
+            if let Some((priority, bullet)) = levels.and_then(|levels| levels.get(&level)) {
+                let wins = candidate.is_none_or(|(best_priority, best_specificity, _)| {
+                    (*priority, specificity) > (best_priority, best_specificity)
+                });
+                if wins {
+                    candidate = Some((*priority, specificity, *bullet));
+                }
+            }
+        }
+        if let Some((_, _, bullet)) = candidate {
+            return Some(bullet);
+        }
+        let global = match key.ty.as_deref() {
+            Some("title") | Some("ctrTitle") => &self.title_bullets,
+            Some("body") | Some("subTitle") | None => &self.body_bullets,
+            _ => &self.other_bullets,
+        };
+        global.get(&level).copied()
+    }
+}
+
+fn pptx_list_level(ln: &str) -> Option<u8> {
+    let level = ln.strip_prefix("lvl")?.strip_suffix("pPr")?.parse().ok()?;
+    match level {
+        1..=9 => Some(level - 1),
+        _ => None,
     }
 }
 
@@ -17702,6 +17830,7 @@ fn pptx_slide(
     // Build this slide into a local buffer so the "no shapes → flow fallback"
     // decision sees only THIS slide's output, not the deck accumulated in `out`.
     let mut slide = String::new();
+    let inherit = PptxPlaceholderGeom::resolve(zip, rels, 0);
     let mut x = Xml::new(xml);
     while let Some(tok) = x.next() {
         if let Tok::Open(name, _attrs, sc) = tok {
@@ -17715,7 +17844,7 @@ fn pptx_slide(
                 // A shape / picture / graphic-frame subtree: position it from its
                 // own `a:xfrm`, falling back to flow when it has none.
                 "sp" | "pic" | "graphicFrame" if !sc => {
-                    pptx_shape(&mut x, zip, rels, theme, local(&name), &mut slide);
+                    pptx_shape(&mut x, zip, rels, theme, &inherit, local(&name), &mut slide);
                 }
                 _ => {}
             }
@@ -17781,12 +17910,16 @@ fn pptx_shape(
     zip: &BTreeMap<String, Vec<u8>>,
     rels: &BTreeMap<String, String>,
     theme: &PptxTheme,
+    inherit: &PptxPlaceholderGeom,
     tag: &str,
     out: &mut String,
 ) {
     let mut xfrm = XfrmBox::default();
     let mut have_xfrm = false;
     let mut body = String::new();
+    let mut ph: Option<PhKey> = None;
+    let mut have_ph = false;
+    let mut pending_paras = Vec::new();
     // Image rel targets, resolved to zip keys. Deferred: in a `p:pic` the
     // `p:blipFill/a:blip` precedes the `p:spPr/a:xfrm`, so the shape's box is
     // unknown when the blip streams by — the `<img>` is emitted after the walk,
@@ -17815,6 +17948,10 @@ fn pptx_shape(
                     have_xfrm = true;
                 }
                 "normAutofit" => font_scale = pptx_font_scale(attrs),
+                "ph" => {
+                    have_ph = true;
+                    ph = Some(PhKey::from_attrs(attrs));
+                }
                 "bodyPr" => no_wrap = attr(attrs, "wrap") == Some("none"),
                 "t" if !sc => has_text = true,
                 "spPr" if !sc => {
@@ -17828,9 +17965,19 @@ fn pptx_shape(
                 // Body grammar — delegate each content subtree to pptx_content,
                 // which stops at the element's own close tag.
                 "p" if !sc => {
-                    pptx_content_paragraph(x, theme, font_scale, &mut body);
+                    let inheritance = if have_ph {
+                        ph.as_ref().map(|key| (key, inherit))
+                    } else {
+                        None
+                    };
+                    if let Some(para) =
+                        pptx_content_paragraph_data(x, theme, font_scale, inheritance)
+                    {
+                        pending_paras.push(para);
+                    }
                 }
                 "tbl" if !sc => {
+                    flush_pptx_html_paras(&mut pending_paras, &mut body);
                     pptx_table(x, theme, &mut body);
                 }
                 "blip" => {
@@ -17855,6 +18002,8 @@ fn pptx_shape(
             _ => {}
         }
     }
+
+    flush_pptx_html_paras(&mut pending_paras, &mut body);
 
     // A chart graphic frame: lower the chart part to its native vector figure
     // (bars/wedges/axes/legend) plus value/axis/legend labels, rendered as HTML
@@ -18234,6 +18383,103 @@ fn pptx_content(
     }
 }
 
+/// One direct-HTML paragraph plus the list metadata needed to emit its marker.
+struct PptxHtmlPara {
+    html: String,
+    bullet: Option<PptxBullet>,
+    level: u8,
+}
+
+fn flush_pptx_html_paras(paras: &mut Vec<PptxHtmlPara>, out: &mut String) {
+    let paras = std::mem::take(paras);
+    let classify = |bullet| match bullet {
+        Some(PptxBullet::Char(c)) => Some((false, ListMarker::Bullet(c))),
+        Some(PptxBullet::AutoNum(marker)) => Some((true, marker)),
+        Some(PptxBullet::None) | None => None,
+    };
+    let mut i = 0;
+    while i < paras.len() {
+        let Some((ordered, marker)) = classify(paras[i].bullet) else {
+            out.push_str(&format!("<p>{}</p>", paras[i].html));
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while end < paras.len()
+            && classify(paras[end].bullet)
+                .is_some_and(|(next_ordered, _)| next_ordered == ordered)
+        {
+            end += 1;
+        }
+        let mut counts = [0_usize; 9];
+        for para in &paras[i..end] {
+            let level = usize::from(para.level.min(8));
+            counts[level] += 1;
+            let label = pptx_html_marker(marker, counts[level]);
+            out.push_str("<p style=\"margin-left:");
+            out.push_str(&fmt_pt(18.0 * (f64::from(para.level) + 1.0)));
+            out.push_str("pt;text-indent:-18pt\">");
+            esc(&label, out);
+            out.push_str(&para.html);
+            out.push_str("</p>");
+            for count in counts.iter_mut().skip(level + 1) {
+                *count = 0;
+            }
+        }
+        i = end;
+    }
+}
+
+fn pptx_html_marker(marker: ListMarker, n: usize) -> String {
+    match marker {
+        ListMarker::Bullet(c) => format!("{c} "),
+        ListMarker::Decimal => format!("{n}. "),
+        ListMarker::LowerAlpha => format!("{}. ", pptx_alpha_label(n, false)),
+        ListMarker::UpperAlpha => format!("{}. ", pptx_alpha_label(n, true)),
+        ListMarker::LowerRoman => format!("{}. ", pptx_roman_label(n).to_lowercase()),
+        ListMarker::UpperRoman => format!("{}. ", pptx_roman_label(n)),
+    }
+}
+
+fn pptx_alpha_label(mut n: usize, upper: bool) -> String {
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        let mut c = char::from(b'A' + (n % 26) as u8);
+        if !upper {
+            c = c.to_ascii_lowercase();
+        }
+        chars.push(c);
+        n /= 26;
+    }
+    chars.iter().rev().collect()
+}
+
+fn pptx_roman_label(mut n: usize) -> String {
+    let mut out = String::new();
+    for (value, digits) in [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ] {
+        while n >= value {
+            out.push_str(digits);
+            n -= value;
+        }
+    }
+    out
+}
+
 /// Emit one PPTX `a:p` paragraph (open consumed) as `<p>…</p>` into `out`,
 /// applying each run's `a:rPr` (`b`/`i`/`sz`), `a:srgbClr`/`a:schemeClr` colour
 /// and `a:latin` typeface. `font_scale` is the enclosing text body's
@@ -18245,14 +18491,31 @@ fn pptx_content_paragraph(
     font_scale: Option<f64>,
     out: &mut String,
 ) {
+    if let Some(para) = pptx_content_paragraph_data(x, theme, font_scale, None) {
+        flush_pptx_html_paras(&mut vec![para], out);
+    }
+}
+
+fn pptx_content_paragraph_data(
+    x: &mut Xml,
+    theme: &PptxTheme,
+    font_scale: Option<f64>,
+    inheritance: Option<(&PhKey, &PptxPlaceholderGeom)>,
+) -> Option<PptxHtmlPara> {
     let mut para = String::new();
     let mut run = RunStyle::default();
     let mut in_rpr = false;
     let mut in_text = false;
+    let mut ppr = PptxParaPr::default();
+    let mut in_ppr = false;
 
     while let Some(tok) = x.next() {
         match tok {
             Tok::Open(name, attrs, sc) => match local(&name) {
+                "pPr" => {
+                    ppr = PptxParaPr::from_attrs(&attrs);
+                    in_ppr = !sc;
+                }
                 "rPr" => {
                     in_rpr = !sc;
                     run = pptx_run_props(&attrs);
@@ -18275,6 +18538,7 @@ fn pptx_content_paragraph(
                 }
                 "t" if !sc => in_text = true,
                 "br" => para.push_str("<br>"),
+                ln if in_ppr => ppr.on_open(ln, &attrs),
                 _ => {}
             },
             Tok::Text(t) => {
@@ -18285,14 +18549,24 @@ fn pptx_content_paragraph(
             Tok::Close(name) => match local(&name) {
                 "t" => in_text = false,
                 "rPr" => in_rpr = false,
+                "pPr" => in_ppr = false,
                 "p" => break,
+                ln if in_ppr => ppr.on_close(ln),
                 _ => {}
             },
         }
     }
-    if !para.trim().is_empty() {
-        out.push_str(&format!("<p>{}</p>", para.trim()));
+    if para.trim().is_empty() {
+        return None;
     }
+    let bullet = ppr.bullet.or_else(|| {
+        inheritance.and_then(|(key, inherit)| inherit.bullet(key, ppr.level))
+    });
+    Some(PptxHtmlPara {
+        html: para.trim().to_string(),
+        bullet,
+        level: ppr.level,
+    })
 }
 
 /// Streaming state for one PPTX `a:rPr` run-properties subtree: the run's fill
@@ -32831,6 +33105,236 @@ mod tests {
         assert!((f.w - 600.0).abs() < 1e-6, "w: {}", f.w);
         assert!((f.h - 200.0).abs() < 1e-6, "h: {}", f.h);
         assert_eq!(block_text(&ph.block), "Inherited Body");
+    }
+
+    #[test]
+    fn pptx_model_placeholder_inherits_layout_bullet() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                      <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+                        <p:txBody><a:p><a:r><a:t>First</a:t></a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:txBody>
+                      </p:sp>
+                    </p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                      <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+                        <p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="▪"/></a:lvl1pPr></a:lstStyle></p:txBody>
+                      </p:sp>
+                    </p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+                (
+                    "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+                ),
+                ("ppt/slideMasters/slideMaster1.xml", r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree/></p:cSld></p:sldMaster>"#),
+            ],
+            &[],
+        );
+        let blocks = match &slide.placeholders[0].block.kind {
+            BlockKind::TextBox(tb) => &tb.blocks,
+            other => panic!("expected a TextBox, got {other:?}"),
+        };
+        let list = match &blocks[0].kind {
+            BlockKind::List(list) => list,
+            other => panic!("expected the inherited bullet List, got {other:?}"),
+        };
+        assert!(!list.ordered);
+        assert_eq!(list.marker, ListMarker::Bullet('▪'));
+        assert_eq!(list.items.len(), 2);
+    }
+
+    #[test]
+    fn pptx_model_placeholder_inherits_master_body_style_bullet() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                      <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+                        <p:txBody><a:p><a:r><a:t>Numbered</a:t></a:r></a:p></p:txBody>
+                      </p:sp>
+                    </p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle/></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+                (
+                    "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideMasters/slideMaster1.xml",
+                    r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:bodyStyle><a:lvl1pPr><a:buAutoNum type="romanUcPeriod"/></a:lvl1pPr></p:bodyStyle></p:txStyles></p:sldMaster>"#,
+                ),
+            ],
+            &[],
+        );
+        let blocks = match &slide.placeholders[0].block.kind {
+            BlockKind::TextBox(tb) => &tb.blocks,
+            other => panic!("expected a TextBox, got {other:?}"),
+        };
+        let list = match &blocks[0].kind {
+            BlockKind::List(list) => list,
+            other => panic!("expected the master-numbered List, got {other:?}"),
+        };
+        assert!(list.ordered);
+        assert_eq!(list.marker, ListMarker::UpperRoman);
+        assert_eq!(list.items.len(), 1);
+    }
+
+    #[test]
+    fn pptx_model_layout_level_overrides_master_and_other_level_falls_back() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                      <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+                        <p:txBody><a:p><a:pPr lvl="0"/><a:r><a:t>Master</a:t></a:r></a:p><a:p><a:pPr lvl="1"/><a:r><a:t>Layout</a:t></a:r></a:p></p:txBody>
+                      </p:sp>
+                    </p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl2pPr><a:buAutoNum type="alphaLcPeriod"/></a:lvl2pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+                (
+                    "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideMasters/slideMaster1.xml",
+                    r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree/></p:cSld><p:txStyles><p:bodyStyle><a:lvl1pPr><a:buChar char="•"/></a:lvl1pPr><a:lvl2pPr><a:buChar char="–"/></a:lvl2pPr></p:bodyStyle></p:txStyles></p:sldMaster>"#,
+                ),
+            ],
+            &[],
+        );
+        let blocks = match &slide.placeholders[0].block.kind {
+            BlockKind::TextBox(tb) => &tb.blocks,
+            other => panic!("expected a TextBox, got {other:?}"),
+        };
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('•')));
+        assert!(matches!(&blocks[1].kind, BlockKind::List(list) if list.ordered && list.marker == ListMarker::LowerAlpha));
+    }
+
+    #[test]
+    fn pptx_layout_placeholder_bullet_beats_more_specific_master_entry() {
+        let mut inherit = PptxPlaceholderGeom::default();
+        inherit.collect(
+            r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="•"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldMaster>"#,
+            0,
+        );
+        inherit.collect(
+            r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="▪"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+            1,
+        );
+        let key = PhKey {
+            ty: Some("body".to_string()),
+            idx: Some("1".to_string()),
+        };
+        assert!(matches!(inherit.bullet(&key, 0), Some(PptxBullet::Char('▪'))));
+    }
+
+    #[test]
+    fn pptx_model_direct_bullet_and_bu_none_override_inherited_layout() {
+        let slide = pptx_model_slide_parts(
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                      <p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+                        <p:txBody><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>Plain</a:t></a:r></a:p><a:p><a:pPr><a:buChar char="•"/></a:pPr><a:r><a:t>Direct</a:t></a:r></a:p></p:txBody>
+                      </p:sp>
+                    </p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/_rels/slide1.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slideLayouts/slideLayout1.xml",
+                    r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="▪"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+                ),
+            ],
+            &[],
+        );
+        let blocks = match &slide.placeholders[0].block.kind {
+            BlockKind::TextBox(tb) => &tb.blocks,
+            other => panic!("expected a TextBox, got {other:?}"),
+        };
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[0].kind, BlockKind::Paragraph(_)));
+        assert!(matches!(&blocks[1].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('•')));
+    }
+
+    #[test]
+    fn pptx_direct_html_inherits_layout_bullet() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        for (path, xml) in [
+            (
+                "ppt/slides/slide1.xml",
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>First</a:t></a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            ),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:lstStyle><a:lvl1pPr><a:buChar char="▪"/></a:lvl1pPr></a:lstStyle></p:txBody></p:sp></p:spTree></p:cSld></p:sldLayout>"#,
+            ),
+        ] {
+            z.add_stored(path, xml.as_bytes());
+        }
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert_eq!(body.matches('▪').count(), 2, "inherited direct markers: {body}");
+        assert!(body.contains("First") && body.contains("Second"));
+    }
+
+    #[test]
+    fn pptx_direct_html_explicit_numbering_is_continuous_and_bu_none_stays_plain() {
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored(
+            "ppt/presentation.xml",
+            br#"<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#,
+        );
+        z.add_stored(
+            "ppt/slides/slide1.xml",
+            r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr><a:buAutoNum type="romanUcPeriod"/></a:pPr><a:r><a:t>First</a:t></a:r></a:p><a:p><a:pPr><a:buAutoNum type="romanUcPeriod"/></a:pPr><a:r><a:t>Second</a:t></a:r></a:p><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:t>Plain</a:t></a:r></a:p><a:p><a:pPr><a:buChar char="▪"/></a:pPr><a:r><a:t>Direct</a:t></a:r></a:p><a:p><a:pPr lvl="255"><a:buChar char="▪"/></a:pPr><a:r><a:t>Deep</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#.as_bytes(),
+        );
+        let zip = read_zip(&z.finish());
+        let (body, _) = pptx_body_geom(&zip);
+        assert!(body.contains("I. First"), "{body}");
+        assert!(body.contains("II. Second"), "{body}");
+        assert!(body.contains("<p>Plain</p>"), "{body}");
+        assert!(body.contains("▪ Direct"), "{body}");
+        assert!(body.contains("▪ Deep"), "{body}");
     }
 
     #[test]

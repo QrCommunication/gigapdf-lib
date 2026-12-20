@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.80] - 2026-12-20
+
+### Fixed
+
+- `officeToModel()` now resolves PPTX bullets inherited from layout/master
+  placeholders and master text styles across all nine levels. Layout priority,
+  direct overrides and `buNone` follow PresentationML.
+- `officeToPdf()` emits the same explicit and inherited custom/numbered markers
+  in the direct slide renderer instead of dropping them from paragraphs.
+
 ## [0.126.79] - 2026-12-20
 
 ### Security
