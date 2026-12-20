@@ -19190,12 +19190,14 @@ fn pptx_run_props_with_base(attrs: &[(String, String)], base: &RunStyle) -> RunS
     }
     if let Some(spacing) = attr(attrs, "spc")
         .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|spacing| spacing.is_finite())
         .map(|c| c / 100.0)
     {
         run.letter_spacing = Some(spacing);
     }
     if let Some(kern) = attr(attrs, "kern")
         .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|kern| kern.is_finite())
         .map(|c| c / 100.0)
     {
         run.kern_min_pt = Some(kern);
@@ -19219,7 +19221,7 @@ fn pptx_font_scale(attrs: &[(String, String)]) -> Option<f64> {
         Some(p) => p.trim().parse::<f64>().ok()? / 100.0,
         None => v.parse::<f64>().ok()? / 100_000.0,
     };
-    (scale > 0.0 && scale != 1.0).then_some(scale)
+    (scale.is_finite() && scale > 0.0 && scale != 1.0).then_some(scale)
 }
 
 /// Apply a text body's `normAutofit` font scale to the resolved run size, whether
@@ -34693,6 +34695,67 @@ mod tests {
             assert_eq!(run.style.baseline_shift_pt, Some(6.0), "{value}");
             assert!(run.style.size_pt.is_finite(), "{value}");
             assert!(run.style.baseline_shift_pt.unwrap().is_finite(), "{value}");
+        }
+    }
+
+    #[test]
+    fn pptx_run_spacing_and_kerning_reject_non_finite_values() {
+        for name in ["spc", "kern"] {
+            for value in ["NaN", "inf", "-inf"] {
+                let base = RunStyle {
+                    letter_spacing: Some(1.25),
+                    kern_min_pt: Some(14.0),
+                    ..RunStyle::default()
+                };
+                let run = pptx_run_props_with_base(
+                    &[(name.to_string(), value.to_string())],
+                    &base,
+                );
+                assert_eq!(run.letter_spacing, Some(1.25), "{name}={value}");
+                assert_eq!(run.kern_min_pt, Some(14.0), "{name}={value}");
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_model_non_finite_spacing_and_kerning_fall_back_to_paragraph_default() {
+        for value in ["NaN", "inf", "-inf"] {
+            let xml = format!(
+                r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree>
+                  <p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm></p:spPr>
+                    <p:txBody><a:p>
+                      <a:pPr><a:defRPr sz="2000" spc="125" kern="1400"/></a:pPr>
+                      <a:r><a:rPr spc="{value}" kern="{value}"/><a:t>stable</a:t></a:r>
+                    </a:p></p:txBody></p:sp>
+                </p:spTree></p:cSld></p:sld>"#
+            );
+            let slide = pptx_model_slide(&xml);
+            let runs = first_textbox_runs(&slide.shapes[0]);
+            let Inline::Run(run) = &runs[0] else {
+                panic!("expected the stable run")
+            };
+            assert_eq!(run.style.letter_spacing_pt, 1.25, "{value}");
+            assert_eq!(run.style.kern_min_pt, Some(14.0), "{value}");
+            assert!(run.style.letter_spacing_pt.is_finite(), "{value}");
+            assert!(run.style.kern_min_pt.unwrap().is_finite(), "{value}");
+        }
+    }
+
+    #[test]
+    fn pptx_autofit_rejects_non_finite_scale() {
+        for value in ["NaN", "inf", "-inf", "NaN%", "inf%", "-inf%"] {
+            let attrs = [("fontScale".to_string(), value.to_string())];
+            let scale = pptx_font_scale(&attrs);
+            assert_eq!(scale, None, "{value}");
+            let mut run = RunStyle {
+                size_half_pt: Some(40.0),
+                baseline_pct: Some(40_000.0),
+                baseline_shift_pt: Some(8.0),
+                ..RunStyle::default()
+            };
+            pptx_scale_run_size(&mut run, scale);
+            assert_eq!(run.size_half_pt, Some(40.0), "{value}");
+            assert_eq!(run.baseline_shift_pt, Some(8.0), "{value}");
         }
     }
 

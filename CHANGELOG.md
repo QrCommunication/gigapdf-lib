@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.98] - 2026-12-20
+
+### Fixed
+
+- Reject non-finite PPTX `a:rPr@spc`, `a:rPr@kern` and
+  `a:normAutofit@fontScale` values. Invalid spacing and kerning overrides retain
+  their inherited values, while invalid autofit scales leave font size and
+  baseline displacement unchanged in editable-model and direct-PDF imports.
+
 ## [0.126.97] - 2026-12-20
 
 ### Fixed
