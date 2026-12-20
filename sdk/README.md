@@ -181,7 +181,9 @@ round-trips, including paragraph and shape default cascades. PPTX
 `a:rPr@baseline` keeps its exact percentage as `CharStyle.baseline_shift_pt`
 using the resolved font size; inherited size overrides and `normAutofit` rescale
 it, direct HTML paints the point displacement without shrinking the authored
-font, and PPTX/DOCX exports re-emit it without stacking two DOCX offsets.
+font, and PPTX/DOCX/ODT/ODP exports re-emit it without stacking categorical and
+precise offsets. Numeric ODF `style:text-position` percentages re-import as the
+same point displacement, with `100%` glyph scale preserved on export.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints

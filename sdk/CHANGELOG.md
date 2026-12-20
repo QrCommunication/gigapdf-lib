@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.95] - 2026-12-20
+
+### Fixed
+
+- `modelToOdt()` and `modelToOdp()` preserve exact numeric `style:text-position`
+  percentages from `baseline_shift_pt`, and `officeToModel()` resolves them back
+  to point displacements. Categorical super/subscript fallbacks remain unchanged.
+
 ## [0.126.94] - 2026-12-20
 
 ### Fixed

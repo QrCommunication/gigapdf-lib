@@ -10347,10 +10347,26 @@ fn odf_css_char_style(css: &str) -> CharStyle {
             "text-decoration" if v.contains("line-through") => style.strike = true,
             "color" => style.color = hex_to_rgb_f64(v.trim_start_matches('#')),
             "background-color" => style.background = hex_to_rgb_f64(v.trim_start_matches('#')),
-            // Run vertical position, emitted by `odf_text_props_char_css` from
-            // `style:text-position` (super/sub). `baseline` is the default.
-            "vertical-align" if v == "super" => style.vertical_align = model::VAlign::Super,
-            "vertical-align" if v == "sub" => style.vertical_align = model::VAlign::Sub,
+            // Run vertical position, including a numeric percentage resolved
+            // against the font size emitted before this declaration.
+            "vertical-align" => match v {
+                "super" => style.vertical_align = model::VAlign::Super,
+                "sub" => style.vertical_align = model::VAlign::Sub,
+                _ => {
+                    if let Some(percent) = odf_position_percent(v) {
+                        style.vertical_align = if percent > 0.0 {
+                            model::VAlign::Super
+                        } else if percent < 0.0 {
+                            model::VAlign::Sub
+                        } else {
+                            model::VAlign::Baseline
+                        };
+                        if percent != 0.0 && style.size_pt.is_finite() && style.size_pt > 0.0 {
+                            style.baseline_shift_pt = Some(style.size_pt * percent / 100.0);
+                        }
+                    }
+                }
+            },
             "font-size" => {
                 if let Some(pt) = v
                     .strip_suffix("pt")
@@ -19470,13 +19486,8 @@ fn odf_text_props_char_css(attrs: &[(String, String)]) -> String {
             css.push_str(&format!("font-size:{pt}pt;"));
         }
     }
-    // `style:text-position` (super/sub run position) ⇒ a `vertical-align` token
-    // the model char-style parser recognises. `Baseline` emits nothing.
-    match odf_vert_align(attr(attrs, "text-position")) {
-        model::VAlign::Super => css.push_str("vertical-align:super;"),
-        model::VAlign::Sub => css.push_str("vertical-align:sub;"),
-        model::VAlign::Baseline => {}
-    }
+    // Preserve both categorical and numeric ODF run positions in CSS.
+    css.push_str(&odf_text_position_css(attr(attrs, "text-position")));
     // `fo:font-name` (or `style:font-name`) → real family so the host embeds the
     // matching face and uses its metrics.
     if let Some(fam) = attr(attrs, "font-name") {
@@ -19488,29 +19499,25 @@ fn odf_text_props_char_css(attrs: &[(String, String)]) -> String {
     css
 }
 
-/// Map an ODF `style:text-position` value to the model [`VAlign`](model::VAlign).
-/// The attribute is `<position> [<height>]`; only the first token sets the run's
-/// vertical alignment: the keyword `super` ⇒ `Super`, `sub` ⇒ `Sub`, or a signed
-/// percentage where a positive value ⇒ `Super`, a negative ⇒ `Sub`, and `0%` (or
-/// a missing / unparsable value) ⇒ `Baseline`.
-fn odf_vert_align(val: Option<&str>) -> model::VAlign {
+/// Preserve an ODF `style:text-position` as CSS, including its numeric magnitude.
+fn odf_text_position_css(val: Option<&str>) -> String {
     let Some(tok) = val.and_then(|v| v.split_whitespace().next()) else {
-        return model::VAlign::Baseline;
+        return String::new();
     };
     match tok {
-        "super" => model::VAlign::Super,
-        "sub" => model::VAlign::Sub,
-        pct => {
-            let percent = pct
-                .strip_suffix('%')
-                .and_then(|n| n.trim().parse::<f64>().ok());
-            match percent {
-                Some(p) if p > 0.0 => model::VAlign::Super,
-                Some(p) if p < 0.0 => model::VAlign::Sub,
-                _ => model::VAlign::Baseline,
-            }
-        }
+        "super" => "vertical-align:super;".to_string(),
+        "sub" => "vertical-align:sub;".to_string(),
+        pct => odf_position_percent(pct)
+            .filter(|p| *p != 0.0)
+            .map(|p| format!("vertical-align:{}%;", fmt_pt(p)))
+            .unwrap_or_default(),
     }
+}
+
+fn odf_position_percent(val: &str) -> Option<f64> {
+    val.strip_suffix('%')
+        .and_then(|n| n.trim().parse::<f64>().ok())
+        .filter(|p| p.is_finite())
 }
 
 /// Build a `style-name → CSS` map from the automatic + named text styles in an
@@ -21236,13 +21243,8 @@ fn odf_text_props_css(attrs: &[(String, String)]) -> String {
     if let Some(pt) = attr(attrs, "font-size").and_then(parse_odf_pt) {
         css.push_str(&format!("font-size:{}pt;", fmt_pt(pt)));
     }
-    // `style:text-position` (super/sub) ⇒ a `vertical-align` token the model
-    // char-style parser recognises; `Baseline` emits nothing.
-    match odf_vert_align(attr(attrs, "text-position")) {
-        model::VAlign::Super => css.push_str("vertical-align:super;"),
-        model::VAlign::Sub => css.push_str("vertical-align:sub;"),
-        model::VAlign::Baseline => {}
-    }
+    // Preserve both categorical and numeric ODF run positions in CSS.
+    css.push_str(&odf_text_position_css(attr(attrs, "text-position")));
     if let Some(fam) = attr(attrs, "font-name") {
         let family = css_font_family(fam);
         if !family.is_empty() {
@@ -29463,6 +29465,40 @@ mod tests {
             })
             .expect("the leading run");
         assert_eq!(plain, model::VAlign::Baseline, "host text stays Baseline");
+    }
+
+    #[test]
+    fn odt_model_numeric_text_position_preserves_baseline_shift() {
+        let content = r##"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:style="s">
+  <office:automatic-styles>
+    <style:style style:name="Raised" style:family="text">
+      <style:text-properties fo:font-size="20pt" style:text-position="42.5% 100%"/>
+    </style:style>
+    <style:style style:name="Lowered" style:family="text">
+      <style:text-properties fo:font-size="20pt" style:text-position="-37.5% 100%"/>
+    </style:style>
+  </office:automatic-styles>
+  <office:body><office:text>
+    <text:p><text:span text:style-name="Raised">up</text:span><text:span text:style-name="Lowered">down</text:span></text:p>
+  </office:body></office:text>
+</office:document-content>"##;
+        let model = odt_model(content, &[]);
+        let inlines = model_first_section_inlines(&model);
+        let positioned = |text: &str| {
+            inlines
+                .iter()
+                .find_map(|i| match i {
+                    Inline::Run(r) if r.text == text => Some(&r.style),
+                    _ => None,
+                })
+                .expect("positioned run")
+        };
+        let raised = positioned("up");
+        assert_eq!(raised.vertical_align, model::VAlign::Super);
+        assert_eq!(raised.baseline_shift_pt, Some(8.5));
+        let lowered = positioned("down");
+        assert_eq!(lowered.vertical_align, model::VAlign::Sub);
+        assert_eq!(lowered.baseline_shift_pt, Some(-7.5));
     }
 
     #[test]

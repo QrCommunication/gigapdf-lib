@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.95] - 2026-12-20
+
+### Fixed
+
+- Preserve exact numeric ODF `style:text-position` percentages in ODT/ODP exports
+  instead of replacing a point-precise `baseline_shift_pt` with `super 58%` or
+  `sub 58%`. ODF imports resolve the numeric percentage against the run font size
+  so editable ODT/ODP round-trips retain the displacement without shrinking text.
+
 ## [0.126.94] - 2026-12-20
 
 ### Fixed

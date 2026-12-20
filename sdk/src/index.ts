@@ -1426,7 +1426,10 @@ export interface GigaCharStyle {
   /** Double strike-through (`w:dstrike`); `strike` stays set alongside as the
    * single-line fallback. Additive (omitted when off). */
   dstrike?: boolean;
-  /** Baseline shift in points (positive raises; `w:position` ÷ 2). Additive. */
+  /**
+   * Baseline shift in points (positive raises), resolved from DOCX `w:position`,
+   * PPTX `a:rPr@baseline` or numeric ODF `style:text-position`. Additive.
+   */
   baseline_shift_pt?: number;
   /** Horizontal character scaling in percent (`w:w`; 100 = normal). Additive. */
   char_scale_pct?: number;

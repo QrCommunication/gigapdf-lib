@@ -432,16 +432,8 @@ fn odf_named_text_attrs(style: &CharStyle) -> String {
     if style.strike {
         p.push_str(" style:text-line-through-style=\"solid\"");
     }
-    // Run superscript/subscript → `style:text-position` (ODF §20.371), the ODT
-    // analogue of DOCX `w:vertAlign` and PPTX `a:rPr@baseline`. The value is a
-    // vertical position plus an optional font-size scale; `super`/`sub` raise or
-    // lower by the default amount and `58%` shrinks the glyph, mirroring the ODF
-    // importer's `super`/`sub` → `VAlign::Super`/`Sub` so it round-trips.
-    match style.vertical_align {
-        VAlign::Super => p.push_str(" style:text-position=\"super 58%\""),
-        VAlign::Sub => p.push_str(" style:text-position=\"sub 58%\""),
-        VAlign::Baseline => {}
-    }
+    // A precise baseline shift takes priority over the categorical ODF default.
+    p.push_str(&odf_text_position_attr(style));
     if let Some(c) = visible_color(style) {
         p.push_str(&format!(" fo:color=\"#{c}\""));
     }
@@ -7113,16 +7105,35 @@ fn odf_para_style(name: &str, para: &Paragraph) -> String {
     )
 }
 
-/// ODF `<style:style family="text">` from a model char style.
+/// ODF `style:text-position`, preferring a point-precise shift over super/sub defaults.
+fn odf_text_position_attr(style: &CharStyle) -> String {
+    let precise = style
+        .baseline_shift_pt
+        .filter(|v| v.is_finite() && *v != 0.0)
+        .and_then(|shift| {
+            let size = run_size(style);
+            (size.is_finite() && size > 0.0).then_some(shift / size * 100.0)
+        })
+        .filter(|v| v.is_finite());
+    if let Some(percent) = precise {
+        return format!(
+            " style:text-position=\"{}% 100%\"",
+            num((percent * 10.0).round() / 10.0)
+        );
+    }
+    match style.vertical_align {
+        VAlign::Super => " style:text-position=\"super 58%\"".to_string(),
+        VAlign::Sub => " style:text-position=\"sub 58%\"".to_string(),
+        VAlign::Baseline => String::new(),
+    }
+}
+
 /// The ODF text-property attributes for the M2 [`CharStyle`] extensions —
 /// `fo:text-transform:uppercase` (caps), `fo:font-variant:small-caps`,
 /// `style:text-line-through-type="double"` (double strike),
-/// `style:text-position` from a point-precise baseline shift (skipped when a
-/// categorical super/sub already owns the attribute or the run size is
-/// unknown), `style:text-scale` (horizontal scaling) and
-/// `style:letter-kerning` (ODF kerning is boolean — the threshold degrades).
-/// Shared by [`odf_span_style`], [`odf_named_text_attrs`] and the ODS font
-/// path so all three stay in lock-step.
+/// `style:text-scale` (horizontal scaling) and `style:letter-kerning` (ODF
+/// kerning is boolean — the threshold degrades).
+/// Shared by [`odf_span_style`] and [`odf_named_text_attrs`].
 fn odf_text_extras(style: &CharStyle) -> String {
     let mut p = String::new();
     if style.caps {
@@ -7137,17 +7148,6 @@ fn odf_text_extras(style: &CharStyle) -> String {
             p.push_str(" style:text-line-through-style=\"solid\"");
         }
         p.push_str(" style:text-line-through-type=\"double\"");
-    }
-    if style.vertical_align == VAlign::Baseline {
-        if let Some(shift) = style.baseline_shift_pt.filter(|v| *v != 0.0) {
-            let size = run_size(style);
-            if size > 0.0 {
-                p.push_str(&format!(
-                    " style:text-position=\"{}% 100%\"",
-                    num((shift / size * 100.0 * 10.0).round() / 10.0)
-                ));
-            }
-        }
     }
     if let Some(v) = style.char_scale_pct.filter(|v| *v > 0.0 && *v != 100.0) {
         p.push_str(&format!(" style:text-scale=\"{}%\"", v.round() as i64));
@@ -7187,16 +7187,8 @@ fn odf_span_style(name: &str, style: &CharStyle) -> String {
     if style.strike {
         p.push_str(" style:text-line-through-style=\"solid\"");
     }
-    // Run superscript/subscript → `style:text-position` (ODF §20.371), the ODT
-    // analogue of DOCX `w:vertAlign` and PPTX `a:rPr@baseline`. The value is a
-    // vertical position plus an optional font-size scale; `super`/`sub` raise or
-    // lower by the default amount and `58%` shrinks the glyph, mirroring the ODF
-    // importer's `super`/`sub` → `VAlign::Super`/`Sub` so it round-trips.
-    match style.vertical_align {
-        VAlign::Super => p.push_str(" style:text-position=\"super 58%\""),
-        VAlign::Sub => p.push_str(" style:text-position=\"sub 58%\""),
-        VAlign::Baseline => {}
-    }
+    // A precise baseline shift takes priority over the categorical ODF default.
+    p.push_str(&odf_text_position_attr(style));
     if let Some(c) = visible_color(style) {
         p.push_str(&format!(" fo:color=\"#{c}\""));
     }
@@ -16822,7 +16814,7 @@ style:print-orientation=\"landscape\""
     }
 
     #[test]
-    fn pptx_precise_baseline_shift_overrides_categorical_default() {
+    fn precise_baseline_shift_overrides_categorical_defaults() {
         let precise = |text: &str, vertical_align: VAlign, shift: f64| {
             Inline::Run(InlineRun {
                 text: text.to_string(),
@@ -16852,6 +16844,23 @@ style:print-orientation=\"landscape\""
         assert!(slide.contains("baseline=\"-37500\""), "{slide}");
         assert!(!slide.contains("baseline=\"30000\""), "{slide}");
         assert!(!slide.contains("baseline=\"-25000\""), "{slide}");
+
+        let odt = odt_from_model(&doc_with(para.clone()));
+        let odt_content = String::from_utf8(entry(&odt, "content.xml").unwrap()).unwrap();
+        let odp = odp_from_model(&one_slide_doc(para.clone()));
+        let odp_content = String::from_utf8(entry(&odp, "content.xml").unwrap()).unwrap();
+        for content in [&odt_content, &odp_content] {
+            assert!(content.contains("style:text-position=\"42.5% 100%\""), "{content}");
+            assert!(content.contains("style:text-position=\"-37.5% 100%\""), "{content}");
+            assert!(!content.contains("style:text-position=\"super 58%\""), "{content}");
+            assert!(!content.contains("style:text-position=\"sub 58%\""), "{content}");
+        }
+        for bytes in [&odt, &odp] {
+            let back = crate::convert::office_import::office_to_model(bytes).expect("ODF reimport");
+            let json = back.to_json();
+            assert!(json.contains("\"baseline_shift_pt\":8.5"), "{json}");
+            assert!(json.contains("\"baseline_shift_pt\":-7.5"), "{json}");
+        }
 
         let docx = docx_from_model(&doc_with(para));
         let document = String::from_utf8(entry(&docx, "word/document.xml").unwrap()).unwrap();

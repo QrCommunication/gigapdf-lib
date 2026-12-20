@@ -105,6 +105,32 @@ describe("model importers (production WASM)", () => {
     expect(giga.imageToModel(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]))).toBeNull();
   });
 
+  it("ODT and ODP round-trip exact baseline shifts through production WASM", () => {
+    const model = giga.txtToModel("up");
+    const block = model.sections[0]?.pages[0]?.blocks[0];
+    expect(block?.kind.t).toBe("paragraph");
+    if (block?.kind.t !== "paragraph") throw new Error("paragraph expected");
+    const first = block.kind.v.runs[0];
+    expect(first?.t).toBe("run");
+    if (first?.t !== "run") throw new Error("run expected");
+    first.v.style.size_pt = 20;
+    first.v.style.valign = "super";
+    first.v.style.baseline_shift_pt = 8.5;
+    const down = structuredClone(first);
+    down.v.text = "down";
+    down.v.style.valign = "sub";
+    down.v.style.baseline_shift_pt = -7.5;
+    block.kind.v.runs = [first, down];
+
+    for (const convert of [giga.modelToOdt, giga.modelToOdp]) {
+      const bytes = convert.call(giga, model);
+      const back = giga.officeToModel(bytes);
+      const json = JSON.stringify(back);
+      expect(json).toContain('"baseline_shift_pt":8.5');
+      expect(json).toContain('"baseline_shift_pt":-7.5');
+    }
+  });
+
   it("gradients expose the exact PDF axis alongside the angle fallback", () => {
     const gradient: GigaGradient = {
       stops: [
