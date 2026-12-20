@@ -1,6 +1,6 @@
 {
   "name": "@qrcommunication/gigapdf-lib",
-  "version": "0.126.78",
+  "version": "0.126.79",
   "description": "TypeScript SDK for gigapdf-lib — a Rust→WASM document engine with no third-party PDF/Office/image library: read/edit/render, OCR, full-text search, AcroForm fields (read · fill · create), annotations, signing, encryption, PDF↔Office/HTML/RTF conversions, and a native HTML+CSS→PDF renderer with inline JavaScript (no headless browser). Cryptography uses audited RustCrypto; JavaScript uses the Boa engine; everything else is pure Rust. Single wasm-bindgen-free .wasm with one host import (entropy).",
   "license": "PolyForm-Noncommercial-1.0.0",
   "author": "Rony Licha / QR Communication",
@@ -84,13 +84,14 @@
     "tsup": "^9.0.0",
     "typedoc": "^0.28.20",
     "typescript": "^6.0.3",
-    "vite": "^8.3.5",
+    "vite": "8.3.7",
     "vitest": "^5.0.5"
   },
   "pnpm": {
     "overrides": {
       "esbuild": ">=0.28.1",
-      "minimatch": ">=11.0.1"
+      "minimatch": ">=11.0.1",
+      "vite@>=8.3.0 <8.3.7": "8.3.7"
     }
   }
 }

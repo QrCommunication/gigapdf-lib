@@ -15,6 +15,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.126.79] - 2026-12-20
+
+### Security
+
+- Pin the SDK development server to Vite 8.3.7 with the patched Rolldown
+  resolver, closing the network-exposed development-server remote-code-execution
+  vulnerability (GHSA-p4f5-76q4-ffq7). The public SDK and document-engine behavior
+  are unchanged; the package audit reports zero vulnerabilities.
+
 ## [0.126.78] - 2026-12-20
 
 ### Added

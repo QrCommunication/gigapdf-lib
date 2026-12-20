@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.126.79] - 2026-12-20
+
+### Security
+
+- Pin Vite to 8.3.7 and its patched Rolldown resolver to prevent remote code
+  execution when a development server is exposed to the network. Runtime SDK APIs
+  and WASM document behavior are unchanged; `pnpm audit` reports zero findings.
+
 ## [0.126.78] - 2026-12-20
 
 ### Added
