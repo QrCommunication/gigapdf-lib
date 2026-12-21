@@ -48,6 +48,25 @@ pub fn mac_roman_to_char(code: u8) -> char {
     char::from_u32(MAC_ROMAN_HIGH[(code - 0x80) as usize] as u32).unwrap_or('\u{FFFD}')
 }
 
+/// The inverse of [`mac_roman_to_char`]: the Mac OS Roman byte that encodes
+/// `c`, or `None` when the character has no Mac OS Roman representation.
+///
+/// Needed to look a Unicode scalar up in a Macintosh (platform 1) `cmap`
+/// subtable, whose codes are Mac OS Roman bytes rather than Unicode scalars.
+pub fn char_to_mac_roman(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp == 0xFFFD {
+        return None;
+    }
+    if cp < 0x80 {
+        return Some(cp as u8);
+    }
+    MAC_ROMAN_HIGH
+        .iter()
+        .position(|&u| u as u32 == cp)
+        .map(|i| (i + 0x80) as u8)
+}
+
 /// `StandardEncoding` codes 0x20–0xFF → Unicode (Adobe StandardEncoding, PDF
 /// spec Annex D.2), as `(code, scalar)` pairs. Codes absent from the table are
 /// undefined in StandardEncoding (no glyph). The lower run mostly matches ASCII
@@ -796,6 +815,25 @@ const AGL_NAMES: &[(&str, u16)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn char_to_mac_roman_inverts_mac_roman_to_char() {
+        for b in 0u8..=0xFF {
+            let c = mac_roman_to_char(b);
+            if c == '\u{FFFD}' {
+                continue;
+            }
+            let back = char_to_mac_roman(c)
+                .unwrap_or_else(|| panic!("{c:?} (byte {b:#04X}) must map back to a Mac byte"));
+            assert_eq!(
+                mac_roman_to_char(back),
+                c,
+                "byte {b:#04X} must round-trip through {c:?}"
+            );
+        }
+        assert_eq!(char_to_mac_roman('\u{e9}'), Some(0x8E), "e-acute is Mac byte 0x8E");
+        assert_eq!(char_to_mac_roman('\u{4E2D}'), None, "CJK has no Mac Roman byte");
+    }
 
     #[test]
     fn mac_roman_accents_and_quotes() {

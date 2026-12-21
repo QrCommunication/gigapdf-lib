@@ -12828,6 +12828,29 @@ impl Document {
     /// Built for CFF and Type 1 programs — TrueType simple fonts already resolve
     /// via their embedded `cmap` on the code→Unicode path, so we leave them be to
     /// avoid disturbing that working route. Returns `None` when nothing maps.
+    /// `Unicode → gid` from the program's own `post` glyph **names** (AGL, with
+    /// `gNN` subset placeholders resolved through the standard Mac ordering).
+    /// The glyph's own name is evidence of what it *is*, so this fills the gap a
+    /// cmap-less subset font leaves — without ever guessing a glyph id.
+    fn post_name_unicode_to_gid(
+        post_names: &BTreeMap<String, u16>,
+    ) -> BTreeMap<u32, u16> {
+        let mut out: BTreeMap<u32, u16> = BTreeMap::new();
+        for (name, &gid) in post_names {
+            if gid == 0 {
+                continue;
+            }
+            let Some(text) = crate::font::encoding::glyph_name_to_unicode(name) else {
+                continue;
+            };
+            let mut chars = text.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                out.entry(c as u32).or_insert(gid);
+            }
+        }
+        out
+    }
+
     fn simple_code_to_gid(
         &self,
         font: &Dictionary,
@@ -13924,12 +13947,9 @@ impl Document {
             if !(0x20..=0xFFFF).contains(&cp) {
                 continue;
             }
-            let gid = if let Some(map) = &code_to_gid {
+            let gid_opt = if let Some(map) = &code_to_gid {
                 // CFF/Type1: authoritative; skip codes the font doesn't map.
-                match map.get(&code).copied() {
-                    Some(g) => g,
-                    None => continue,
-                }
+                map.get(&code).copied()
             } else if let Some(ttf) = tt {
                 // TrueType. Prefer a mapping that lands on a REAL outline:
                 //  1. the embedded `cmap` (the rasterizer's own path) when it is
@@ -13940,6 +13960,7 @@ impl Document {
                 // Last resort keeps the prior behaviour (embedded `cmap`, else the
                 // donor, else `code == gid`), so nothing regresses.
                 let solid = |g: u16| in_range(g) && !ttf.glyph_is_empty(g);
+                let by_name = Self::post_name_unicode_to_gid(&post_names);
                 ttf.gid_for_unicode(cp)
                     .filter(|&g| solid(g))
                     .or_else(|| {
@@ -13948,25 +13969,29 @@ impl Document {
                             .and_then(|name| post_names.get(name).copied())
                             .filter(|&g| solid(g))
                     })
+                    .or_else(|| by_name.get(&cp).copied().filter(|&g| solid(g)))
                     .or_else(|| {
                         donor
                             .and_then(|d| d.get(&cp).copied())
                             .filter(|&g| solid(g))
                     })
                     .or_else(|| ttf.gid_for_unicode(cp).filter(|&g| in_range(g)))
+                    .or_else(|| by_name.get(&cp).copied().filter(|&g| in_range(g)))
                     .or_else(|| {
                         donor
                             .and_then(|d| d.get(&cp).copied())
                             .filter(|&g| in_range(g))
                     })
-                    .unwrap_or(code as u16)
             } else {
-                // Non-TrueType with no `code_to_gid` (rare): donor or `code == gid`.
+                // Non-TrueType with no `code_to_gid` (rare): the donor only.
                 donor
                     .and_then(|d| d.get(&cp).copied())
                     .filter(|&g| in_range(g))
-                    .unwrap_or(code as u16)
             };
+            // No evidence ⇒ no claim. Fabricating `gid = code` on a subset font
+            // (arbitrary glyph order) poisons the served cmap with claims that
+            // collide with the real glyphs.
+            let Some(gid) = gid_opt else { continue };
             if !in_range(gid) {
                 continue;
             }
@@ -14368,13 +14393,11 @@ impl Document {
                 continue;
             }
             // gid resolution — identical to `simple_cmap_pairs` (donor-less).
-            let gid = if let Some(map) = &code_to_gid {
-                match map.get(&code).copied() {
-                    Some(g) => g,
-                    None => continue,
-                }
+            let gid_opt = if let Some(map) = &code_to_gid {
+                map.get(&code).copied()
             } else if let Some(ttf) = tt {
                 let solid = |g: u16| in_range(g) && !ttf.glyph_is_empty(g);
+                let by_name = Self::post_name_unicode_to_gid(&post_names);
                 ttf.gid_for_unicode(cp)
                     .filter(|&g| solid(g))
                     .or_else(|| {
@@ -14383,11 +14406,16 @@ impl Document {
                             .and_then(|name| post_names.get(name).copied())
                             .filter(|&g| solid(g))
                     })
+                    .or_else(|| by_name.get(&cp).copied().filter(|&g| solid(g)))
                     .or_else(|| ttf.gid_for_unicode(cp).filter(|&g| in_range(g)))
-                    .unwrap_or(code as u16)
+                    .or_else(|| by_name.get(&cp).copied().filter(|&g| in_range(g)))
             } else {
-                code as u16
+                None
             };
+            // No evidence ⇒ no claim (see `simple_cmap_pairs`): a subset font's
+            // glyph ids are arbitrary, so `gid = code` would fabricate mappings
+            // that collide with — and corrupt — the real ones.
+            let Some(gid) = gid_opt else { continue };
             if !in_range(gid) {
                 continue;
             }
@@ -18327,6 +18355,33 @@ impl Document {
 
     /// Parse the embedded TrueType program behind a Type0 font object, by walking
     /// Type0 → DescendantFonts → FontDescriptor → FontFile2.
+    /// The decoded embedded font program behind a Type0 font object (Type0 →
+    /// DescendantFonts → FontDescriptor → `FontFile2`/`FontFile3`), or `None`
+    /// when `font_obj` carries no embedded program. Lets a caller parse the
+    /// program **once** and reuse it — coverage checks, shaping — instead of
+    /// re-decoding and re-parsing it for every run.
+    pub fn embedded_font_program(&self, font_obj: u32) -> Option<Vec<u8>> {
+        let t0 = self.objects.get(&(font_obj, 0)).and_then(Object::as_dict)?;
+        let desc = t0
+            .get(b"DescendantFonts")
+            .map(|o| self.resolve(o))
+            .and_then(Object::as_array)?
+            .first()?;
+        let cid = self.resolve(desc).as_dict()?;
+        let fd = cid
+            .get(b"FontDescriptor")
+            .map(|o| self.resolve(o))
+            .and_then(Object::as_dict)?;
+        for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
+            if let Some(ff) = fd.get(key).map(|o| self.resolve(o)).and_then(Object::as_stream) {
+                if let Ok(bytes) = decode_stream(ff) {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
+    }
+
     fn embedded_truetype(&self, font_obj: u32) -> Option<crate::font::truetype::TrueTypeFont> {
         let t0 = self.objects.get(&(font_obj, 0)).and_then(Object::as_dict)?;
         let desc = t0
@@ -43358,6 +43413,117 @@ mod tests {
 
     // ── physical font identity: by-reference Type0 parent resolution, by-id
     //    extraction with a union cmap, per-program dedup, fontId on runs ──
+
+    /// A TrueType program with **no `cmap` and no `post`** — the shape of a
+    /// stripped subset: nothing in it says which glyph is which character.
+    fn cmap_less_program(num_glyphs: u16) -> Vec<u8> {
+        let mut head = Vec::with_capacity(54);
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0u32.to_be_bytes());
+        head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head.extend_from_slice(&0x000Bu16.to_be_bytes());
+        head.extend_from_slice(&1000u16.to_be_bytes());
+        head.extend_from_slice(&0u64.to_be_bytes());
+        head.extend_from_slice(&0u64.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+        head.extend_from_slice(&(-200i16).to_be_bytes());
+        head.extend_from_slice(&1000i16.to_be_bytes());
+        head.extend_from_slice(&800i16.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&8u16.to_be_bytes());
+        head.extend_from_slice(&2i16.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut hhea = Vec::with_capacity(36);
+        hhea.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea.extend_from_slice(&800i16.to_be_bytes());
+        hhea.extend_from_slice(&(-200i16).to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&500u16.to_be_bytes());
+        for _ in 0..11 {
+            hhea.extend_from_slice(&0i16.to_be_bytes());
+        }
+        hhea.extend_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&500u16.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        let mut maxp = Vec::with_capacity(32);
+        maxp.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp.extend_from_slice(&num_glyphs.to_be_bytes());
+        for _ in 0..13 {
+            maxp.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let loca = vec![0u8; (num_glyphs as usize + 1) * 2];
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"glyf", Vec::new()),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by(|a, b| a.0.cmp(b.0));
+        crate::font::cff_to_otf::assemble_sfnt(0x0001_0000, &mut tables)
+    }
+
+    /// A simple `/TrueType` wrapper over [`cmap_less_program`], no `/Encoding`,
+    /// no `/ToUnicode`, no `/Differences`: the program says nothing about which
+    /// glyph is which character, so the union must claim **nothing**. Guessing
+    /// `gid = code` on a subset font (arbitrary glyph order) would fabricate
+    /// mappings that collide with — and corrupt — the real ones.
+    #[test]
+    fn cmap_less_simple_font_makes_no_gid_claims() {
+        let program = cmap_less_program(120);
+        let content = b"BT /F1 12 Tf 20 100 Td (AB) Tj ET";
+        let mut content_obj = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        content_obj.extend_from_slice(content);
+        content_obj.extend_from_slice(b"\nendstream");
+        let pdf = raw_pdf_binary(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+                   /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, content_obj),
+            (
+                5,
+                b"<< /Type /FontDescriptor /FontName /AAAAAA+Stripped /Flags 4 \
+                   /FontFile2 7 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                6,
+                b"<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+Stripped \
+                   /FirstChar 65 /LastChar 66 /FontDescriptor 5 0 R >>"
+                    .to_vec(),
+            ),
+            (7, fontfile2_obj(&program)),
+        ]);
+        let doc = Document::open(&pdf).expect("fixture opens");
+        let (stream_id, pf) = doc
+            .physical_fonts()
+            .into_iter()
+            .next()
+            .expect("one physical font");
+        let stream = doc.objects.get(&stream_id).and_then(Object::as_stream).unwrap();
+        let bytes = decode_stream(stream).unwrap();
+        let source = Document::program_from_bytes(&bytes, pf.format).expect("program");
+        let pairs = doc.web_font_union_pairs(&pf, &source, None);
+        assert!(
+            pairs.is_empty(),
+            "no cmap, no post names, no /Differences ⇒ no claims (got {pairs:?})"
+        );
+    }
 
     /// A `/FontFile2` stream object body wrapping `ttf`.
     fn fontfile2_obj(ttf: &[u8]) -> Vec<u8> {

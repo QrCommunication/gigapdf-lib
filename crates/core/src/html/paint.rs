@@ -795,6 +795,35 @@ fn paint(
     // matching provided font — so runs render real, selectable glyphs offline /
     // for unknown families, without bloating output that needs no fallback (the
     // full program would otherwise stay embedded when no run references it).
+    // One parse per embedded program, reused for every coverage question: a run
+    // must be drawn with a face that actually carries its glyphs, otherwise the
+    // missing characters would land on `.notdef` and silently vanish.
+    let mut embedded_faces: Vec<(u32, crate::font::truetype::TrueTypeFont)> = Vec::new();
+    for (_, _, _, id) in &objs {
+        if let Some(bytes) = doc.embedded_font_program(*id) {
+            if let Some(face) = crate::font::truetype::TrueTypeFont::parse(&bytes)
+                .or_else(|| crate::font::truetype::TrueTypeFont::parse_metrics(&bytes))
+            {
+                embedded_faces.push((*id, face));
+            }
+        }
+    }
+    let covers = |faces: &[(u32, crate::font::truetype::TrueTypeFont)], font_obj: u32, text: &str| {
+        faces
+            .iter()
+            .find(|(id, _)| *id == font_obj)
+            .is_some_and(|(_, face)| {
+                text.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .all(|c| face.gid_for_unicode(c as u32).is_some_and(|g| g != 0))
+            })
+    };
+    let any_provided_covers = |style: &Style, text: &str| -> bool {
+        resolve_provided(&objs, style).is_some_and(|id| covers(&embedded_faces, id, text))
+            || objs
+                .iter()
+                .any(|(_, _, _, id)| covers(&embedded_faces, *id, text))
+    };
     let needs_fallback = layout
         .pages
         .iter()
@@ -803,9 +832,8 @@ fn paint(
         .flatten()
         .any(|frag| match frag {
             Fragment::Text { style, text, .. } => {
-                !style.hidden
-                    && !text.trim_end_matches('\n').is_empty()
-                    && resolve_provided(&objs, style).is_none()
+                let trimmed = text.trim_end_matches('\n');
+                !style.hidden && !trimmed.is_empty() && !any_provided_covers(style, trimmed)
             }
             _ => false,
         });
@@ -815,6 +843,16 @@ fn paint(
     } else {
         None
     };
+    // The bundled face answers coverage questions like any provided one.
+    if let Some(id) = fallback_id {
+        if let Some(bytes) = doc.embedded_font_program(id) {
+            if let Some(face) = crate::font::truetype::TrueTypeFont::parse(&bytes)
+                .or_else(|| crate::font::truetype::TrueTypeFont::parse_metrics(&bytes))
+            {
+                embedded_faces.push((id, face));
+            }
+        }
+    }
     let resolve = |style: &Style| -> Option<u32> {
         // Host / Google fonts always win when present; the bundled face is the
         // last resort (real glyphs + metrics).
@@ -966,7 +1004,20 @@ fn paint(
                     // Fold the colour's alpha (`rgba`/`hsla`/`#rgba`) into the
                     // element opacity for this run.
                     let text_opacity = (style.opacity * style.color_alpha).clamp(0.0, 1.0);
-                    let id = match resolve(style) {
+                    // The style-matched face when it carries every glyph of the
+                    // run, else any provided face that does, else the bundled
+                    // face — never a face that would paint `.notdef`.
+                    let id = match resolve(style)
+                        .filter(|id| covers(&embedded_faces, *id, trimmed))
+                        .or_else(|| {
+                            objs.iter()
+                                .map(|(_, _, _, id)| *id)
+                                .find(|id| covers(&embedded_faces, *id, trimmed))
+                        })
+                        .or_else(|| {
+                            fallback_id.filter(|id| covers(&embedded_faces, *id, trimmed))
+                        })
+                    {
                         Some(id) => id,
                         None => {
                             // Deep safety net: not even the bundled fallback face
@@ -2932,6 +2983,33 @@ mod tests {
             reqs.iter()
                 .any(|r| r.family.eq_ignore_ascii_case("Roboto") && r.url.contains("fonts")),
             "Roboto is requested with a Google-Fonts URL: {reqs:?}"
+        );
+    }
+
+    /// A provided face that maps **no** character must not be used to draw a
+    /// run: every glyph would land on `.notdef` and the text would silently
+    /// vanish. The painter must fall back to a face that carries the glyphs.
+    #[test]
+    fn run_falls_back_when_the_provided_face_lacks_the_glyphs() {
+        let blank = crate::font::glyphless::build_glyphless_ttf(8);
+        let fonts = [ProvidedFont {
+            family: "BlankFace".to_string(),
+            weight: 400,
+            italic: false,
+            ttf: blank,
+        }];
+        let pdf = render(
+            r#"<p style="font-family:BlankFace;font-size:14pt">École Avignon</p>"#,
+            &fonts,
+            612.0,
+            792.0,
+            36.0,
+        );
+        let doc = crate::Document::open(&pdf).expect("rendered PDF opens");
+        let text = doc.to_text();
+        assert!(
+            text.contains("École") && text.contains("Avignon"),
+            "the run must be drawn with a face that carries its glyphs: {text:?}"
         );
     }
 

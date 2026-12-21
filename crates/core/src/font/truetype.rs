@@ -352,13 +352,27 @@ impl TrueTypeFont {
     /// Map a Unicode scalar to a glyph id using the best available cmap.
     pub fn gid_for_unicode(&self, cp: u32) -> Option<u16> {
         for sub in &self.cmap {
-            if let Some(gid) = self.cmap_lookup(sub.offset, cp) {
+            // A Macintosh subtable's codes are **Mac OS Roman bytes**, not
+            // Unicode scalars (the mirror of what `gid_to_unicode_map` does on
+            // the way out). Looking a scalar up raw returns the glyph of
+            // whatever character shares that byte — `é` (U+00E9) would paint
+            // Mac byte 0xE9's `È`. A scalar with no Mac byte simply has no
+            // glyph in that subtable.
+            let code = if sub.platform == 1 {
+                match char::from_u32(cp).and_then(crate::font::encoding::char_to_mac_roman) {
+                    Some(byte) => byte as u32,
+                    None => continue,
+                }
+            } else {
+                cp
+            };
+            if let Some(gid) = self.cmap_lookup(sub.offset, code) {
                 if gid != 0 {
                     return Some(gid);
                 }
             }
             // Symbol fonts map into the 0xF000 private-use block.
-            if sub.score == 1 {
+            if sub.score == 1 && sub.platform != 1 {
                 if let Some(gid) = self.cmap_lookup(sub.offset, 0xF000 + (cp & 0xFF)) {
                     if gid != 0 {
                         return Some(gid);
@@ -1051,5 +1065,121 @@ fn flatten_quadratic(p0: (f64, f64), c: (f64, f64), p1: (f64, f64), out: &mut Ve
         let x = mt * mt * p0.0 + 2.0 * mt * t * c.0 + t * t * p1.0;
         let y = mt * mt * p0.1 + 2.0 * mt * t * c.1 + t * t * p1.1;
         out.push((x, y));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::cff_to_otf::assemble_sfnt;
+
+    /// A minimal TrueType program whose ONLY `cmap` subtable is Macintosh
+    /// (platform 1, encoding 0), format 0 — the shape of the subset fonts PDF
+    /// producers emit (no Unicode subtable at all). `pairs` maps Mac OS Roman
+    /// bytes to glyph ids.
+    fn mac_only_font(pairs: &[(u8, u8)], num_glyphs: u16) -> Vec<u8> {
+        let mut sub = Vec::with_capacity(262);
+        sub.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        sub.extend_from_slice(&262u16.to_be_bytes()); // length
+        sub.extend_from_slice(&0u16.to_be_bytes()); // language
+        let mut ids = [0u8; 256];
+        for &(code, gid) in pairs {
+            ids[code as usize] = gid;
+        }
+        sub.extend_from_slice(&ids);
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // platformID = Macintosh
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // encodingID = Roman
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&sub);
+
+        let mut head = Vec::with_capacity(54);
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0u32.to_be_bytes());
+        head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head.extend_from_slice(&0x000Bu16.to_be_bytes());
+        head.extend_from_slice(&1000u16.to_be_bytes());
+        head.extend_from_slice(&0u64.to_be_bytes());
+        head.extend_from_slice(&0u64.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+        head.extend_from_slice(&(-200i16).to_be_bytes());
+        head.extend_from_slice(&1000i16.to_be_bytes());
+        head.extend_from_slice(&800i16.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&8u16.to_be_bytes());
+        head.extend_from_slice(&2i16.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes()); // short loca
+        head.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut hhea = Vec::with_capacity(36);
+        hhea.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea.extend_from_slice(&800i16.to_be_bytes());
+        hhea.extend_from_slice(&(-200i16).to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&500u16.to_be_bytes());
+        for _ in 0..11 {
+            hhea.extend_from_slice(&0i16.to_be_bytes());
+        }
+        hhea.extend_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&500u16.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        let mut maxp = Vec::with_capacity(32);
+        maxp.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp.extend_from_slice(&num_glyphs.to_be_bytes());
+        for _ in 0..13 {
+            maxp.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let loca = vec![0u8; (num_glyphs as usize + 1) * 2];
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"cmap", cmap),
+            (b"glyf", Vec::new()),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by(|a, b| a.0.cmp(b.0));
+        assemble_sfnt(0x0001_0000, &mut tables)
+    }
+
+    /// A Macintosh subtable's codes are Mac OS Roman BYTES, not Unicode
+    /// scalars: looking `é` (U+00E9) up as code 0xE9 returns the glyph of Mac
+    /// byte 0xE9 (`È`), which paints the wrong letter.
+    #[test]
+    fn gid_for_unicode_translates_mac_roman_subtable_codes() {
+        let ttf = mac_only_font(&[(0x8E, 7), (0xE9, 9), (0x41, 3)], 16);
+        let font = TrueTypeFont::parse(&ttf).expect("mac-only sfnt parses");
+        assert_eq!(
+            font.gid_for_unicode(0xE9),
+            Some(7),
+            "e-acute must resolve through its Mac byte 0x8E"
+        );
+        assert_eq!(
+            font.gid_for_unicode(0xC8),
+            Some(9),
+            "E-grave must resolve through its Mac byte 0xE9"
+        );
+        assert_eq!(
+            font.gid_for_unicode(0x41),
+            Some(3),
+            "ASCII coincides with Mac Roman"
+        );
+        assert_eq!(
+            font.gid_for_unicode(0x4E2D),
+            None,
+            "a scalar with no Mac Roman byte resolves to nothing"
+        );
     }
 }

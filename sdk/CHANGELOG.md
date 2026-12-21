@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.8] - 2026-12-21
+
+### Fixed
+
+- Round-tripped Office documents no longer garble their text: the font served
+  for rendering stopped fabricating `Unicode → gid` mappings on subset programs
+  that carry no `cmap` (`gid = code` collided with the real glyphs), Macintosh
+  `cmap` subtables are now read as Mac OS Roman bytes (so `é` no longer paints
+  `È`), `post` glyph names resolve characters a cmap-less subset still carries,
+  and the renderer never draws a run with a face that lacks its glyphs.
+
 ## [0.127.7] - 2026-12-21
 
 ### Fixed

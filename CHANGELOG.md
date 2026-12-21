@@ -15,6 +15,28 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.8] - 2026-12-21
+
+### Fixed
+
+- The served font no longer **fabricates** `Unicode → gid` claims. When a simple
+  font's program carried no `cmap`, no `post` names and no `/Differences`, the
+  wrapper union fell back to `gid = code` — on a subset font (arbitrary glyph
+  order) that invented mappings which collided with the real glyphs and
+  corrupted the served `cmap`, so a round-tripped PPTX/DOCX painted the wrong
+  letters (`NOM ET PRENOM` came back as `#! ET $&E"#!`). A code with no evidence
+  now contributes no claim at all.
+- A Macintosh (platform 1) `cmap` subtable is read with **Mac OS Roman bytes**.
+  `gid_for_unicode` looked the Unicode scalar up raw, so `é` (U+00E9) resolved to
+  the glyph of Mac byte 0xE9 (`È`): every accented character of a Mac-only subset
+  font painted the wrong letter.
+- A program's `post` glyph names now resolve a character to its glyph when the
+  program ships no `cmap` (AGL names and `gNN` subset placeholders included),
+  which is what recovers the accents a stripped subset still carries.
+- The HTML painter no longer draws a run with a provided face that lacks its
+  glyphs — it picks a face that covers the run, else the bundled fallback — so
+  characters can no longer silently land on `.notdef` and vanish.
+
 ## [0.127.7] - 2026-12-21
 
 ### Fixed
