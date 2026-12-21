@@ -17079,12 +17079,31 @@ impl Document {
         // (font units → points) for the decoration length while we build the hex.
         let upm = ttf.units_per_em().max(1.0);
         let mut run_units = 0.0f64;
-        let mut hex = String::new();
+        let mut gids: Vec<u16> = Vec::with_capacity(text.len());
         let used = self.font_used_gids.entry(font_obj).or_default();
         for ch in text.chars() {
             let gid = ttf.gid_for_unicode(ch as u32).unwrap_or(0);
             used.insert(gid);
             run_units += ttf.advance_width(gid);
+            gids.push(gid);
+        }
+        // A right-to-left run is drawn in **visual** order — what every producer
+        // writes and every bidi-aware extractor expects to un-mirror. Same
+        // convention as the shaped path; the run keeps its origin and advance.
+        if text
+            .chars()
+            .find(|c| {
+                matches!(
+                    crate::html::bidi::bidi_class(*c),
+                    crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al
+                )
+            })
+            .is_some()
+        {
+            gids.reverse();
+        }
+        let mut hex = String::new();
+        for gid in &gids {
             hex.push_str(&format!("{gid:04X}"));
         }
         let run_width = run_units * size / upm;
@@ -31487,6 +31506,40 @@ mod tests {
     /// extractor expects to un-mirror. Emitting logical order (what the shaper
     /// hands back, with negative advances) displays correctly but extracts
     /// mirrored.
+    /// The plain (unshaped) path draws a right-to-left run in visual order too,
+    /// so a word keeps its reading order through an extractor that un-mirrors
+    /// the line. Without it, a PPTX-backed render emitted logical letters inside
+    /// visually ordered words and every extraction came back half-mirrored.
+    #[test]
+    fn plain_rtl_run_is_emitted_in_visual_order() {
+        let mut doc = blank_doc();
+        let font = doc
+            .embed_truetype_font("Liberation Sans", crate::font::bundled::FALLBACK_TTF)
+            .unwrap();
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF).unwrap();
+        let text = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}"; // שלום
+        let logical: Vec<u16> = text
+            .chars()
+            .map(|c| ttf.gid_for_unicode(c as u32).unwrap_or(0))
+            .collect();
+        let before = doc.page_content(1).unwrap().len();
+        doc.add_text(1, 80.0, 650.0, 24.0, text, font, [0.0, 0.0, 0.0], 1.0, 0.0)
+            .unwrap();
+        let added = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned()[before..].to_string();
+        let hex = added
+            .split('<')
+            .nth(1)
+            .and_then(|seg| seg.split('>').next())
+            .expect("one hex run");
+        let emitted: Vec<u16> = (0..hex.len() / 4)
+            .map(|i| u16::from_str_radix(&hex[i * 4..i * 4 + 4], 16).unwrap())
+            .collect();
+        let mut visual = logical.clone();
+        visual.reverse();
+        assert_eq!(emitted, visual, "run drawn in visual order: {added}");
+    }
+
     #[test]
     fn rtl_run_is_emitted_in_visual_order() {
         use crate::font::shape::ShapedGlyph;

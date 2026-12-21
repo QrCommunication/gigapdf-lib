@@ -15,6 +15,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.11] - 2026-12-21
+
+### Fixed
+
+- The **plain** (unshaped) text path now draws a right-to-left run in visual
+  order, like the shaped path already did. A PPTX-backed render emitted logical
+  letters inside visually ordered words, so un-mirroring the line came back
+  half-mirrored. With both paths on the same convention, the RTL round trip
+  reaches **94 %** word fidelity on `teum-mass.pdf` through DOCX, PPTX and ODT
+  alike (19.8 % before 0.127.10).
+
 ## [0.127.10] - 2026-12-21
 
 ### Fixed

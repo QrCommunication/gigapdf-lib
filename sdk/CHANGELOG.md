@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.11] - 2026-12-21
+
+### Fixed
+
+- The plain text path draws a right-to-left run in visual order like the shaped
+  path, so a PPTX-backed render extracts in reading order too.
+
 ## [0.127.10] - 2026-12-21
 
 ### Fixed
