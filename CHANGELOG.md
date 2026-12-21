@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.12] - 2026-12-21
+
+### Fixed
+
+- A paragraph whose only payload is an **anchored drawing** or a **VML shape**
+  no longer reserves an in-flow line. The anchor already rides out of flow at its
+  own coordinates (and this lowering path renders no VML shape at all), so the
+  empty `<p>` bought nothing but height. `DDD.pdf` exports 15 665 such
+  paragraphs, and the DOCX → PDF round trip went from **359 pages to 701**; it is
+  now **610**. `DrawingResult::Empty` carries whether the drawing was anchored,
+  so an anchor that resolved to no media is recognised too.
+
 ## [0.127.11] - 2026-12-21
 
 ### Fixed

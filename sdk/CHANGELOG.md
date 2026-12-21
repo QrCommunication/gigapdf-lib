@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.12] - 2026-12-21
+
+### Fixed
+
+- A paragraph carrying only an anchored drawing or a VML shape no longer reserves
+  an in-flow line, which is what inflated converted documents (DDD.pdf: 701 → 610
+  pages).
+
 ## [0.127.11] - 2026-12-21
 
 ### Fixed

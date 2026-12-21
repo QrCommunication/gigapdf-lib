@@ -13528,8 +13528,10 @@ enum DrawingResult {
     Inline(String),
     /// An absolutely-positioned wrapper `<div>` to emit as a paragraph sibling.
     Float(String),
-    /// Nothing renderable (e.g. an embed that resolved to no media).
-    Empty,
+    /// Nothing renderable (e.g. an embed that resolved to no media). `anchored`
+    /// still tells the caller a floating object was there, so it does not reserve
+    /// an in-flow line for it.
+    Empty { anchored: bool },
 }
 
 /// An anchored drawing's placement, gathered from `wp:anchor`:
@@ -13689,7 +13691,7 @@ fn docx_drawing(x: &mut Xml, ctx: &DocxCtx) -> DrawingResult {
     }
 
     if body.trim().is_empty() {
-        return DrawingResult::Empty;
+        return DrawingResult::Empty { anchored };
     }
     if anchored {
         DrawingResult::Float(format!(
@@ -13787,6 +13789,9 @@ fn docx_paragraph(
     // paragraph siblings after the `<p>`, so they keep their page position
     // instead of being trapped in the text flow.
     let mut floats = String::new();
+    // A floating object (or a VML shape this path does not render) was anchored in
+    // this paragraph: its paragraph must not also reserve an in-flow line.
+    let mut saw_anchor = false;
     // `w:pPr/w:pageBreakBefore` → this paragraph starts a new page.
     let mut page_break_before = false;
     // A run-level `<w:br w:type="page"/>` → force a new page after this paragraph.
@@ -14052,12 +14057,19 @@ fn docx_paragraph(
                         seg_start = inner.len();
                         tab_index = 0;
                     }
+                    // A VML shape (`w:pict`) or an embedded object: this lowering
+                    // path renders neither, so a paragraph carrying only one must
+                    // not reserve an in-flow line for it.
+                    "pict" | "object" if !sc => saw_anchor = true,
                     // A drawing: inline images stay in the run; anchored
                     // (floating) objects are lifted into absolute siblings.
                     "drawing" if !sc => match docx_drawing(x, ctx) {
                         DrawingResult::Inline(tag) => inner.push_str(&tag),
-                        DrawingResult::Float(div) => floats.push_str(&div),
-                        DrawingResult::Empty => {}
+                        DrawingResult::Float(div) => {
+                            saw_anchor = true;
+                            floats.push_str(&div);
+                        }
+                        DrawingResult::Empty { anchored } => saw_anchor |= anchored,
                     },
                     // Bare blip outside a `<w:drawing>` (legacy/VML) → inline image.
                     // No `wp:extent` here, so the image keeps its default box.
@@ -14153,10 +14165,17 @@ fn docx_paragraph(
 
     let trimmed = inner.trim();
     let para_attr = para.style_attr_with(&resolved);
+    // A paragraph whose only payload is an anchored drawing or a VML shape
+    // contributes no in-flow box: the anchor already rides out of flow at its own
+    // coordinates (or, for VML, renders nothing at all here), and an empty `<p>`
+    // would reserve a whole line for nothing — on `DDD.pdf` the exported DOCX
+    // carries 15 665 such paragraphs and the round trip went from 359 pages to 701.
+    let anchor_only = trimmed.is_empty() && (saw_anchor || !floats.is_empty());
     match heading {
         Some(n) if !trimmed.is_empty() => {
             out.push_str(&format!("<h{n}{para_attr}>{inner}</h{n}>"));
         }
+        _ if anchor_only => {}
         _ => {
             // Always emit a <p> (even empty) to preserve blank-line spacing.
             out.push_str(&format!("<p{para_attr}>{inner}</p>"));
@@ -23553,6 +23572,47 @@ mod tests {
 
     // ── DOCX ──
 
+    #[test]
+    fn tmp_ddd_html_stats() {
+        let path = std::env::var("GIGAPDF_SRC_PDF").unwrap_or_default();
+        if path.is_empty() { return; }
+        let bytes = std::fs::read(&path).unwrap();
+        let src = crate::Document::open(&bytes).unwrap();
+        let docx = src.to_docx();
+        let zip = read_zip(&docx);
+        let parts = docx_html_parts(&zip);
+        let html = &parts.body;
+        println!(
+            "[stats] src_pages {} breaks {} p {} div {} img {} table {} body_len {}",
+            src.page_count(),
+            html.matches("page-break-before:always").count(),
+            html.matches("<p").count(),
+            html.matches("<div").count(),
+            html.matches("<img").count(),
+            html.matches("<table").count(),
+            html.len()
+        );
+        std::fs::write("/tmp/ddd-body.html", html).ok();
+    }
+
+    /// A paragraph whose only payload is a **VML** shape (`w:pict`) must not
+    /// reserve an in-flow line either. This lowering path drops the VML shape
+    /// itself, so the empty `<p>` bought nothing but height: on `DDD.pdf` the
+    /// exported DOCX carries 15 665 such paragraphs and the round trip went from
+    /// 359 pages to 701.
+    #[test]
+    fn vml_only_paragraph_emits_no_in_flow_paragraph() {
+        let document = r##"<w:document xmlns:w="x" xmlns:v="v"><w:body>
+            <w:p><w:r><w:pict><v:rect id="obj1" style="width:571.5pt;height:1pt"
+              fillcolor="#000000" stroked="f"></v:rect></w:pict></w:r></w:p>
+            <w:p><w:r><w:t>Real text</w:t></w:r></w:p>
+        </w:body></w:document>"##;
+        let parts = docx_html_parts(&read_zip(&build_docx(document, None, &[])));
+        let html = parts.body;
+        assert_eq!(html.matches("<p").count(), 1, "only the text paragraph: {html}");
+        assert!(html.contains("Real text"), "text kept: {html}");
+    }
+
     fn build_docx(
         document_xml: &str,
         rels_xml: Option<&str>,
@@ -26743,14 +26803,20 @@ mod tests {
             html.contains("<img src=\"data:image/png;base64,"),
             "image embedded inside the float: {html}"
         );
-        // The absolute div is a paragraph sibling, not nested inside <p>.
-        let p_open = html.find("<p").unwrap();
-        let abs = html.find("position:absolute").unwrap();
-        let p_close = html.find("</p>").unwrap();
-        assert!(
-            abs > p_close || abs < p_open,
-            "float is a sibling of <p>: {html}"
-        );
+        // The absolute div is a paragraph sibling, not nested inside <p> — and an
+        // anchor-only paragraph emits no in-flow <p> at all, so the float stands on
+        // its own rather than reserving a line for nothing.
+        let abs = html.find("position:absolute").expect("float emitted");
+        match (html.find("<p"), html.find("</p>")) {
+            (Some(p_open), Some(p_close)) => assert!(
+                abs > p_close || abs < p_open,
+                "float is a sibling of <p>: {html}"
+            ),
+            _ => assert!(
+                !html.contains("<p"),
+                "an anchor-only paragraph reserves no in-flow line: {html}"
+            ),
+        }
     }
 
     #[test]
