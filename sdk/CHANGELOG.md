@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.15] - 2026-12-21
+
+### Fixed
+
+- A DOCX paragraph with no `w:spacing` lowers to Word's defaults (no extra space,
+  single spacing) instead of the engine's `p { margin: 8pt 0 }` and 1.3× line
+  height — DDD.pdf round trip: 562 → 523 pages.
+
 ## [0.127.14] - 2026-12-21
 
 ### Fixed

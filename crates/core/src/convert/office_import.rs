@@ -13250,12 +13250,17 @@ impl ParaStyle {
         if let Some(a) = self.align {
             css.push_str(&format!("text-align:{a};"));
         }
-        if let Some(v) = self.space_before_pt {
-            css.push_str(&format!("margin-top:{v}pt;"));
-        }
-        if let Some(v) = self.space_after_pt {
-            css.push_str(&format!("margin-bottom:{v}pt;"));
-        }
+        // A paragraph with no `w:spacing` has NO extra space in Word, and one with
+        // no `w:spacing w:line` is single-spaced. The engine's UA stylesheet
+        // defaults to `p { margin: 8pt 0 }` and `body { line-height: 1.3 }`, so
+        // staying silent inflated every paragraph of a converted document — an
+        // export that writes one paragraph per source line gained 8 pt between
+        // each pair of lines.
+        css.push_str(&format!(
+            "margin-top:{}pt;margin-bottom:{}pt;",
+            self.space_before_pt.unwrap_or(0.0),
+            self.space_after_pt.unwrap_or(0.0)
+        ));
         // List level indent stacks on top of any explicit w:ind left margin.
         let list_indent = self
             .list_level
@@ -13276,7 +13281,8 @@ impl ParaStyle {
         match self.line_height {
             Some(LineHeight::Multiple(m)) => css.push_str(&format!("line-height:{m};")),
             Some(LineHeight::Points(p)) => css.push_str(&format!("line-height:{p}pt;")),
-            None => {}
+            // Word's default is single spacing, not the engine's 1.3× body default.
+            None => css.push_str("line-height:1;"),
         }
         // Paragraph shading (`w:shd@w:fill`) → a background fill behind the text.
         if let Some(fill) = &self.shading {
@@ -25817,7 +25823,13 @@ mod tests {
             <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>
         </w:body></w:document>"#;
         let html = docx_html(doc);
-        assert!(html.contains("<p>1</p>"), "page placeholder: {html}");
+        // The paragraph carries its explicit zero margins / single spacing (Word's
+        // defaults) instead of falling back to the engine's UA `p { margin: 8pt }`.
+        assert!(html.contains(">1</p>"), "page placeholder: {html}");
+        assert!(
+            html.contains("margin-top:0pt") && html.contains("line-height:1"),
+            "explicit Word defaults: {html}"
+        );
     }
 
     #[test]
@@ -26260,7 +26272,7 @@ mod tests {
           </w:body></w:document>"#;
         let html = docx_html(doc);
         assert!(
-            html.contains("<td rowspan=\"3\"><p>Tall</p></td>"),
+            html.contains("<td rowspan=\"3\">") && html.contains(">Tall</p></td>"),
             "counted rowspan: {html}"
         );
         assert!(!html.contains("<td></td>"), "no phantom cells: {html}");

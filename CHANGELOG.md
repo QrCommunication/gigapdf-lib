@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.15] - 2026-12-21
+
+### Fixed
+
+- A DOCX paragraph that declares no `w:spacing` now lowers to **Word's own
+  defaults** — no extra space before or after, single line spacing — instead of
+  staying silent and letting the engine's UA stylesheet apply `p { margin: 8pt 0 }`
+  and `body { line-height: 1.3 }`. An export that writes one paragraph per source
+  line gained 8 pt between every pair of lines, which is what kept a converted
+  document from fitting its pages. `DDD.pdf` (PDF → DOCX → PDF): **562 → 523
+  pages** (source 359).
+
 ## [0.127.14] - 2026-12-21
 
 ### Fixed
