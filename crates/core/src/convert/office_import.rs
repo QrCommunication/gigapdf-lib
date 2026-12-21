@@ -12148,7 +12148,7 @@ fn parse_ooxml_font_table(xml: &str) -> Vec<OoxmlFontRef> {
 /// into its 16 raw bytes in **string order** — i.e. the first hex pair is byte 0.
 /// The de-obfuscation XOR key reverses this (see [`deobfuscate_odttf`]). Returns
 /// `None` unless exactly 32 hex digits are present.
-fn parse_guid(guid: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_guid(guid: &str) -> Option<[u8; 16]> {
     let hex: Vec<u8> = guid.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
     if hex.len() != 32 {
         return None;
@@ -12168,7 +12168,7 @@ fn parse_guid(guid: &str) -> Option<[u8; 16]> {
 /// are used in **reverse** of their textual order, which is exactly the
 /// little-endian layout of the GUID's hex string read back-to-front. The rest of
 /// the file is the untouched TTF/OTF program.
-fn deobfuscate_odttf(data: &[u8], guid_str_order: &[u8; 16]) -> Vec<u8> {
+pub(crate) fn deobfuscate_odttf(data: &[u8], guid_str_order: &[u8; 16]) -> Vec<u8> {
     let mut out = data.to_vec();
     // Key = GUID bytes in reverse string order.
     let mut key = [0u8; 16];

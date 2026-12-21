@@ -15,6 +15,21 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.16] - 2026-12-22
+
+### Added
+
+- **Liberation Serif and Liberation Mono are bundled** (SIL OFL 1.1, like the
+  existing Sans), and both the layout measurer and the painter now pick the
+  bundled substitute that matches a run's base-14 family. A Times-family
+  document used to be measured and drawn with the sans fallback, whose wider
+  glyphs re-wrapped every line: a table-of-contents page measured 976 pt of
+  content against 534 pt with the metric-compatible face. `DDD.pdf` (PDF → DOCX →
+  PDF, 20-page slice): **29 → 26 pages**.
+- A DOCX export now **embeds its fonts** (`word/fonts/*.odttf`, ECMA-376
+  obfuscation, `word/fontTable.xml` + relationships + content types), the DOCX
+  counterpart of the PPTX `.fntdata` embedding. The importer already read them.
+
 ## [0.127.15] - 2026-12-21
 
 ### Fixed

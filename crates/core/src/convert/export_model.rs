@@ -555,6 +555,11 @@ pub fn docx_from_model(doc: &Document) -> Vec<u8> {
     let has_comments = ctx.used_comments;
 
     let image_exts: Vec<&str> = ctx.images.iter().map(|(_, ext)| *ext).collect();
+    // Embedded faces (ECMA-376 §17.8). Without them a re-import falls back to the
+    // engine's own face, whose wider metrics re-wrap every line — a table-of-
+    // contents page went from 534 pt of content to 976 pt.
+    let fonts = docx_embedded_fonts(doc);
+    let has_fonts = !fonts.is_empty();
     zip.add_deflated(
         "[Content_Types].xml",
         docx_content_types(
@@ -566,6 +571,7 @@ pub fn docx_from_model(doc: &Document) -> Vec<u8> {
             &extra_hf,
             has_settings,
             has_footnotes,
+            has_fonts,
         )
         .as_bytes(),
     );
@@ -594,9 +600,18 @@ Target=\"word/document.xml\"/>{OOXML_DOCPROPS_RELS}</Relationships>"
             &extra_hf,
             has_settings,
             has_footnotes,
+            has_fonts,
         )
         .as_bytes(),
     );
+    if has_fonts {
+        let (table, rels) = docx_font_table(&fonts);
+        zip.add_deflated("word/fontTable.xml", table.as_bytes());
+        zip.add_deflated("word/_rels/fontTable.xml.rels", rels.as_bytes());
+        for f in &fonts {
+            zip.add_deflated(&format!("word/{}", f.part), &f.bytes);
+        }
+    }
     if let Some(xml) = &footnotes_xml {
         zip.add_deflated("word/footnotes.xml", xml.as_bytes());
     }
@@ -2308,6 +2323,143 @@ fn docx_comments_xml(comments: &[crate::model::Comment], nums: &[u64]) -> String
 }
 
 #[allow(clippy::too_many_arguments)] // one flat writer per package part list
+
+/// One face to embed in a DOCX: its family, the OOXML variant slot it fills, the
+/// obfuscation key and the obfuscated program.
+struct DocxFontPart {
+    family: String,
+    bold: bool,
+    italic: bool,
+    guid: String,
+    part: String,
+    bytes: Vec<u8>,
+}
+
+/// A stable 16-byte key derived from the font program, formatted as the GUID an
+/// OOXML `w:fontKey` expects. Deterministic so two exports of the same document
+/// stay byte-identical.
+fn docx_font_key(program: &[u8]) -> (String, [u8; 16]) {
+    let mut key = [0u8; 16];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (i, b) in program.iter().enumerate() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        key[i % 16] ^= (h >> ((i % 8) * 8)) as u8;
+    }
+    let hex: String = key.iter().map(|b| format!("{b:02X}")).collect();
+    let guid = format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    (guid, key)
+}
+
+/// The document's faces, one per family and variant slot (regular / bold /
+/// italic / boldItalic), ready to be written as `word/fonts/*.odttf`.
+fn docx_embedded_fonts(doc: &Document) -> Vec<DocxFontPart> {
+    use crate::model::FontResource;
+    let mut families: std::collections::BTreeMap<String, Vec<&FontResource>> = Default::default();
+    for font in doc.resources.fonts.values() {
+        if font.family.trim().is_empty() || font.bytes.is_empty() {
+            continue;
+        }
+        families
+            .entry(font.family.to_ascii_lowercase())
+            .or_default()
+            .push(font);
+    }
+    let mut out = Vec::new();
+    for faces in families.values() {
+        let family = faces[0].family.clone();
+        // One face per slot: the closest weight wins, like the PPTX slot picker.
+        let mut slots: std::collections::BTreeMap<&'static str, (u16, &FontResource)> =
+            Default::default();
+        for f in faces {
+            let bold = f.weight >= 600;
+            let (slot, target) = match (bold, f.italic) {
+                (false, false) => ("regular", 400u16),
+                (true, false) => ("bold", 700),
+                (false, true) => ("italic", 400),
+                (true, true) => ("boldItalic", 700),
+            };
+            let rank = f.weight.abs_diff(target);
+            match slots.get(slot) {
+                Some((current, _)) if *current <= rank => {}
+                _ => {
+                    slots.insert(slot, (rank, f));
+                }
+            }
+        }
+        for (slot, (_, font)) in slots {
+            let (guid, key) = docx_font_key(&font.bytes);
+            let bytes = crate::convert::office_import::deobfuscate_odttf(&font.bytes, &key);
+            out.push(DocxFontPart {
+                family: family.clone(),
+                bold: slot == "bold" || slot == "boldItalic",
+                italic: slot == "italic" || slot == "boldItalic",
+                guid,
+                part: String::new(),
+                bytes,
+            });
+        }
+    }
+    for (i, f) in out.iter_mut().enumerate() {
+        f.part = format!("fonts/font{}.odttf", i + 1);
+    }
+    out
+}
+
+/// `word/fontTable.xml` declaring every embedded face, and its relationships.
+fn docx_font_table(fonts: &[DocxFontPart]) -> (String, String) {
+    let mut by_family: std::collections::BTreeMap<&str, Vec<(usize, &DocxFontPart)>> =
+        Default::default();
+    for (i, f) in fonts.iter().enumerate() {
+        by_family.entry(f.family.as_str()).or_default().push((i, f));
+    }
+    let mut table = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<w:fonts xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">",
+    );
+    let mut rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for (family, faces) in by_family {
+        let mut name = String::new();
+        esc(family, &mut name);
+        table.push_str(&format!("<w:font w:name=\"{name}\">"));
+        for (i, f) in faces {
+            let tag = match (f.bold, f.italic) {
+                (true, true) => "w:embedBoldItalic",
+                (true, false) => "w:embedBold",
+                (false, true) => "w:embedItalic",
+                (false, false) => "w:embedRegular",
+            };
+            table.push_str(&format!(
+                "<{tag} r:id=\"rIdFont{}\" w:fontKey=\"{}\"/>",
+                i + 1,
+                f.guid
+            ));
+            rels.push_str(&format!(
+                "<Relationship Id=\"rIdFont{}\" \
+Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/font\" \
+Target=\"{}\"/>",
+                i + 1,
+                f.part
+            ));
+        }
+        table.push_str("</w:font>");
+    }
+    table.push_str("</w:fonts>");
+    rels.push_str("</Relationships>");
+    (table, rels)
+}
+
 fn docx_content_types(
     image_exts: &[&str],
     num: bool,
@@ -2317,8 +2469,16 @@ fn docx_content_types(
     extra_hf: &[(String, String, bool)],
     settings: bool,
     footnotes: bool,
+    fonts: bool,
 ) -> String {
     let png = ooxml_image_defaults(image_exts);
+    let mut defaults = png;
+    if fonts {
+        defaults.push_str(
+            "<Default Extension=\"odttf\" \
+ContentType=\"application/vnd.openxmlformats-officedocument.obfuscatedFont\"/>",
+        );
+    }
     let mut overrides = String::from(
         "<Override PartName=\"/word/document.xml\" \
 ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
@@ -2373,7 +2533,7 @@ ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.foo
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
-<Default Extension=\"xml\" ContentType=\"application/xml\"/>{png}{overrides}{OOXML_DOCPROPS_OVERRIDES}</Types>"
+<Default Extension=\"xml\" ContentType=\"application/xml\"/>{defaults}{overrides}{OOXML_DOCPROPS_OVERRIDES}</Types>"
     )
 }
 
@@ -2388,6 +2548,7 @@ fn docx_rels(
     extra_hf: &[(String, String, bool)],
     settings: bool,
     footnotes: bool,
+    fonts: bool,
 ) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\

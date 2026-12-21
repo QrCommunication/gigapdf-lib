@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.16] - 2026-12-22
+
+### Added
+
+- Liberation Serif and Liberation Mono are bundled and chosen by base-14 family,
+  so a Times or Courier document measures and wraps like the original instead of
+  falling back to the sans face. A DOCX export also embeds its fonts.
+
 ## [0.127.15] - 2026-12-21
 
 ### Fixed

@@ -86,6 +86,12 @@ struct MeasureBook {
     /// unknown-family text still lays out with true advance widths instead of a
     /// rough estimate. `None` only if the bundled program failed to parse.
     fallback: Option<Face>,
+    /// Bundled metric-compatible substitutes for the base-14 serif / monospace
+    /// families (Liberation Serif / Mono). A Times-family run measured with a
+    /// sans face re-wraps every line — a table-of-contents page measured 976 pt
+    /// of content against 534 pt with the right face.
+    serif: Option<Face>,
+    mono: Option<Face>,
 }
 
 impl MeasureBook {
@@ -104,7 +110,28 @@ impl MeasureBook {
         MeasureBook {
             faces,
             fallback: Face::parse(bundled::FALLBACK_TTF),
+            serif: Face::parse(bundled::SERIF_TTF),
+            mono: Face::parse(bundled::MONO_TTF),
         }
+    }
+
+    /// The bundled substitute whose metrics match the run's family, so a Times
+    /// paragraph is measured with a serif and a Courier one with a monospace.
+    fn bundled_for(&self, style: &Style) -> Option<&Face> {
+        let single = [style.font_family.clone()];
+        let families: &[String] = if style.font_families.is_empty() {
+            &single
+        } else {
+            &style.font_families
+        };
+        for fam in families {
+            match bundled::base14_kind(fam) {
+                Some(bundled::Base14::Serif) if self.serif.is_some() => return self.serif.as_ref(),
+                Some(bundled::Base14::Mono) if self.mono.is_some() => return self.mono.as_ref(),
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The nearest *host-provided* face for a style, plus the exact weight of the
@@ -155,6 +182,7 @@ impl MeasureBook {
     /// top of it. `None` only if even the bundled font failed to parse.
     fn resolve_face_weight(&self, style: &Style) -> Option<(&Face, u16)> {
         self.provided_match(style)
+            .or_else(|| self.bundled_for(style).map(|f| (f, style.font_weight)))
             .or_else(|| self.fallback.as_ref().map(|f| (f, style.font_weight)))
     }
 
@@ -837,19 +865,56 @@ fn paint(
             }
             _ => false,
         });
-    let fallback_id = if needs_fallback {
-        doc.embed_truetype_font(bundled::FALLBACK_FAMILY, bundled::FALLBACK_TTF)
-            .ok()
+    // Every bundled substitute a run may need, paired with the base-14 family it
+    // stands in for: a Times run must be drawn with the serif, a Courier run with
+    // the monospace — measuring or painting them with the sans re-wraps every
+    // line (a table-of-contents page measured 976 pt against 534 pt).
+    let bundled_ids: Vec<(Option<bundled::Base14>, u32)> = if needs_fallback {
+        [
+            (None, bundled::FALLBACK_FAMILY, bundled::FALLBACK_TTF),
+            (
+                Some(bundled::Base14::Serif),
+                bundled::FALLBACK_SERIF_FAMILY,
+                bundled::SERIF_TTF,
+            ),
+            (
+                Some(bundled::Base14::Mono),
+                bundled::FALLBACK_MONO_FAMILY,
+                bundled::MONO_TTF,
+            ),
+        ]
+        .iter()
+        .filter_map(|(kind, family, program)| {
+            doc.embed_truetype_font(family, program).ok().map(|id| (*kind, id))
+        })
+        .collect()
     } else {
-        None
+        Vec::new()
     };
-    // The bundled face answers coverage questions like any provided one.
-    if let Some(id) = fallback_id {
-        if let Some(bytes) = doc.embedded_font_program(id) {
+    let fallback_id = bundled_ids
+        .iter()
+        .find(|(kind, _)| kind.is_none())
+        .map(|(_, id)| *id);
+    let bundled_for = |style: &Style| -> Option<u32> {
+        let single = [style.font_family.clone()];
+        let families: &[String] = if style.font_families.is_empty() {
+            &single
+        } else {
+            &style.font_families
+        };
+        let want = families.iter().find_map(|f| bundled::base14_kind(f));
+        bundled_ids
+            .iter()
+            .find(|(kind, _)| kind.is_some() && *kind == want)
+            .map(|(_, id)| *id)
+    };
+    // The bundled faces answer coverage questions like any provided one.
+    for (_, id) in &bundled_ids {
+        if let Some(bytes) = doc.embedded_font_program(*id) {
             if let Some(face) = crate::font::truetype::TrueTypeFont::parse(&bytes)
                 .or_else(|| crate::font::truetype::TrueTypeFont::parse_metrics(&bytes))
             {
-                embedded_faces.push((id, face));
+                embedded_faces.push((*id, face));
             }
         }
     }
@@ -1013,6 +1078,9 @@ fn paint(
                             objs.iter()
                                 .map(|(_, _, _, id)| *id)
                                 .find(|id| covers(&embedded_faces, *id, trimmed))
+                        })
+                        .or_else(|| {
+                            bundled_for(style).filter(|id| covers(&embedded_faces, *id, trimmed))
                         })
                         .or_else(|| {
                             fallback_id.filter(|id| covers(&embedded_faces, *id, trimmed))

@@ -26,6 +26,18 @@
 /// (via [`crate::document::Document::embed_truetype_font`]).
 pub const FALLBACK_TTF: &[u8] = include_bytes!("bundled/LiberationSans-Regular.ttf");
 
+/// Liberation Serif Regular (SIL OFL 1.1) — metric-compatible with Times New
+/// Roman, so a Times-family document measures and wraps like the original
+/// instead of falling back to a sans face whose wider glyphs re-wrap every line.
+pub const SERIF_TTF: &[u8] = include_bytes!("bundled/LiberationSerif-Regular.ttf");
+
+/// Liberation Mono Regular (SIL OFL 1.1) — metric-compatible with Courier.
+pub const MONO_TTF: &[u8] = include_bytes!("bundled/LiberationMono-Regular.ttf");
+
+/// Family names the bundled substitutes are registered under.
+pub const FALLBACK_SERIF_FAMILY: &str = "Fallback Serif";
+pub const FALLBACK_MONO_FAMILY: &str = "Fallback Mono";
+
 /// The family name used when embedding the bundled fallback. Deliberately
 /// generic so it reads as a substitute rather than claiming a specific family.
 pub const FALLBACK_FAMILY: &str = "Fallback Sans";
@@ -107,6 +119,22 @@ fn fallback_face() -> Option<&'static crate::font::truetype::TrueTypeFont> {
         .as_ref()
 }
 
+/// The bundled Liberation Serif face (metric-compatible with Times).
+pub fn serif_face() -> Option<&'static crate::font::truetype::TrueTypeFont> {
+    use std::sync::OnceLock;
+    static FACE: OnceLock<Option<crate::font::truetype::TrueTypeFont>> = OnceLock::new();
+    FACE.get_or_init(|| crate::font::truetype::TrueTypeFont::parse(SERIF_TTF))
+        .as_ref()
+}
+
+/// The bundled Liberation Mono face (metric-compatible with Courier).
+pub fn mono_face() -> Option<&'static crate::font::truetype::TrueTypeFont> {
+    use std::sync::OnceLock;
+    static FACE: OnceLock<Option<crate::font::truetype::TrueTypeFont>> = OnceLock::new();
+    FACE.get_or_init(|| crate::font::truetype::TrueTypeFont::parse(MONO_TTF))
+        .as_ref()
+}
+
 /// Whether the bundled fallback face can paint `c` (has a real glyph for it).
 /// Used by importers that must pick a *visible* substitute character — e.g. a
 /// list-bullet glyph the source drew from a symbol font the engine does not
@@ -128,11 +156,25 @@ pub fn fallback_covers(c: char) -> bool {
 /// Dingbats checkmark) draw as nothing rather than tofu, exactly as before — so
 /// pre-built checkbox/radio appearances are unaffected.
 pub fn bundled_program_for_base14(
-    _kind: Base14,
+    kind: Base14,
 ) -> Option<&'static crate::font::truetype::TrueTypeFont> {
-    // When Liberation Serif / Mono are bundled, branch on `_kind` here. Until
-    // then the single bundled sans is the universal substitute.
-    fallback_face()
+    match kind {
+        Base14::Serif => serif_face(),
+        Base14::Mono => mono_face(),
+        // Symbol / ZapfDingbats have no metric-compatible bundled face yet.
+        _ => fallback_face(),
+    }
+}
+
+/// The bundled metric-compatible face for a family **name** (CSS `font-family`
+/// or a PDF `/BaseFont`), so the layout engine measures a Times paragraph with a
+/// serif and a Courier one with a monospace.
+pub fn bundled_face_for_family(family: &str) -> Option<&'static crate::font::truetype::TrueTypeFont> {
+    match base14_kind(family) {
+        Some(Base14::Serif) => serif_face(),
+        Some(Base14::Mono) => mono_face(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +191,38 @@ mod tests {
         let gid = ttf.gid_for_unicode('A' as u32).expect("'A' is mapped");
         assert!(gid != 0, "'A' resolves to a real glyph id");
         assert!(ttf.advance_width(gid) > 0.0, "'A' has a real advance width");
+    }
+
+    /// A Times-family document must be measured with a serif: the sans fallback
+    /// is wider, so every line re-wraps (a table-of-contents page measured 976 pt
+    /// of content against 534 pt with the metric-compatible face).
+    #[test]
+    fn base14_substitution_picks_the_metric_compatible_face() {
+        let sans = bundled_program_for_base14(Base14::Sans).expect("sans");
+        let serif = bundled_program_for_base14(Base14::Serif).expect("serif");
+        let mono = bundled_program_for_base14(Base14::Mono).expect("mono");
+        let advance = |f: &crate::font::truetype::TrueTypeFont, c: char| {
+            f.advance_width(f.gid_for_unicode(c as u32).unwrap_or(0))
+        };
+        // The three substitutes must be genuinely different faces, and the
+        // monospace one must be monospace.
+        assert_ne!(
+            advance(sans, 'i'),
+            advance(serif, 'i'),
+            "serif and sans carry different metrics"
+        );
+        assert_eq!(
+            advance(mono, 'i'),
+            advance(mono, 'm'),
+            "the Courier substitute is monospace"
+        );
+    }
+
+    #[test]
+    fn bundled_face_for_family_follows_the_base14_kind() {
+        assert!(bundled_face_for_family("Times New Roman").is_some());
+        assert!(bundled_face_for_family("Courier New").is_some());
+        assert!(bundled_face_for_family("Helvetica").is_none());
     }
 
     #[test]
