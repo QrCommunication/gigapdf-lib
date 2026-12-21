@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.5] - 2026-12-21
+
+### Fixed
+
+- Word spaces now survive text extraction in every rendered PDF. Each word is
+  laid out as its own fragment and the inter-word gap was purely positional, so
+  the emitted text runs carried no space: extraction (copy/paste, search,
+  accessibility) glued words together — `Titulaire du compte` came back as
+  `Titulaireducompte`, on Office → PDF and model → PDF alike. The separator
+  space is now emitted in the run text; the glyph is invisible and the next word
+  is still positioned absolutely, so the visual layout is unchanged.
+
 ## [0.127.4] - 2026-12-21
 
 ### Fixed

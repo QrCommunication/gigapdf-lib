@@ -3106,6 +3106,27 @@ mod tests {
         );
     }
 
+    /// Les espaces entre mots doivent survivre à l'EXTRACTION du PDF produit.
+    /// Chaque mot est posé comme un fragment distinct dont l'écart n'est que
+    /// positionnel : sans l'espace dans le texte émis, l'extraction (copier /
+    /// rechercher / accessibilité) collait les mots — « Titulaire du compte »
+    /// devenait « Titulaireducompte » sur toute conversion Office → PDF.
+    #[test]
+    fn word_spaces_survive_text_extraction() {
+        let pdf = render("<p>Titulaire du compte</p>", &[], 612.0, 792.0, 36.0);
+        let doc = Document::open(&pdf).expect("rendered PDF");
+        let text: String = doc
+            .page_text_runs(1)
+            .expect("text runs")
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert!(
+            text.contains("Titulaire du compte"),
+            "les espaces doivent survivre à l'extraction — extrait {text:?}"
+        );
+    }
+
     #[test]
     fn bold_run_on_regular_fallback_uses_fill_and_stroke() {
         let pdf = render(

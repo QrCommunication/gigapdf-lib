@@ -2692,7 +2692,20 @@ impl Flow<'_> {
                             y: *y + w.style.valign_shift + inline_valign_delta(&w.style, line_h),
                             w: w.w,
                             style: w.style.clone(),
-                            text: w.text.clone(),
+                            // L'écart entre deux mots n'est que POSITIONNEL : sans
+                            // l'espace dans le texte émis, l'extraction du PDF
+                            // produit collait les mots (« Titulaire du compte » →
+                            // « Titulaireducompte »). Le glyphe espace est
+                            // invisible et le mot suivant est posé en absolu,
+                            // donc le rendu visuel est inchangé.
+                            text: if spaced {
+                                let mut spaced_text = String::with_capacity(w.text.len() + 1);
+                                spaced_text.push_str(&w.text);
+                                spaced_text.push(' ');
+                                spaced_text
+                            } else {
+                                w.text.clone()
+                            },
                         },
                     });
                     cx += w.w
@@ -2808,7 +2821,20 @@ impl Flow<'_> {
                             y: *y + w.style.valign_shift + inline_valign_delta(&w.style, line_h),
                             w: w.w,
                             style: w.style.clone(),
-                            text: w.text.clone(),
+                            // L'écart entre deux mots n'est que POSITIONNEL : sans
+                            // l'espace dans le texte émis, l'extraction du PDF
+                            // produit collait les mots (« Titulaire du compte » →
+                            // « Titulaireducompte »). Le glyphe espace est
+                            // invisible et le mot suivant est posé en absolu,
+                            // donc le rendu visuel est inchangé.
+                            text: if spaced {
+                                let mut spaced_text = String::with_capacity(w.text.len() + 1);
+                                spaced_text.push_str(&w.text);
+                                spaced_text.push(' ');
+                                spaced_text
+                            } else {
+                                w.text.clone()
+                            },
                         },
                     });
                     cx += w.w
@@ -6783,13 +6809,17 @@ mod tests {
         );
     }
 
+    /// Positions des fragments texte, SANS l'espace de séparation que le rendu
+    /// émet désormais dans le texte du fragment (l'écart reste positionnel).
     fn text_xy(layout: &Layout) -> Vec<(f64, f64, String)> {
         layout
             .pages
             .iter()
             .flatten()
             .filter_map(|f| match f {
-                Fragment::Text { x, y, text, .. } => Some((*x, *y, text.clone())),
+                Fragment::Text { x, y, text, .. } => {
+                    Some((*x, *y, text.trim_end_matches(' ').to_string()))
+                }
                 _ => None,
             })
             .collect()
@@ -6801,7 +6831,7 @@ mod tests {
             .iter()
             .flatten()
             .filter_map(|f| match f {
-                Fragment::Text { text, .. } => Some(text.clone()),
+                Fragment::Text { text, .. } => Some(text.trim_end_matches(' ').to_string()),
                 _ => None,
             })
             .collect()
@@ -8977,7 +9007,7 @@ mod tests {
             .iter()
             .flatten()
             .find_map(|f| match f {
-                Fragment::Text { y, text, .. } if text == "After" => Some(*y),
+                Fragment::Text { y, text, .. } if text.trim_end() == "After" => Some(*y),
                 _ => None,
             })
             .expect("following text");
