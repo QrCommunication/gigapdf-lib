@@ -21030,19 +21030,26 @@ fn odf_formula_expr(raw: &str) -> Option<String> {
 /// Parse an ODF length like `12pt`, `0.5cm`, `14px` to points (best effort).
 fn parse_odf_pt(v: &str) -> Option<f64> {
     let v = v.trim();
-    if let Some(n) = v.strip_suffix("pt") {
-        n.trim().parse::<f64>().ok()
+    let (number, scale) = if let Some(n) = v.strip_suffix("pt") {
+        (n, 1.0)
     } else if let Some(n) = v.strip_suffix("cm") {
-        n.trim().parse::<f64>().ok().map(|c| c * 28.3464567)
+        (n, 28.3464567)
     } else if let Some(n) = v.strip_suffix("mm") {
-        n.trim().parse::<f64>().ok().map(|m| m * 2.83464567)
+        (n, 2.83464567)
     } else if let Some(n) = v.strip_suffix("in") {
-        n.trim().parse::<f64>().ok().map(|i| i * 72.0)
+        (n, 72.0)
     } else if let Some(n) = v.strip_suffix("px") {
-        n.trim().parse::<f64>().ok().map(|p| p * 0.75)
+        (n, 0.75)
     } else {
-        v.parse::<f64>().ok()
-    }
+        (v, 1.0)
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(|value| value * scale)
+        .filter(|value| value.is_finite())
 }
 
 /// Build a `column-style-name → width(pt)` map from an ODF part. Reads each
@@ -29165,6 +29172,41 @@ mod tests {
             z.add_stored(path, bytes);
         }
         office_to_model(&z.finish()).expect("odt → model")
+    }
+
+    #[test]
+    fn parse_odf_pt_rejects_non_finite_values() {
+        assert_eq!(parse_odf_pt("12pt"), Some(12.0));
+        assert_eq!(parse_odf_pt("1in"), Some(72.0));
+        for value in ["NaNpt", "infcm", "-infmm", "NaNin", "infpx", "NaN", "1e308cm"] {
+            assert_eq!(parse_odf_pt(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn odt_model_non_finite_paragraph_lengths_use_finite_defaults() {
+        for value in ["NaN", "inf", "-inf"] {
+            let content = format!(
+                r#"<office:document-content>
+                  <office:automatic-styles><style:style style:name="P1" style:family="paragraph">
+                    <style:paragraph-properties fo:margin-left="{value}pt" fo:margin-right="{value}pt" fo:text-indent="{value}pt"/>
+                  </style:style></office:automatic-styles>
+                  <office:body><office:text><text:p text:style-name="P1">stable</text:p></office:text></office:body>
+                </office:document-content>"#
+            );
+            let model = odt_model(&content, &[]);
+            let paragraph = model.sections[0].pages[0]
+                .blocks
+                .iter()
+                .find_map(|block| match &block.kind {
+                    BlockKind::Paragraph(paragraph) => Some(paragraph),
+                    _ => None,
+                })
+                .expect("a Paragraph block");
+            assert_eq!(paragraph.style.indent_left_pt, 0.0, "{value}");
+            assert_eq!(paragraph.style.indent_right_pt, 0.0, "{value}");
+            assert_eq!(paragraph.style.first_line_pt, 0.0, "{value}");
+        }
     }
 
     #[test]

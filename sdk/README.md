@@ -198,7 +198,10 @@ positions and extents are accepted only when finite; non-finite PPTX simple and
 group `a:xfrm@rot` values likewise use the zero-rotation fallback, preserving
 finite model frames and direct-PDF content. DOCX TWIP measurements are accepted
 only when finite; invalid page, paragraph, tab and table metrics keep their
-existing defaults instead of crashing direct-PDF conversion.
+existing defaults instead of crashing direct-PDF conversion. ODF lengths are
+accepted only when both the parsed value and its unit-converted result are
+finite; invalid paragraph metrics, font sizes, column widths and border
+measurements likewise retain their existing defaults.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
