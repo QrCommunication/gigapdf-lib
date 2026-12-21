@@ -15,7 +15,7 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
-## [0.127.3] - 2026-12-21
+## [0.127.4] - 2026-12-21
 
 ### Fixed
 
