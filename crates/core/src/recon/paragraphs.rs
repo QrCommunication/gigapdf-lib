@@ -482,7 +482,18 @@ fn paragraph_style(
             LineHeight::Normal
         }
     } else {
-        LineHeight::Normal
+        // A single-line paragraph carries no baseline step of its own. Its prose
+        // group's leading is the pitch the line actually sits at, so an export
+        // that writes one paragraph per source line keeps the page's real density
+        // instead of falling back to the engine's 1.2× default — which is what
+        // pushed a dense converted page onto a second one.
+        let own_size = paragraph_font_size(para).max(1.0);
+        let mult = ctx.leading / own_size;
+        if ctx.leading > 0.0 && (0.7..=2.5).contains(&mult) && (mult - 1.0).abs() > 0.03 {
+            LineHeight::Multiple(round2(mult))
+        } else {
+            LineHeight::Normal
+        }
     };
 
     // First-line indent (positive) or hanging indent (negative). The positive
@@ -2073,6 +2084,44 @@ mod tests {
     }
 
     // ── #2 paragraph spacing / indents ───────────────────────────────────────
+
+    #[test]
+    fn single_line_paragraph_takes_the_group_leading() {
+        // An export that writes one paragraph per source line leaves every
+        // paragraph single-line, so it has no baseline step of its own and used
+        // to fall back to the engine's 1.2× default — a few percent too tall on
+        // a dense page, which is what pushed a converted page onto a second one.
+        // The prose group's leading is the pitch the line really sits at.
+        let runs = vec![
+            run("first line of the group", 100.0, 700.0, 200.0),
+            run("second line of the group", 100.0, 686.0, 200.0),
+            run("third line of the group", 100.0, 672.0, 200.0),
+        ];
+        let lines = lines_of(&runs);
+        let all: Vec<&ReconLine> = lines.iter().collect();
+        let body = 12.0;
+        let leading = group_leading(&all, body, 0.0);
+        assert!((leading - 14.0).abs() < 0.5, "group pitch ≈ 14pt, got {leading}");
+        let refs = vec![all[0]];
+        let ctx = ParaContext {
+            body,
+            leading,
+            group_left: 100.0,
+            page_left: 72.0,
+            ..Default::default()
+        };
+        let mut ids = IdGen::default();
+        let block = build_paragraph_styled(&refs, &ctx, &mut ids, Rect::new);
+        let BlockKind::Paragraph(p) = block.kind else {
+            panic!("expected paragraph");
+        };
+        match p.style.line_height {
+            LineHeight::Multiple(m) => {
+                assert!((m - 14.0 / 12.0).abs() < 0.06, "≈1.17× group leading, got {m}")
+            }
+            other => panic!("expected the group leading, got {other:?}"),
+        }
+    }
 
     #[test]
     fn indented_double_spaced_paragraph_populates_style() {

@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.14] - 2026-12-21
+
+### Fixed
+
+- A converted document keeps its page density: single spacing is written
+  explicitly instead of falling back to the engine's 1.2× default, and a
+  page-scale gap before a paragraph is capped instead of reserving a blank page
+  (DDD.pdf: 701 → 562 pages).
+
 ## [0.127.13] - 2026-12-21
 
 ### Fixed

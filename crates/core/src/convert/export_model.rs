@@ -2587,22 +2587,82 @@ fn docx_named_style(id: &StyleId, style: &NamedStyle) -> String {
 /// [`ParagraphStyle`], without the enclosing `<w:pPr>` tag. Empty when the style
 /// is fully default. Shared by the named-style writer and direct paragraph
 /// formatting so the two stay in lock-step.
+#[cfg(test)]
+mod spacing_tests {
+    use super::*;
+
+    fn props(ps: &ParagraphStyle) -> String {
+        docx_style_ppr_props(ps)
+    }
+
+    /// A page-scale gap before a paragraph must not be written as `w:before`:
+    /// the exporter already emits an explicit page break for a page boundary, so
+    /// the gap would reserve a blank page on re-import (one paragraph of the
+    /// reference book carried 544 pt).
+    #[test]
+    fn page_scale_space_before_is_capped() {
+        let ps = ParagraphStyle {
+            space_before_pt: 544.0,
+            ..Default::default()
+        };
+        let out = props(&ps);
+        assert!(
+            !out.contains("w:before=\"10880\""),
+            "a 544pt gap is not written verbatim: {out}"
+        );
+        assert!(out.contains("w:before=\"1440\""), "capped at 72pt: {out}");
+    }
+
+    #[test]
+    fn small_space_before_is_kept() {
+        let ps = ParagraphStyle {
+            space_before_pt: 6.0,
+            ..Default::default()
+        };
+        assert!(props(&ps).contains("w:before=\"120\""), "6pt kept verbatim");
+    }
+
+    /// `Normal` means the font's own single spacing (1.0×), which is what Word
+    /// applies; the engine's CSS default is 1.2×, so leaving it out made every
+    /// re-imported paragraph 20 % taller than the source.
+    #[test]
+    fn normal_line_height_writes_single_spacing() {
+        let ps = ParagraphStyle::default();
+        let out = props(&ps);
+        assert!(
+            out.contains("w:line=\"240\"") && out.contains("w:lineRule=\"auto\""),
+            "Normal exports as 1.0× single spacing: {out}"
+        );
+    }
+}
+
 fn docx_style_ppr_props(ps: &ParagraphStyle) -> String {
     let mut out = String::new();
     let mut spacing = String::new();
-    if ps.space_before_pt > 0.0 {
-        spacing.push_str(&format!(" w:before=\"{}\"", twips(ps.space_before_pt)));
+    // A gap wider than an inch is a page-scale offset, not a paragraph gap: the
+    // exporter already emits an explicit page break for a page boundary, so
+    // writing it again as `w:before` reserves a blank page on re-import (one
+    // paragraph of the reference book carried 544 pt).
+    let before = ps.space_before_pt.min(72.0);
+    if before > 0.0 {
+        spacing.push_str(&format!(" w:before=\"{}\"", twips(before)));
     }
     if ps.space_after_pt > 0.0 {
         spacing.push_str(&format!(" w:after=\"{}\"", twips(ps.space_after_pt)));
     }
-    if let LineHeight::Multiple(m) = ps.line_height {
-        spacing.push_str(&format!(
+    // `Normal` means the font's own single spacing (1.0×), which is what Word
+    // applies to a paragraph with no `w:spacing w:line`. The engine's CSS default
+    // is 1.2×, so leaving it out made every re-imported paragraph 20 % taller than
+    // the source — enough to push a dense page onto a second one. Write it.
+    match ps.line_height {
+        LineHeight::Multiple(m) => spacing.push_str(&format!(
             " w:line=\"{}\" w:lineRule=\"auto\"",
             (m * 240.0).round() as i64
-        ));
-    } else if let LineHeight::Points(p) = ps.line_height {
-        spacing.push_str(&format!(" w:line=\"{}\" w:lineRule=\"exact\"", twips(p)));
+        )),
+        LineHeight::Points(p) => {
+            spacing.push_str(&format!(" w:line=\"{}\" w:lineRule=\"exact\"", twips(p)))
+        }
+        LineHeight::Normal => spacing.push_str(" w:line=\"240\" w:lineRule=\"auto\""),
     }
     if !spacing.is_empty() {
         out.push_str(&format!("<w:spacing{spacing}/>"));
@@ -18825,9 +18885,16 @@ Target=\"https://example.com/a?b=1&amp;c=2\" TargetMode=\"External\""
             3,
             "content ×2 + the sectPr host — no extra break paragraph: {xml}"
         );
+        // The host paragraph carries its own `<w:pPr>` properties (a single-spacing
+        // `w:spacing`) before the `<w:sectPr>`, so look the host up by content
+        // rather than by an exact prefix.
+        let host = xml
+            .split("<w:p>")
+            .find(|seg| seg.contains("<w:sectPr>"))
+            .expect("a paragraph hosts the sectPr");
         assert!(
-            xml.contains("<w:p><w:pPr><w:sectPr>"),
-            "the trailing empty paragraph hosts the sectPr: {xml}"
+            !host.contains("<w:t"),
+            "the sectPr host paragraph carries no text: {host}"
         );
     }
 

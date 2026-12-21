@@ -15,6 +15,20 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.14] - 2026-12-21
+
+### Fixed
+
+- **A converted document keeps its page density.** Two export-side defects made
+  every re-imported paragraph taller than the source: `LineHeight::Normal` (the
+  font's own single spacing, 1.0×) was written as nothing at all, so the engine
+  applied its 1.2× CSS default, and a page-scale gap before a paragraph was
+  written verbatim as `w:before` — one paragraph of the reference book carried
+  544 pt, a blank page on re-import. `Normal` now exports as
+  `w:line="240" w:lineRule="auto"`, `w:before` is capped at 72 pt, and a
+  single-line paragraph takes its prose group's measured leading.
+  `DDD.pdf` (PDF → DOCX → PDF): **701 → 562 pages** (source 359).
+
 ## [0.127.13] - 2026-12-21
 
 ### Fixed
