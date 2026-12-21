@@ -657,7 +657,11 @@ fn cell_text(sheet: Option<&str>, rw: u16, col: usize, col_rel: bool, row_rel: b
         if col_rel { "" } else { "$" },
         col_letter(col),
         if row_rel { "" } else { "$" },
-        rw + 1
+        // BIFF autorise rw = 0xFFFF (dernière ligne d'un classeur 97-2003) :
+        // `rw + 1` déborderait — panic en debug, piège WASM `unreachable` en
+        // release, donc conversion impossible. On élargit avant d'ajouter :
+        // 65536 est la dernière ligne A1 valide.
+        u32::from(rw) + 1
     )
 }
 
@@ -677,7 +681,7 @@ fn area_text(sheet: Option<&str>, first: RelCell, last: RelCell) -> String {
             if col_rel { "" } else { "$" },
             col_letter(col),
             if row_rel { "" } else { "$" },
-            rw + 1
+            u32::from(rw) + 1
         )
     };
     let first = cell(first);
@@ -5536,5 +5540,26 @@ mod tests {
         // float, div100: 150.0 packed, /100 → 1.5
         let bits2 = ((150.0f64.to_bits() >> 32) as u32 & 0xFFFF_FFFC) | 0x01;
         assert_eq!(decode_rk(bits2), 1.5);
+    }
+}
+
+#[cfg(test)]
+mod max_row_regression {
+    use super::*;
+
+    /// Régression : une référence dont la ligne vaut 0xFFFF (dernière ligne d'un
+    /// classeur 97-2003) faisait déborder `rw + 1` — panic en debug, piège WASM
+    /// `unreachable` en release, donc conversion impossible.
+    #[test]
+    fn area_text_and_cell_text_handle_the_last_legacy_row() {
+        let text = area_text(
+            Some("Data"),
+            (u16::MAX, 0, false, false),
+            (u16::MAX, 0, false, false),
+        );
+        assert_eq!(text, "Data!$A$65536");
+
+        let single = cell_text(Some("Data"), u16::MAX, 0, false, false);
+        assert_eq!(single, "Data!$A$65536");
     }
 }

@@ -15,6 +15,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.3] - 2026-12-21
+
+### Fixed
+
+- Legacy XLS (Office 97-2003) references to the last sheet row no longer abort
+  conversion. A defined name or area whose BIFF row is `0xFFFF` overflowed
+  `rw + 1` — a Rust panic in debug and a WASM `unreachable` trap in release, so
+  the whole workbook failed to convert. The row is now widened before the
+  increment and renders as A1 row 65536, the last valid legacy row.
+
 ## [0.127.2] - 2026-12-21
 
 ### Fixed

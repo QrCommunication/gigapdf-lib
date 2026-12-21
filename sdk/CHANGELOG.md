@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.3] - 2026-12-21
+
+### Fixed
+
+- `officeToPdf()` / `officeToModel()` no longer abort on a legacy XLS whose
+  defined name or area references the last sheet row (`0xFFFF`): the row is
+  widened before the increment and renders as A1 row 65536 instead of trapping
+  the WASM module with `unreachable`.
+
 ## [0.127.2] - 2026-12-21
 
 ### Fixed
