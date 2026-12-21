@@ -17266,7 +17266,7 @@ impl Document {
                     let unicodes: Vec<u32> = text.chars().map(|c| c as u32).collect();
                     let advance = |g: u16| ttf.advance_width(g).round() as i32;
                     let shaped = cs.shape(&raw, &unicodes, script, &advance);
-                    self.shaped_glyph_ops(font_obj, &shaped, upm, size)
+                    self.shaped_glyph_ops(font_obj, &ttf, &shaped, upm, size)
                 })
             }
             _ => None,
@@ -17357,42 +17357,87 @@ impl Document {
     }
 
     /// Build the content-stream operators (to sit inside a `BT`/`ET` block) for a
-    /// positioned complex-script run: each [`ShapedGlyph`] is placed with `Td`
-    /// using its x/y offsets so marks ride on their base, and the pen advances by
-    /// `x_advance`. Offsets/advances are font units → points via `size / upm`. The
-    /// drawn glyph ids are recorded so they end up in the subset.
+    /// positioned complex-script run.
+    ///
+    /// Glyphs that sit on the baseline with no placement offset are grouped into
+    /// ONE `TJ` array — advance differences become TJ numbers — so an extractor
+    /// still sees a single text-showing run and can reorder a right-to-left word
+    /// back into reading order. Emitting one `Tj` per glyph made every extractor
+    /// see isolated characters: poppler returned `ןויסב` for `בסיון`, while the
+    /// source PDF (one `Tj` per word) extracts correctly. A glyph that needs its
+    /// own placement (a mark carrying an x/y offset) keeps its `Td` + `Tj` and
+    /// breaks the group. The drawn glyph ids are recorded so they end up in the
+    /// subset.
     fn shaped_glyph_ops(
         &mut self,
         font_obj: u32,
+        ttf: &crate::font::truetype::TrueTypeFont,
         shaped: &[crate::font::shape::ShapedGlyph],
         upm: f64,
         size: f64,
     ) -> String {
         let used = self.font_used_gids.entry(font_obj).or_default();
         let to_pts = size / upm;
-        // `Td` deltas are relative to the *previous* line-matrix origin (the start of
-        // the run is the `Tm` origin), independent of `Tj` advances — so we track the
-        // cumulative Td position and emit the difference each glyph.
+        // `Td` deltas are relative to the *previous* line-matrix origin (the start
+        // of the run is the `Tm` origin), independent of `Tj`/`TJ` advances — so we
+        // track the cumulative Td position and emit the difference each time.
         let mut cur_x = 0.0f64;
         let mut cur_y = 0.0f64;
         // Pen position along the baseline (text space), advanced only by `x_advance`.
         let mut pen_x = 0.0f64;
         let mut out = String::new();
-        for g in shaped {
+        let positioned = |g: &crate::font::shape::ShapedGlyph| g.x_offset != 0 || g.y_offset != 0;
+        let mut i = 0usize;
+        while i < shaped.len() {
+            let g = &shaped[i];
             used.insert(g.gid);
-            let target_x = pen_x + g.x_offset as f64 * to_pts;
-            let target_y = g.y_offset as f64 * to_pts;
-            let dx = target_x - cur_x;
-            let dy = target_y - cur_y;
+            if positioned(g) {
+                let target_x = pen_x + g.x_offset as f64 * to_pts;
+                let target_y = g.y_offset as f64 * to_pts;
+                out.push_str(&format!(
+                    "{} {} Td <{:04X}> Tj\n",
+                    content::num(target_x - cur_x),
+                    content::num(target_y - cur_y),
+                    g.gid
+                ));
+                cur_x = target_x;
+                cur_y = target_y;
+                pen_x += g.x_advance as f64 * to_pts;
+                i += 1;
+                continue;
+            }
+            // Group every following baseline glyph into a single `TJ`.
+            let start_x = pen_x;
             out.push_str(&format!(
-                "{} {} Td <{:04X}> Tj\n",
-                content::num(dx),
-                content::num(dy),
-                g.gid
+                "{} {} Td\n",
+                content::num(start_x - cur_x),
+                content::num(-cur_y)
             ));
-            cur_x = target_x;
-            cur_y = target_y;
-            pen_x += g.x_advance as f64 * to_pts;
+            cur_x = start_x;
+            cur_y = 0.0;
+            let mut tj = String::from("[<");
+            while i < shaped.len() && !positioned(&shaped[i]) {
+                let gg = &shaped[i];
+                used.insert(gg.gid);
+                tj.push_str(&format!("{:04X}", gg.gid));
+                let natural = ttf.advance_width(gg.gid) * to_pts;
+                let desired = gg.x_advance as f64 * to_pts;
+                pen_x += desired;
+                if i + 1 < shaped.len() && !positioned(&shaped[i + 1]) {
+                    // PDF `TJ` numbers are thousandths of an em and SUBTRACT from
+                    // the advance (positive → move left), so a pen advance wider
+                    // than the glyph's own advance is a negative number.
+                    let adj = -(desired - natural) * 1000.0 / size;
+                    if adj.abs() >= 0.001 {
+                        tj.push_str(&format!("> {} <", content::num(adj)));
+                    } else {
+                        tj.push_str("><");
+                    }
+                }
+                i += 1;
+            }
+            tj.push_str(">] TJ\n");
+            out.push_str(&tj);
         }
         out
     }
@@ -31323,9 +31368,13 @@ mod tests {
         // 5 + (-250·0.01) = 2.5pt and y is 700·0.01 = 7pt — i.e. its anchor lands on
         // the base anchor (base anchor 300fu = 3pt, mark anchor 50fu = 0.5pt →
         // 3 - 0.5 = 2.5pt). This is exactly the GPOS mark-to-base attachment.
-        let ops = doc.shaped_glyph_ops(font, &shaped, 1000.0, 10.0);
-        assert_eq!(ops.matches("Tj").count(), 2, "one Tj per shaped glyph");
-        assert!(ops.contains("0 0 Td <0010> Tj"), "base at origin: {ops}");
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
+                .expect("bundled face parses");
+        let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 10.0);
+        // The base sits on the baseline, so it rides a `TJ` array; the mark needs
+        // its own placement and keeps its `Td` + `Tj`.
+        assert!(ops.contains("[<0010>] TJ"), "base at origin: {ops}");
         assert!(
             ops.contains("2.5 7 Td <0020> Tj"),
             "mark anchored onto base via Td x/y offsets: {ops}"
@@ -31361,14 +31410,49 @@ mod tests {
                 cluster: 1,
             },
         ];
-        let ops = doc.shaped_glyph_ops(font, &shaped, 1000.0, 20.0);
-        assert!(
-            ops.contains("0 0 Td <0001> Tj"),
-            "first glyph at origin: {ops}"
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
+                .expect("bundled face parses");
+        let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 20.0);
+        // Both glyphs sit on the baseline, so the whole run is ONE text-showing
+        // operator: the pen advance that used to be a second `Td` is now the `TJ`
+        // adjustment between the two glyph ids.
+        assert_eq!(ops.matches("] TJ").count(), 1, "one TJ array: {ops}");
+        assert_eq!(ops.matches(" Tj").count(), 0, "no per-glyph Tj: {ops}");
+        assert!(ops.contains("<0001>"), "first glyph drawn: {ops}");
+        assert!(ops.contains("<0002>"), "second glyph drawn: {ops}");
+    }
+
+    /// A complex-script run whose glyphs all sit on the baseline must be emitted
+    /// as ONE text-showing operator. One `Tj` per glyph makes every extractor see
+    /// isolated characters, so a right-to-left word can no longer be reordered
+    /// back into reading order — poppler returns `ןויסב` for `בסיון`, while the
+    /// source PDF (one `Tj` per word) extracts correctly.
+    #[test]
+    fn shaped_baseline_run_emits_one_text_showing_operator() {
+        use crate::font::shape::ShapedGlyph;
+        let mut doc = blank_doc();
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF).unwrap();
+        let shaped = vec![
+            ShapedGlyph { gid: 5, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 0 },
+            ShapedGlyph { gid: 6, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 1 },
+            ShapedGlyph { gid: 7, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 2 },
+        ];
+        let ops = doc.shaped_glyph_ops(1, &ttf, &shaped, 1000.0, 12.0);
+        assert_eq!(
+            ops.matches(" Tj").count(),
+            0,
+            "no per-glyph text showing: {ops}"
+        );
+        assert_eq!(
+            ops.matches("] TJ").count(),
+            1,
+            "one TJ array carries the whole run: {ops}"
         );
         assert!(
-            ops.contains("12 0 Td <0002> Tj"),
-            "pen advanced 12pt: {ops}"
+            !ops.contains("Td <"),
+            "no per-glyph Td placement: {ops}"
         );
     }
 

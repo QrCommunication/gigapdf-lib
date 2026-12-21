@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.9] - 2026-12-21
+
+### Fixed
+
+- Right-to-left text no longer comes back reversed from a rendered document: a
+  complex-script run is emitted as a single `TJ` array instead of one `Tj` per
+  glyph, so extractors can reorder a word back into reading order.
+
 ## [0.127.8] - 2026-12-21
 
 ### Fixed

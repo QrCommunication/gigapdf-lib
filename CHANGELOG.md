@@ -15,6 +15,20 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.9] - 2026-12-21
+
+### Fixed
+
+- A complex-script run (Hebrew, Arabic) is now emitted as ONE text-showing
+  operator when its glyphs sit on the baseline: the per-glyph `Td` + `Tj` pairs
+  became a single `TJ` array whose numbers carry the advance differences. One
+  `Tj` per glyph made every extractor see isolated characters, so a right-to-left
+  word could no longer be reordered back into reading order — poppler returned
+  `ןויסב` for `בסיון`, while the source PDF (one `Tj` per word) extracts
+  correctly. A glyph that needs its own placement (a mark with an x/y offset)
+  keeps its `Td` + `Tj` and breaks the group, so Arabic mark attachment is
+  unchanged.
+
 ## [0.127.8] - 2026-12-21
 
 ### Fixed
