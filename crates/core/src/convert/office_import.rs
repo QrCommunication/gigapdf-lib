@@ -12913,7 +12913,11 @@ fn docx_page_geom(document_xml: &str) -> PageGeom {
 
 /// Twips (`1/20` pt) attribute string → points.
 fn twips_to_pt(v: &str) -> Option<f64> {
-    v.trim().parse::<f64>().ok().map(|t| t / TWIP_PER_PT)
+    v.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|t| t / TWIP_PER_PT)
 }
 
 /// Run/paragraph state while walking `w:document`.
@@ -24852,6 +24856,9 @@ mod tests {
         assert!((twips_to_pt("1440").unwrap() - 72.0).abs() < 1e-9);
         assert!((twips_to_pt("11906").unwrap() - 595.3).abs() < 0.1);
         assert!(twips_to_pt("nope").is_none());
+        for value in ["NaN", "inf", "-inf"] {
+            assert_eq!(twips_to_pt(value), None, "{value}");
+        }
         // 1 inch = 914400 EMU = 72pt; PowerPoint 16:9 width 9144000 EMU = 720pt.
         assert!((emu_to_pt("914400").unwrap() - 72.0).abs() < 1e-9);
         assert!((emu_to_pt("9144000").unwrap() - 720.0).abs() < 1e-9);
@@ -28148,6 +28155,34 @@ mod tests {
                 _ => None,
             })
             .expect("a Table block in the model")
+    }
+
+    #[test]
+    fn docx_model_non_finite_paragraph_metrics_use_finite_defaults() {
+        for value in ["NaN", "inf", "-inf"] {
+            let doc = format!(
+                r#"<w:document xmlns:w="x"><w:body><w:p>
+                  <w:pPr><w:spacing w:before="{value}" w:after="{value}"/>
+                    <w:ind w:left="{value}" w:right="{value}" w:firstLine="{value}"/></w:pPr>
+                  <w:r><w:t>stable</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            let bytes = build_docx(&doc, None, &[]);
+            let model = office_to_model(&bytes).expect("docx → model");
+            let para = model.sections[0].pages[0]
+                .blocks
+                .iter()
+                .find_map(|b| match &b.kind {
+                    BlockKind::Paragraph(p) => Some(p),
+                    _ => None,
+                })
+                .expect("a Paragraph block");
+            let style = &para.style;
+            assert_eq!(style.space_before_pt, 0.0, "{value}");
+            assert_eq!(style.space_after_pt, 0.0, "{value}");
+            assert_eq!(style.indent_left_pt, 0.0, "{value}");
+            assert_eq!(style.indent_right_pt, 0.0, "{value}");
+            assert_eq!(style.first_line_pt, 0.0, "{value}");
+        }
     }
 
     #[test]

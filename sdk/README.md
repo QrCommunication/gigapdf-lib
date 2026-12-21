@@ -196,7 +196,9 @@ unchanged instead of collapsing the run's geometry. Non-finite paragraph
 shape/layout/master defaults for indents, spacing and line height. Office EMU
 positions and extents are accepted only when finite; non-finite PPTX simple and
 group `a:xfrm@rot` values likewise use the zero-rotation fallback, preserving
-finite model frames and direct-PDF content.
+finite model frames and direct-PDF content. DOCX TWIP measurements are accepted
+only when finite; invalid page, paragraph, tab and table metrics keep their
+existing defaults instead of crashing direct-PDF conversion.
 
 For editable conversions, PDF axial shading patterns become `fill_gradient`
 entries with colour stops and an exact bbox-relative `axis`; `modelToPdf()` paints
