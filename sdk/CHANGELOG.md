@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.13] - 2026-12-21
+
+### Fixed
+
+- A DOCX with several footer parts no longer stacks every footer on every page,
+  and a page-relative anchor is measured from the page edge instead of the
+  content box (every anchored image and rule landed one margin too low).
+
 ## [0.127.12] - 2026-12-21
 
 ### Fixed

@@ -1161,6 +1161,8 @@ pub fn docx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
         numbering: &numbering,
         footnotes: &footnotes,
         page_h: geom.h,
+        margin_left: geom.margins.left,
+        margin_top: geom.margins.top,
         hf_tokens: false,
     };
 
@@ -12513,6 +12515,8 @@ fn docx_html_parts(zip: &BTreeMap<String, Vec<u8>>) -> DocxHtmlParts {
         numbering: &numbering,
         footnotes: &footnotes,
         page_h: geom.h,
+        margin_left: geom.margins.left,
+        margin_top: geom.margins.top,
         hf_tokens: false,
     };
 
@@ -12569,6 +12573,10 @@ struct DocxCtx<'a> {
     /// Page height (points). Used to flip a floating drawing's top-left
     /// `wp:posOffset` into the model's lower-left [`model::Block::frame`].
     page_h: f64,
+    /// Page margins (points) — a `relativeFrom="page"` anchor is measured from the
+    /// page edge, and the engine positions absolute boxes against the content box.
+    margin_left: f64,
+    margin_top: f64,
     /// `true` while walking a header/footer part destined for the HTML engine's
     /// running header/footer options: `PAGE`/`NUMPAGES` fields then emit the
     /// live `{{page}}`/`{{pages}}` tokens instead of static placeholders.
@@ -12595,7 +12603,28 @@ fn docx_header_footer(
         .filter(|k| k.starts_with(&prefix) && k.ends_with(".xml") && !k.contains("_rels"))
         .collect();
     parts.sort();
-    for key in parts {
+    // The engine paints ONE running header/footer on every page, so exactly one
+    // part may become it. Concatenating every `footerN.xml` stacked one footer per
+    // section on every page — a 359-page book exported with per-page footers
+    // gained a tall footer that pushed the body onto extra pages. The body-level
+    // section's reference decides; a document that declares none falls back to the
+    // first part.
+    let referenced = docx_section_ref_id(&part(zip, "word/document.xml"), kind)
+        .and_then(|rid| ctx.rels.get(&rid).cloned())
+        .map(|target| {
+            let key = if target.starts_with("word/") {
+                target
+            } else {
+                format!("word/{}", target.trim_start_matches("./"))
+            };
+            key
+        })
+        .filter(|key| parts.iter().any(|p| *p == key));
+    let chosen: Vec<&String> = match &referenced {
+        Some(key) => parts.iter().copied().filter(|p| *p == key).collect(),
+        None => parts.first().copied().into_iter().collect(),
+    };
+    for key in chosen {
         let xml = String::from_utf8_lossy(&zip[key]);
         let mut frag = String::new();
         // Header/footer parts use the same w:p/w:r grammar as the body.
@@ -13554,6 +13583,11 @@ struct AnchorBox {
     w: Option<f64>,
     /// Box height in points (`wp:extent@cy`).
     h: Option<f64>,
+    /// `wp:positionH@relativeFrom` — `page` offsets are measured from the page
+    /// edge, everything else from the content box.
+    rel_h: Option<String>,
+    /// `wp:positionV@relativeFrom` — same distinction on the vertical axis.
+    rel_v: Option<String>,
 }
 
 impl AnchorBox {
@@ -13562,8 +13596,21 @@ impl AnchorBox {
     /// (`right:0`/`bottom:0`) or centring via an auto margin. Width/height come
     /// from `wp:extent` when present so the box reserves its real footprint.
     fn abs_style(&self) -> String {
+        self.abs_style_with_margins(0.0, 0.0)
+    }
+
+    /// The inline CSS for the absolute wrapper, with the page margins applied to
+    /// `relativeFrom="page"` offsets: the engine positions an absolute box against
+    /// the page **content box**, so a page-relative offset has to lose the margin
+    /// or every anchored object lands one margin too low — and the ones near the
+    /// bottom overflow onto an extra page.
+    fn abs_style_with_margins(&self, margin_left: f64, margin_top: f64) -> String {
+        let page_x = self.rel_h.as_deref() == Some("page");
+        let page_y = self.rel_v.as_deref() == Some("page");
+        let off_x = self.off_x.map(|x| if page_x { x - margin_left } else { x });
+        let off_y = self.off_y.map(|y| if page_y { y - margin_top } else { y });
         let mut css = String::from("position:absolute");
-        match (self.off_x, self.align_h) {
+        match (off_x, self.align_h) {
             (Some(x), _) => css.push_str(&format!(";left:{}pt", fmt_pt(x))),
             (None, Some("right")) => css.push_str(";right:0pt"),
             (None, Some("center")) => {
@@ -13572,7 +13619,7 @@ impl AnchorBox {
             (None, Some(_)) => css.push_str(";left:0pt"), // "left"/inside/outside → left edge
             (None, None) => css.push_str(";left:0pt"),
         }
-        match (self.off_y, self.align_v) {
+        match (off_y, self.align_v) {
             (Some(y), _) => css.push_str(&format!(";top:{}pt", fmt_pt(y))),
             (None, Some("bottom")) => css.push_str(";bottom:0pt"),
             (None, Some(_)) => css.push_str(";top:0pt"), // "top"/"center" → top edge
@@ -13696,7 +13743,7 @@ fn docx_drawing(x: &mut Xml, ctx: &DocxCtx) -> DrawingResult {
     if anchored {
         DrawingResult::Float(format!(
             "<div style=\"{}\">{body}</div>",
-            anchor.abs_style()
+            anchor.abs_style_with_margins(ctx.margin_left, ctx.margin_top)
         ))
     } else {
         DrawingResult::Inline(body)
@@ -23613,6 +23660,46 @@ mod tests {
         assert!(html.contains("Real text"), "text kept: {html}");
     }
 
+    /// The engine paints ONE running footer on every page, so exactly one
+    /// `footerN.xml` may become it. Concatenating every part stacked one footer
+    /// per section on every page — a tall footer that pushed the body onto extra
+    /// pages (a 359-page book exported with per-page footers gained ~250 pages).
+    #[test]
+    fn running_footer_uses_only_the_referenced_part() {
+        let document = r#"<w:document xmlns:w="x" xmlns:r="r"><w:body>
+            <w:p><w:pPr><w:sectPr>
+                <w:footerReference w:type="default" r:id="rIdF1"/>
+            </w:sectPr></w:pPr><w:r><w:t>Body</w:t></w:r></w:p>
+            <w:sectPr><w:footerReference w:type="default" r:id="rIdF2"/></w:sectPr>
+        </w:body></w:document>"#;
+        let rels = r#"<Relationships xmlns="x">
+            <Relationship Id="rIdF1" Type="footer" Target="footer1.xml"/>
+            <Relationship Id="rIdF2" Type="footer" Target="footer2.xml"/>
+        </Relationships>"#;
+        let mut z = ZipWriter::new();
+        z.add_stored("[Content_Types].xml", b"<Types/>");
+        z.add_stored("word/document.xml", document.as_bytes());
+        z.add_stored("word/_rels/document.xml.rels", rels.as_bytes());
+        z.add_stored(
+            "word/footer1.xml",
+            r#"<w:ftr xmlns:w="x"><w:p><w:r><w:t>FIRSTFOOTER</w:t></w:r></w:p></w:ftr>"#.as_bytes(),
+        );
+        z.add_stored(
+            "word/footer2.xml",
+            r#"<w:ftr xmlns:w="x"><w:p><w:r><w:t>SECONDFOOTER</w:t></w:r></w:p></w:ftr>"#.as_bytes(),
+        );
+        let parts = docx_html_parts(&read_zip(&z.finish()));
+        let footer = parts.footer.expect("a running footer");
+        assert!(
+            footer.contains("SECONDFOOTER"),
+            "the body-level section's footer is the running one: {footer}"
+        );
+        assert!(
+            !footer.contains("FIRSTFOOTER"),
+            "no other footer part is stacked on it: {footer}"
+        );
+    }
+
     fn build_docx(
         document_xml: &str,
         rels_xml: Option<&str>,
@@ -24910,6 +24997,8 @@ mod tests {
             numbering: &numbering,
             footnotes: &footnotes,
             page_h: A4_H,
+            margin_left: 0.0,
+            margin_top: 0.0,
             hf_tokens: false,
         };
         let mut body = String::new();
@@ -26727,6 +26816,8 @@ mod tests {
             numbering: &numbering,
             footnotes: &footnotes,
             page_h: A4_H,
+            margin_left: 0.0,
+            margin_top: 0.0,
             hf_tokens: false,
         };
         let mut body = String::new();
@@ -26765,6 +26856,8 @@ mod tests {
             numbering: &numbering,
             footnotes: &footnotes,
             page_h: A4_H,
+            margin_left: 0.0,
+            margin_top: 0.0,
             hf_tokens: false,
         };
         let mut body = String::new();

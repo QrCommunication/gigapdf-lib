@@ -15,6 +15,20 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.13] - 2026-12-21
+
+### Fixed
+
+- A DOCX with several `footerN.xml` parts no longer stacks **every** footer on
+  every page: the engine paints one running footer, so exactly one part becomes
+  it — the one the body-level section references, falling back to the first part.
+  A 359-page book exported with per-page footers drew five footers on each page.
+- A `wp:anchor` whose `wp:positionV@relativeFrom` is `page` is now measured from
+  the page edge: the offset loses the page margin before becoming CSS `top`,
+  because the engine positions an absolute box against the page **content box**.
+  Every anchored image and rule of a converted document landed one margin too
+  low.
+
 ## [0.127.12] - 2026-12-21
 
 ### Fixed
