@@ -15,6 +15,24 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.10] - 2026-12-21
+
+### Fixed
+
+- **Right-to-left text now round-trips in reading order.** Two defects combined:
+  the renderer emitted a right-to-left run in *logical* order (the shaper's own
+  output, with negative advances), so every bidi-aware extractor read it
+  mirrored; and text extraction itself never un-mirrored a line, so a source PDF
+  read back as `לארשי תנידמ` instead of `מדינת ישראל`. A baseline RTL run is now
+  emitted in **visual** order with positive advances — the convention producers
+  write — and `ReconLine::text()` (plus the tagged marked-content spans)
+  un-mirrors a line whose strong characters are all RTL. A run carrying placed
+  marks keeps the logical emission: its offsets are relative to the logical pen
+  and cannot be mirrored without re-anchoring every mark. Measured on
+  `teum-mass.pdf` (PDF → DOCX → PDF): word fidelity **19.8 % → 93.8 %** through
+  the engine's own extraction, 18 % → 72 % through poppler; the rendering is
+  unchanged.
+
 ## [0.127.9] - 2026-12-21
 
 ### Fixed

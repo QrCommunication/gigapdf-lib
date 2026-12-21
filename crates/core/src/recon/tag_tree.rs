@@ -581,6 +581,10 @@ impl Walker<'_> {
     fn push_mcid(&self, page: Option<usize>, mcid: i64, out: &mut String) {
         let Some(page) = page else { return };
         if let Some(text) = self.marked.get(&(page, mcid)) {
+            // A marked-content span is stored in visual order like any other PDF
+            // run, so a right-to-left span reads mirrored.
+            let unmirrored = crate::recon::lines::unmirror_pure_rtl(text);
+            let text = unmirrored.as_ref().unwrap_or(text);
             let t = text.trim();
             if t.is_empty() {
                 return;

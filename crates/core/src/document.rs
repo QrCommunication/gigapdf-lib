@@ -17266,7 +17266,11 @@ impl Document {
                     let unicodes: Vec<u32> = text.chars().map(|c| c as u32).collect();
                     let advance = |g: u16| ttf.advance_width(g).round() as i32;
                     let shaped = cs.shape(&raw, &unicodes, script, &advance);
-                    self.shaped_glyph_ops(font_obj, &ttf, &shaped, upm, size)
+                    let rtl = text
+                        .chars()
+                        .find(|c| matches!(crate::html::bidi::bidi_class(*c), crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al))
+                        .is_some();
+                    self.shaped_glyph_ops(font_obj, &ttf, &shaped, upm, size, rtl)
                 })
             }
             _ => None,
@@ -17375,9 +17379,31 @@ impl Document {
         shaped: &[crate::font::shape::ShapedGlyph],
         upm: f64,
         size: f64,
+        rtl: bool,
     ) -> String {
         let used = self.font_used_gids.entry(font_obj).or_default();
         let to_pts = size / upm;
+        // A PDF stores a right-to-left run in **visual** order (what a producer
+        // writes, and what every bidi-aware extractor expects to un-mirror). The
+        // shaper hands back logical order with negative advances, so a baseline-only
+        // RTL run is reversed here and its advances made positive. A run carrying
+        // placed marks keeps the logical emission: its offsets are relative to the
+        // logical pen and cannot be mirrored without re-anchoring every mark.
+        let visual: Vec<crate::font::shape::ShapedGlyph> =
+            if rtl && shaped.iter().all(|g| g.x_offset == 0 && g.y_offset == 0) {
+                shaped
+                    .iter()
+                    .rev()
+                    .map(|g| {
+                        let mut g = *g;
+                        g.x_advance = g.x_advance.abs();
+                        g
+                    })
+                    .collect()
+            } else {
+                shaped.to_vec()
+            };
+        let shaped = &visual[..];
         // `Td` deltas are relative to the *previous* line-matrix origin (the start
         // of the run is the `Tm` origin), independent of `Tj`/`TJ` advances — so we
         // track the cumulative Td position and emit the difference each time.
@@ -31371,7 +31397,7 @@ mod tests {
         let ttf =
             crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
                 .expect("bundled face parses");
-        let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 10.0);
+        let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 10.0, false);
         // The base sits on the baseline, so it rides a `TJ` array; the mark needs
         // its own placement and keeps its `Td` + `Tj`.
         assert!(ops.contains("[<0010>] TJ"), "base at origin: {ops}");
@@ -31413,7 +31439,7 @@ mod tests {
         let ttf =
             crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
                 .expect("bundled face parses");
-        let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 20.0);
+        let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 20.0, false);
         // Both glyphs sit on the baseline, so the whole run is ONE text-showing
         // operator: the pen advance that used to be a second `Td` is now the `TJ`
         // adjustment between the two glyph ids.
@@ -31439,7 +31465,7 @@ mod tests {
             ShapedGlyph { gid: 6, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 1 },
             ShapedGlyph { gid: 7, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 2 },
         ];
-        let ops = doc.shaped_glyph_ops(1, &ttf, &shaped, 1000.0, 12.0);
+        let ops = doc.shaped_glyph_ops(1, &ttf, &shaped, 1000.0, 12.0, false);
         assert_eq!(
             ops.matches(" Tj").count(),
             0,
@@ -31453,6 +31479,41 @@ mod tests {
         assert!(
             !ops.contains("Td <"),
             "no per-glyph Td placement: {ops}"
+        );
+    }
+
+    /// A right-to-left run is emitted in **visual** order with positive
+    /// advances — the convention every PDF producer writes and every bidi-aware
+    /// extractor expects to un-mirror. Emitting logical order (what the shaper
+    /// hands back, with negative advances) displays correctly but extracts
+    /// mirrored.
+    #[test]
+    fn rtl_run_is_emitted_in_visual_order() {
+        use crate::font::shape::ShapedGlyph;
+        let mut doc = blank_doc();
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF).unwrap();
+        // Logical order a→b→c, each advancing the pen leftwards (-600).
+        let shaped = vec![
+            ShapedGlyph { gid: 1, x_advance: -600, x_offset: 0, y_offset: 0, cluster: 0 },
+            ShapedGlyph { gid: 2, x_advance: -600, x_offset: 0, y_offset: 0, cluster: 1 },
+            ShapedGlyph { gid: 3, x_advance: -600, x_offset: 0, y_offset: 0, cluster: 2 },
+        ];
+        let ops = doc.shaped_glyph_ops(1, &ttf, &shaped, 1000.0, 20.0, true);
+        let order: Vec<&str> = ops
+            .split('<')
+            .filter_map(|seg| seg.split('>').next())
+            .filter(|seg| seg.len() == 4 && seg.chars().all(|c| c.is_ascii_hexdigit()))
+            .collect();
+        assert_eq!(
+            order,
+            vec!["0003", "0002", "0001"],
+            "visual order (reversed): {ops}"
+        );
+        assert_eq!(ops.matches("] TJ").count(), 1, "still one run: {ops}");
+        assert!(
+            !ops.contains("Td <"),
+            "no per-glyph placement on a baseline run: {ops}"
         );
     }
 

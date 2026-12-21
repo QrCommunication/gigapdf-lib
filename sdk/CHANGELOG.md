@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.10] - 2026-12-21
+
+### Fixed
+
+- Right-to-left text round-trips in reading order: an RTL run is emitted in
+  visual order (what producers write and bidi-aware extractors expect), and text
+  extraction un-mirrors a line whose strong characters are all right-to-left.
+
 ## [0.127.9] - 2026-12-21
 
 ### Fixed

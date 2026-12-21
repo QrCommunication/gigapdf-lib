@@ -37,6 +37,62 @@ pub struct ReconLine {
     pub h: f64,
 }
 
+/// A line whose strong characters are all right-to-left must be reported in
+/// **reading** order. Runs arrive in visual (left→right) order, and a PDF stores
+/// an RTL run's glyphs visually too, so the joined string is the mirror of the
+/// reading order: `מדינת ישראל` comes out as `לארשי תנידמ`. Copy/paste, search and
+/// accessibility all read the wrong text until the line is un-mirrored.
+#[cfg(test)]
+mod rtl_tests {
+    use super::*;
+    use crate::recon::{ReconRun, TextStyle};
+
+    fn run(text: &str, x: f64, w: f64) -> ReconRun {
+        ReconRun {
+            text: text.to_string(),
+            x,
+            y: 100.0,
+            w,
+            h: 12.0,
+            size: 12.0,
+            style: TextStyle::default(),
+            rotation: 0.0,
+            source_index: None,
+            paint_index: None,
+            underline: false,
+            strike: false,
+        }
+    }
+
+    #[test]
+    fn pure_rtl_line_is_returned_in_reading_order() {
+        // Visual left→right: the last word of the sentence sits leftmost.
+        let line = ReconLine {
+            runs: vec![
+                run("לארשי", 100.0, 40.0),
+                run("תנידמ", 150.0, 40.0),
+            ],
+            x: 100.0,
+            y: 100.0,
+            w: 90.0,
+            h: 12.0,
+        };
+        assert_eq!(line.text(), "מדינת ישראל");
+    }
+
+    #[test]
+    fn left_to_right_line_is_untouched() {
+        let line = ReconLine {
+            runs: vec![run("Hello", 100.0, 40.0), run("world", 150.0, 40.0)],
+            x: 100.0,
+            y: 100.0,
+            w: 90.0,
+            h: 12.0,
+        };
+        assert_eq!(line.text(), "Hello world");
+    }
+}
+
 impl ReconLine {
     /// The concatenated text of the line. Adjacent runs are joined **gap-aware**
     /// (via [`runs_join`](super::runs_join)): a space is inserted only when the
@@ -68,7 +124,12 @@ impl ReconLine {
             s.push_str(t);
             prev = Some((run.right(), run.h, run.text.ends_with(char::is_whitespace)));
         }
-        s
+        // Runs arrive in visual (left→right) order and a PDF stores an RTL run's
+        // glyphs visually too, so a right-to-left line reads mirrored. Un-mirror
+        // it — copy/paste, search and accessibility otherwise read `לארשי תנידמ`
+        // for `מדינת ישראל`. A line mixing directions is left untouched: only a
+        // full bidi pass can order it.
+        unmirror_pure_rtl(&s).unwrap_or(s)
     }
 
     /// The line's left edge (its first run's X in reading order).
@@ -110,6 +171,32 @@ impl ReconLine {
     pub fn rotation(&self) -> crate::model::geom::Rotation {
         super::runs_rotation(&self.runs)
     }
+}
+
+
+/// Reading order for a line whose **strong** characters are all right-to-left.
+///
+/// The joined visual string is the mirror of the logical one, so running the
+/// bidi reorder over it a second time restores the reading order. `None` when
+/// the line carries no RTL character, or mixes directions (a mixed line needs a
+/// full bidi pass, not a mirror).
+pub(crate) fn unmirror_pure_rtl(s: &str) -> Option<String> {
+    use crate::html::bidi::{bidi_class, BidiClass};
+    let mut strong_rtl = false;
+    for c in s.chars() {
+        match bidi_class(c) {
+            BidiClass::R | BidiClass::Al => strong_rtl = true,
+            BidiClass::L => return None,
+            _ => {}
+        }
+    }
+    if !strong_rtl {
+        return None;
+    }
+    let atoms: Vec<String> = s.chars().map(|c| c.to_string()).collect();
+    let refs: Vec<&str> = atoms.iter().map(|a| a.as_str()).collect();
+    let order = crate::html::bidi::reorder(&refs, 1);
+    Some(order.iter().map(|&i| refs[i]).collect())
 }
 
 /// The dominant baseline [`Rotation`] across a group of lines (e.g. the lines of
