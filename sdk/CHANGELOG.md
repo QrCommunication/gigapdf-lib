@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.7] - 2026-12-21
+
+### Fixed
+
+- Extracted text keeps word separators: a space carried by a text run is now an
+  explicit word boundary in line assembly, instead of being trimmed and
+  re-derived from a geometric gap threshold that treated a normal space as
+  kerning.
+
 ## [0.127.6] - 2026-12-21
 
 ### Fixed

@@ -3127,6 +3127,22 @@ mod tests {
         );
     }
 
+    /// L'assemblage des lignes (`structured_text`) doit lui aussi garder les
+    /// espaces : un espace porté par le run est une frontière explicite, plus
+    /// fiable que l'heuristique géométrique (un espace normal vaut ~0,25 em,
+    /// soit exactement le seuil « kerning »).
+    #[test]
+    fn structured_text_keeps_word_spaces() {
+        let pdf = render("<p>Titulaire du compte</p>", &[], 612.0, 792.0, 36.0);
+        let doc = Document::open(&pdf).expect("rendered PDF");
+        let lines = doc.structured_text(1);
+        let text: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(
+            text.contains("Titulaire du compte"),
+            "les espaces doivent survivre à l'assemblage des lignes — extrait {text:?}"
+        );
+    }
+
     #[test]
     fn bold_run_on_regular_fallback_uses_fill_and_stroke() {
         let pdf = render(

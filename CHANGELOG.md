@@ -15,6 +15,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.7] - 2026-12-21
+
+### Fixed
+
+- Line assembly (`structured_text`) now keeps word spaces. The renderer emits
+  the separator space in the run text (0.127.6), but `group_lines` trimmed every
+  run and re-decided boundaries purely geometrically — and a normal space is
+  about 0.25 em, exactly the threshold that classified a gap as intra-word
+  kerning, so extracted lines still glued words together. A space carried by a
+  run is now an explicit boundary and takes precedence.
+
 ## [0.127.6] - 2026-12-21
 
 ### Fixed

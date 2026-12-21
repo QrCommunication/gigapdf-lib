@@ -193,13 +193,18 @@ pub struct TextLine {
 /// Group a page's text elements into reading-order lines (top→bottom, then
 /// left→right), clustering by vertical centre. Drives structured-text and search.
 pub fn group_lines(elements: &[ContentElement]) -> Vec<TextLine> {
-    let mut runs: Vec<(&str, Bounds)> = elements
+    // `had_space` : le run porte-t-il lui-même un espace de fin ? Le moteur de
+    // rendu émet désormais l'espace séparateur dans le texte du run ; le
+    // préserver ici évite de dépendre d'une heuristique géométrique (un espace
+    // normal vaut ~0,25 em, soit exactement le seuil « kerning » ci-dessous).
+    let mut runs: Vec<(&str, Bounds, bool)> = elements
         .iter()
         .filter(|e| e.kind == ElementKind::Text)
         .filter_map(|e| {
             let b = e.bounds?;
-            let t = e.label.trim();
-            (!t.is_empty()).then_some((t, b))
+            let raw = e.label.as_str();
+            let t = raw.trim();
+            (!t.is_empty()).then_some((t, b, raw.ends_with(' ')))
         })
         .collect();
     // Top→bottom (PDF y is up, so descending centre), then left→right.
@@ -223,7 +228,8 @@ pub fn group_lines(elements: &[ContentElement]) -> Vec<TextLine> {
     // continuing the same word (no space — e.g. a decorative leading capital
     // drawn as its own run: "N" + "om et adresse" must read "Nom et adresse").
     let mut row_right = f64::NEG_INFINITY;
-    for (text, b) in runs {
+    let mut prev_had_space = false;
+    for (text, b, had_space) in runs {
         let c = center(&b);
         let tol = b.height.max(row_height).max(1.0) * 0.6;
         if lines.is_empty() || (row_center - c).abs() > tol {
@@ -234,6 +240,7 @@ pub fn group_lines(elements: &[ContentElement]) -> Vec<TextLine> {
             row_center = c;
             row_height = b.height;
             row_right = b.x + b.width;
+            prev_had_space = had_space;
         } else {
             let line = lines.last_mut().unwrap();
             // Same line: the two runs are joined directly (no space) **only** when
@@ -251,10 +258,13 @@ pub fn group_lines(elements: &[ContentElement]) -> Vec<TextLine> {
             let gap = b.x - row_right;
             let h = b.height.max(row_height).max(1.0);
             let joins = gap <= h * 0.25 && gap >= -h * 0.5;
-            if !joins {
+            // Un espace porté par le run précédent est une frontière EXPLICITE :
+            // il prime sur l'heuristique géométrique.
+            if prev_had_space || !joins {
                 line.text.push(' ');
             }
             line.text.push_str(text);
+            prev_had_space = had_space;
             let x0 = line.bounds.x.min(b.x);
             let y0 = line.bounds.y.min(b.y);
             let x1 = (line.bounds.x + line.bounds.width).max(b.x + b.width);
