@@ -841,7 +841,19 @@ fn reorder_visual_rtl(text: &str) -> Option<String> {
         )
     };
 
-    should_reverse.then(|| mirror_brackets(&text.chars().rev().collect::<String>()))
+    should_reverse.then(|| {
+        // A plain character reversal flips a number the producer drew visually
+        // (`0101` laid out right-to-left arrives as `1010`), because digits are
+        // weak LTR and keep their own order inside a right-to-left line. The bidi
+        // reorder reverses the right-to-left segments and leaves the numbers
+        // alone — the same treatment `recon::lines::unmirror_piece` applies to a
+        // piece it proves is mirrored.
+        let atoms: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = atoms.iter().map(|a| a.as_str()).collect();
+        let order = crate::html::bidi::reorder(&refs, 1);
+        let reordered: String = order.iter().map(|&i| refs[i]).collect();
+        mirror_brackets(&reordered)
+    })
 }
 
 /// Swap each bidi-mirrored bracket character for its mirror pair.
@@ -4194,6 +4206,39 @@ mod tests {
         let runs2 = extract_text_runs(&edited).unwrap();
         assert_eq!(runs2[1].text, "Z");
         assert!(count(&edited, b"\"") >= 1, "the \" operator is preserved");
+    }
+
+    #[test]
+    fn visual_rtl_run_keeps_its_numbers_left_to_right() {
+        // A producer that lays a run out visually also draws the numbers inside
+        // it right-to-left: the logical `טופס 0101` arrives as `1010 ספוטב וחומדכ`
+        // (and `טופס 801/101` as `101/108 …`). A plain character reversal flips
+        // those digits back and loses the number — measured on teum-mass, where
+        // the export read `טופס 1010` and `טופס 101/108`. Digits are weak LTR and
+        // must keep their own order inside a right-to-left run.
+        for logical in ["כמדווח בטופס 0101.", "יש לשמור אישור זה יחד עם טופס 801/101"] {
+            // What a producer lays out: the right-to-left text reversed, but the
+            // NUMBER already reading left to right — a renderer never reverses
+            // digits, even inside a right-to-left line. A plain character
+            // reversal flips them back and loses the number.
+            let mut visual: String = logical.chars().rev().collect();
+            let digits: String = visual
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '/')
+                .collect();
+            let reversed_digits: String = digits.chars().rev().collect();
+            visual = visual.replacen(&digits, &reversed_digits, 1);
+
+            let recovered = reorder_visual_rtl(&visual).expect("RTL run is reordered");
+            let number: String = logical
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '/')
+                .collect();
+            assert!(
+                recovered.contains(&number),
+                "the number {number:?} keeps its order: {recovered:?}"
+            );
+        }
     }
 
     #[test]

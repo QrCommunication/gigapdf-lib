@@ -15,6 +15,22 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.24] - 2026-12-22
+
+### Fixed
+
+- **A number inside a right-to-left run keeps its digit order.** A producer that
+  lays a run out visually reverses the right-to-left text but never the digits —
+  a renderer draws a number left to right even inside a right-to-left line. The
+  visual→logical conversion reversed the whole character sequence, so those digits
+  came back flipped: `טופס 0101` exported as `טופס 1010` and `טופס 801/101` as
+  `טופס 101/108` (poppler reads the source as `0101` and `801/101`). The
+  conversion now applies a **bidi reorder** instead of a plain reversal, the same
+  treatment `recon::lines::unmirror_piece` already gave a piece it proves is
+  mirrored. Measured on teum-mass: **93.5 % → 98.0 %** on DOCX, ODT and PPTX,
+  with Bulletin de paie unchanged (97.3 / 96.9 / 94.6). Test:
+  `visual_rtl_run_keeps_its_numbers_left_to_right`.
+
 ## [0.127.23] - 2026-12-22
 
 ### Removed

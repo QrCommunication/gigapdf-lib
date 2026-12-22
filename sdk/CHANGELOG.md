@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.24] - 2026-12-22
+
+### Fixed
+
+- A number inside a right-to-left run keeps its digit order (`טופס 0101` no
+  longer exports as `טופס 1010`). teum-mass: 93.5 % → 98.0 %.
+
 ## [0.127.23] - 2026-12-22
 
 ### Removed
