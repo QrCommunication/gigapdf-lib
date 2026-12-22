@@ -221,6 +221,141 @@ struct Placed {
     text_scale: u32,
 }
 
+// ── the font's own advance ──────────────────────────────────────────────────
+
+fn be16(d: &[u8], o: usize) -> u16 {
+    u16::from_be_bytes([d[o], d[o + 1]])
+}
+
+fn be32(d: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+}
+
+/// The glyph a Unicode code point maps to, read from the program's `cmap`
+/// (format 4 and format 12 subtables).
+fn glyph_for(cmap: &[u8], cp: u32) -> Option<u16> {
+    let count = be16(cmap, 2) as usize;
+    for i in 0..count {
+        let rec = 4 + i * 8;
+        if rec + 8 > cmap.len() {
+            break;
+        }
+        let off = be32(cmap, rec + 4) as usize;
+        if off + 2 > cmap.len() {
+            continue;
+        }
+        let sub = &cmap[off..];
+        match be16(sub, 0) {
+            4 => {
+                if sub.len() < 16 {
+                    continue;
+                }
+                let seg_x2 = be16(sub, 6) as usize;
+                let seg = seg_x2 / 2;
+                let ends_at = 14;
+                let starts_at = ends_at + seg_x2;
+                let deltas_at = starts_at + seg_x2;
+                let ranges_at = deltas_at + seg_x2;
+                if ranges_at + seg_x2 > sub.len() {
+                    continue;
+                }
+                for k in 0..seg {
+                    let end = be16(sub, ends_at + k * 2) as u32;
+                    if cp > end {
+                        continue;
+                    }
+                    let start = be16(sub, starts_at + k * 2) as u32;
+                    if cp < start {
+                        break;
+                    }
+                    let delta = be16(sub, deltas_at + k * 2);
+                    let range = be16(sub, ranges_at + k * 2) as usize;
+                    if range == 0 {
+                        return Some(((cp as u16).wrapping_add(delta)) & 0xFFFF);
+                    }
+                    let at = ranges_at + k * 2 + range + (cp - start) as usize * 2;
+                    if at + 2 > sub.len() {
+                        return None;
+                    }
+                    let raw = be16(sub, at);
+                    return Some(if raw == 0 { 0 } else { raw.wrapping_add(delta) });
+                }
+            }
+            12 => {
+                if sub.len() < 16 {
+                    continue;
+                }
+                let groups = be32(sub, 12) as usize;
+                for g in 0..groups {
+                    let at = 16 + g * 12;
+                    if at + 12 > sub.len() {
+                        break;
+                    }
+                    let start = be32(sub, at);
+                    let end = be32(sub, at + 4);
+                    if cp >= start && cp <= end {
+                        return Some((be32(sub, at + 8) + (cp - start)) as u16);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The advance of `text` in **em units** of `program`, read from its `cmap`
+/// and `hmtx` tables. `None` when the program carries no usable Unicode cmap or
+/// one of the characters has no glyph — the caller then keeps the matrix ratio.
+fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
+    if program.len() < 12 {
+        return None;
+    }
+    let count = be16(program, 4) as usize;
+    let mut head = None;
+    let mut hhea = None;
+    let mut hmtx = None;
+    let mut cmap = None;
+    for i in 0..count {
+        let rec = 12 + i * 16;
+        if rec + 16 > program.len() {
+            return None;
+        }
+        let off = be32(program, rec + 8) as usize;
+        let len = be32(program, rec + 12) as usize;
+        if off + len > program.len() {
+            return None;
+        }
+        let table = &program[off..off + len];
+        match &program[rec..rec + 4] {
+            b"head" => head = Some(table),
+            b"hhea" => hhea = Some(table),
+            b"hmtx" => hmtx = Some(table),
+            b"cmap" => cmap = Some(table),
+            _ => {}
+        }
+    }
+    let head = head.filter(|t| t.len() >= 20)?;
+    let hhea = hhea.filter(|t| t.len() >= 36)?;
+    let hmtx = hmtx?;
+    let cmap = cmap?;
+    let upem = be16(head, 18) as f64;
+    if upem <= 0.0 {
+        return None;
+    }
+    let num_h_metrics = (be16(hhea, 34) as usize).max(1);
+    let mut total = 0.0;
+    for ch in text.chars() {
+        let glyph = glyph_for(cmap, ch as u32)? as usize;
+        let index = glyph.min(num_h_metrics - 1) * 4;
+        if index + 2 > hmtx.len() {
+            return None;
+        }
+        total += be16(hmtx, index) as f64;
+    }
+    Some(total / upem)
+}
+
 /// Whether a fragment's text is laid out as a complex script (Hebrew, Arabic,
 /// …) — the scripts LibreOffice refuses to draw with an embedded font.
 fn is_complex_script(text: &str) -> bool {
@@ -263,14 +398,25 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Plac
     };
     let line_height = ((ascent + descent + gap) * size).max(1.0);
 
-    // The engine's box already carries the run's horizontal scale: a run drawn
-    // with a condensed text matrix is reported narrower than its natural width.
-    // `style:text-scale` gives the glyphs back that ratio (LibreOffice rounds it
-    // to 1 %, so the residual stays under half a percent of the advance).
-    let ratio = if fragment.scale_y.abs() > 1e-9 { fragment.scale_x / fragment.scale_y } else { 1.0 };
-    let text_scale = (ratio * 100.0).round().clamp(1.0, 400.0) as u32;
-
     let advance = quad.advance.max(0.0);
+
+    // The horizontal scale that makes the fragment's own advance fill its box.
+    // The engine reports the box (which carries `Tz`, a synthetic `/Widths`
+    // array, a condensed text matrix…) but not the factor itself, so it is
+    // measured: the natural advance of the text in the embedded program, at the
+    // fragment's size, against the advance the source really drew. Only when the
+    // program cannot be measured does the matrix ratio stand in. LibreOffice
+    // rounds `style:text-scale` to 1 %, so the residual stays under half a
+    // percent of the advance.
+    let matrix_ratio = if fragment.scale_y.abs() > 1e-9 { fragment.scale_x / fragment.scale_y } else { 1.0 };
+    let natural = face
+        .and_then(|f| natural_width_em(&f.bytes, &fragment.text))
+        .map(|em| em * size);
+    let ratio = match natural {
+        Some(n) if n > 0.05 => advance / n,
+        _ => matrix_ratio,
+    };
+    let text_scale = (ratio * 100.0).round().clamp(50.0, 200.0) as u32;
     // The guard is what keeps the paragraph on one line. Three regimes, all
     // measured:
     // * a run backed by its own program — LibreOffice lays it out with the

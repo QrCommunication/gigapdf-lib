@@ -113,6 +113,15 @@ struct Frame {
     para_style: String,
 }
 
+/// The `Fonts/…` part a `<style:font-face style:name="…">` points at.
+fn font_face_part(content: &str, family: &str) -> Option<String> {
+    let needle = format!("style:name=\"{family}\"");
+    let at = content.find(&needle)?;
+    let block = &content[at..];
+    let end = block.find("</style:font-face>").unwrap_or(block.len());
+    attr(&block[..end], "xlink:href")
+}
+
 /// `<text:s/>` and `<text:s text:c="N"/>` back into the spaces they stand for.
 fn expand_spaces(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -622,6 +631,117 @@ fn text_boxes_never_wrap() {
             run.width
         );
     }
+}
+
+/// The advance of `text` in the embedded program's em units (`cmap` + `hmtx`).
+fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
+    let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as f64;
+    let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
+    let n = be16(program, 4) as usize;
+    let (mut head, mut hhea, mut hmtx, mut cmap) = (None, None, None, None);
+    for i in 0..n {
+        let rec = 12 + i * 16;
+        let off = be32(program, rec + 8);
+        let len = be32(program, rec + 12);
+        let table = &program[off..off + len];
+        match &program[rec..rec + 4] {
+            b"head" => head = Some(table),
+            b"hhea" => hhea = Some(table),
+            b"hmtx" => hmtx = Some(table),
+            b"cmap" => cmap = Some(table),
+            _ => {}
+        }
+    }
+    let upem = be16(head?, 18);
+    let num_h = (be16(hhea?, 34) as usize).max(1);
+    let hmtx = hmtx?;
+    let cmap = cmap?;
+    let mut total = 0.0;
+    for ch in text.chars() {
+        // Format 4 subtable lookup.
+        let count = be16(cmap, 2) as usize;
+        let mut gid = None;
+        for i in 0..count {
+            let rec = 4 + i * 8;
+            let off = be32(cmap, rec + 4);
+            let sub = &cmap[off..];
+            if be16(sub, 0) != 4.0 {
+                continue;
+            }
+            let seg_x2 = be16(sub, 6) as usize;
+            let seg = seg_x2 / 2;
+            for k in 0..seg {
+                let end = be16(sub, 14 + k * 2) as u32;
+                if ch as u32 > end {
+                    continue;
+                }
+                let start = be16(sub, 14 + seg_x2 + k * 2) as u32;
+                if (ch as u32) < start {
+                    break;
+                }
+                let delta = be16(sub, 14 + 2 * seg_x2 + k * 2);
+                let range = be16(sub, 14 + 3 * seg_x2 + k * 2) as usize;
+                if range == 0 {
+                    gid = Some(((ch as u32) + delta as u32) & 0xFFFF);
+                } else {
+                    let at = 14 + 3 * seg_x2 + k * 2 + range + (ch as u32 - start) as usize * 2;
+                    let raw = be16(sub, at);
+                    gid = Some(if raw == 0.0 { 0 } else { (raw as u32 + delta as u32) & 0xFFFF });
+                }
+                break;
+            }
+            if gid.is_some() {
+                break;
+            }
+        }
+        let gid = gid? as usize;
+        let index = gid.min(num_h - 1) * 4;
+        total += be16(hmtx, index);
+    }
+    Some(total / upem)
+}
+
+#[test]
+fn the_glyph_scale_makes_the_fragment_fill_its_own_advance() {
+    // The engine reports the box a run occupies — which carries `Tz`, a
+    // synthetic `/Widths` array, a condensed text matrix — but not the factor
+    // itself. The exporter measures it against the embedded program's natural
+    // advance; without that, a run drawn 18 % wider renders 18 % narrower and
+    // every word after the first drifts left.
+    let doc = Document::open(&fixture("embedded-fonts.pdf")).unwrap();
+    let odt = doc.to_odt_fixed();
+    let content = part(&odt, "content.xml");
+    let parts = read_zip(&odt);
+
+    let mut checked = 0;
+    for frame in text_boxes(&content) {
+        let run = doc
+            .page_text_elements(1)
+            .into_iter()
+            .find(|e| e.text == frame.text);
+        let Some(run) = run else { continue };
+        let props = para_props(&content, &frame);
+        let scale = attr(&props, "style:text-scale")
+            .and_then(|v| v.trim_end_matches('%').parse::<f64>().ok())
+            .unwrap_or(100.0);
+        let size = len(&props, "fo:font-size").expect("font size");
+        // The face the frame really references, through its `<style:font-face>`.
+        let family = attr(&props, "style:font-name").expect("font name");
+        let href = font_face_part(&content, &family);
+        let Some(program) = href.and_then(|h| parts.get(&h)) else { continue };
+        let Some(natural) = natural_width_em(program, &run.text).map(|em| em * size) else {
+            continue;
+        };
+        let rendered = natural * scale / 100.0;
+        assert!(
+            (rendered - run.width).abs() <= run.width * 0.06 + 0.5,
+            "{:?}: natural {natural:.2} × {scale}% = {rendered:.2} vs advance {}",
+            run.text,
+            run.width
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no fragment could be checked against its program");
 }
 
 #[test]
