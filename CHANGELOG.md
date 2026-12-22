@@ -15,6 +15,40 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.26] - 2026-12-22
+
+### Added
+
+- **`toDocxFixed()` / `to_docx_fixed()` — a Word export that keeps the page.**
+  `toDocx()` lowers the reconstructed model into flowing paragraphs, so Word
+  recomputes where every word lands; measured on real files, that put 1.5 % to
+  36 % of the words in place (median error 296 pt on a one-page form, 21 pages
+  becoming 47 with a blank first page). The fixed export writes **one section
+  per source page at the source size**, the page's graphics as a full-page
+  background, and **one anchored text box per text fragment at its exact box** —
+  so the text stays editable and the page stays where it was.
+  Measured after: teum-mass **35,9 % → 99,5 %** of words in place, median error
+  **295,6 pt → 0,49 pt**, 1 page → 1 page; pitch-deck **99,6 %** and 0,46 pt;
+  the 21-page registration file **1,5 % → 95,0 %**, 269 pt → 0,13 pt, 21 → 21
+  pages. 16 contract tests (`fixed_layout_docx`).
+  Known limits, measured: rotated text is painted into the background instead of
+  being emitted (LibreOffice draws rotated text unrotated whatever the markup);
+  a page whose source text layer is itself wrong cannot be matched by a
+  text-extraction benchmark even when its geometry is exact.
+
+### Performance
+
+- **`page_blocks` no longer decodes images it cannot keep.** That entry point is
+  the structure-only one — the editor calls it per page to group paragraphs,
+  headings, lists and tables, and passes no resource table because nothing it
+  produces is retained. The image branch ignored that and decoded every image of
+  the page to RGBA, re-encoded it to PNG, hashed it and cloned it into the cache
+  before dropping all of it. On the 14-page reference deck: **263 s → 4,1 s**
+  for the document, **151 s → 0,6 s** for its worst page. The image block keeps
+  its placement and paint index; its resource key becomes the XObject name.
+  `reconstruct_model` and every exporter are untouched. 5 tests
+  (`page_blocks_structure_only`).
+
 ## [0.127.25] - 2026-12-22
 
 ### Fixed
