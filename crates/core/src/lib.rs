@@ -64,6 +64,7 @@ pub use document::{
     CollectionFieldSubtype, CollectionItem, CollectionView, Color, Document, EmbeddedFontInfo,
     EmbeddedFontInfoV2, GradientKind, GradientSpec, GradientStop, ImageElementInfo,
     ImageWatermarkOptions, InfoFields, NupOptions, PageBox, PageBoxes, PageBoxesDeclared,
+    PageRenderOptions,
     PageLabelRange, PageLabelStyle, PageTransition, PhysicalFont, SearchMatch, SignatureInfo,
     SignatureReport, TextElementInfo, TextLayerRun,
     TransitionDimension, TransitionDirection, TransitionMotion, TransitionStyle, ViewerPreferences,

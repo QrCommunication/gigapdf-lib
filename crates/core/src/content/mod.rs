@@ -788,7 +788,7 @@ fn is_rtl_char(c: char) -> bool {
 /// True for a Hebrew letter (base block + alphabetic presentation forms). Used to
 /// segment a run into Hebrew "words" for the final-form orientation test.
 #[inline]
-fn is_hebrew_char(c: char) -> bool {
+pub(crate) fn is_hebrew_char(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x05FF | 0xFB1D..=0xFB4F)
 }
 
@@ -873,7 +873,7 @@ fn mirror_brackets(s: &str) -> String {
 ///
 /// The table covers all 64 pairs from the Unicode `Bidi_Mirrored` property
 /// (identical to the `BRACKET_PAIRS` table in `html::bidi`).
-fn mirror_char(c: char) -> char {
+pub(crate) fn mirror_char(c: char) -> char {
     match c {
         '\u{0028}' => '\u{0029}', // ( → )
         '\u{0029}' => '\u{0028}', // ) → (
@@ -1003,7 +1003,7 @@ fn mirror_char(c: char) -> char {
 /// final-form positional rule documented on [`reorder_visual_rtl`]. Segments the
 /// run into maximal Hebrew letter spans ("words") and inspects where final forms
 /// fall within each.
-fn hebrew_run_is_visual(text: &str) -> bool {
+pub(crate) fn hebrew_run_is_visual(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let mut misplaced_final = false; // a final form not closing its word ⇒ visual
     let mut well_placed_final = false; // a final form ending its word ⇒ logical

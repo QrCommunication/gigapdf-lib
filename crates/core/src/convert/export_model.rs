@@ -2358,7 +2358,7 @@ struct DocxFontPart {
 /// A stable 16-byte key derived from the font program, formatted as the GUID an
 /// OOXML `w:fontKey` expects. Deterministic so two exports of the same document
 /// stay byte-identical.
-fn docx_font_key(program: &[u8]) -> (String, [u8; 16]) {
+pub(crate) fn docx_font_key(program: &[u8]) -> (String, [u8; 16]) {
     let mut key = [0u8; 16];
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for (i, b) in program.iter().enumerate() {

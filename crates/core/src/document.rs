@@ -3171,6 +3171,19 @@ impl InfoFields {
     }
 }
 
+/// What [`Document::render_page_rgba_options`] paints — the knobs the
+/// fixed-layout exporters need beyond the plain `render_page*` helpers.
+#[derive(Debug, Clone, Default)]
+pub struct PageRenderOptions {
+    /// Suppress the page content stream's text (glyphs from `Tj`/`'`/`"`/`TJ`).
+    pub skip_text: bool,
+    /// Paint form-field (`/Subtype /Widget`) appearance streams, which carry a
+    /// filled field's value. Non-widget annotation appearances are always painted.
+    pub widget_appearances: bool,
+    /// Top-level element indices (from [`Document::page_elements`]) to suppress.
+    pub excluded_elements: Vec<usize>,
+}
+
 /// One text element from [`Document::page_text_elements`]: the decoded text plus
 /// everything a host editor needs to recreate the run — its bounding box (page
 /// user space, origin bottom-left), the resolved `/BaseFont` family and
@@ -8055,6 +8068,38 @@ impl Document {
         Ok((canvas.width, canvas.height, canvas.pixels))
     }
 
+    /// Rasterize a page to a raw RGBA framebuffer with **explicit** control over
+    /// what the picture carries — the primitive the fixed-layout exporters build
+    /// on (background picture, "everything but these elements" picture…).
+    ///
+    /// * `skip_text` — suppress the page content stream's text (`Tj`/`'`/`"`/`TJ`),
+    ///   keeping vectors, images, shadings and patterns. Annotation appearance
+    ///   text is unaffected (it lives in `/AP`, not in the content stream).
+    /// * `widget_appearances` — paint form-field (`/Subtype /Widget`) appearance
+    ///   streams; they carry a filled field's value. Non-widget annotation
+    ///   appearances are always painted.
+    /// * `excluded_elements` — top-level element indices (from
+    ///   [`page_elements`](Self::page_elements)) to suppress.
+    ///
+    /// The page is rasterized in its **unrotated** `/MediaBox` frame; apply
+    /// `/Rotate` to the pixels (or to the geometry) yourself.
+    pub fn render_page_rgba_options(
+        &self,
+        page_no: u32,
+        scale: f64,
+        options: &PageRenderOptions,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let canvas = self.render_page_canvas_ex(
+            page_no,
+            scale,
+            options.skip_text,
+            &options.excluded_elements,
+            options.widget_appearances,
+            None,
+        )?;
+        Ok((canvas.width, canvas.height, canvas.pixels))
+    }
+
     /// Rasterize a page to a PNG at `scale`, **excluding the ops inside a baked
     /// marked-content span** named `marker` — and, when `skip_text` is true, the
     /// page's content-stream text too — in a **single** raster pass.
@@ -11313,6 +11358,30 @@ impl Document {
         crate::convert::export_model::docx_from_model(&self.reconstruct_model())
     }
 
+    /// Convert the document to a **fixed-layout** Word document (`.docx`): one
+    /// page per source page at the source page size with zero margins, the page
+    /// rendered without its text as the background picture, and one absolutely
+    /// positioned, editable text box per text fragment at the fragment's exact
+    /// box — the 1:1 counterpart of [`to_docx`](Self::to_docx), which rebuilds
+    /// flowing paragraphs and drops the page geometry.
+    ///
+    /// See [`crate::convert::export_fixed`] for what is placed, what is painted
+    /// into the picture instead (rotated / mirrored / translucent text, which no
+    /// Word text box can reproduce) and the knobs in
+    /// [`FixedLayoutOptions`](crate::convert::export_fixed::FixedLayoutOptions).
+    pub fn to_docx_fixed(&self) -> Vec<u8> {
+        crate::convert::export_fixed::docx_from_document(self, &Default::default())
+    }
+
+    /// [`to_docx_fixed`](Self::to_docx_fixed) with explicit options (background
+    /// resolution, whether form-field appearances stay in the picture…).
+    pub fn to_docx_fixed_with_options(
+        &self,
+        options: &crate::convert::export_fixed::FixedLayoutOptions,
+    ) -> Vec<u8> {
+        crate::convert::export_fixed::docx_from_document(self, options)
+    }
+
     /// Convert the document to an editable PowerPoint presentation (`.pptx`)
     /// via the reconstructed model — one slide per page, text boxes, shapes,
     /// images and speaker notes as proper DrawingML objects.
@@ -14210,12 +14279,53 @@ impl Document {
             .physical_fonts()
             .into_iter()
             .find(|(_, p)| p.font_id == font_id)?;
-        let stream = self.objects.get(&stream_id)?.as_stream()?;
+        self.extract_program_for(&stream_id, &pf, prefer_wrapper)
+    }
+
+    /// Batch sibling of [`extract_web_font_by_id`](Self::extract_web_font_by_id):
+    /// extract several programs while resolving the physical font table
+    /// (`physical_fonts`, which decodes and hashes **every** embedded program)
+    /// **once** instead of once per id.
+    ///
+    /// `requests` is a list of `(font_id, prefer_wrapper)`; the result has one
+    /// entry per request, in order, `None` when no embedded program carries that
+    /// `font_id`. Same bytes and format tag as the single-id call.
+    pub fn extract_web_fonts_by_ids(
+        &self,
+        requests: &[(String, Option<String>)],
+    ) -> Vec<Option<(Vec<u8>, &'static str)>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let physical = self.physical_fonts();
+        let mut by_id: BTreeMap<&str, (ObjectId, &PhysicalFont)> = BTreeMap::new();
+        for (stream_id, pf) in &physical {
+            by_id.entry(pf.font_id.as_str()).or_insert((*stream_id, pf));
+        }
+        requests
+            .iter()
+            .map(|(font_id, prefer)| {
+                let (stream_id, pf) = by_id.get(font_id.as_str())?;
+                self.extract_program_for(stream_id, pf, prefer.as_deref())
+            })
+            .collect()
+    }
+
+    /// The shared body of [`extract_web_font_by_id`](Self::extract_web_font_by_id)
+    /// and its batch sibling: serve `stream_id`'s program with a `cmap` rebuilt
+    /// as the union of every wrapper referencing it.
+    fn extract_program_for(
+        &self,
+        stream_id: &ObjectId,
+        pf: &PhysicalFont,
+        prefer_wrapper: Option<&str>,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        let stream = self.objects.get(stream_id)?.as_stream()?;
         let bytes = decode_stream(stream).ok()?;
         let program = Self::program_from_bytes(&bytes, pf.format);
         let pairs = program
             .as_ref()
-            .map(|p| self.web_font_union_pairs(&pf, p, prefer_wrapper))
+            .map(|p| self.web_font_union_pairs(pf, p, prefer_wrapper))
             .unwrap_or_default();
         match pf.format {
             "truetype" => {
