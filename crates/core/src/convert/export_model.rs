@@ -2322,8 +2322,6 @@ fn docx_comments_xml(comments: &[crate::model::Comment], nums: &[u64]) -> String
     )
 }
 
-#[allow(clippy::too_many_arguments)] // one flat writer per package part list
-
 /// One face to embed in a DOCX: its family, the OOXML variant slot it fills, the
 /// obfuscation key and the obfuscated program.
 struct DocxFontPart {
@@ -2460,6 +2458,7 @@ Target=\"{}\"/>",
     (table, rels)
 }
 
+#[allow(clippy::too_many_arguments)] // one flat writer per package part list
 fn docx_content_types(
     image_exts: &[&str],
     num: bool,
@@ -2606,6 +2605,13 @@ Target=\"{u}\" TargetMode=\"External\"/>",
     if footnotes {
         s.push_str(
             "<Relationship Id=\"rIdFootnotes\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/>",
+        );
+    }
+    if fonts {
+        s.push_str(
+            "<Relationship Id=\"rIdFontTable\" \
+Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable\" \
+Target=\"fontTable.xml\"/>",
         );
     }
     for (i, ext) in image_exts.iter().enumerate() {
@@ -20512,6 +20518,22 @@ draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""
         assert!(
             xml.contains("<a:pt x=\"1270000\" y=\"0\"/>"),
             "relative width: {xml}"
+        );
+    }
+    #[test]
+    fn docx_rels_declares_the_embedded_font_table() {
+        // `word/fontTable.xml` is written when faces are embedded; without a
+        // relationship from `document.xml.rels` Word ignores the table, and the
+        // embedded faces with it.
+        let with = docx_rels(&[], false, false, &[], &[], &[], &[], false, false, true);
+        assert!(
+            with.contains("relationships/fontTable\" Target=\"fontTable.xml\""),
+            "no fontTable relationship: {with}"
+        );
+        let without = docx_rels(&[], false, false, &[], &[], &[], &[], false, false, false);
+        assert!(
+            !without.contains("fontTable"),
+            "fontTable relationship without embedded fonts: {without}"
         );
     }
 }

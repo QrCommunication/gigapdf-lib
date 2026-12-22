@@ -272,7 +272,17 @@ fn office_image_alts(bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// Tag an Office-rendered PDF, stamping each figure's `/Alt` first.
+/// Re-open a freshly rendered Office PDF and lift it to a **Tagged PDF** via
+/// [`Document::to_tagged`](crate::Document::to_tagged) (the o2p pipeline's
+/// StructTree post-pass). The engine reconstructs the page's logical structure
+/// (`Document → {H1..H6, P, Table → TR → TH/TD, L → LI → LBody, Figure}`) from the
+/// clean render it just produced and re-emits each page's content stream with
+/// marked content binding every run to its `/StructElem`. Robust by construction:
+/// a parse failure (never expected on our own output) or a document with no
+/// reconstructable structure yields the input bytes unchanged.
+///
+/// Each figure's `/Alt` is stamped first, so the tagged output carries the
+/// container's image alternate text instead of the generic `Figure` placeholder.
 fn tag_office_pdf_with_alts(pdf: Vec<u8>, alts: &[String]) -> Vec<u8> {
     let Ok(mut doc) = crate::Document::open(&pdf) else {
         return pdf;
@@ -323,21 +333,6 @@ fn office_render(bytes: &[u8], host: &[ProvidedFont]) -> Option<Vec<u8>> {
         })
     } else {
         None
-    }
-}
-
-/// Re-open a freshly rendered Office PDF and lift it to a **Tagged PDF** via
-/// [`Document::to_tagged`](crate::Document::to_tagged) (the o2p pipeline's
-/// StructTree post-pass). The engine reconstructs the page's logical structure
-/// (`Document → {H1..H6, P, Table → TR → TH/TD, L → LI → LBody, Figure}`) from the
-/// clean render it just produced and re-emits each page's content stream with
-/// marked content binding every run to its `/StructElem`. Robust by construction:
-/// a parse failure (never expected on our own output) or a document with no
-/// reconstructable structure yields the input bytes unchanged.
-fn tag_office_pdf(pdf: Vec<u8>) -> Vec<u8> {
-    match crate::Document::open(&pdf) {
-        Ok(doc) => doc.to_tagged(false),
-        Err(_) => pdf,
     }
 }
 
@@ -12671,7 +12666,7 @@ fn docx_header_footer(
             };
             key
         })
-        .filter(|key| parts.iter().any(|p| *p == key));
+        .filter(|key| parts.contains(&key));
     let chosen: Vec<&String> = match &referenced {
         Some(key) => parts.iter().copied().filter(|p| *p == key).collect(),
         None => parts.first().copied().into_iter().collect(),
@@ -13649,14 +13644,6 @@ struct AnchorBox {
 }
 
 impl AnchorBox {
-    /// The inline CSS for the absolute wrapper. `wp:posOffset` maps to
-    /// `left`/`top`; a `wp:align` keyword maps to the matching edge inset
-    /// (`right:0`/`bottom:0`) or centring via an auto margin. Width/height come
-    /// from `wp:extent` when present so the box reserves its real footprint.
-    fn abs_style(&self) -> String {
-        self.abs_style_with_margins(0.0, 0.0)
-    }
-
     /// The inline CSS for the absolute wrapper, with the page margins applied to
     /// `relativeFrom="page"` offsets: the engine positions an absolute box against
     /// the page **content box**, so a page-relative offset has to lose the margin

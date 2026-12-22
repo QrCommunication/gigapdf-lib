@@ -15,6 +15,26 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.19] - 2026-12-22
+
+### Fixed
+
+- **An embedded DOCX font is now referenced from `document.xml.rels`.**
+  `docx_rels` took a `fonts` flag and ignored it, so `word/fontTable.xml` and the
+  obfuscated `word/fonts/*.odttf` parts were written but never declared — Word
+  reads the font table through that relationship and can drop the embedded faces
+  with it. The `fontTable` relationship is now emitted whenever faces are
+  embedded. Test: `docx_rels_declares_the_embedded_font_table`.
+
+### Changed
+
+- Clippy is clean again under `-D warnings` (the gate had been red for several
+  releases): a `#[allow(clippy::too_many_arguments)]` had drifted onto the wrong
+  item after a blank line, `docx_rels`/`docx_content_types` were flagged, a
+  manual `iter().any()` became `contains`, and two dead items — the unused
+  `AnchorBox::abs_style` wrapper and `tag_office_pdf`, superseded by
+  `tag_office_pdf_with_alts` — were removed.
+
 ## [0.127.18] - 2026-12-22
 
 ### Fixed
