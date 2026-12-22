@@ -4921,6 +4921,22 @@ export class GigaPdfDoc {
   toDocx(): Uint8Array {
     return this.g._buffer((o) => this.ex().gp_to_docx(this.h, o));
   }
+  /**
+   * Convert to a **fixed-layout** Word document (`.docx`): one page per source
+   * page at the source page size, the page rendered without its text as the
+   * background picture, and one absolutely positioned, editable text box per
+   * text fragment at the fragment's exact box — the 1:1 counterpart of
+   * {@link toDocx}, which rebuilds flowing paragraphs and drops the page
+   * geometry.
+   *
+   * Rotated, mirrored, sheared or translucent text (and every fragment of a page
+   * carrying a non-zero `/Rotate`) cannot be reproduced by a Word text box, so it
+   * stays painted in the page picture: the page looks identical, that text is
+   * not editable.
+   */
+  toDocxFixed(): Uint8Array {
+    return this.g._buffer((o) => this.ex().gp_to_docx_fixed(this.h, o));
+  }
   toPptx(): Uint8Array {
     return this.g._buffer((o) => this.ex().gp_to_pptx(this.h, o));
   }

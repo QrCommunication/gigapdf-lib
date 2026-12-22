@@ -4168,6 +4168,19 @@ pub extern "C" fn gp_to_docx(handle: *const Document, out_len: *mut usize) -> *m
     }
 }
 
+/// Convert to a **fixed-layout** Word document (`.docx`): one page per source
+/// page at the source page size, the page rendered without its text as the
+/// background picture, and one absolutely positioned, editable text box per text
+/// fragment at the fragment's exact box. The 1:1 counterpart of `gp_to_docx`,
+/// which rebuilds flowing paragraphs and drops the page geometry.
+#[no_mangle]
+pub extern "C" fn gp_to_docx_fixed(handle: *const Document, out_len: *mut usize) -> *mut u8 {
+    match unsafe { handle.as_ref() } {
+        Some(doc) => unsafe { bytes_into_host(doc.to_docx_fixed(), out_len) },
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Convert to an editable PowerPoint presentation (`.pptx`).
 #[no_mangle]
 pub extern "C" fn gp_to_pptx(handle: *const Document, out_len: *mut usize) -> *mut u8 {
