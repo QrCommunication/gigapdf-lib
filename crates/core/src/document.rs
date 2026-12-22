@@ -10885,6 +10885,34 @@ impl Document {
             }
             let Some(b) = element.bounds else { continue };
             let key = element.label.clone().into_bytes();
+
+            // Structure-only caller — `page_blocks` passes no resource table, so
+            // NOTHING produced below is retained: the page's images were decoded
+            // to RGBA, re-encoded to PNG, hashed and cloned into the image cache
+            // only to be dropped. That is what made grouping a page with masked
+            // images cost 0.1 to 1.5 s (measured on a 14-page deck), i.e. the
+            // whole cost of the editor's per-page hydration. Keep the placement
+            // and the block, skip the pixels: the resource id becomes a cheap
+            // stable key derived from the XObject name, and `opaque` is resolved
+            // from the element's alpha and the XObject's mask flag instead of a
+            // full pixel scan. A caller that wants the bytes (`reconstruct_model`,
+            // every exporter) still takes the full path below.
+            if resources.is_none() {
+                let resource = Self::fnv1a(&key);
+                let opaque = element.fill_alpha.unwrap_or(1.0) >= 1.0
+                    && !self.image_xobject_has_mask(page_no, &key);
+                image_refs.push(PlacedImageRef {
+                    resource,
+                    x: b.x,
+                    y: b.y,
+                    w: b.width,
+                    h: b.height,
+                    paint_index: Some(element.index as u32),
+                    opaque,
+                });
+                continue;
+            }
+
             if let Some((format, bytes, _, _)) = self.image_xobject_bytes(page_no, &key) {
                 if format == "jpeg" && !self.image_xobject_has_mask(page_no, &key) {
                     let resource = Self::fnv1a(&bytes);
