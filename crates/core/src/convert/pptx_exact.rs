@@ -869,10 +869,30 @@ fn emit_line(
         });
     }
     let mut current: Vec<usize> = Vec::new();
+    // Glyphs already in the fragment, and whether the last piece was a drawn
+    // space (a word boundary).
+    let mut glyphs = 0usize;
+    let mut at_word_break = false;
     for &i in line.iter() {
         let item = &items[i];
         if item.layer == Layer::Skip {
             continue;
+        }
+        // A renderer lays text out in its own units (LibreOffice: 1/100 mm), so
+        // a long line drifts by a fraction of a point per glyph. Closing the
+        // box at a word boundary every few words restarts that drift on an
+        // exact position — the next piece's own.
+        if at_word_break && !item.blank && glyphs >= CHUNK_GLYPHS {
+            push_fragment(
+                &mut current,
+                items,
+                metrics,
+                styles,
+                font_use,
+                fragments,
+                scale,
+            );
+            glyphs = 0;
         }
         let merge = match current.last() {
             None => true,
@@ -891,7 +911,10 @@ fn emit_line(
                 scale,
             );
             current.push(i);
+            glyphs = 0;
         }
+        at_word_break = item.blank;
+        glyphs += item.text.chars().count();
     }
     push_fragment(
         &mut current,
@@ -932,6 +955,8 @@ fn mergeable(prev: &Item, next: &Item) -> bool {
     }
 }
 
+/// Glyphs after which a merged line is cut at the next word boundary.
+const CHUNK_GLYPHS: usize = 24;
 /// Widest kern (in em) between two fragments of one run that still merge into
 /// a word. The kern is reproduced by the pieces' letter spacing, so it costs
 /// nothing when the renderer does not apply the font's own kerning (subset
