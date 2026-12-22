@@ -85,6 +85,25 @@ pub(crate) fn base_font_name(font: &str) -> &'static str {
     }
 }
 
+/// Per-code advance widths (1000-unit em) for a Core-14 face, keyed by the
+/// WinAnsi code a simple font addresses the glyph by — what a PDF font that
+/// omits `/Widths` is measured with (ISO 32000-1 §9.2.4: "the widths shall be
+/// those in the font's AFM"). Covers every text face of the standard 14
+/// (Helvetica / Times / Courier and their bold, italic and bold-italic styles);
+/// `None` for Symbol, ZapfDingbats and any name that is not a Core-14 face.
+pub(crate) fn code_widths(font: &str) -> Option<super::cmap::CodeWidths> {
+    match super::bundled::base14_kind(font) {
+        Some(Base14::Sans | Base14::Serif | Base14::Mono) => {}
+        _ => return None,
+    }
+    let afm = classify(font);
+    let mut map = std::collections::BTreeMap::new();
+    for code in 0x20u32..=0xff {
+        map.insert(code, width_of(afm, winansi_to_char(code as u8)) as f64);
+    }
+    Some(super::cmap::CodeWidths::new(map, 500.0))
+}
+
 /// Width (in text-space units at `font_size`) of `text` drawn in `font`, summing
 /// the Core-14 advance of each glyph. `text` is measured exactly as it is
 /// painted — encoded to WinAnsi first (the encoding the synthesised appearances

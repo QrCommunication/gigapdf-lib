@@ -4940,6 +4940,16 @@ export class GigaPdfDoc {
   toPptx(): Uint8Array {
     return this.g._buffer((o) => this.ex().gp_to_pptx(this.h, o));
   }
+  /**
+   * Convert to a PowerPoint presentation (`.pptx`) that renders the source
+   * page **1:1**: one slide per page at the page's own size, the page's
+   * non-text layer as a background picture, every visible text run as an
+   * editable text box on the run's own box, the source fonts embedded.
+   * Shapes and images are pictures, not vector objects.
+   */
+  toPptxFixed(): Uint8Array {
+    return this.g._buffer((o) => this.ex().gp_to_pptx_fixed(this.h, o));
+  }
   /** Convert to an editable OpenDocument Presentation (`.odp`). */
   toOdp(): Uint8Array {
     return this.g._buffer((o) => this.ex().gp_to_odp(this.h, o));

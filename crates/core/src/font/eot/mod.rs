@@ -213,6 +213,159 @@ fn assemble(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     out
 }
 
+// ── writing ───────────────────────────────────────────────────────────────
+
+/// EOT version `0x00020001`.
+const EOT_VERSION: u32 = 0x0002_0001;
+/// `MagicNumber` every EOT carries.
+const EOT_MAGIC: u16 = 0x504C;
+
+/// Wrap `program` (an sfnt) in an EOT container naming it `family` / `style`.
+///
+/// `weight` and `italic` describe the face; `panose`, `unicode_range`,
+/// `code_page_range` and `checksum_adjustment` are copied from the program's
+/// own `OS/2` / `head` tables by [`eot_from_sfnt`].
+pub(crate) fn wrap(
+    program: &[u8],
+    family: &str,
+    style: &str,
+    weight: u16,
+    italic: bool,
+    panose: [u8; 10],
+    unicode_range: [u32; 4],
+    code_page_range: [u32; 2],
+    checksum_adjustment: u32,
+    fs_type: u16,
+) -> Vec<u8> {
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
+    let full = if style.eq_ignore_ascii_case("regular") {
+        family.to_string()
+    } else {
+        format!("{family} {style}")
+    };
+    let mut names: Vec<u8> = Vec::new();
+    for value in [family, style, "Version 1.000", full.as_str()] {
+        let bytes = utf16(value);
+        names.extend_from_slice(&0u16.to_le_bytes()); // padding
+        names.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        names.extend_from_slice(&bytes);
+    }
+    // Version 0x00020001: Padding5 + an empty RootString.
+    names.extend_from_slice(&0u16.to_le_bytes());
+    names.extend_from_slice(&0u16.to_le_bytes());
+
+    // Fixed header: 4·4 (sizes, version, flags) + 10 (PANOSE) + 1 + 1 + 4
+    // (charset, italic, weight) + 2 + 2 (fsType, magic) + 16 + 8 (ranges) + 4
+    // (checksum) + 16 (reserved) = 80 bytes.
+    let header_len = 80 + names.len();
+    let mut out: Vec<u8> = Vec::with_capacity(header_len + program.len());
+    out.extend_from_slice(&((header_len + program.len()) as u32).to_le_bytes()); // EOTSize
+    out.extend_from_slice(&(program.len() as u32).to_le_bytes()); // FontDataSize
+    out.extend_from_slice(&EOT_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // Flags: no compression, no XOR
+    out.extend_from_slice(&panose);
+    out.push(1); // Charset: DEFAULT
+    out.push(u8::from(italic));
+    out.extend_from_slice(&(weight.max(1) as u32).to_le_bytes());
+    out.extend_from_slice(&fs_type.to_le_bytes());
+    out.extend_from_slice(&EOT_MAGIC.to_le_bytes());
+    for range in unicode_range {
+        out.extend_from_slice(&range.to_le_bytes());
+    }
+    for range in code_page_range {
+        out.extend_from_slice(&range.to_le_bytes());
+    }
+    out.extend_from_slice(&checksum_adjustment.to_le_bytes());
+    for _ in 0..4 {
+        out.extend_from_slice(&0u32.to_le_bytes()); // Reserved1..4
+    }
+    assert_eq!(out.len(), 80, "EOT fixed header is 80 bytes");
+    out.extend_from_slice(&names);
+    out.extend_from_slice(program);
+    out
+}
+
+/// [`wrap`] with the descriptive header fields read from `program`'s own
+/// `OS/2` and `head` tables (zeroed when a table is absent).
+pub(crate) fn wrap_sfnt(
+    program: &[u8],
+    family: &str,
+    style: &str,
+    weight: u16,
+    italic: bool,
+) -> Vec<u8> {
+    let mut panose = [0u8; 10];
+    let mut unicode_range = [0u32; 4];
+    let mut code_page_range = [0u32; 2];
+    let mut fs_type = 0u16;
+    let mut checksum_adjustment = 0u32;
+    for (tag, data) in tables(program) {
+        match &tag {
+            b"OS/2" if data.len() >= 86 => {
+                panose.copy_from_slice(&data[32..42]);
+                fs_type = u16::from_le_bytes([data[8], data[9]]);
+                for (i, slot) in unicode_range.iter_mut().enumerate() {
+                    let o = 42 + i * 4;
+                    *slot = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                }
+                for (i, slot) in code_page_range.iter_mut().enumerate() {
+                    let o = 78 + i * 4;
+                    *slot = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                }
+            }
+            b"head" if data.len() >= 12 => {
+                checksum_adjustment =
+                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+            }
+            _ => {}
+        }
+    }
+    wrap(
+        program,
+        family,
+        style,
+        weight,
+        italic,
+        panose,
+        unicode_range,
+        code_page_range,
+        checksum_adjustment,
+        fs_type,
+    )
+}
+
+/// `(tag, data)` of every table of a single-font sfnt (empty for anything else).
+fn tables(program: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    if program.len() < 12 || &program[0..4] == b"ttcf" {
+        return out;
+    }
+    let count = u16::from_be_bytes([program[4], program[5]]) as usize;
+    for i in 0..count {
+        let rec = 12 + i * 16;
+        if rec + 16 > program.len() {
+            break;
+        }
+        let tag = [program[rec], program[rec + 1], program[rec + 2], program[rec + 3]];
+        let off = u32::from_be_bytes([
+            program[rec + 8],
+            program[rec + 9],
+            program[rec + 10],
+            program[rec + 11],
+        ]) as usize;
+        let len = u32::from_be_bytes([
+            program[rec + 12],
+            program[rec + 13],
+            program[rec + 14],
+            program[rec + 15],
+        ]) as usize;
+        if off + len <= program.len() {
+            out.push((tag, &program[off..off + len]));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +375,38 @@ mod tests {
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
         *seed >> 33
+    }
+
+
+    #[test]
+    fn wrap_round_trips_through_decode() {
+        let program: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let eot = wrap(
+            &program,
+            "Probe Sans",
+            "Bold",
+            700,
+            false,
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            [1, 2, 3, 4],
+            [5, 6],
+            0xDEAD_BEEF,
+            0,
+        );
+        let face = decode(&eot).expect("decodes");
+        assert_eq!(face.data, program, "program survives the container verbatim");
+        let u32_at = |o: usize| u32::from_le_bytes([eot[o], eot[o + 1], eot[o + 2], eot[o + 3]]);
+        assert_eq!(u32_at(0) as usize, eot.len());
+        assert_eq!(u32_at(4) as usize, program.len());
+        assert_eq!(u32_at(8), 0x0002_0001);
+        assert_eq!(u32_at(12), 0, "uncompressed, unencrypted");
+        assert_eq!(u16::from_le_bytes([eot[34], eot[35]]), 0x504C, "EOT magic");
+        let family = "Probe Sans"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<u8>>();
+        // The 80-byte header, then Padding1 + FamilyNameSize, then the name.
+        assert_eq!(&eot[84..84 + family.len()], &family[..]);
     }
 
     #[test]

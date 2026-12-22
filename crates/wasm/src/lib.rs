@@ -4190,6 +4190,16 @@ pub extern "C" fn gp_to_pptx(handle: *const Document, out_len: *mut usize) -> *m
     }
 }
 
+/// Convert to a PowerPoint presentation (`.pptx`) that renders the source page
+/// 1:1 — background picture plus editable text boxes on each run's own box.
+#[no_mangle]
+pub extern "C" fn gp_to_pptx_fixed(handle: *const Document, out_len: *mut usize) -> *mut u8 {
+    match unsafe { handle.as_ref() } {
+        Some(doc) => unsafe { bytes_into_host(doc.to_pptx_fixed(), out_len) },
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Convert to an editable OpenDocument Presentation (`.odp`).
 #[no_mangle]
 pub extern "C" fn gp_to_odp(handle: *const Document, out_len: *mut usize) -> *mut u8 {

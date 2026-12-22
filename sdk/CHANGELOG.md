@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.26] - 2026-12-22
+
+### Added
+
+- `toPptxFixed()` — a PDF → PowerPoint export that renders the source page 1:1
+  (background picture of the non-text layer plus editable text boxes on each
+  run's own box, source fonts embedded). `toPptx()` is unchanged.
+
 ## [0.127.25] - 2026-12-22
 
 ### Fixed

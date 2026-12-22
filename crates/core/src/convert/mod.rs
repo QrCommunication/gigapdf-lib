@@ -33,6 +33,7 @@ pub mod ole_ppt;
 pub mod ole_xls;
 pub mod omml;
 pub mod pdfa;
+pub mod pptx_exact;
 pub mod project;
 pub mod reverse;
 pub mod rtf;

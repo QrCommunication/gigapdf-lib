@@ -5198,26 +5198,25 @@ impl Document {
         Some(crate::font::cmap::CodeWidths::new(map, missing))
     }
 
-    /// Built-in metrics for a base-14 simple font that omits `/Widths`: the
-    /// Helvetica AFM table for Helvetica/Arial, a flat 600 for Courier
-    /// (monospace). Codes 0x20–0x7E (ASCII/WinAnsi). `None` for fonts whose
-    /// metrics we don't ship (Times) — the caller then estimates.
+    /// Built-in metrics for a simple font that omits `/Widths`: the Core-14 AFM
+    /// advances of its `/BaseFont` (Helvetica / Times / Courier and their bold,
+    /// italic and bold-italic styles — ISO 32000-1 §9.2.4), so a standard-14
+    /// page reports each run's **real** box instead of a 0.5-em estimate. Any
+    /// other monospace-named face falls back to a flat 600; `None` for fonts
+    /// whose metrics we don't ship — the caller then estimates.
     fn base14_widths(&self, font: &Dictionary) -> Option<crate::font::cmap::CodeWidths> {
         let base = font.get(b"BaseFont").and_then(Object::as_name)?;
         let name = String::from_utf8_lossy(base);
+        if let Some(widths) = crate::font::afm::code_widths(&name) {
+            return Some(widths);
+        }
         let face = name.rsplit('+').next().unwrap_or(&name).to_lowercase();
-        let mut map = BTreeMap::new();
         if face.contains("courier") || face.contains("mono") {
+            let mut map = BTreeMap::new();
             for code in 0x20u32..=0x7e {
                 map.insert(code, 600.0);
             }
             return Some(crate::font::cmap::CodeWidths::new(map, 600.0));
-        }
-        if face.contains("helvetica") || face.contains("arial") {
-            for (i, &w) in HELVETICA_AFM.iter().enumerate() {
-                map.insert(0x20 + i as u32, w as f64);
-            }
-            return Some(crate::font::cmap::CodeWidths::new(map, 500.0));
         }
         None
     }
@@ -8272,7 +8271,42 @@ impl Document {
         exclude_marker: Option<&[u8]>,
     ) -> Result<crate::raster::Canvas> {
         let media_box = self.read_media_box(self.page_dict(page_no)?);
-        let [x0, y0, x1, y1] = media_box;
+        self.render_page_canvas_opts(
+            page_no,
+            media_box,
+            scale,
+            skip_text,
+            excluded_indices,
+            widget_appearances,
+            exclude_marker,
+            false,
+            true,
+            None,
+        )
+    }
+
+    /// Rasterize a page over an explicit user-space `rect` (`[x0, y0, x1, y1]`,
+    /// the region the canvas covers) instead of the `/MediaBox`, with separate
+    /// switches for the page content's text and for the text drawn by annotation
+    /// appearance streams, whether annotations are painted at all, and an
+    /// optional paint-order prefix. Backs [`render_page_full`](Self::render_page_full),
+    /// [`render_page_textless`](Self::render_page_textless) and
+    /// [`render_page_prefix_layers`](Self::render_page_prefix_layers).
+    #[allow(clippy::too_many_arguments)]
+    fn render_page_canvas_opts(
+        &self,
+        page_no: u32,
+        rect: [f64; 4],
+        scale: f64,
+        skip_text: bool,
+        excluded_indices: &[usize],
+        widget_appearances: bool,
+        exclude_marker: Option<&[u8]>,
+        skip_annotation_text: bool,
+        paint_annotations: bool,
+        prefix_ops: Option<usize>,
+    ) -> Result<crate::raster::Canvas> {
+        let [x0, y0, x1, y1] = rect;
         let w_pts = (x1 - x0).abs();
         let h_pts = (y1 - y0).abs();
         let (width, height) = Self::checked_render_dimensions(w_pts, h_pts, scale)?;
@@ -8305,6 +8339,17 @@ impl Document {
                 *slot |= masked;
             }
         }
+        // Keep only the first `prefix_ops` operations of the page content (a
+        // paint-order prefix: everything up to and including one element).
+        if let Some(n) = prefix_ops {
+            let total = content::parse_content(&content)?.len();
+            if excluded_ops.len() < total {
+                excluded_ops.resize(total, false);
+            }
+            for slot in excluded_ops.iter_mut().skip(n + 1) {
+                *slot = true;
+            }
+        }
         let ctx = PageResourceCtx::new(self, resources, width, height, base);
         let mut canvas = crate::raster::Canvas::new(width, height);
         crate::raster::render_content_into_ctx(
@@ -8326,8 +8371,78 @@ impl Document {
         // field) appearances are suppressed by `!widget_appearances` so the
         // editor background carries neither the field text nor a duplicate of the
         // overlay.
-        self.render_annotation_appearances(page_no, &mut canvas, base, widget_appearances);
+        if paint_annotations {
+            self.render_annotation_appearances(
+                page_no,
+                &mut canvas,
+                base,
+                widget_appearances,
+                skip_annotation_text,
+            );
+        }
         Ok(canvas)
+    }
+
+    /// The full layer alone — the page exactly as a viewer paints it.
+    pub(crate) fn render_page_full(
+        &self,
+        page_no: u32,
+        rect: [f64; 4],
+        scale: f64,
+    ) -> Result<crate::raster::Canvas> {
+        self.render_page_canvas_opts(page_no, rect, scale, false, &[], true, None, false, true, None)
+    }
+
+    /// The textless layer alone — the background a host lays its own text over.
+    pub(crate) fn render_page_textless(
+        &self,
+        page_no: u32,
+        rect: [f64; 4],
+        scale: f64,
+    ) -> Result<crate::raster::Canvas> {
+        self.render_page_canvas_opts(page_no, rect, scale, true, &[], true, None, true, true, None)
+    }
+
+    /// Like [`render_page_text_layers`](Self::render_page_text_layers) but over
+    /// the **paint-order prefix** of the page content: only the first
+    /// `up_to_op` operations (the ops of the elements up to and including the
+    /// one whose `op_end` is `up_to_op`) are painted, and annotations are not.
+    ///
+    /// A host that must decide whether text painted *before* an opaque element
+    /// survives it renders this pair: no later text can leak into the
+    /// comparison, so a difference inside a run's box is that run's own ink.
+    pub(crate) fn render_page_prefix_layers(
+        &self,
+        page_no: u32,
+        rect: [f64; 4],
+        scale: f64,
+        up_to_op: usize,
+    ) -> Result<(crate::raster::Canvas, crate::raster::Canvas)> {
+        let full = self.render_page_canvas_opts(
+            page_no,
+            rect,
+            scale,
+            false,
+            &[],
+            true,
+            None,
+            false,
+            false,
+            Some(up_to_op),
+        )?;
+        let textless = self.render_page_canvas_opts(
+            page_no,
+            rect,
+            scale,
+            true,
+            &[],
+            true,
+            None,
+            true,
+            false,
+            Some(up_to_op),
+        )?;
+        Ok((full, textless))
     }
 
     /// Paint each visible annotation's normal appearance stream (`/AP /N`) onto
@@ -8352,6 +8467,7 @@ impl Document {
         canvas: &mut crate::raster::Canvas,
         base: content::PageMatrix,
         widget_appearances: bool,
+        skip_text: bool,
     ) {
         let Ok(page) = self.page_dict(page_no) else {
             return;
@@ -8422,7 +8538,7 @@ impl Document {
                 &ctx,
                 0,
                 None,
-                false,
+                skip_text,
                 &[],
             );
         }
@@ -11415,6 +11531,16 @@ impl Document {
     /// images and speaker notes as proper DrawingML objects.
     pub fn to_pptx(&self) -> Vec<u8> {
         crate::convert::export_model::pptx_from_model(&self.reconstruct_model())
+    }
+
+    /// Convert the document to a PowerPoint presentation (`.pptx`) that renders
+    /// the source page **1:1** — one slide per page at the page's own size, the
+    /// page's non-text layer as a background picture, every visible text run as
+    /// an editable DrawingML text box on the run's own box, the source fonts
+    /// embedded. See [`crate::convert::pptx_exact`] for the contract and the
+    /// trade-offs (shapes and images are pictures, not vector objects).
+    pub fn to_pptx_fixed(&self) -> Vec<u8> {
+        crate::convert::pptx_exact::pptx_from_pdf(self)
     }
 
     /// Convert the document to an editable OpenDocument Presentation (`.odp`)

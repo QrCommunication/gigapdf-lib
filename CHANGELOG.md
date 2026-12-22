@@ -49,6 +49,41 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reconstruct_model` and every exporter are untouched. 5 tests
   (`page_blocks_structure_only`).
 
+## [0.127.27] - 2026-12-22
+
+### Added
+
+- **`Document::to_pptx_fixed()` — a PDF → PowerPoint export that renders the
+  source page 1:1.** One slide per page at the page's own size; the page's
+  non-text layer (vectors, images, shadings, annotation appearances) as a
+  background picture painted by the engine's own rasteriser; every visible text
+  run as an editable DrawingML text box on the run's own box (pen origin, one
+  em above the baseline, zero insets, no wrapping); the source fonts embedded
+  (EOT, named so a renderer actually matches them). Text the rasteriser does not
+  paint — invisible rendering mode, zero alpha, a layer covered by later opaque
+  content — is kept **under** the background picture: present in the deck,
+  never visible on the slide. A line drawn glyph by glyph is merged back into a
+  single editable box, with letter spacing reproducing the PDF's own
+  adjustments. `to_pptx()` is unchanged.
+  Measured against the model-based export on pitch-deck (LibreOffice render,
+  `score.py`): matched words **74.6 % → 99.6 %** (first 5 pages) and
+  **81.6 % → 99.6 %** (14 pages), median position error **8.5 pt → 0.47 pt**
+  (5 pages) / **11.8 pt → 0.1 pt** (14 pages), words within 2 pt **12.6 % →
+  100 %** (5 pages) / **13.6 % → 98.9 %** (14 pages), pixel MAE **7.45 → 4.64**
+  / **7.22 → 3.79**. teum-mass (Hebrew): 69.1 % → 97.2 %, median 27.5 pt →
+  0.62 pt.
+  Trade-off: shapes and images are pixel-exact pictures, not vector objects.
+  Tests: `crates/core/tests/pptx_fidelity.rs`.
+
+### Fixed
+
+- **A standard-14 font that omits `/Widths` is measured with its real AFM
+  advances** (Helvetica, Times and Courier in every style) instead of a 0.5-em
+  estimate, so a base-14 page reports each run's true box. DDD.pdf (359 pages,
+  all base-14) previously reported every glyph at half an em.
+  Test: `font::afm::tests::*`.
+
+
 ## [0.127.25] - 2026-12-22
 
 ### Fixed
