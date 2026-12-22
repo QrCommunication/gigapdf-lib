@@ -670,21 +670,25 @@ fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
             }
             let seg_x2 = be16(sub, 6) as usize;
             let seg = seg_x2 / 2;
+            // endCode[], a 2-byte reservedPad, then startCode[]…
+            let starts_at = 14 + seg_x2 + 2;
+            let deltas_at = starts_at + seg_x2;
+            let ranges_at = deltas_at + seg_x2;
             for k in 0..seg {
                 let end = be16(sub, 14 + k * 2) as u32;
                 if ch as u32 > end {
                     continue;
                 }
-                let start = be16(sub, 14 + seg_x2 + k * 2) as u32;
+                let start = be16(sub, starts_at + k * 2) as u32;
                 if (ch as u32) < start {
                     break;
                 }
-                let delta = be16(sub, 14 + 2 * seg_x2 + k * 2);
-                let range = be16(sub, 14 + 3 * seg_x2 + k * 2) as usize;
+                let delta = be16(sub, deltas_at + k * 2);
+                let range = be16(sub, ranges_at + k * 2) as usize;
                 if range == 0 {
                     gid = Some(((ch as u32) + delta as u32) & 0xFFFF);
                 } else {
-                    let at = 14 + 3 * seg_x2 + k * 2 + range + (ch as u32 - start) as usize * 2;
+                    let at = ranges_at + k * 2 + range + (ch as u32 - start) as usize * 2;
                     let raw = be16(sub, at);
                     gid = Some(if raw == 0.0 { 0 } else { (raw as u32 + delta as u32) & 0xFFFF });
                 }
@@ -695,6 +699,9 @@ fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
             }
         }
         let gid = gid? as usize;
+        if gid == 0 {
+            return None; // `.notdef`: the exporter cannot measure this text
+        }
         let index = gid.min(num_h - 1) * 4;
         total += be16(hmtx, index);
     }
@@ -708,7 +715,18 @@ fn the_glyph_scale_makes_the_fragment_fill_its_own_advance() {
     // itself. The exporter measures it against the embedded program's natural
     // advance; without that, a run drawn 18 % wider renders 18 % narrower and
     // every word after the first drifts left.
-    let doc = Document::open(&fixture("embedded-fonts.pdf")).unwrap();
+    // A run drawn through a text matrix that stretches it horizontally: the
+    // engine reports the stretched box, the program measures the unstretched
+    // text, and the exporter has to bridge the two.
+    let doc = Document::open(&pages_pdf(&[
+        (
+            612.0,
+            792.0,
+            "BT /F1 12 Tf 72 700 Td (PLAIN) Tj ET              BT /F1 12 Tf 1.5 0 0 1 72 650 Tm (WIDENED) Tj ET"
+                .to_string(),
+        ),
+    ]))
+    .unwrap();
     let odt = doc.to_odt_fixed();
     let content = part(&odt, "content.xml");
     let parts = read_zip(&odt);
@@ -733,15 +751,40 @@ fn the_glyph_scale_makes_the_fragment_fill_its_own_advance() {
             continue;
         };
         let rendered = natural * scale / 100.0;
+        // A box wider than the program's own advance must be filled: that is a
+        // run drawn stretched (`Tz`, a synthetic `/Widths` array), and left
+        // alone every word after the first drifts left.
+        if run.width > natural * 1.02 {
+            assert!(
+                (rendered - run.width).abs() <= run.width * 0.06 + 0.5,
+                "{:?}: natural {natural:.2} × {scale}% = {rendered:.2} vs advance {}",
+                run.text,
+                run.width
+            );
+        }
+        // A box *narrower* than the natural advance is what kerning looks like
+        // — LibreOffice pairs the glyphs again, so the exporter must not shrink
+        // the text on top of it (measured: a slide deck went from 99.4 % of the
+        // words matched to 75 % when it did). The frame still has to hold the
+        // text as it will really be set, or it wraps.
         assert!(
-            (rendered - run.width).abs() <= run.width * 0.06 + 0.5,
-            "{:?}: natural {natural:.2} × {scale}% = {rendered:.2} vs advance {}",
+            frame.w >= rendered - 0.5,
+            "{:?}: frame {} cannot hold {rendered:.2} pt of text",
             run.text,
-            run.width
+            frame.w
         );
         checked += 1;
     }
     assert!(checked > 0, "no fragment could be checked against its program");
+    // And the stretched run really did get its scale.
+    let widened = text_boxes(&content)
+        .into_iter()
+        .find(|f| f.text.contains("WIDENED"))
+        .expect("the stretched run must become a text box");
+    let scale = attr(&para_props(&content, &widened), "style:text-scale")
+        .and_then(|v| v.trim_end_matches('%').parse::<f64>().ok())
+        .expect("a stretched run must carry a text scale");
+    assert!(scale > 120.0, "expected a widening scale, got {scale}%");
 }
 
 #[test]
@@ -764,22 +807,33 @@ fn complex_script_frames_carry_a_wide_wrap_guard() {
         frame.w,
         run.width
     );
-    // A Western fragment keeps the tight guard instead.
-    let doc = Document::open(&fixture("simple-text.pdf")).unwrap();
-    let content = part(&doc.to_odt_fixed(), "content.xml");
-    for frame in text_boxes(&content) {
-        let run = doc
-            .page_text_elements(1)
-            .into_iter()
-            .find(|e| e.text == frame.text)
-            .unwrap();
-        assert!(
-            frame.w < run.width * 1.2,
-            "a Western frame must stay close to its advance: {} vs {}",
-            frame.w,
-            run.width
-        );
-    }
+    // A Western fragment whose text the embedded program can measure keeps the
+    // tight guard instead.
+    let doc = Document::open(&pages_pdf(&[(
+        612.0,
+        792.0,
+        "BT /F1 12 Tf 72 700 Td (MEASURED) Tj ET".to_string(),
+    )]))
+    .unwrap();
+    let odt = doc.to_odt_fixed();
+    let content = part(&odt, "content.xml");
+    let parts = read_zip(&odt);
+    let frame = text_boxes(&content).into_iter().next().expect("a text box");
+    let run = &doc.page_text_elements(1)[0];
+    let props = para_props(&content, &frame);
+    let family = attr(&props, "style:font-name").expect("font name");
+    let program = font_face_part(&content, &family).and_then(|h| parts.get(&h).cloned());
+    assert!(program.is_some(), "the run must be backed by an embedded program");
+    assert!(
+        natural_width_em(&program.unwrap(), &run.text).is_some(),
+        "the fixture's text must be measurable in its program"
+    );
+    assert!(
+        frame.w < run.width * 1.2,
+        "a measurable Western frame must stay close to its advance: {} vs {}",
+        frame.w,
+        run.width
+    );
 }
 
 #[test]

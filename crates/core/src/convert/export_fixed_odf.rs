@@ -252,8 +252,10 @@ fn glyph_for(cmap: &[u8], cp: u32) -> Option<u16> {
                 }
                 let seg_x2 = be16(sub, 6) as usize;
                 let seg = seg_x2 / 2;
+                // endCode[], a 2-byte reservedPad, then startCode[], idDelta[]
+                // and idRangeOffset[] — the pad is what a naive reader misses.
                 let ends_at = 14;
-                let starts_at = ends_at + seg_x2;
+                let starts_at = ends_at + seg_x2 + 2;
                 let deltas_at = starts_at + seg_x2;
                 let ranges_at = deltas_at + seg_x2;
                 if ranges_at + seg_x2 > sub.len() {
@@ -307,6 +309,8 @@ fn glyph_for(cmap: &[u8], cp: u32) -> Option<u16> {
 /// The advance of `text` in **em units** of `program`, read from its `cmap`
 /// and `hmtx` tables. `None` when the program carries no usable Unicode cmap or
 /// one of the characters has no glyph — the caller then keeps the matrix ratio.
+/// A character that maps to glyph 0 (`.notdef`) counts as missing: its advance
+/// says nothing about the text the consumer will really draw.
 fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
     if program.len() < 12 {
         return None;
@@ -347,6 +351,9 @@ fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
     let mut total = 0.0;
     for ch in text.chars() {
         let glyph = glyph_for(cmap, ch as u32)? as usize;
+        if glyph == 0 {
+            return None;
+        }
         let index = glyph.min(num_h_metrics - 1) * 4;
         if index + 2 > hmtx.len() {
             return None;
@@ -412,8 +419,13 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Plac
     let natural = face
         .and_then(|f| natural_width_em(&f.bytes, &fragment.text))
         .map(|em| em * size);
+    // Only a box **wider** than the program's own advance is corrected. A
+    // narrower one is what kerning looks like — the producer paired its glyphs
+    // and LibreOffice pairs them again when it lays the text out, so scaling
+    // there would count the kerning twice (measured: a slide deck went from
+    // 99.4 % of the words matched to 75 %).
     let ratio = match natural {
-        Some(n) if n > 0.05 => advance / n,
+        Some(n) if n > 0.05 && advance > n * 1.01 => advance / n,
         _ => matrix_ratio,
     };
     let text_scale = (ratio * 100.0).round().clamp(50.0, 200.0) as u32;
@@ -431,12 +443,20 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Plac
     let complex = is_complex_script(&fragment.text) || fragment.direction == Direction::Rtl;
     let guard = if complex {
         advance + 10.0
-    } else if face.is_some() {
+    } else if natural.is_some() {
         (advance * 0.02).max(1.0)
     } else {
+        // Either no program backs the run, or the program has no glyph for one
+        // of its characters: the consumer will substitute, and the width it
+        // lands on is unknown.
         advance * 0.30 + 4.0
     };
-    let w = (advance + guard).max(1.0);
+    // The frame must also hold the text as the consumer will really set it:
+    // when the program measures wider than the source advance (kerning pairs
+    // the exporter does not apply), a frame sized to the source advance alone
+    // would wrap. `natural` is an upper bound — LibreOffice kerns on top of it —
+    // so covering it costs nothing but a slightly wider box.
+    let w = (advance + guard).max(natural.unwrap_or(0.0) + 1.0).max(1.0);
     let h = line_height.max(quad.height).max(1.0) + 1.0;
 
     // A right-to-left paragraph is right-aligned inside its frame, so the
