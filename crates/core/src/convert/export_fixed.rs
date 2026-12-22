@@ -49,7 +49,7 @@ const EMU_PER_PT: f64 = 12700.0;
 const TWIPS_PER_PT: f64 = 20.0;
 
 /// How a right-to-left fragment's text is written into its text box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RtlTextOrder {
     /// Write the fragment in its **drawn** (visual) order inside a left-to-right
     /// override (`U+202D … U+202C`). The page then renders exactly what the
@@ -57,6 +57,7 @@ pub enum RtlTextOrder {
     /// LibreOffice neither mirrors brackets nor keeps a mixed digit/Hebrew run in
     /// one piece, which costs words on a Hebrew form. The cost is that the text
     /// is stored visually, so a right-to-left line reads mirrored in an editor.
+    #[default]
     Visual,
     /// Write the fragment in the engine's **logical** order, marked right-to-left
     /// (`w:bidi` + `w:rtl`). Readable and editable, but the rendering depends on
@@ -64,12 +65,6 @@ pub enum RtlTextOrder {
     /// operation per direction level (which text extractors read as word breaks)
     /// and leaves brackets unmirrored.
     Logical,
-}
-
-impl Default for RtlTextOrder {
-    fn default() -> Self {
-        RtlTextOrder::Visual
-    }
 }
 
 /// Knobs of the fixed-layout export.
@@ -282,7 +277,7 @@ fn needs_picture(fragment: &Fragment, frame: &Frame) -> bool {
         return true;
     }
     let rot = fragment.rotation_deg.rem_euclid(360.0);
-    if !(rot < 0.01 || rot > 359.99) {
+    if (0.01..=359.99).contains(&rot) {
         return true;
     }
     if fragment.skew_x.abs() > 0.01 {
@@ -374,7 +369,7 @@ fn read_program(data: &[u8]) -> Option<ProgramInfo> {
         ),
         (None, None) => (0.905 * upem, 0.212 * upem, 0.0),
     };
-    let family = table(b"name").and_then(|t| family_from_name_table(t));
+    let family = table(b"name").and_then(family_from_name_table);
     Some(ProgramInfo {
         version,
         tables,
@@ -654,10 +649,10 @@ fn visual_order(raw: &str, scale_x: f64) -> String {
 }
 
 fn normal_blend(element: &TextElementInfo) -> bool {
-    match element.blend_mode.as_deref() {
-        None | Some("Normal") | Some("Compatible") => true,
-        _ => false,
-    }
+    matches!(
+        element.blend_mode.as_deref(),
+        None | Some("Normal") | Some("Compatible")
+    )
 }
 
 /// Whether a text element becomes an editable text box.
@@ -818,10 +813,10 @@ fn rotate_rgba(pixels: &[u8], w: u32, h: u32, rotation: i32) -> (u32, u32, Vec<u
 /// carry) is backed by the engine's bundled metric-compatible substitute when
 /// the family is one of the standard 14 — the same substitution every viewer
 /// performs, but pinned inside the package so the metrics are deterministic.
-fn build_faces(
-    doc: &Document,
-    pages: &[Page],
-) -> (Vec<Face>, BTreeMap<(String, String), Option<usize>>) {
+/// Family key → index of the face that serves it, when one does.
+type FaceIndex = BTreeMap<(String, String), Option<usize>>;
+
+fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
     let mut keys: Vec<(String, String)> = Vec::new();
     let mut family_of: BTreeMap<(String, String), String> = BTreeMap::new();
     for page in pages {
@@ -981,7 +976,7 @@ fn twips(points: f64) -> i64 {
 }
 
 fn hex_color(color: [f64; 3]) -> String {
-    let channel = |v: f64| ((v.clamp(0.0, 1.0) * 255.0).round() as u8).min(255);
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("{:02X}{:02X}{:02X}", channel(color[0]), channel(color[1]), channel(color[2]))
 }
 
