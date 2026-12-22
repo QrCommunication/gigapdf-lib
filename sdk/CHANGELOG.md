@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.21] - 2026-12-22
+
+### Fixed
+
+- An XLSX export validates against ECMA-376 again: an inline string no longer
+  carries the `xml:space` attribute the schema forbids on `CT_Rst`'s `<t>`.
+- An ODS export validates against OASIS RelaxNG again: a table now always
+  declares its columns before the first row.
+
 ## [0.127.20] - 2026-12-22
 
 ### Added

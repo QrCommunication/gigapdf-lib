@@ -15,6 +15,25 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.21] - 2026-12-22
+
+### Fixed
+
+- **An XLSX export validates against ECMA-376 again.** An inline string was
+  written as `<is><t xml:space="preserve">…</t></is>`, but `CT_Rst`'s `<t>` is an
+  `ST_Xstring` and the schema allows **no attribute** — the whole worksheet failed
+  XSD validation. The attribute is gone; Excel keeps an inline string verbatim
+  without it. Test: `xlsx_inline_string_carries_no_xml_space_attribute`.
+- **An ODS export validates against OASIS RelaxNG again.** ODF's `table:table`
+  requires `table:table-column+` **before** any row, and a sheet with no sized
+  column opened straight on `table:table-row` — `Expecting element
+  table-column-group, got table-row`. The writer now declares the columns the data
+  actually uses (styled where a width is known, bare otherwise). Test:
+  `ods_table_always_declares_a_column`.
+
+  Both violations had been fixed in 2026-06-25 and regressed; the conformance
+  gate (XLSX OPC+XSD, ODS ODF+RNG) was red on every commit since.
+
 ## [0.127.20] - 2026-12-22
 
 ### Added

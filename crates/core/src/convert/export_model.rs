@@ -4040,7 +4040,11 @@ fn xlsx_sheet_from_model(sheet: &Sheet, styler: &mut XlsxStyler) -> (String, Vec
                     let mut esc_t = String::new();
                     esc(t, &mut esc_t);
                     cells.push_str(&format!(
-                        "<c r=\"{r_ref}\"{s_attr} t=\"inlineStr\"><is><t xml:space=\"preserve\">{esc_t}</t></is></c>"
+                        // `CT_Rst`'s `<t>` is an `ST_Xstring`: the schema allows
+                        // NO attribute, so `xml:space="preserve"` made the whole
+                        // worksheet fail ECMA-376 validation. Excel keeps an
+                        // inline string verbatim without it.
+                        "<c r=\"{r_ref}\"{s_attr} t=\"inlineStr\"><is><t>{esc_t}</t></is></c>"
                     ));
                 }
             }
@@ -7929,6 +7933,14 @@ fn ods_sheet_from_model(
         }
         let cn = styler.column(*w);
         col_defs.push_str(&format!("<table:table-column table:style-name=\"{cn}\"/>"));
+    }
+    // ODF's `table:table` requires `table:table-column+` BEFORE any row, so a
+    // sheet with no sized column used to open straight on `table:table-row` and
+    // fail OASIS RelaxNG validation. Declare the columns the data actually uses.
+    let used = sheet.rows.iter().map(|r| r.cells.len()).max().unwrap_or(1).max(1);
+    let declared = col_defs.matches("<table:table-column").count();
+    for _ in declared..used {
+        col_defs.push_str("<table:table-column/>");
     }
 
     format!("<table:table table:name=\"{nm}\">{col_defs}{rows}</table:table>")
@@ -14992,6 +15004,47 @@ style:print-orientation=\"landscape\""
         assert!(
             !ws.contains("<cols>"),
             "no cols block for default widths: {ws}"
+        );
+    }
+
+    #[test]
+    fn xlsx_inline_string_carries_no_xml_space_attribute() {
+        // `CT_Rst`'s `<t>` is an `ST_Xstring` — the schema allows NO attribute,
+        // so `xml:space="preserve"` makes the whole worksheet fail ECMA-376
+        // validation. Excel keeps the text verbatim without it.
+        let sheet = Sheet {
+            name: "S".to_string(),
+            rows: vec![SheetRow {
+                cells: vec![SheetCell {
+                    value: CellValue::Text(" padded ".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let xlsx = xlsx_from_model(&sheet_doc(sheet));
+        let xml = String::from_utf8(entry(&xlsx, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        assert!(xml.contains("<is><t>"), "inline string emitted: {xml}");
+        assert!(
+            !xml.contains("<t xml:space"),
+            "`<t>` must carry no attribute: {xml}"
+        );
+    }
+
+    #[test]
+    fn ods_table_always_declares_a_column() {
+        // ODF's `table:table` requires `table:table-column+` before any row; a
+        // sheet with no explicit widths used to open on `table:table-row` and
+        // failed OASIS RelaxNG validation.
+        let ods = ods_from_model(&sheet_doc(ods_from_model_plain_sheet()));
+        let content = String::from_utf8(entry(&ods, "content.xml").unwrap()).unwrap();
+        let col = content.find("<table:table-column");
+        let row = content.find("<table:table-row");
+        assert!(col.is_some(), "a column must be declared: {content}");
+        assert!(
+            col.unwrap() < row.unwrap(),
+            "the column declaration precedes the first row: {content}"
         );
     }
 
