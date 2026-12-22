@@ -15,6 +15,37 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.18] - 2026-12-22
+
+### Fixed
+
+- **A filled form no longer exports blank.** An AcroForm field's value is painted
+  by its widget's `/AP /N` appearance stream and lives nowhere else, so extraction
+  — which stopped at the page content stream — never saw it: a filled cerfa came
+  back with every field empty. Each visible annotation's normal appearance is now
+  registered as a form XObject placed into its `/Rect` (BBox fitted, `/Matrix`
+  and `/R` applied, `/AS` state honoured, Hidden/NoView skipped), so
+  `page_text_elements`, `to_text`, the reconstructed model and every exporter
+  carry the values. Measured on a filled cerfa (`s3705_puma`): the surnames, the
+  NIR and the postal address come back, and DOCX, ODT and PPTX all contain them.
+
+- **A CFF font with more than 8189 BMP code points no longer maps every glyph to
+  `.notdef`.** `build_cmap` built the format 4 subtable's `segCountX2`,
+  `searchRange`, `rangeShift` and its u16 `length` in u16 arithmetic; past that
+  segment count the fields wrapped and the table came out corrupt, which strict
+  shapers reject wholesale. Such a font is now published as a format 12 subtable
+  alone — the only encoding that can describe the repertoire.
+
+- **A text string written as UTF-8 with no byte-order mark is no longer read as
+  WinAnsi.** `Résultat` came back as `RÃ©sultat` and Hebrew as `××××`.
+  Valid UTF-8 carrying a non-ASCII scalar now decodes as UTF-8; a genuine WinAnsi
+  string (invalid UTF-8) and a UTF-16BE string (BOM) are unchanged.
+
+- **An image's alternate text survives the Office → PDF path.** `office_to_pdf`
+  renders straight to HTML, so a figure's alt text was dropped and the tagged
+  output carried the generic `Figure` placeholder. The container's alt texts are
+  now stamped onto the tagged figures.
+
 ## [0.127.17] - 2026-12-22
 
 ### Fixed

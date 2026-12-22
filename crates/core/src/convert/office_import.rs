@@ -230,7 +230,59 @@ pub fn office_to_pdf_with_fonts(bytes: &[u8], host: &[ProvidedFont]) -> Option<V
 /// when a caller specifically needs it.
 pub fn office_to_pdf_opts(bytes: &[u8], host: &[ProvidedFont], tagged: bool) -> Option<Vec<u8>> {
     let pdf = office_render(bytes, host)?;
-    Some(if tagged { tag_office_pdf(pdf) } else { pdf })
+    if !tagged {
+        return Some(pdf);
+    }
+    // Carry the container's image alternate text into the tagged output: the
+    // model → PDF path already does (`pdf_from_model`), but the Office lowering
+    // renders straight to HTML, so without this a figure came back as the generic
+    // `Figure` placeholder and its alt text was lost on the round trip.
+    let alts = office_image_alts(bytes);
+    Some(tag_office_pdf_with_alts(pdf, &alts))
+}
+
+/// The image alternate texts of an Office container, in the order the renderer
+/// emits its figures. Empty for a container with no image alt text.
+fn office_image_alts(bytes: &[u8]) -> Vec<String> {
+    if bytes.len() >= 8 && bytes[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        return Vec::new();
+    }
+    let zip = read_zip(bytes);
+    let html = if zip.contains_key("word/document.xml") {
+        docx_html_parts(&zip).body
+    } else if zip.contains_key("ppt/presentation.xml") {
+        pptx_body_html(&zip)
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut rest = html.as_str();
+    while let Some(i) = rest.find("<img ") {
+        let tail = &rest[i..];
+        let end = tail.find('>').unwrap_or(tail.len());
+        let tag = &tail[..end];
+        if let Some(a) = tag.find("alt=\"") {
+            let value = &tag[a + 5..];
+            if let Some(q) = value.find('"') {
+                out.push(value[..q].to_string());
+            }
+        }
+        rest = &tail[end.min(tail.len())..];
+    }
+    out
+}
+
+/// Tag an Office-rendered PDF, stamping each figure's `/Alt` first.
+fn tag_office_pdf_with_alts(pdf: Vec<u8>, alts: &[String]) -> Vec<u8> {
+    let Ok(mut doc) = crate::Document::open(&pdf) else {
+        return pdf;
+    };
+    for (index, alt) in alts.iter().enumerate() {
+        if !alt.is_empty() {
+            let _ = doc.set_figure_alt(index, alt);
+        }
+    }
+    doc.to_tagged(false)
 }
 
 /// Render an Office container to an **untagged** styled PDF (the raw baseline the
@@ -23705,6 +23757,10 @@ mod tests {
             "no other footer part is stacked on it: {footer}"
         );
     }
+
+
+
+
 
     fn build_docx(
         document_xml: &str,

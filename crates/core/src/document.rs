@@ -5871,15 +5871,163 @@ impl Document {
     /// **not** line up with the top-level op stream — never feed them to the
     /// index-based mutation APIs (use [`page_elements`](Self::page_elements) for
     /// that). Nested elements collapse their `op_start`/`op_end` onto the `Do`.
+    /// Register each **visible** annotation's normal appearance stream as a
+    /// synthetic form XObject and append the operators that paint it, so an
+    /// annotation's content — above all a filled AcroForm field's value — is
+    /// extracted exactly like page content.
+    ///
+    /// A viewer draws a widget by fitting the appearance form's `/BBox`
+    /// (transformed by its own `/Matrix`, then by the `/R` rotation) into the
+    /// annotation's `/Rect`; this reproduces that placement so the extracted runs
+    /// land where the value is painted. Hidden (`/F` bit 2) and NoView (bit 6)
+    /// annotations are skipped, as are appearances with a degenerate box.
+    fn append_annotation_forms(
+        &self,
+        page_no: u32,
+        forms: &mut BTreeMap<Vec<u8>, content::FormXObject>,
+        content: &mut Vec<u8>,
+    ) {
+        let Ok(page) = self.page_dict(page_no) else {
+            return;
+        };
+        let Some(annots) = page
+            .get(b"Annots")
+            .map(|o| self.resolve(o))
+            .and_then(Object::as_array)
+            .map(<[Object]>::to_vec)
+        else {
+            return;
+        };
+        if annots.is_empty() {
+            return;
+        }
+        let page_res = page
+            .get(b"Resources")
+            .map(|o| self.resolve(o))
+            .and_then(Object::as_dict)
+            .cloned()
+            .unwrap_or_default();
+        for (i, item) in annots.iter().enumerate() {
+            let Some(dict) = self.resolve(item).as_dict() else {
+                continue;
+            };
+            let flags = dict
+                .get(b"F")
+                .map(|o| self.resolve(o).as_i64())
+                .unwrap_or(Some(0))
+                .unwrap_or(0);
+            // Hidden (bit 2) and NoView (bit 6) annotations are never painted.
+            if flags & (2 | 32) != 0 {
+                continue;
+            }
+            let Some(form_id) = self.annotation_appearance_id(dict) else {
+                continue;
+            };
+            let Some(stream) = self.objects.get(&form_id).and_then(Object::as_stream) else {
+                continue;
+            };
+            let Some(rect) = dict
+                .get(b"Rect")
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_array)
+                .map(|items| {
+                    let v: Vec<f64> = items
+                        .iter()
+                        .take(4)
+                        .filter_map(|o| self.resolve(o).as_f64())
+                        .collect();
+                    v
+                })
+                .filter(|v| v.len() == 4)
+                .map(|v| self.normalized_rect([v[0], v[1], v[2], v[3]]))
+            else {
+                continue;
+            };
+            let rect_w = rect[2] - rect[0];
+            let rect_h = rect[3] - rect[1];
+            if !(rect_w.is_finite() && rect_h.is_finite() && rect_w > 0.0 && rect_h > 0.0) {
+                continue;
+            }
+            let Ok(body) = decode_stream(stream) else {
+                continue;
+            };
+            let own_res = stream
+                .dict
+                .get(b"Resources")
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_dict);
+            let bbox = self.read_bbox(&stream.dict);
+            let rotation = stream
+                .dict
+                .get(b"R")
+                .map(|o| self.resolve(o).as_i64())
+                .unwrap_or(Some(0))
+                .unwrap_or(0);
+            let rot = match rotation.rem_euclid(360) {
+                90 => content::PageMatrix::new(0.0, 1.0, -1.0, 0.0, 0.0, 0.0),
+                180 => content::PageMatrix::new(-1.0, 0.0, 0.0, -1.0, 0.0, 0.0),
+                270 => content::PageMatrix::new(0.0, -1.0, 1.0, 0.0, 0.0, 0.0),
+                _ => content::PageMatrix::IDENTITY,
+            };
+            let form_matrix = self.form_matrix(&stream.dict).then(&rot);
+            // Transformed BBox → fit into the annotation's /Rect (centre-aligned,
+            // the default when the appearance declares no rotation alignment).
+            let (bx0, by0) = (bbox[0].min(bbox[2]), bbox[1].min(bbox[3]));
+            let (bx1, by1) = (bbox[0].max(bbox[2]), bbox[1].max(bbox[3]));
+            let mut tx0 = f64::INFINITY;
+            let mut ty0 = f64::INFINITY;
+            let mut tx1 = f64::NEG_INFINITY;
+            let mut ty1 = f64::NEG_INFINITY;
+            for (x, y) in [(bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1)] {
+                let (px, py) = form_matrix.apply(x, y);
+                tx0 = tx0.min(px);
+                ty0 = ty0.min(py);
+                tx1 = tx1.max(px);
+                ty1 = ty1.max(py);
+            }
+            let bw = tx1 - tx0;
+            let bh = ty1 - ty0;
+            if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
+                continue;
+            }
+            let sx = rect_w / bw;
+            let sy = rect_h / bh;
+            let ox = rect[0] + (rect_w - bw * sx) / 2.0;
+            let oy = rect[1] + (rect_h - bh * sy) / 2.0;
+            let fit = content::PageMatrix::new(sx, 0.0, 0.0, sy, ox - tx0 * sx, oy - ty0 * sy);
+            let name = format!("GpAnnot{i}");
+            let key = name.clone().into_bytes();
+            if forms.contains_key(&key) {
+                continue;
+            }
+            forms.insert(
+                key,
+                content::FormXObject {
+                    content: body,
+                    fns: self.form_font_decoders(own_res, &page_res),
+                    styles: self.form_font_styles(own_res, &page_res),
+                    matrix: form_matrix.then(&fit),
+                    bbox: Some(bbox),
+                    ref_id: Some(form_id),
+                },
+            );
+            content.extend_from_slice(format!("\nq /{name} Do Q\n").as_bytes());
+        }
+    }
+
     pub fn page_elements_deep(&self, page_no: u32) -> Result<Vec<ContentElement>> {
-        let content = self.page_content(page_no)?;
+        let mut content = self.page_content(page_no)?;
         let fonts = self.page_font_decoders(page_no);
         // Page-scope font styles (family/bold/italic + raw `/BaseFont`) so each
         // top-level text run is styled against the page's `/Font`; form-XObject
         // runs are styled against the form's own table, carried on the form.
         let styles = self.page_font_styles(page_no);
         let gstate_alpha = self.page_gstate_alpha(page_no);
-        let forms = self.page_form_xobjects(page_no);
+        let mut forms = self.page_form_xobjects(page_no);
+        // Annotation appearance streams are painted by every viewer, so they
+        // belong to the page's visible content — a filled AcroForm field's value
+        // lives nowhere else.
+        self.append_annotation_forms(page_no, &mut forms, &mut content);
         // Resolve `cs`/`scn` named fill spaces (Separation/DeviceN tints,
         // ICCBased `/N`, Indexed) against this page's `/Resources /ColorSpace`,
         // through the same machinery the rasterizer and vector layer use, so each
@@ -45075,6 +45223,36 @@ mod tests {
                     "standalone shading pixel ({x},{y}) channel {channel}: got {actual:?}, expected {expected:?}"
                 );
             }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod probe_batch {
+    use super::*;
+
+    #[test]
+    fn probe_fid() {
+        let path = std::env::var("GIGAPDF_SRC_PDF").unwrap_or_default();
+        if path.is_empty() { return; }
+        let bytes = std::fs::read(&path).unwrap();
+        let src = Document::open(&bytes).unwrap();
+        let words = |t: &str| -> Vec<String> {
+            t.split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect()
+        };
+        let a = words(&src.to_text());
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for w in &a { *counts.entry(w.clone()).or_default() += 1; }
+        for (label, office) in [("docx", src.to_docx()), ("pptx", src.to_pptx()), ("odt", src.to_odt())] {
+            let pdf = crate::convert::office_import::office_to_pdf(&office).unwrap();
+            let out = Document::open(&pdf).unwrap();
+            let b = words(&out.to_text());
+            let mut m = counts.clone();
+            let mut inter = 0usize;
+            for w in &b { if let Some(v) = m.get_mut(w) { if *v > 0 { *v -= 1; inter += 1; } } }
+            println!("[fid] {label}: {:.1}%", 100.0 * inter as f64 / a.len().max(1) as f64);
         }
     }
 }

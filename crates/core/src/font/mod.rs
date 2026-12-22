@@ -143,7 +143,8 @@ pub fn encode_winansi(text: &str) -> Vec<u8> {
 }
 
 /// Decode a PDF *text string* (ISO 32000-1 §7.9.2.2): UTF-16BE when it starts
-/// with the `FE FF` byte-order mark, otherwise WinAnsi/PDFDocEncoding.
+/// with the `FE FF` byte-order mark, otherwise UTF-8 when the bytes form valid
+/// UTF-8 carrying a non-ASCII scalar, otherwise WinAnsi/PDFDocEncoding.
 pub fn decode_pdf_text(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let mut out = String::new();
@@ -167,6 +168,17 @@ pub fn decode_pdf_text(bytes: &[u8]) -> String {
             }
         }
         out
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        // A producer may write a text string as **UTF-8** with no byte-order
+        // mark. Decoding it as WinAnsi yields mojibake — `Résultat` becomes
+        // `RÃ©sultat` and Hebrew becomes `×××`. Valid UTF-8 that carries a
+        // multi-byte sequence is not WinAnsi in practice, so it wins; pure ASCII
+        // decodes identically either way.
+        if text.chars().any(|c| c as u32 > 0x7F) {
+            text.to_string()
+        } else {
+            decode_winansi(bytes)
+        }
     } else {
         decode_winansi(bytes)
     }
@@ -231,5 +243,33 @@ mod tests {
     fn pdf_text_roundtrip_ascii_and_unicode() {
         assert_eq!(decode_pdf_text(&encode_pdf_text("ascii é")), "ascii é");
         assert_eq!(decode_pdf_text(&encode_pdf_text("日本語")), "日本語");
+    }
+}
+
+#[cfg(test)]
+mod utf8_text_tests {
+    use super::*;
+
+    /// A UTF-8 text string (no BOM) must not be read as WinAnsi: that turns
+    /// `Résultat` into `RÃ©sultat` and Hebrew into `×××`.
+    #[test]
+    fn utf8_text_string_is_decoded_as_utf8() {
+        let bytes = "Résultat".as_bytes();
+        assert_eq!(decode_pdf_text(bytes), "Résultat");
+        let hebrew = "\u{05D7}\u{05DC}\u{05D1}".as_bytes();
+        assert_eq!(decode_pdf_text(hebrew), "\u{05D7}\u{05DC}\u{05D1}");
+    }
+
+    /// A genuine WinAnsi string (single high bytes) still decodes as WinAnsi.
+    #[test]
+    fn winansi_text_string_is_still_winansi() {
+        // 0xE9 is `é` in WinAnsi and an invalid UTF-8 lead byte on its own.
+        assert_eq!(decode_pdf_text(&[0x52, 0xE9, 0x73]), "Rés");
+    }
+
+    #[test]
+    fn utf16_text_string_still_wins() {
+        let bytes = [0xFE, 0xFF, 0x00, 0x52];
+        assert_eq!(decode_pdf_text(&bytes), "R");
     }
 }

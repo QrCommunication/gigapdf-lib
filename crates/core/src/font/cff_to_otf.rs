@@ -547,52 +547,66 @@ pub(crate) fn build_cmap(pairs: &[(u32, u16)]) -> Vec<u8> {
     sorted.sort_by_key(|&(cp, _)| cp);
     sorted.dedup_by_key(|&mut (cp, _)| cp);
 
-    let mut ends: Vec<u16> = Vec::new();
-    let mut starts: Vec<u16> = Vec::new();
-    let mut deltas: Vec<i16> = Vec::new();
-    for &(cp, gid) in &sorted {
-        let c = cp as u16;
-        ends.push(c);
-        starts.push(c);
-        deltas.push((gid as i32 - c as i32) as i16);
-    }
-    ends.push(0xFFFF);
-    starts.push(0xFFFF);
-    deltas.push(1);
-
-    let seg_count = ends.len() as u16;
-    let seg_x2 = seg_count * 2;
-    let max_pow2 = 15u16 - seg_count.leading_zeros() as u16;
-    let search_range = (1u16 << max_pow2) * 2;
-    let entry_selector = max_pow2;
-    let range_shift = seg_x2 - search_range;
+    // A format 4 subtable measures 16 + 8·segCount bytes and stores its length in
+    // a u16, so it tops out at 8189 segments (the mandatory 0xFFFF terminator
+    // included); its `segCountX2`/`searchRange`/`rangeShift` fields are u16 too.
+    // A larger BMP repertoire simply cannot be expressed in format 4 — building
+    // one wrapped those fields and produced a table every shaper rejects, which
+    // silently turned the whole font into `.notdef`. Such a font is published as a
+    // format 12 subtable alone.
+    let seg_count = sorted.len() + 1;
+    let format4_fits = 16 + 8 * seg_count <= 0xFFFF;
 
     let mut sub = Vec::new();
-    sub.extend_from_slice(&4u16.to_be_bytes()); // format
-    let length_pos = sub.len();
-    sub.extend_from_slice(&0u16.to_be_bytes()); // length (patched)
-    sub.extend_from_slice(&0u16.to_be_bytes()); // language
-    sub.extend_from_slice(&seg_x2.to_be_bytes());
-    sub.extend_from_slice(&search_range.to_be_bytes());
-    sub.extend_from_slice(&entry_selector.to_be_bytes());
-    sub.extend_from_slice(&range_shift.to_be_bytes());
-    for &e in &ends {
-        sub.extend_from_slice(&e.to_be_bytes());
-    }
-    sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
-    for &s in &starts {
-        sub.extend_from_slice(&s.to_be_bytes());
-    }
-    for &d in &deltas {
-        sub.extend_from_slice(&d.to_be_bytes());
-    }
-    for _ in 0..seg_count {
-        sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset (all 0 → use delta)
-    }
-    let len = sub.len() as u16;
-    sub[length_pos..length_pos + 2].copy_from_slice(&len.to_be_bytes());
+    if format4_fits {
+        let mut ends: Vec<u16> = Vec::new();
+        let mut starts: Vec<u16> = Vec::new();
+        let mut deltas: Vec<i16> = Vec::new();
+        for &(cp, gid) in &sorted {
+            let c = cp as u16;
+            ends.push(c);
+            starts.push(c);
+            deltas.push((gid as i32 - c as i32) as i16);
+        }
+        ends.push(0xFFFF);
+        starts.push(0xFFFF);
+        deltas.push(1);
 
-    if !pairs.iter().any(|&(cp, _)| cp > 0xFFFF) {
+        let seg_count = seg_count as u16;
+        let seg_x2 = seg_count * 2;
+        let max_pow2 = 15u16 - seg_count.leading_zeros() as u16;
+        let search_range = (1u16 << max_pow2) * 2;
+        let entry_selector = max_pow2;
+        let range_shift = seg_x2 - search_range;
+
+        sub.extend_from_slice(&4u16.to_be_bytes()); // format
+        let length_pos = sub.len();
+        sub.extend_from_slice(&0u16.to_be_bytes()); // length (patched)
+        sub.extend_from_slice(&0u16.to_be_bytes()); // language
+        sub.extend_from_slice(&seg_x2.to_be_bytes());
+        sub.extend_from_slice(&search_range.to_be_bytes());
+        sub.extend_from_slice(&entry_selector.to_be_bytes());
+        sub.extend_from_slice(&range_shift.to_be_bytes());
+        for &e in &ends {
+            sub.extend_from_slice(&e.to_be_bytes());
+        }
+        sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+        for &s in &starts {
+            sub.extend_from_slice(&s.to_be_bytes());
+        }
+        for &d in &deltas {
+            sub.extend_from_slice(&d.to_be_bytes());
+        }
+        for _ in 0..seg_count {
+            sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset (all 0 → use delta)
+        }
+        let len = sub.len() as u16;
+        sub[length_pos..length_pos + 2].copy_from_slice(&len.to_be_bytes());
+    }
+
+    let needs_format12 = !format4_fits || pairs.iter().any(|&(cp, _)| cp > 0xFFFF);
+
+    if !needs_format12 {
         // cmap header + one encoding record (platform 3, encoding 1) → subtable.
         let mut t = Vec::new();
         t.extend_from_slice(&0u16.to_be_bytes()); // version
@@ -624,7 +638,19 @@ pub(crate) fn build_cmap(pairs: &[(u32, u16)]) -> Vec<u8> {
     }
 
     // cmap header + two encoding records — (3,1) format 4 then (3,10) format 12,
-    // in the spec-mandated ascending platform/encoding order.
+    // in the spec-mandated ascending platform/encoding order. When the BMP
+    // repertoire does not fit a format 4 subtable, only the (3,10) record is
+    // emitted: a truncated format 4 would be worse than none.
+    if !format4_fits {
+        let mut t = Vec::new();
+        t.extend_from_slice(&0u16.to_be_bytes()); // version
+        t.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        t.extend_from_slice(&3u16.to_be_bytes()); // platformID (3,10)
+        t.extend_from_slice(&10u16.to_be_bytes());
+        t.extend_from_slice(&12u32.to_be_bytes()); // offset (4 + 8)
+        t.extend_from_slice(&sub12);
+        return t;
+    }
     let header = 4u32 + 2 * 8;
     let mut t = Vec::new();
     t.extend_from_slice(&0u16.to_be_bytes()); // version
@@ -965,6 +991,31 @@ mod tests {
         assert_eq!(u16::from_be_bytes([t[6], t[7]]), 1, "encoding 1");
         let off = u32::from_be_bytes([t[8], t[9], t[10], t[11]]) as usize;
         assert_eq!(u16::from_be_bytes([t[off], t[off + 1]]), 4, "format 4");
+    }
+
+    /// A format 4 subtable is 16 + 8·segCount bytes and its `length` is a u16, so
+    /// it cannot describe more than 8189 segments; `segCountX2` overflows u16 even
+    /// earlier in the arithmetic. A font whose BMP repertoire exceeds that must be
+    /// published as a format 12 subtable alone — before, the overflow wrapped and
+    /// the table came out corrupt, so every glyph fell back to `.notdef`.
+    #[test]
+    fn build_cmap_falls_back_to_format12_when_format4_cannot_hold_the_repertoire() {
+        for count in [9_000usize, 40_000usize] {
+            let pairs: Vec<(u32, u16)> = (0..count).map(|i| (i as u32, (i % 65535) as u16)).collect();
+            let t = build_cmap(&pairs);
+            assert_eq!(u16::from_be_bytes([t[2], t[3]]), 1, "one encoding record ({count})");
+            assert_eq!(u16::from_be_bytes([t[4], t[5]]), 3, "platform 3");
+            assert_eq!(u16::from_be_bytes([t[6], t[7]]), 10, "encoding 10 only ({count})");
+            let off = u32::from_be_bytes([t[8], t[9], t[10], t[11]]) as usize;
+            assert_eq!(u16::from_be_bytes([t[off], t[off + 1]]), 12, "format 12 ({count})");
+            let n_groups = u32::from_be_bytes([
+                t[off + 12],
+                t[off + 13],
+                t[off + 14],
+                t[off + 15],
+            ]);
+            assert_eq!(n_groups as usize, count, "every code point keeps a group ({count})");
+        }
     }
 
     #[test]
