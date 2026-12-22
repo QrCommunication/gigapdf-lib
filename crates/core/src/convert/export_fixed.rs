@@ -100,21 +100,21 @@ impl Default for FixedLayoutOptions {
 /// A page's **displayed** frame: the `/MediaBox` plus the `/Rotate` a viewer
 /// applies to it.
 #[derive(Debug, Clone, Copy)]
-struct Frame {
-    left: f64,
-    bottom: f64,
+pub(crate) struct Frame {
+    pub(crate) left: f64,
+    pub(crate) bottom: f64,
     /// Media-box extents (unrotated).
-    w: f64,
-    h: f64,
+    pub(crate) w: f64,
+    pub(crate) h: f64,
     /// `/Rotate` normalized to 0/90/180/270 — the viewer's clockwise rotation.
-    rotation: i32,
+    pub(crate) rotation: i32,
     /// Displayed size (swapped for 90°/270°).
-    width: f64,
-    height: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 impl Frame {
-    fn new(media: [f64; 4], rotation: i32) -> Frame {
+    pub(crate) fn new(media: [f64; 4], rotation: i32) -> Frame {
         let left = media[0];
         let bottom = media[1];
         let w = (media[2] - media[0]).abs();
@@ -127,7 +127,7 @@ impl Frame {
     /// A page-space point (origin bottom-left) → displayed space (origin
     /// top-left, y down). Mirrors the rasterizer's device mapping followed by a
     /// clockwise `/Rotate` of the picture.
-    fn point(&self, x: f64, y: f64) -> (f64, f64) {
+    pub(crate) fn point(&self, x: f64, y: f64) -> (f64, f64) {
         let dx = x - self.left;
         let dy = self.bottom + self.h - y;
         match self.rotation {
@@ -139,7 +139,7 @@ impl Frame {
     }
 
     /// A page-space direction (y up) → displayed direction (y down).
-    fn direction(&self, dx: f64, dy: f64) -> (f64, f64) {
+    pub(crate) fn direction(&self, dx: f64, dy: f64) -> (f64, f64) {
         match self.rotation {
             90 => (dy, dx),
             180 => (-dx, dy),
@@ -153,24 +153,24 @@ impl Frame {
 
 /// One positioned piece of text to place as a text box.
 #[derive(Debug, Clone)]
-struct Fragment {
-    text: String,
+pub(crate) struct Fragment {
+    pub(crate) text: String,
     /// Page-space box (origin bottom-left), as the engine reports it.
-    bounds: Bounds,
-    size: f64,
-    font_key: (String, String),
-    fallback_family: String,
-    bold: bool,
-    italic: bool,
-    color: [f64; 3],
-    rotation_deg: f64,
-    scale_x: f64,
-    scale_y: f64,
-    skew_x: f64,
-    direction: Direction,
+    pub(crate) bounds: Bounds,
+    pub(crate) size: f64,
+    pub(crate) font_key: (String, String),
+    pub(crate) fallback_family: String,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) color: [f64; 3],
+    pub(crate) rotation_deg: f64,
+    pub(crate) scale_x: f64,
+    pub(crate) scale_y: f64,
+    pub(crate) skew_x: f64,
+    pub(crate) direction: Direction,
     /// The fragment is written in drawn order inside an LRO override, so it must
     /// be laid out left-to-right (no `w:bidi`, no `w:rtl`).
-    force_ltr: bool,
+    pub(crate) force_ltr: bool,
 }
 
 /// A fragment's text frame: the pen origin **on the baseline**, the unit vectors
@@ -178,18 +178,18 @@ struct Fragment {
 /// how much of that height sits below the baseline (the engine's frame spans
 /// `[baseline − 0.2·size, baseline + size]`).
 #[derive(Debug, Clone, Copy)]
-struct Quad {
-    origin: (f64, f64),
-    dir: (f64, f64),
-    up: (f64, f64),
-    advance: f64,
-    height: f64,
-    descender: f64,
+pub(crate) struct Quad {
+    pub(crate) origin: (f64, f64),
+    pub(crate) dir: (f64, f64),
+    pub(crate) up: (f64, f64),
+    pub(crate) advance: f64,
+    pub(crate) height: f64,
+    pub(crate) descender: f64,
 }
 
 impl Quad {
     /// The four corners of the fragment's text frame, in page space.
-    fn corners(&self) -> [(f64, f64); 4] {
+    pub(crate) fn corners(&self) -> [(f64, f64); 4] {
         let (ox, oy) = self.origin;
         let (dx, dy) = self.dir;
         let (ux, uy) = self.up;
@@ -214,7 +214,7 @@ impl Quad {
 /// axis-aligned hull of the rotated frame: with the frame height known
 /// (`1.2 · size`), the advance follows from the hull's width or height, and the
 /// origin from the hull centre.
-fn quad_of(bounds: &Bounds, size: f64, rotation_deg: f64) -> Quad {
+pub(crate) fn quad_of(bounds: &Bounds, size: f64, rotation_deg: f64) -> Quad {
     let upright = rotation_deg.abs() < 0.01 || (rotation_deg.abs() - 180.0).abs() < 0.01;
     if upright {
         // A 180° run is drawn upside down: the baseline sits at the top of the
@@ -307,6 +307,25 @@ struct Face {
     ascent: f64,
     descent: f64,
     line_gap: f64,
+}
+
+/// One font program a fragment's text style will reference: the **plain**
+/// (unobfuscated) sfnt, renamed so two subsets of the same family never fight
+/// over one slot. ODF embeds it as-is in `Fonts/`; the DOCX writer obfuscates it
+/// into `word/fonts/fontN.odttf`.
+#[derive(Debug, Clone)]
+pub(crate) struct FaceProgram {
+    /// The name written in the text style's `style:font-name` (ODF) or
+    /// `w:rFonts` (DOCX) — unique per program.
+    pub(crate) family: String,
+    /// The plain sfnt bytes.
+    pub(crate) bytes: Vec<u8>,
+    /// `"truetype"` or `"otf"` — the container the program really is.
+    pub(crate) format: &'static str,
+    /// Vertical metrics in **em units** (hhea, falling back to OS/2).
+    pub(crate) ascent: f64,
+    pub(crate) descent: f64,
+    pub(crate) line_gap: f64,
 }
 
 /// Vertical metrics in em units, plus the family name, of an sfnt program.
@@ -491,14 +510,14 @@ fn rebuild_with_family(program: &ProgramInfo, family: &str) -> Vec<u8> {
 
 /// One exported page: its displayed frame, its background picture and its
 /// fragments.
-struct Page {
-    frame: Frame,
-    background: Vec<u8>,
-    fragments: Vec<Fragment>,
+pub(crate) struct Page {
+    pub(crate) frame: Frame,
+    pub(crate) background: Vec<u8>,
+    pub(crate) fragments: Vec<Fragment>,
 }
 
 /// Build the export model of every page.
-fn collect_pages(doc: &Document, options: &FixedLayoutOptions) -> Vec<Page> {
+pub(crate) fn collect_pages(doc: &Document, options: &FixedLayoutOptions) -> Vec<Page> {
     let mut pages = Vec::new();
     let count = doc.page_count() as u32;
     for page_no in 1..=count {
@@ -816,7 +835,7 @@ fn rotate_rgba(pixels: &[u8], w: u32, h: u32, rotation: i32) -> (u32, u32, Vec<u
 /// Family key → index of the face that serves it, when one does.
 type FaceIndex = BTreeMap<(String, String), Option<usize>>;
 
-fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
+pub(crate) fn build_face_programs(doc: &Document, pages: &[Page]) -> (Vec<FaceProgram>, FaceIndex) {
     let mut keys: Vec<(String, String)> = Vec::new();
     let mut family_of: BTreeMap<(String, String), String> = BTreeMap::new();
     for page in pages {
@@ -841,7 +860,7 @@ fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
         extracted_by_id.insert(request.0.clone(), program);
     }
 
-    let mut faces: Vec<Face> = Vec::new();
+    let mut faces: Vec<FaceProgram> = Vec::new();
     let mut used_names: BTreeSet<String> = BTreeSet::new();
     let mut by_key: BTreeMap<(String, String), Option<usize>> = BTreeMap::new();
     let mut bundled_index: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -886,14 +905,11 @@ fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
         }
         used_names.insert(family.to_ascii_lowercase());
         let patched = rebuild_with_family(&info, &family);
-        let (guid, key_bytes) = crate::convert::export_model::docx_font_key(&patched);
-        let obfuscated = crate::convert::office_import::deobfuscate_odttf(&patched, &key_bytes);
         let index = faces.len();
-        faces.push(Face {
+        faces.push(FaceProgram {
             family,
-            bytes: obfuscated,
-            guid,
-            part: String::new(),
+            bytes: patched,
+            format,
             ascent: info.ascent / info.upem,
             descent: info.descent / info.upem,
             line_gap: info.line_gap / info.upem,
@@ -903,9 +919,33 @@ fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
         }
         by_key.insert(key.clone(), Some(index));
     }
-    for (i, face) in faces.iter_mut().enumerate() {
-        face.part = format!("fonts/font{}.odttf", i + 1);
-    }
+    (faces, by_key)
+}
+
+/// The DOCX flavour of [`build_face_programs`]: every program obfuscated the way
+/// Word expects it (`word/fonts/fontN.odttf` + the `w:fontKey` GUID).
+fn build_faces(
+    doc: &Document,
+    pages: &[Page],
+) -> (Vec<Face>, BTreeMap<(String, String), Option<usize>>) {
+    let (programs, by_key) = build_face_programs(doc, pages);
+    let faces = programs
+        .into_iter()
+        .enumerate()
+        .map(|(i, program)| {
+            let (guid, key_bytes) = crate::convert::export_model::docx_font_key(&program.bytes);
+            let bytes = crate::convert::office_import::deobfuscate_odttf(&program.bytes, &key_bytes);
+            Face {
+                family: program.family,
+                bytes,
+                guid,
+                part: format!("fonts/font{}.odttf", i + 1),
+                ascent: program.ascent,
+                descent: program.descent,
+                line_gap: program.line_gap,
+            }
+        })
+        .collect();
     (faces, by_key)
 }
 

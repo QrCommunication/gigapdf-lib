@@ -11494,6 +11494,48 @@ impl Document {
         crate::convert::export_model::odt_from_model(&self.reconstruct_model())
     }
 
+    /// Convert the document to a **fixed-layout** OpenDocument Text (`.odt`):
+    /// one page per source page at the source page size with zero margins, the
+    /// page rendered without its text as the background picture, and one
+    /// positioned, editable text box per text fragment at the fragment's exact
+    /// box — the 1:1 counterpart of [`to_odt`](Self::to_odt), which rebuilds
+    /// flowing paragraphs and drops the page geometry.
+    ///
+    /// See [`crate::convert::export_fixed_odf`] for the measured layout laws
+    /// (baseline inside a text box, insets, wrapping, page size) and
+    /// [`crate::convert::export_fixed`] for what is placed, what is painted into
+    /// the picture instead and the knobs in
+    /// [`FixedLayoutOptions`](crate::convert::export_fixed::FixedLayoutOptions).
+    pub fn to_odt_fixed(&self) -> Vec<u8> {
+        crate::convert::export_fixed_odf::odt_from_document(self, &Default::default())
+    }
+
+    /// [`to_odt_fixed`](Self::to_odt_fixed) with explicit options (background
+    /// resolution, whether form-field appearances stay in the picture…).
+    pub fn to_odt_fixed_with_options(
+        &self,
+        options: &crate::convert::export_fixed::FixedLayoutOptions,
+    ) -> Vec<u8> {
+        crate::convert::export_fixed_odf::odt_from_document(self, options)
+    }
+
+    /// Convert the document to a **fixed-layout** OpenDocument Presentation
+    /// (`.odp`): one slide per source page at the source page size, the page
+    /// rendered without its text as the background picture, and one positioned,
+    /// editable text box per text fragment at the fragment's exact box — the 1:1
+    /// counterpart of [`to_odp`](Self::to_odp).
+    pub fn to_odp_fixed(&self) -> Vec<u8> {
+        crate::convert::export_fixed_odf::odp_from_document(self, &Default::default())
+    }
+
+    /// [`to_odp_fixed`](Self::to_odp_fixed) with explicit options.
+    pub fn to_odp_fixed_with_options(
+        &self,
+        options: &crate::convert::export_fixed::FixedLayoutOptions,
+    ) -> Vec<u8> {
+        crate::convert::export_fixed_odf::odp_from_document(self, options)
+    }
+
     /// Convert the document to an editable Word document (`.docx`) via the
     /// reconstructed model — flowing `<w:p>` paragraphs with styled runs, real
     /// `<w:tbl>` tables, list numbering, section geometry, header/footer —

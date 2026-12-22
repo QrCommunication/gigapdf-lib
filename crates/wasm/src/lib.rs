@@ -4181,6 +4181,31 @@ pub extern "C" fn gp_to_docx_fixed(handle: *const Document, out_len: *mut usize)
     }
 }
 
+/// Convert to a **fixed-layout** OpenDocument Text (`.odt`): one page per source
+/// page at the source page size, the page rendered without its text as the
+/// background picture, and one positioned, editable text box per text fragment
+/// at the fragment's exact box. The 1:1 counterpart of `gp_to_odt`, which
+/// rebuilds flowing paragraphs and drops the page geometry.
+#[no_mangle]
+pub extern "C" fn gp_to_odt_fixed(handle: *const Document, out_len: *mut usize) -> *mut u8 {
+    match unsafe { handle.as_ref() } {
+        Some(doc) => unsafe { bytes_into_host(doc.to_odt_fixed(), out_len) },
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Convert to a **fixed-layout** OpenDocument Presentation (`.odp`): one slide
+/// per source page at the source page size, the page rendered without its text
+/// as the background picture, and one positioned, editable text box per text
+/// fragment at the fragment's exact box. The 1:1 counterpart of `gp_to_odp`.
+#[no_mangle]
+pub extern "C" fn gp_to_odp_fixed(handle: *const Document, out_len: *mut usize) -> *mut u8 {
+    match unsafe { handle.as_ref() } {
+        Some(doc) => unsafe { bytes_into_host(doc.to_odp_fixed(), out_len) },
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Convert to an editable PowerPoint presentation (`.pptx`).
 #[no_mangle]
 pub extern "C" fn gp_to_pptx(handle: *const Document, out_len: *mut usize) -> *mut u8 {

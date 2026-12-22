@@ -21,6 +21,7 @@ pub(crate) mod chart_surface;
 pub mod csv_import;
 mod escher;
 pub mod export_fixed;
+pub mod export_fixed_odf;
 pub mod export_model;
 pub mod grids;
 pub mod import;
