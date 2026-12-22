@@ -4,6 +4,23 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.19] - 2026-12-22
+
+### Fixed
+
+- A filled form no longer exports blank: an AcroForm field's value is painted by
+  its widget's `/AP /N` appearance stream and lives nowhere else, so extraction
+  never saw it. Each visible annotation's normal appearance is now extracted and
+  placed into its `/Rect`, so `pageTextElements`, `toText`, the reconstructed
+  model and every exporter carry the values.
+- A CFF font with more than 8189 BMP code points no longer produces a corrupt
+  `cmap` (every glyph fell back to `.notdef`); such a font is published as a
+  format 12 subtable alone.
+- A text string written as UTF-8 with no byte-order mark is no longer read as
+  WinAnsi (`Résultat` → `RÃ©sultat`).
+- An image's alternate text survives the Office → PDF path.
+- An embedded DOCX font is now referenced from `document.xml.rels`.
+
 ## [0.127.17] - 2026-12-22
 
 ### Fixed
