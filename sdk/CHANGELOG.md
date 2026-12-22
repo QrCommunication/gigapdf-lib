@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.23] - 2026-12-22
+
+### Removed
+
+- Reverts the 0.127.22 table fallback, which could never run: `build_table` never
+  returns `None` for a planned table.
+
 ## [0.127.22] - 2026-12-22
 
 ### Fixed

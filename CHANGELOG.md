@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.23] - 2026-12-22
+
+### Removed
+
+- **Reverts the 0.127.22 table fallback: it was dead code.** `build_table` has a
+  single `return None`, guarded by `n_cols == 0 || n_rows == 0`, and both
+  production planners refuse to emit a plan with fewer than two column or two
+  row edges — so it never returns `None` for a planned table and the fallback
+  could not run. 0.127.22 shipped it without a test precisely because no fixture
+  triggered it; the reason was that no input can. The 3 732 tests, the clippy
+  gate and the conformance gate are green.
+
 ## [0.127.22] - 2026-12-22
 
 ### Fixed

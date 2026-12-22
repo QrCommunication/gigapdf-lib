@@ -37,7 +37,7 @@ pub struct PlannedTable {
     /// Whether the grid came from ruling lines (`true`) or the borderless
     /// fallback (`false`); drives the emitted [`BorderStyle`].
     ruled: bool,
-    pub(crate) covered_lines: BTreeSet<usize>,
+    covered_lines: BTreeSet<usize>,
     used_paths: BTreeSet<usize>,
     start_line: usize,
     /// Raw horizontal rule segments `(y, x0, x1)` that drew the grid (ruled only;
