@@ -267,8 +267,11 @@ fn page_rect(doc: &Document, page: u32) -> [f64; 4] {
 
 /// The deck's single slide size: the majority page size (ties to the earliest),
 /// clamped to PowerPoint's 56-inch limit.
+/// `(size key, size in points, occurrences)` — one entry per distinct page size.
+type SizeClass = ((i64, i64), (f64, f64), usize);
+
 fn deck_size(plans: &[PagePlan]) -> (f64, f64) {
-    let mut classes: Vec<((i64, i64), (f64, f64), usize)> = Vec::new();
+    let mut classes: Vec<SizeClass> = Vec::new();
     for p in plans {
         let key = (
             (p.display_w * 100.0).round() as i64,
@@ -1067,7 +1070,7 @@ fn run_style(run: &TextElementInfo, scale: f64) -> Style {
     };
     let (bold, italic) = (run.bold, run.italic);
     let stroke_only = matches!(run.rendering_mode, 1 | 5);
-    let stroke = run.stroke_color.map(|c| hex(c));
+    let stroke = run.stroke_color.map(hex);
     Style {
         typeface,
         bold,

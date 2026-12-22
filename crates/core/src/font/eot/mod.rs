@@ -225,18 +225,32 @@ const EOT_MAGIC: u16 = 0x504C;
 /// `weight` and `italic` describe the face; `panose`, `unicode_range`,
 /// `code_page_range` and `checksum_adjustment` are copied from the program's
 /// own `OS/2` / `head` tables by [`eot_from_sfnt`].
-pub(crate) fn wrap(
-    program: &[u8],
-    family: &str,
-    style: &str,
-    weight: u16,
-    italic: bool,
-    panose: [u8; 10],
-    unicode_range: [u32; 4],
-    code_page_range: [u32; 2],
-    checksum_adjustment: u32,
-    fs_type: u16,
-) -> Vec<u8> {
+/// Everything the EOT header needs beyond the font program itself.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EotHeader<'a> {
+    pub family: &'a str,
+    pub style: &'a str,
+    pub weight: u16,
+    pub italic: bool,
+    pub panose: [u8; 10],
+    pub unicode_range: [u32; 4],
+    pub code_page_range: [u32; 2],
+    pub checksum_adjustment: u32,
+    pub fs_type: u16,
+}
+
+pub(crate) fn wrap(program: &[u8], header: &EotHeader<'_>) -> Vec<u8> {
+    let EotHeader {
+        family,
+        style,
+        weight,
+        italic,
+        panose,
+        unicode_range,
+        code_page_range,
+        checksum_adjustment,
+        fs_type,
+    } = *header;
     let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
     let full = if style.eq_ignore_ascii_case("regular") {
         family.to_string()
@@ -322,15 +336,17 @@ pub(crate) fn wrap_sfnt(
     }
     wrap(
         program,
-        family,
-        style,
-        weight,
-        italic,
-        panose,
-        unicode_range,
-        code_page_range,
-        checksum_adjustment,
-        fs_type,
+        &EotHeader {
+            family,
+            style,
+            weight,
+            italic,
+            panose,
+            unicode_range,
+            code_page_range,
+            checksum_adjustment,
+            fs_type,
+        },
     )
 }
 
@@ -383,15 +399,17 @@ mod tests {
         let program: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
         let eot = wrap(
             &program,
-            "Probe Sans",
-            "Bold",
-            700,
-            false,
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-            [1, 2, 3, 4],
-            [5, 6],
-            0xDEAD_BEEF,
-            0,
+            &EotHeader {
+                family: "Probe Sans",
+                style: "Bold",
+                weight: 700,
+                italic: false,
+                panose: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                unicode_range: [1, 2, 3, 4],
+                code_page_range: [5, 6],
+                checksum_adjustment: 0xDEAD_BEEF,
+                fs_type: 0,
+            },
         );
         let face = decode(&eot).expect("decodes");
         assert_eq!(face.data, program, "program survives the container verbatim");

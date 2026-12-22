@@ -253,7 +253,7 @@ fn close(a: f64, b: f64) -> bool {
 }
 
 /// The box whose frame matches `(x, y, w, h)` (slide points, top-left origin).
-fn find_box<'a>(boxes: &'a [Box], x: f64, y: f64, w: f64, h: f64) -> Option<&'a Box> {
+fn find_box(boxes: &[Box], x: f64, y: f64, w: f64, h: f64) -> Option<&Box> {
     boxes
         .iter()
         .find(|b| close(b.x, x) && close(b.y, y) && close(b.w, w) && close(b.h, h))
