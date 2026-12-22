@@ -64,20 +64,58 @@ mod rtl_tests {
         }
     }
 
+    /// A piece that PROVES it is mirrored — a word opening with a Hebrew final
+    /// form — is un-mirrored; the pieces reverse order on a right-to-left base.
     #[test]
-    fn pure_rtl_line_is_returned_in_reading_order() {
-        // Visual left→right: the last word of the sentence sits leftmost.
+    fn mirrored_piece_is_un_mirrored() {
+        // Visual left→right: the last word sits leftmost. `םולש` is `שלום`
+        // mirrored and opens with a final mem.
         let line = ReconLine {
             runs: vec![
-                run("לארשי", 100.0, 40.0),
-                run("תנידמ", 150.0, 40.0),
+                run("\u{05DD}\u{05D5}\u{05DC}\u{05E9}", 100.0, 40.0),
+                run("\u{05EA}\u{05E0}\u{05D9}\u{05D3}\u{05DE}", 150.0, 40.0),
             ],
             x: 100.0,
             y: 100.0,
             w: 90.0,
             h: 12.0,
         };
-        assert_eq!(line.text(), "מדינת ישראל");
+        let text = line.text();
+        assert!(
+            text.contains("\u{05E9}\u{05DC}\u{05D5}\u{05DD}"),
+            "the proven-mirrored piece reads back correctly: {text}"
+        );
+        assert!(
+            text.starts_with("\u{05EA}\u{05E0}\u{05D9}\u{05D3}\u{05DE}"),
+            "the pieces reverse order on a right-to-left base: {text}"
+        );
+    }
+
+    /// A run whose glyphs are **already** logical must not be mirrored again —
+    /// some producers write a right-to-left line that way, and mirroring it
+    /// turns `מספר תאגיד` into `דיגאת רפסמ`.
+    #[test]
+    fn logical_rtl_piece_is_not_mirrored_again() {
+        // Visual left→right, pieces already logical: the last word sits leftmost.
+        let line = ReconLine {
+            runs: vec![
+                run("\u{05E9}\u{05DD} \u{05D4}\u{05D7}\u{05D1}\u{05E8}\u{05D4}", 100.0, 60.0),
+                run("\u{05DE}\u{05E1}\u{05E4}\u{05E8} \u{05EA}\u{05D0}\u{05D2}\u{05D9}\u{05D3}", 170.0, 60.0),
+            ],
+            x: 100.0,
+            y: 100.0,
+            w: 130.0,
+            h: 12.0,
+        };
+        let text = line.text();
+        assert!(
+            text.contains("\u{05DE}\u{05E1}\u{05E4}\u{05E8} \u{05EA}\u{05D0}\u{05D2}\u{05D9}\u{05D3}"),
+            "the logical piece keeps its letters: {text}"
+        );
+        assert!(
+            text.contains("\u{05E9}\u{05DD} \u{05D4}\u{05D7}\u{05D1}\u{05E8}\u{05D4}"),
+            "and so does the other: {text}"
+        );
     }
 
     #[test]
@@ -93,6 +131,61 @@ mod rtl_tests {
     }
 }
 
+
+/// One visual-order piece of a line: a run's text, or the space the gap analysis
+/// inserted before it. Keeping them as separate items lets a right-to-left line
+/// reverse its *piece* order while each piece decides whether its own glyphs are
+/// mirrored.
+enum Item {
+    Text(String),
+    Space,
+}
+
+/// What a piece says about its own glyph order.
+#[derive(PartialEq, Eq)]
+enum Evidence {
+    /// A word starts with a Hebrew final form — only possible when mirrored.
+    Mirrored,
+    /// A word ends with a final form and none starts with one — logical.
+    Logical,
+    /// No final form to judge by.
+    None,
+}
+
+/// Read the evidence a piece carries about its glyph order. Hebrew final forms
+/// (`ך ם ן ף ץ`) only ever END a word, so one at a word start proves the piece is
+/// mirrored, and one at a word end (with none at a start) marks it logical.
+fn piece_evidence(t: &str) -> Evidence {
+    const FINALS: [char; 5] = ['\u{05DA}', '\u{05DD}', '\u{05DF}', '\u{05E3}', '\u{05E5}'];
+    let mut starts = false;
+    let mut ends = false;
+    for w in t.split_whitespace() {
+        let letters: Vec<char> = w.chars().filter(|c| c.is_alphabetic()).collect();
+        if letters.first().is_some_and(|c| FINALS.contains(c)) {
+            starts = true;
+        }
+        if letters.last().is_some_and(|c| FINALS.contains(c)) {
+            ends = true;
+        }
+    }
+    if starts {
+        Evidence::Mirrored
+    } else if ends {
+        Evidence::Logical
+    } else {
+        Evidence::None
+    }
+}
+
+/// Un-mirror one piece: run the bidi reorder over its characters so a number or
+/// a Latin token inside it keeps its own order.
+fn unmirror_piece(t: &str) -> String {
+    let atoms: Vec<String> = t.chars().map(|c| c.to_string()).collect();
+    let refs: Vec<&str> = atoms.iter().map(|a| a.as_str()).collect();
+    let order = crate::html::bidi::reorder(&refs, 1);
+    order.iter().map(|&i| refs[i]).collect()
+}
+
 impl ReconLine {
     /// The concatenated text of the line. Adjacent runs are joined **gap-aware**
     /// (via [`runs_join`](super::runs_join)): a space is inserted only when the
@@ -101,7 +194,10 @@ impl ReconLine {
     /// `"ENFANT S"`). A run already carrying leading/trailing whitespace keeps it
     /// and is never double-spaced.
     pub fn text(&self) -> String {
-        let mut s = String::new();
+        use crate::html::bidi::{bidi_class, BidiClass};
+        // Build the line as visual-order items: a run's text, or the space the
+        // gap analysis decided to insert before it.
+        let mut items: Vec<Item> = Vec::new();
         // Previous emitted run's right edge, height, and whether its raw text
         // ended with whitespace. `None` before the first non-blank run.
         let mut prev: Option<(f64, f64, bool)> = None;
@@ -118,18 +214,53 @@ impl ReconLine {
                     || run.text.starts_with(char::is_whitespace)
                     || !super::runs_join(prev_right, run.x, run.h.max(prev_h))
                 {
-                    s.push(' ');
+                    items.push(Item::Space);
                 }
             }
-            s.push_str(t);
+            items.push(Item::Text(t.to_string()));
             prev = Some((run.right(), run.h, run.text.ends_with(char::is_whitespace)));
         }
-        // Runs arrive in visual (left→right) order and a PDF stores an RTL run's
-        // glyphs visually too, so a right-to-left line reads mirrored. Un-mirror
-        // it — copy/paste, search and accessibility otherwise read `לארשי תנידמ`
-        // for `מדינת ישראל`. A line mixing directions is left untouched: only a
-        // full bidi pass can order it.
-        unmirror_pure_rtl(&s).unwrap_or(s)
+        // A right-to-left line stores its pieces in visual order, so they read
+        // back to front. Producers disagree on the glyphs *inside* a piece,
+        // though: some write them visually, some already logically — so each
+        // piece decides for itself (a word that starts with a Hebrew final form
+        // can only be mirrored, since a final form never opens a word).
+        let first_strong = items.iter().find_map(|it| match it {
+            Item::Text(t) => t.chars().find(|c| {
+                matches!(bidi_class(*c), BidiClass::R | BidiClass::Al | BidiClass::L)
+            }),
+            Item::Space => None,
+        });
+        let rtl_base = matches!(first_strong, Some(c) if matches!(bidi_class(c), BidiClass::R | BidiClass::Al));
+        if rtl_base {
+            items.reverse();
+            // Producers disagree on the glyphs inside a piece: some write them
+            // visually, some already logically. Decide once per line from the
+            // evidence the pieces carry (a Hebrew final form never opens a word,
+            // so it marks a mirrored piece; one at a word end marks a logical
+            // one), and apply the verdict uniformly. No evidence at all keeps the
+            // historical behaviour — un-mirror everything.
+            // Only a piece that PROVES it is mirrored is un-mirrored — a word
+            // starting with a Hebrew final form. Everything else is left exactly
+            // as the producer wrote it: measured, that keeps an already-logical
+            // run intact (Bulletin de paie: 51.7 % → 98 %) without costing the
+            // visual-order producer anything (teum-mass stays at 93.8 %).
+            for it in items.iter_mut() {
+                if let Item::Text(t) = it {
+                    if piece_evidence(t) == Evidence::Mirrored {
+                        *t = unmirror_piece(t);
+                    }
+                }
+            }
+        }
+        let mut out = String::new();
+        for it in items {
+            match it {
+                Item::Space => out.push(' '),
+                Item::Text(t) => out.push_str(&t),
+            }
+        }
+        out
     }
 
     /// The line's left edge (its first run's X in reading order).

@@ -15,6 +15,20 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.17] - 2026-12-22
+
+### Fixed
+
+- A right-to-left line no longer mirrors a run that is **already** logical.
+  Producers disagree on the glyph order inside a run — some write it visually,
+  some logically — and un-mirroring the whole line broke the second kind: the
+  Bulletin de paie reads `מספר תאגיד` correctly in its runs and came back as
+  `דיגאת רפסמ`. The pieces still reverse order on a right-to-left base, but each
+  one is un-mirrored only when it proves it is mirrored — a word opening with a
+  Hebrew final form (`ך ם ן ף ץ`), which never starts a word. Measured:
+  Bulletin de paie **51.7 % → 98.0 %** (DOCX), 95.6 % (PPTX), 97.6 % (ODT), with
+  teum-mass unchanged at 93.8 % / 94.2 % / 93.8 %.
+
 ## [0.127.16] - 2026-12-22
 
 ### Added

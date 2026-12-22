@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.17] - 2026-12-22
+
+### Fixed
+
+- A right-to-left line no longer mirrors a run that is already in logical order;
+  each run is un-mirrored only when it proves it is mirrored. Bulletin de paie:
+  51.7 % → 98 % fidelity, teum-mass unchanged.
+
 ## [0.127.16] - 2026-12-22
 
 ### Added
