@@ -970,6 +970,13 @@ pub fn reconstruct_page(
 
     let mut blocks: Vec<Block> = Vec::new();
     let mut emitted_table_starts = std::collections::BTreeSet::new();
+    // A planned table whose grid cannot be built (`build_table` returns `None`
+    // when the plan has no row or no column) used to swallow every line it
+    // covered: the start line `continue`d and the others were skipped as
+    // `is_consumed`, so the text simply vanished from the model — and from every
+    // export. Those lines now fall back to the ordinary prose path.
+    let mut failed_table_lines: std::collections::BTreeSet<usize> =
+        std::collections::BTreeSet::new();
 
     // Ruling-line tables first, so the lines they cover are not also emitted as
     // prose. A table consumes the line indices that fall inside its grid.
@@ -1001,11 +1008,15 @@ pub fn reconstruct_page(
                     frame_top_down(x, y, w, h, x0, y0, page_h)
                 }) {
                     blocks.push(block);
+                } else {
+                    failed_table_lines.extend(tbl.covered_lines.iter().copied());
                 }
             }
-            continue;
+            if !failed_table_lines.contains(&source_idx) {
+                continue;
+            }
         }
-        if table_plan.is_consumed(source_idx) {
+        if table_plan.is_consumed(source_idx) && !failed_table_lines.contains(&source_idx) {
             continue;
         }
         // Not in a table → paragraph / heading / list, decided over the

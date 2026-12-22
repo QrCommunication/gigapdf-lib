@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.22] - 2026-12-22
+
+### Fixed
+
+- **A planned table that cannot be built no longer swallows the lines it
+  covers.** `reconstruct_page` `continue`d on the table's start line and skipped
+  every other covered line as `is_consumed`, whether or not `build_table`
+  succeeded — and it returns `None` when the plan has no row or no column, so
+  that text simply vanished from the model and from every export. Those lines now
+  fall back to the ordinary prose path. 3 732 tests green; this is a latent path
+  (no fixture in the sweep triggers it today) so it carries no dedicated test.
+
 ## [0.127.21] - 2026-12-22
 
 ### Fixed

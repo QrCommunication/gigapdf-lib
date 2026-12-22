@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.22] - 2026-12-22
+
+### Fixed
+
+- A planned table that cannot be built no longer swallows the lines it covers;
+  they fall back to prose instead of vanishing from the export.
+
 ## [0.127.21] - 2026-12-22
 
 ### Fixed
