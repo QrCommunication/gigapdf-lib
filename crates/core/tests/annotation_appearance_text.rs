@@ -81,6 +81,16 @@ fn widget_appearance_text_is_extracted_at_its_rect() {
                 elements.iter().map(|e| e.text.as_str()).collect::<Vec<_>>()
             )
         });
+    assert!(
+        value.from_annotation,
+        "a run drawn by an annotation appearance must be flagged, so a host that \
+         overlays form fields can skip it instead of painting the value twice"
+    );
+    let body = elements
+        .iter()
+        .find(|e| e.text.contains("PageBody"))
+        .expect("page content run");
+    assert!(!body.from_annotation, "page content is not an annotation run");
     // The form's BBox is fitted into the annotation's /Rect: the run drawn at
     // form-space (0, 10) lands at page-space x 100, with its baseline at y 110
     // (the reported `y` is the run box bottom, a couple of points lower).

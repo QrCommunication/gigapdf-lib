@@ -157,6 +157,12 @@ pub struct ContentElement {
     /// are page-space and correct for display). Always `false` for top-level
     /// elements.
     pub nested: bool,
+    /// `true` when this element is drawn by an **annotation's appearance stream**
+    /// (a widget's `/AP /N`, a stamp, a free-text note…), not by the page content.
+    /// A host that renders form fields as its own overlay already draws a filled
+    /// widget's value, so it uses this flag to avoid painting the same value
+    /// twice. Always `false` for page-content elements.
+    pub from_annotation: bool,
     /// For **text**: the run's visually contiguous [`TextSegment`]s when it
     /// contains a large internal `TJ` position jump (justified/positioned text a
     /// single box cannot reproduce). Empty for a normal run (the element's own
@@ -2769,6 +2775,7 @@ fn elements_from_ops_resolved(
                     stroke_color,
                     rendering_mode: text_render_mode,
                     nested,
+                    from_annotation: false,
                     segments,
                     scale_x: parts.scale_x,
                     scale_y: parts.scale_y,
@@ -2892,6 +2899,7 @@ fn elements_from_ops_resolved(
                     skew_x: parts.skew_x_deg,
                     skew_y: 0.0,
                     nested,
+                    from_annotation: false,
                     segments: Vec::new(),
                     clip_bounds,
                 });
@@ -2929,6 +2937,7 @@ fn elements_from_ops_resolved(
                     skew_x: parts.skew_x_deg,
                     skew_y: 0.0,
                     nested,
+                    from_annotation: false,
                     segments: Vec::new(),
                     clip_bounds,
                     font_style: None,
@@ -2983,6 +2992,7 @@ fn elements_from_ops_resolved(
                         skew_x: 0.0,
                         skew_y: 0.0,
                         nested,
+                        from_annotation: false,
                         segments: Vec::new(),
                         clip_bounds: active_clip_bounds(&clip_stack),
                     });
@@ -4074,6 +4084,7 @@ mod tests {
             rotation_deg: None,
             fill_alpha: None,
             nested: false,
+            from_annotation: false,
             blend_mode: None,
             stroke_color: None,
             rendering_mode: 0,
@@ -4122,6 +4133,7 @@ mod tests {
             rotation_deg: None,
             fill_alpha: None,
             nested: false,
+            from_annotation: false,
             blend_mode: None,
             stroke_color: None,
             rendering_mode: 0,

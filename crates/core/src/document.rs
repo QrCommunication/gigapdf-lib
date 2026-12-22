@@ -3181,6 +3181,12 @@ impl InfoFields {
 pub struct TextElementInfo {
     pub index: usize,
     pub text: String,
+    /// `true` when the run is drawn by an **annotation's appearance stream** (a
+    /// widget's `/AP /N`, a stamp, a free-text note…) rather than by the page
+    /// content. A host that renders AcroForm fields as its own overlay already
+    /// draws a filled widget's value and skips these runs to avoid painting the
+    /// value twice.
+    pub from_annotation: bool,
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -6016,18 +6022,22 @@ impl Document {
     }
 
     pub fn page_elements_deep(&self, page_no: u32) -> Result<Vec<ContentElement>> {
-        let mut content = self.page_content(page_no)?;
+        let content = self.page_content(page_no)?;
         let fonts = self.page_font_decoders(page_no);
         // Page-scope font styles (family/bold/italic + raw `/BaseFont`) so each
         // top-level text run is styled against the page's `/Font`; form-XObject
         // runs are styled against the form's own table, carried on the form.
         let styles = self.page_font_styles(page_no);
         let gstate_alpha = self.page_gstate_alpha(page_no);
-        let mut forms = self.page_form_xobjects(page_no);
+        let forms = self.page_form_xobjects(page_no);
         // Annotation appearance streams are painted by every viewer, so they
         // belong to the page's visible content — a filled AcroForm field's value
-        // lives nowhere else.
-        self.append_annotation_forms(page_no, &mut forms, &mut content);
+        // lives nowhere else. They are extracted as their own batch so each
+        // element can be flagged `from_annotation`: a host that draws form
+        // fields as its own overlay would otherwise paint the value twice.
+        let mut annot_forms: BTreeMap<Vec<u8>, content::FormXObject> = BTreeMap::new();
+        let mut annot_content: Vec<u8> = Vec::new();
+        self.append_annotation_forms(page_no, &mut annot_forms, &mut annot_content);
         // Resolve `cs`/`scn` named fill spaces (Separation/DeviceN tints,
         // ICCBased `/N`, Indexed) against this page's `/Resources /ColorSpace`,
         // through the same machinery the rasterizer and vector layer use, so each
@@ -6039,7 +6049,7 @@ impl Document {
             pattern_depth: 0,
         };
         let gstate_blend = self.page_gstate_blend(page_no);
-        content::extract_elements_resolved_with_colors(
+        let mut elements = content::extract_elements_resolved_with_colors(
             &content,
             &fonts,
             &styles,
@@ -6047,7 +6057,23 @@ impl Document {
             &gstate_blend,
             &resolver,
             &|name| forms.get(name).cloned(),
-        )
+        )?;
+        if !annot_content.is_empty() {
+            let mut annot = content::extract_elements_resolved_with_colors(
+                &annot_content,
+                &fonts,
+                &styles,
+                &gstate_alpha,
+                &gstate_blend,
+                &resolver,
+                &|name| annot_forms.get(name).cloned(),
+            )?;
+            for e in annot.iter_mut() {
+                e.from_annotation = true;
+            }
+            elements.append(&mut annot);
+        }
+        Ok(elements)
     }
 
     fn blend_mode_name<'a>(&'a self, object: &'a Object) -> Option<&'a [u8]> {
@@ -6272,6 +6298,7 @@ impl Document {
                 TextElementInfo {
                     index,
                     text: e.label,
+                    from_annotation: e.from_annotation,
                     x: b.x,
                     y: b.y,
                     width: b.width,

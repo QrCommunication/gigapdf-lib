@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.20] - 2026-12-22
+
+### Added
+
+- `TextElementInfo.fromAnnotation` — `true` when the run is drawn by an
+  annotation's appearance stream (a widget's `/AP /N`, a stamp, a free-text
+  note…) rather than by the page content. A host that renders AcroForm fields as
+  its own overlay skips these runs so a filled widget's value is not painted
+  twice.
+
 ## [0.127.19] - 2026-12-22
 
 ### Fixed

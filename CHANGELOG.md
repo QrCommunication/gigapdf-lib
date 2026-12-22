@@ -15,6 +15,19 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.20] - 2026-12-22
+
+### Added
+
+- **A run drawn by an annotation's appearance stream is flagged.** 0.127.19 made
+  annotation appearances part of the page's extracted content, which is right for
+  `to_text`, the model and every exporter — but a host editor that already renders
+  AcroForm fields as its own overlay would now paint a filled widget's value
+  twice. `TextElementInfo` (and the SDK's `TextElementInfo`) carry
+  `from_annotation` / `fromAnnotation`, so such a host skips the runs its form
+  overlay already draws. Annotation appearances are extracted as their own batch,
+  so the flag is exact rather than inferred from geometry.
+
 ## [0.127.19] - 2026-12-22
 
 ### Fixed

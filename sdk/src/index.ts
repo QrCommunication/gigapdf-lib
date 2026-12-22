@@ -1256,6 +1256,14 @@ export interface Element extends Partial<Box> {
 export interface TextElementInfo {
   index: number;
   text: string;
+  /**
+   * `true` when the run is drawn by an **annotation's appearance stream** (a
+   * widget's `/AP /N`, a stamp, a free-text note…) rather than by the page
+   * content. A host that renders AcroForm fields as its own overlay already
+   * draws a filled widget's value and skips these runs to avoid painting the
+   * value twice.
+   */
+  fromAnnotation?: boolean;
   x: number;
   y: number;
   width: number;
