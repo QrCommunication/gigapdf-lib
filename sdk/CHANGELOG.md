@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.25] - 2026-12-22
+
+### Fixed
+
+- An exported DOCX, ODT or ODP stores an identical picture once instead of once
+  per placement. pitch-deck's DOCX: 18.6 MB → 12.9 MB uncompressed.
+
 ## [0.127.24] - 2026-12-22
 
 ### Fixed

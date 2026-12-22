@@ -15,6 +15,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.25] - 2026-12-22
+
+### Fixed
+
+- **An exported package no longer stores the same picture several times.** A deck
+  repeats one picture across slides, and every placement emitted its own part:
+  measured on pitch-deck, the DOCX held two 4.27 MB copies of a single image and
+  18.6 MB uncompressed for a 4.6 MB PDF. Identical bytes are now interned once
+  in the DOCX, ODT and ODP writers, and the relationship id points at the shared
+  part. Measured: pitch-deck's DOCX drops to **12.9 MB** uncompressed (−31 %).
+  Test: `identical_image_bytes_are_interned_once`.
+
 ## [0.127.24] - 2026-12-22
 
 ### Fixed

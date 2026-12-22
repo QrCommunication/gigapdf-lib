@@ -853,9 +853,14 @@ impl<'a> DocxCtx<'a> {
     }
     /// Register image bytes (+ extension), returning the relationship id
     /// (`rId{N}`, 100-based).
+    ///
+    /// Identical bytes are registered ONCE: a deck repeats the same picture on
+    /// several slides, and emitting one part per placement multiplied the
+    /// package — measured on pitch-deck, 18.6 MB uncompressed for a 4.6 MB PDF,
+    /// with two 4.27 MB copies of a single image. The length is compared first so
+    /// a non-duplicate costs one integer comparison.
     fn add_image(&mut self, bytes: Vec<u8>, ext: &'static str) -> usize {
-        self.images.push((bytes, ext));
-        100 + self.images.len() - 1
+        100 + intern_image(&mut self.images, bytes, ext) - 1
     }
     /// Resolve an image blob by resource key, returning its bytes and the
     /// package-native extension derived from the resource's format tag.
@@ -865,6 +870,23 @@ impl<'a> DocxCtx<'a> {
             .get(&key)
             .map(|r| (r.bytes.clone(), office_image_format(&r.format).1))
     }
+}
+
+/// Register image bytes in a package's image list, returning the 1-based part
+/// number. Identical bytes are interned ONCE: a deck repeats the same picture on
+/// several slides, and emitting one part per placement multiplied the package —
+/// measured on pitch-deck, the DOCX held two 4.27 MB copies of a single image
+/// (18.6 MB uncompressed for a 4.6 MB PDF). The length is compared first so a
+/// non-duplicate costs one integer comparison.
+fn intern_image(images: &mut Vec<(Vec<u8>, &'static str)>, bytes: Vec<u8>, ext: &'static str) -> usize {
+    if let Some(existing) = images
+        .iter()
+        .position(|(b, e)| *e == ext && b.len() == bytes.len() && b.as_slice() == bytes.as_slice())
+    {
+        return existing + 1;
+    }
+    images.push((bytes, ext));
+    images.len()
 }
 
 fn docx_body(doc: &Document, sect_hf: &[SectionHf], ctx: &mut DocxCtx) -> String {
@@ -7055,8 +7077,7 @@ fn odt_inline_image_frame(img: &ImageRef, ctx: &mut OdfCtx) -> Option<String> {
         Some(b) if !b.0.is_empty() => b,
         _ => return None,
     };
-    ctx.images.push((bytes, ext));
-    let n = ctx.image_base + ctx.images.len();
+    let n = ctx.image_base + intern_image(&mut ctx.images, bytes, ext);
     let (width, height) = img.size_pt.unwrap_or((96.0, 96.0));
     let mut alt = String::new();
     esc(img.alt.as_deref().unwrap_or(""), &mut alt);
@@ -8276,8 +8297,7 @@ fn odp_frame(
                 Some(b) if !b.0.is_empty() => b,
                 _ => return,
             };
-            ctx.images.push((bytes, ext));
-            let n = ctx.images.len();
+            let n = intern_image(&mut ctx.images, bytes, ext);
             let mut alt = String::new();
             esc(img.alt.as_deref().unwrap_or(""), &mut alt);
             out.push_str(&format!(
@@ -20589,4 +20609,19 @@ draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""
             "fontTable relationship without embedded fonts: {without}"
         );
     }
+    #[test]
+    fn identical_image_bytes_are_interned_once() {
+        // A deck repeats the same picture on several slides; emitting one part
+        // per placement multiplied the package (pitch-deck: two 4.27 MB copies
+        // of a single image, 18.6 MB uncompressed for a 4.6 MB PDF).
+        let mut images: Vec<(Vec<u8>, &'static str)> = Vec::new();
+        let a = vec![1u8, 2, 3, 4];
+        assert_eq!(intern_image(&mut images, a.clone(), "png"), 1);
+        assert_eq!(intern_image(&mut images, a.clone(), "png"), 1, "same bytes reuse the part");
+        assert_eq!(images.len(), 1);
+        assert_eq!(intern_image(&mut images, vec![9u8, 9], "png"), 2, "other bytes get a new part");
+        assert_eq!(intern_image(&mut images, a, "jpeg"), 3, "other extension is a different part");
+        assert_eq!(images.len(), 3);
+    }
+
 }
