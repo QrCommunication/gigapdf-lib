@@ -205,6 +205,12 @@ fn hash_object(hasher: &mut std::collections::hash_map::DefaultHasher, obj: &Obj
 pub struct Document {
     objects: BTreeMap<ObjectId, Object>,
     trailer: Dictionary,
+    /// The exact bytes this document was opened from. Kept so a signature can be
+    /// appended as an **incremental update** over them (ISO 32000-1 §7.5.6),
+    /// which leaves every byte an existing signature's `/ByteRange` covers
+    /// untouched. Only used when [`Document::incremental_signing_base`] proves
+    /// the in-memory model is still exactly what these bytes parse to.
+    source: Vec<u8>,
     /// GIDs drawn with each embedded Type0 font (keyed by its object number),
     /// accumulated by [`add_text`](Document::add_text) so the save path can
     /// subset each embedded `glyf` table to only the glyphs actually used.
@@ -3395,6 +3401,7 @@ impl Document {
         Ok(Self {
             objects,
             trailer,
+            source: bytes.to_vec(),
             font_used_gids: BTreeMap::new(),
             base14_refs: BTreeMap::new(),
             pending_timestamp: None,
@@ -3425,6 +3432,7 @@ impl Document {
         Ok(Self {
             objects,
             trailer,
+            source: bytes.to_vec(),
             font_used_gids: BTreeMap::new(),
             base14_refs: BTreeMap::new(),
             pending_timestamp: None,
@@ -3654,16 +3662,31 @@ impl Document {
         contents_bytes: usize,
         build_cms: impl FnOnce(&[u8]) -> Vec<u8>,
     ) -> Result<Vec<u8>> {
-        let (mut bytes, lt, gt, signed) = self.build_signature_layout(
-            name,
-            reason,
-            date,
-            location,
-            contact_info,
-            subfilter,
-            contents_bytes,
-            None,
-        )?;
+        // A document that already carries a signature is signed incrementally, so
+        // the bytes that signature covers do not move and it stays valid.
+        let (mut bytes, lt, gt, signed) = match self.incremental_signing_base() {
+            Some(base) => self.build_incremental_signature_layout(
+                &base,
+                name,
+                reason,
+                date,
+                location,
+                contact_info,
+                subfilter,
+                contents_bytes,
+                None,
+            )?,
+            None => self.build_signature_layout(
+                name,
+                reason,
+                date,
+                location,
+                contact_info,
+                subfilter,
+                contents_bytes,
+                None,
+            )?,
+        };
         let cms = build_cms(&signed);
         fill_contents_window(&mut bytes, lt, gt, &cms)?;
         Ok(bytes)
@@ -3683,19 +3706,239 @@ impl Document {
         docmdp_p: u8,
     ) -> Result<Vec<u8>> {
         let p = docmdp_p.clamp(1, 3);
-        let (mut bytes, lt, gt, signed) = self.build_signature_layout(
-            name,
-            reason,
-            date,
-            "",
-            "",
-            crate::sign::SubFilter::AdbePkcs7Detached,
-            CONTENTS_BYTES_LEGACY,
-            Some(p),
-        )?;
+        let (mut bytes, lt, gt, signed) = match self.incremental_signing_base() {
+            Some(base) => self.build_incremental_signature_layout(
+                &base,
+                name,
+                reason,
+                date,
+                "",
+                "",
+                crate::sign::SubFilter::AdbePkcs7Detached,
+                CONTENTS_BYTES_LEGACY,
+                Some(p),
+            )?,
+            None => self.build_signature_layout(
+                name,
+                reason,
+                date,
+                "",
+                "",
+                crate::sign::SubFilter::AdbePkcs7Detached,
+                CONTENTS_BYTES_LEGACY,
+                Some(p),
+            )?,
+        };
         let cms = signer.detached_cms(&signed);
         fill_contents_window(&mut bytes, lt, gt, &cms)?;
         Ok(bytes)
+    }
+
+    /// The base bytes an incremental signature can safely be appended to, or
+    /// `None` when the document must be re-serialised instead.
+    ///
+    /// Appending an incremental update leaves every byte an existing signature's
+    /// `/ByteRange` covers exactly where it was, so the earlier signature stays
+    /// valid (ISO 32000-1 §7.5.6). That is only sound when nothing has been
+    /// edited since `open`, because the update re-emits the objects it touches
+    /// straight from the source bytes — any in-memory edit would be dropped.
+    ///
+    /// The check is therefore structural rather than a flag: re-parse the source
+    /// bytes and require the result to equal the live model. An encrypted source
+    /// cannot be re-parsed without its password, so it never takes this path.
+    fn incremental_signing_base(&self) -> Option<Vec<u8>> {
+        if self.signature_values().is_empty() {
+            return None;
+        }
+        let fresh = Document::open(&self.source).ok()?;
+        (fresh.objects == self.objects && fresh.trailer == self.trailer).then(|| self.source.clone())
+    }
+
+    /// Build a signature as an **incremental update** over `base` (ISO 32000-1
+    /// §7.5.6): append a `/Sig` value dict, an invisible widget field, and
+    /// re-emitted page/catalog wiring that field into `/AcroForm /Fields` —
+    /// without touching the bytes the signatures already on the file cover.
+    ///
+    /// The new `/ByteRange` spans the whole (new) file, so the added signature
+    /// covers everything before it, including the signatures already present.
+    /// Returns the same triple as [`build_signature_layout`](Self::build_signature_layout).
+    #[allow(clippy::too_many_arguments)]
+    fn build_incremental_signature_layout(
+        &self,
+        base: &[u8],
+        name: &str,
+        reason: &str,
+        date: &str,
+        location: &str,
+        contact_info: &str,
+        subfilter: crate::sign::SubFilter,
+        contents_bytes: usize,
+        docmdp: Option<u8>,
+    ) -> Result<(Vec<u8>, usize, usize, Vec<u8>)> {
+        let lit = |s: &str| Object::String(crate::font::encode_pdf_text(s), StringKind::Literal);
+
+        let prev_startxref = crate::serialize::last_startxref(base)
+            .ok_or_else(|| EngineError::Missing("PDF has no startxref".into()))?;
+        let prev_size = crate::serialize::last_size(base)
+            .ok_or_else(|| EngineError::Missing("PDF has no trailer /Size".into()))?;
+        let (objects, trailer) = {
+            let (o, mut t) = scan(base);
+            recover_trailer_from_xref(&mut t, &o);
+            (o, t)
+        };
+        let (catalog_id, mut catalog) =
+            find_catalog(base).ok_or_else(|| EngineError::Missing("document catalog".into()))?;
+
+        let mut next = prev_size;
+        let mut new_objects: Vec<(u32, u16, Object)> = Vec::new();
+
+        // 1. The signature value dictionary (fixed-width placeholders).
+        let sig_id = (next, 0u16);
+        next += 1;
+        let mut sig = Dictionary::new();
+        sig.set(b"Type".to_vec(), Object::Name(b"Sig".to_vec()));
+        sig.set(b"Filter".to_vec(), Object::Name(b"Adobe.PPKLite".to_vec()));
+        sig.set(
+            b"SubFilter".to_vec(),
+            Object::Name(subfilter.name().to_vec()),
+        );
+        sig.set(b"Name".to_vec(), lit(name));
+        sig.set(b"Reason".to_vec(), lit(reason));
+        sig.set(b"M".to_vec(), lit(date));
+        if !location.is_empty() {
+            sig.set(b"Location".to_vec(), lit(location));
+        }
+        if !contact_info.is_empty() {
+            sig.set(b"ContactInfo".to_vec(), lit(contact_info));
+        }
+        sig.set(
+            b"ByteRange".to_vec(),
+            Object::Array(vec![Object::Integer(9_999_999_999); 4]),
+        );
+        sig.set(
+            b"Contents".to_vec(),
+            Object::String(vec![0u8; contents_bytes], StringKind::Hex),
+        );
+        if let Some(p) = docmdp {
+            let mut tp = Dictionary::new();
+            tp.set(b"Type".to_vec(), Object::Name(b"TransformParams".to_vec()));
+            tp.set(b"P".to_vec(), Object::Integer(i64::from(p)));
+            tp.set(b"V".to_vec(), Object::Name(b"1.2".to_vec()));
+            let mut sigref = Dictionary::new();
+            sigref.set(b"Type".to_vec(), Object::Name(b"SigRef".to_vec()));
+            sigref.set(
+                b"TransformMethod".to_vec(),
+                Object::Name(b"DocMDP".to_vec()),
+            );
+            sigref.set(b"TransformParams".to_vec(), Object::Dictionary(tp));
+            sigref.set(b"DigestMethod".to_vec(), Object::Name(b"SHA256".to_vec()));
+            sig.set(
+                b"Reference".to_vec(),
+                Object::Array(vec![Object::Dictionary(sigref)]),
+            );
+        }
+        new_objects.push((sig_id.0, sig_id.1, Object::Dictionary(sig)));
+
+        // 2. Invisible widget field, named so it cannot collide with the fields
+        //    already on the document.
+        let field_id = (next, 0u16);
+        next += 1;
+        let field_name = format!("Signature{}", self.signature_values().len() + 1);
+        let page_id = first_page_id(&objects, &catalog);
+        let mut field = Dictionary::new();
+        field.set(b"Type".to_vec(), Object::Name(b"Annot".to_vec()));
+        field.set(b"Subtype".to_vec(), Object::Name(b"Widget".to_vec()));
+        field.set(b"FT".to_vec(), Object::Name(b"Sig".to_vec()));
+        field.set(b"T".to_vec(), lit(&field_name));
+        field.set(b"V".to_vec(), Object::Reference(sig_id));
+        field.set(b"Rect".to_vec(), annot::real_array(&[0.0, 0.0, 0.0, 0.0]));
+        field.set(b"F".to_vec(), Object::Integer(132)); // Print + Locked
+        if let Some(pid) = page_id {
+            field.set(b"P".to_vec(), Object::Reference(pid));
+        }
+        new_objects.push((field_id.0, field_id.1, Object::Dictionary(field)));
+
+        // 3. Re-emit the page (same id) with the widget appended to /Annots.
+        if let Some(pid) = page_id {
+            if let Some(Object::Dictionary(page)) = objects.get(&pid) {
+                let mut page = page.clone();
+                let mut annots = resolve_in(&objects, page.get(b"Annots"))
+                    .and_then(Object::as_array)
+                    .map(<[Object]>::to_vec)
+                    .unwrap_or_default();
+                annots.push(Object::Reference(field_id));
+                page.set(b"Annots".to_vec(), Object::Array(annots));
+                new_objects.push((pid.0, pid.1, Object::Dictionary(page)));
+            }
+        }
+
+        // 4. Re-emit the catalog (same id) registering the field in the AcroForm.
+        let mut acroform = resolve_in(&objects, catalog.get(b"AcroForm"))
+            .and_then(Object::as_dict)
+            .cloned()
+            .unwrap_or_default();
+        let mut fields = resolve_in(&objects, acroform.get(b"Fields"))
+            .and_then(Object::as_array)
+            .map(<[Object]>::to_vec)
+            .unwrap_or_default();
+        fields.push(Object::Reference(field_id));
+        acroform.set(b"Fields".to_vec(), Object::Array(fields));
+        acroform.set(b"SigFlags".to_vec(), Object::Integer(3));
+        catalog.set(b"AcroForm".to_vec(), Object::Dictionary(acroform));
+        if docmdp.is_some() {
+            let mut perms = resolve_in(&objects, catalog.get(b"Perms"))
+                .and_then(Object::as_dict)
+                .cloned()
+                .unwrap_or_default();
+            perms.set(b"DocMDP".to_vec(), Object::Reference(sig_id));
+            catalog.set(b"Perms".to_vec(), Object::Dictionary(perms));
+        }
+        new_objects.push((catalog_id.0, catalog_id.1, Object::Dictionary(catalog)));
+
+        let size = next;
+        let root = Object::Reference(catalog_id);
+        let info = trailer.get(b"Info").cloned();
+        let mut bytes = crate::serialize::append_incremental_update(
+            base,
+            &new_objects,
+            prev_startxref,
+            size,
+            root,
+            info,
+        );
+
+        // Locate the window of the signature just appended — the LAST one.
+        let needle = b"/Contents <";
+        let start = bytes
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+            .ok_or_else(|| EngineError::Missing("signature /Contents placeholder".into()))?;
+        let lt = start + needle.len() - 1; // index of the '<'
+        let gt = bytes[lt..]
+            .iter()
+            .position(|&b| b == b'>')
+            .map(|p| lt + p)
+            .ok_or_else(|| EngineError::Missing("signature /Contents end".into()))?;
+
+        let total = bytes.len();
+        let byte_range = [0usize, lt, gt + 1, total - (gt + 1)];
+
+        let br_needle = b"/ByteRange [";
+        let br = bytes
+            .windows(br_needle.len())
+            .rposition(|w| w == br_needle)
+            .map(|p| p + br_needle.len())
+            .ok_or_else(|| EngineError::Missing("signature /ByteRange".into()))?;
+        let mut p = br;
+        for (i, value) in byte_range.iter().enumerate() {
+            bytes[p..p + 10].copy_from_slice(format!("{value:010}").as_bytes());
+            p += 10 + usize::from(i < 3);
+        }
+
+        let mut signed = Vec::with_capacity(byte_range[1] + byte_range[3]);
+        signed.extend_from_slice(&bytes[0..lt]);
+        signed.extend_from_slice(&bytes[gt + 1..]);
+        Ok((bytes, lt, gt, signed))
     }
 
     /// Build the signature dictionary, widget and AcroForm entry, serialize, and
@@ -32236,6 +32479,116 @@ mod tests {
                 .any(|r| r.byte_range_ok && r.digest_ok && r.signature_ok),
             "the newly added signature must verify — got {reports:?}"
         );
+    }
+
+    /// Signing a document that already carries a signature must **preserve** it:
+    /// the second signature is appended as an incremental update
+    /// (ISO 32000-1 §7.5.6), so the bytes the first signature's `/ByteRange`
+    /// covers are left untouched and both signatures verify.
+    #[test]
+    fn signing_an_already_signed_document_preserves_the_first_signature() {
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let randomness: Vec<u8> = (0..256).map(|i| (i * 53 + 7) as u8).collect();
+        let signer = crate::sign::Signer::generate(
+            "CN Twice",
+            "260614000000Z",
+            "360614000000Z",
+            1024,
+            &randomness,
+        )
+        .unwrap();
+
+        let once = doc
+            .sign(&signer, "CN Twice", "first", "D:20260614120000Z")
+            .unwrap();
+        let mut reopened = Document::open(&once).unwrap();
+        let twice = reopened
+            .sign(&signer, "CN Twice", "second", "D:20260614120001Z")
+            .unwrap();
+
+        let doc2 = Document::open(&twice).expect("the twice-signed PDF still parses");
+        let reports = doc2.verify_signatures(&twice);
+        assert_eq!(reports.len(), 2, "both signatures are present — got {reports:?}");
+        for r in &reports {
+            assert!(
+                r.byte_range_ok && r.digest_ok && r.signature_ok,
+                "every signature must verify — {r:?}"
+            );
+        }
+    }
+
+    /// The first signature's own `/ByteRange` must survive the second signing:
+    /// its covered bytes are untouched, so it still covers exactly what it did.
+    #[test]
+    fn the_first_signature_byte_range_is_untouched_by_the_second() {
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let randomness: Vec<u8> = (0..256).map(|i| (i * 53 + 7) as u8).collect();
+        let signer = crate::sign::Signer::generate(
+            "CN Range",
+            "260614000000Z",
+            "360614000000Z",
+            1024,
+            &randomness,
+        )
+        .unwrap();
+
+        let once = doc
+            .sign(&signer, "CN Range", "first", "D:20260614120000Z")
+            .unwrap();
+        let range_before = Document::open(&once)
+            .unwrap()
+            .signatures()
+            .first()
+            .map(|s| s.byte_range)
+            .expect("one signature");
+
+        let mut reopened = Document::open(&once).unwrap();
+        let twice = reopened
+            .sign(&signer, "CN Range", "second", "D:20260614120001Z")
+            .unwrap();
+        let range_after = Document::open(&twice)
+            .unwrap()
+            .signatures()
+            .first()
+            .map(|s| s.byte_range)
+            .expect("one signature");
+
+        assert_eq!(
+            range_before, range_after,
+            "the first signature's /ByteRange must not move when a second signature is added"
+        );
+    }
+
+    /// The two signature fields must not collide on the same `/T` name.
+    #[test]
+    fn the_second_signature_field_gets_its_own_name() {
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let randomness: Vec<u8> = (0..256).map(|i| (i * 53 + 7) as u8).collect();
+        let signer = crate::sign::Signer::generate(
+            "CN Names",
+            "260614000000Z",
+            "360614000000Z",
+            1024,
+            &randomness,
+        )
+        .unwrap();
+
+        let once = doc
+            .sign(&signer, "CN Names", "first", "D:20260614120000Z")
+            .unwrap();
+        let mut reopened = Document::open(&once).unwrap();
+        let twice = reopened
+            .sign(&signer, "CN Names", "second", "D:20260614120001Z")
+            .unwrap();
+
+        let names: Vec<String> = Document::open(&twice)
+            .unwrap()
+            .signatures()
+            .into_iter()
+            .map(|s| s.field_name)
+            .collect();
+        assert_eq!(names.len(), 2, "two signature fields — got {names:?}");
+        assert_ne!(names[0], names[1], "field names must be distinct — got {names:?}");
     }
 
     #[test]
