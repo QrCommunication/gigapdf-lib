@@ -3717,6 +3717,7 @@ struct XlsxDrawingImage {
     col: usize,
     x: f64,
     y: f64,
+    absolute: bool,
     image: model::ImageRef,
 }
 
@@ -3732,6 +3733,7 @@ struct XlsxDrawingChart {
     y: f64,
     width: f64,
     height: f64,
+    absolute: bool,
     blocks: Vec<Block>,
 }
 
@@ -3753,6 +3755,14 @@ impl XlsxDrawing {
         match self {
             XlsxDrawing::Image(i) => i.col,
             XlsxDrawing::Chart(c) => c.col,
+        }
+    }
+
+    fn absolute_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            XlsxDrawing::Image(i) if i.absolute => i.image.size_pt.map(|(w, h)| (i.x, i.y, w, h)),
+            XlsxDrawing::Chart(c) if c.absolute => Some((c.x, c.y, c.width, c.height)),
+            _ => None,
         }
     }
 }
@@ -4523,6 +4533,7 @@ fn xlsx_drawing_anchor(
             y: start_y,
             width,
             height,
+            absolute: anchor == "absoluteAnchor",
             blocks,
         }));
     }
@@ -4533,6 +4544,7 @@ fn xlsx_drawing_anchor(
         col: from.col,
         x: start_x,
         y: start_y,
+        absolute: anchor == "absoluteAnchor",
         image: model::ImageRef {
             resource: intern_media(zip, &key, resources)?,
             alt,
@@ -16865,7 +16877,9 @@ fn xlsx_sheet_table_with_images(
                      out: &mut String| {
         for drawing in drawings
             .iter()
-            .filter(|d| d.row() == row && d.col() >= c0 && d.col() < c1)
+            .filter(|d| {
+                d.absolute_rect().is_none() && d.row() == row && d.col() >= c0 && d.col() < c1
+            })
         {
             if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col()) {
                 row_cells.push((
@@ -17038,7 +17052,18 @@ fn xlsx_sheet_table_with_images(
         flush_row(row, &default_row_style, &mut row_cells, &mut out);
     }
     out.push_str("</table>");
-    sheet_wrap(total_w, content_w, &out)
+    let absolute = xlsx_absolute_drawings_html(drawings, resources);
+    let table = sheet_wrap(total_w, content_w, &out);
+    if absolute.is_empty() {
+        table
+    } else {
+        format!(
+            "<div style=\"position:relative;width:{}pt\">{}{}</div>",
+            fmt_pt(content_w),
+            table,
+            absolute
+        )
+    }
 }
 
 /// HTML for every drawing (image or chart) anchored at (`row`, `col`):
@@ -17091,6 +17116,38 @@ fn xlsx_drawing_html(
                 }
             }
         }
+    }
+    out
+}
+
+/// Paint absolute drawings at their sheet coordinates. They are out of flow:
+/// an image's dimensions must not inflate its anchor cell or its row height.
+fn xlsx_absolute_drawings_html(
+    drawings: &[XlsxDrawing],
+    resources: &BTreeMap<u64, model::ImageResource>,
+) -> String {
+    let mut out = String::new();
+    for drawing in drawings {
+        let Some((x, y, w, h)) = drawing.absolute_rect() else {
+            continue;
+        };
+        let inner = xlsx_drawing_html(
+            drawing.row(),
+            drawing.col(),
+            std::slice::from_ref(drawing),
+            resources,
+        );
+        if inner.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
+            fmt_pt(x),
+            fmt_pt(y),
+            fmt_pt(w),
+            fmt_pt(h),
+            inner
+        ));
     }
     out
 }
@@ -38875,6 +38932,24 @@ mod tests {
         assert_eq!(image.alt.as_deref(), Some("Résumé"));
         assert_eq!(image.size_pt, Some((127.0, 28.0)));
         assert!(doc.resources.images.contains_key(&image.resource));
+    }
+
+    #[test]
+    fn xlsx_absolute_anchor_keeps_page_coordinates() {
+        let mut parts = xlsx_drawing_fixture();
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            br#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:r="r"><xdr:absoluteAnchor>
+              <xdr:pos x="0" y="0"/><xdr:ext cx="812800" cy="406400"/>
+              <xdr:pic><xdr:nvPicPr><xdr:cNvPr name="Picture" descr="Resume"/></xdr:nvPicPr>
+                <xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic>
+            </xdr:absoluteAnchor></xdr:wsDr>"#.to_vec(),
+        );
+        let html = xlsx_body_html(&parts);
+        assert!(
+            html.contains("position:absolute;left:0pt;top:0pt;width:64pt;height:32pt"),
+            "the absolute anchor must bypass table-cell alignment: {html}"
+        );
     }
 
     #[test]
