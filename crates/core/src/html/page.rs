@@ -131,6 +131,16 @@ pub struct RenderOptions {
     /// impose its own paper regardless sets it to `false`. Documents without
     /// `@page` are unaffected either way.
     pub honor_page_rule: bool,
+    /// Shrink a document whose content is wider than the page's content area so
+    /// that all of it lands on the sheet, the way a browser's print does
+    /// (measured against Chrome: the content is scaled about the content-box
+    /// origin, margins unchanged, and the scale never drops below 2/3).
+    ///
+    /// Without it, a box positioned past the page edge is still emitted — but
+    /// outside the page box, so nothing of it reaches the reader and no
+    /// extractor can see it. Defaults to `false`: a caller that lays its
+    /// documents out to fit a page keeps byte-identical output.
+    pub fit_to_page: bool,
 }
 
 impl RenderOptions {
@@ -148,6 +158,7 @@ impl RenderOptions {
             start_page_number: 1,
             resources: BTreeMap::new(),
             honor_page_rule: true,
+            fit_to_page: false,
         }
     }
 

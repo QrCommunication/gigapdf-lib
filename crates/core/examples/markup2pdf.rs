@@ -88,6 +88,9 @@ fn main() {
     }
     let html_out = args.get(4);
     let fonts = host_fonts();
+    // `MARKUP_FIT=1` turns on the renderer's fit-to-page option (browser print
+    // behaviour: content wider than the content area is scaled onto the sheet).
+    let fit = std::env::var("MARKUP_FIT").is_ok();
 
     // Margins the renderer applies, as [top, right, bottom, left] in points.
     let mut margins = [DEFAULT_MARGIN_PT; 4];
@@ -101,6 +104,7 @@ fn main() {
             has_page_rule = text.to_ascii_lowercase().contains("@page");
             let mut opts = RenderOptions::for_size("A4");
             opts.margins = Margins::uniform(DEFAULT_MARGIN_PT);
+            opts.fit_to_page = fit;
             render_with(&text, &fonts, &opts)
         }
         "md" => {

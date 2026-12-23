@@ -4925,6 +4925,8 @@ pub extern "C" fn gp_html_render_opts(
         // Browser print behaviour: an author `@page { size; margin }` rule
         // overrides the host geometry (documents without one are unaffected).
         honor_page_rule: true,
+        // Opt-in: a caller that wants browser print's shrink-to-fit turns it on.
+        fit_to_page: false,
     };
     let pdf = gigapdf_core::html::render_with(html, &fonts, &opts);
     unsafe { bytes_into_host(pdf, out_len) }
