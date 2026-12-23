@@ -83,13 +83,6 @@ fn face_has_glyph(ttf: &crate::font::truetype::TrueTypeFont, c: char) -> bool {
     ttf.gid_for_unicode(c as u32).is_some_and(|g| g != 0)
 }
 
-/// Whether `ttf` carries every non-whitespace character of `text`.
-fn face_covers_text(ttf: &crate::font::truetype::TrueTypeFont, text: &str) -> bool {
-    text.chars()
-        .filter(|c| !c.is_whitespace())
-        .all(|c| face_has_glyph(ttf, c))
-}
-
 /// Split `text` into maximal segments, each tagged with the index of the first
 /// candidate that carries it — `None` when no candidate does. Whitespace rides
 /// with the segment it follows, so a fallback never splits a word in the middle
