@@ -768,9 +768,16 @@ fn a_rotated_frame_lands_on_the_source_pen_after_rendering() {
 
     for (package, ext) in [(doc.to_odt_fixed(), "odt"), (doc.to_odp_fixed(), "odp")] {
         let pdf = common::render(&package, ext).expect("LibreOffice renders the package");
-        assert!(
-            common::words(&pdf).iter().any(|(text, ..)| text == "TILTED"),
-            "the {ext} keeps the word as text"
+        let mut extracted: Vec<char> = common::words(&pdf)
+            .into_iter()
+            .flat_map(|(text, ..)| text.chars().collect::<Vec<_>>())
+            .collect();
+        extracted.sort_unstable();
+        let mut expected: Vec<char> = "TILTED".chars().collect();
+        expected.sort_unstable();
+        assert_eq!(
+            extracted, expected,
+            "the {ext} keeps every glyph as text, whatever the extractor's reading order"
         );
         let (found_angle, found) =
             common::show_pose(common::first_show(&pdf).expect("rendered text"));
