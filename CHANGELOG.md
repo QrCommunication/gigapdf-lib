@@ -7,6 +7,22 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.35] - 2026-12-23
+
+### Fixed
+
+- **The flowing DOCX no longer combines absolute PDF indents with a column
+  layout.** LibreOffice moved those paragraphs between columns and cut them at
+  the page edge, sometimes in the middle of a word. `pitch-deck` goes from 88,1 %
+  to **100 %** of its words rendered, and from 92,9 % to 100 % of its characters;
+  the fixed-layout export is unchanged (99,7 % of words, median error 0,12 pt).
+- **Annotation values are editable in the fixed-layout exports** instead of being
+  painted only into the page background. The background is now produced without
+  the annotation text (its non-text ink is kept) and the values are emitted once
+  as positioned text: `with-forms.pdf` carries `John Doe` exactly once, and pages
+  2, 3 and 4 of the registration file carry 100 % of their characters in both the
+  XML and the rendered PDF.
+
 ## [0.127.34] - 2026-12-23
 
 ### Added
