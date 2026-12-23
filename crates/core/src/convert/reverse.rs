@@ -1527,6 +1527,26 @@ pub(crate) fn rtf_to_paragraphs(rtf: &str) -> Vec<String> {
         .collect()
 }
 
+/// RTF → PDF from raw bytes.
+///
+/// A `\binN` picture payload is *raw bytes* — it may hold `{`, `}`, `\` and
+/// sequences that are not valid UTF-8 — so the document has to reach the parser
+/// as bytes and the payload must be skipped verbatim.
+pub fn rtf_to_pdf_bytes(rtf: &[u8]) -> Vec<u8> {
+    let parts = super::rtf::rtf_to_html_parts_bytes(rtf);
+    let mut opts = crate::html::RenderOptions::new(612.0, 792.0);
+    opts.margins = crate::html::Margins::uniform(36.0);
+    if parts.header.is_some() {
+        opts.margins.top = 60.0;
+    }
+    if parts.footer.is_some() {
+        opts.margins.bottom = 60.0;
+    }
+    opts.header = parts.header;
+    opts.footer = parts.footer;
+    crate::html::render_with(&parts.body, &[], &opts)
+}
+
 /// RTF → PDF.
 ///
 /// Routed through the stateful RTF parser ([`super::rtf::rtf_to_html`]), which
@@ -2609,6 +2629,118 @@ mod tests {
         assert!(
             text.contains("מדינת ישראל"),
             "both Hebrew words survive, space included: {text:?}"
+        );
+    }
+
+    /// The footnote call marker must not fuse with the word it follows: an
+    /// extractor that rebuilds words from glyph positions (`pdftotext` joins two
+    /// boxes whose gap is under its word-break threshold) reads «note¹» as one
+    /// token «note1» and the word is lost. The marker needs a real word boundary.
+    #[test]
+    fn rtf_to_pdf_keeps_the_footnote_marker_off_the_previous_word() {
+        let rtf = r"{\rtf1\ansi\deff0{\fonttbl{\f0 Helvetica;}}\fs22 Phrase avec note{\super\chftn}{\footnote\pard{\f0 Corps de la note}}\par}";
+        let pdf = rtf_to_pdf(rtf);
+        let text = opens(&pdf).to_text();
+        let tokens: Vec<&str> = text.split_whitespace().collect();
+        assert!(
+            !text.contains("note1"),
+            "the call marker must not fuse with the word before it: {tokens:?}"
+        );
+        assert!(
+            tokens.contains(&"1"),
+            "the marker is a token of its own: {tokens:?}"
+        );
+    }
+
+    /// A character no available face carries must still be **extractable**: the
+    /// run is drawn with a covering face where one exists, and what nothing
+    /// covers is painted as an invisible text layer carrying the real character,
+    /// so the PDF text never loses it (only the ink is missing).
+    #[test]
+    fn rtf_to_pdf_keeps_glyphs_no_bundled_face_covers() {
+        // CJK (U+4E2D), an emoji (U+1F600, written as a UTF-16 surrogate pair)
+        // and a Latin neighbour.
+        let rtf = r"{\rtf1\ansi\deff0{\fonttbl{\f0 Helvetica;}}\fs22 Avant \u20013? \u-10179?\u-8704? apres\par}";
+        let pdf = rtf_to_pdf(rtf);
+        let text = opens(&pdf).to_text();
+        assert!(
+            text.contains('\u{4E2D}'),
+            "the CJK glyph survives in the text layer: {text:?}"
+        );
+        assert!(
+            text.contains('\u{1F600}'),
+            "the emoji survives in the text layer: {text:?}"
+        );
+        for word in ["Avant", "apres"] {
+            assert!(text.contains(word), "{word:?} still present: {text:?}");
+        }
+    }
+
+    /// Two text runs on the same baseline must never overlap: when a run falls
+    /// back to another face at paint time, the layout has to have measured it
+    /// with *that* face, otherwise the next box is placed inside it and the
+    /// words fuse.
+    #[test]
+    fn rtf_to_pdf_never_overlaps_two_runs_of_a_line() {
+        let rtf = r"{\rtf1\ansi\deff0{\fonttbl{\f0\fswiss Arial;}{\f1\fnil Symbol;}{\f2\froman Times New Roman;}}\fs22 {\f2 Symbole {\f1\'b7} puce et {\f1\'a4} losange}\par}";
+
+        let pdf = rtf_to_pdf(rtf);
+        let doc = opens(&pdf);
+        let mut runs: Vec<(f64, f64, f64)> = doc
+            .page_elements(1)
+            .expect("page elements")
+            .into_iter()
+            .filter(|e| e.kind == crate::content::ElementKind::Text)
+            .filter_map(|e| e.bounds.map(|b| (b.y, b.x, b.x + b.width)))
+            .collect();
+        runs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+        for pair in runs.windows(2) {
+            let (y0, _x0, x1) = pair[0];
+            let (y1, nx0, _) = pair[1];
+            if (y0 - y1).abs() < 1.0 {
+                assert!(
+                    nx0 >= x1 - 0.01,
+                    "run starting at {nx0:.2} overlaps the previous run ending at {x1:.2}"
+                );
+            }
+        }
+        let text = doc.to_text();
+        assert!(
+            text.split_whitespace().any(|t| t == "puce"),
+            "the word after the fallback glyph is its own token: {text:?}"
+        );
+    }
+
+    /// A `\binN` payload is raw bytes: the RTF must be accepted as bytes, and
+    /// exactly N of them skipped, so a payload holding `{`, `}` or `\` (or bytes
+    /// that are not UTF-8) never breaks the surrounding document.
+    #[test]
+    fn rtf_to_pdf_bytes_skips_a_binary_payload_verbatim() {
+        let mut rtf: Vec<u8> = Vec::new();
+        rtf.extend_from_slice(br"{\rtf1\ansi\deff0{\fonttbl{\f0 Helvetica;}}\fs22" as &[u8]);
+        rtf.push(b'\n');
+        rtf.extend_from_slice(br"\pard{\f0 Avant image}\par" as &[u8]);
+        rtf.push(b'\n');
+        rtf.extend_from_slice(br"\pard{\pict\pngblip\picwgoal800\pichgoal600\bin12 " as &[u8]);
+        // 12 raw bytes: braces, a backslash, a control-word lookalike and two
+        // bytes that are not valid UTF-8.
+        rtf.extend_from_slice(&[
+            0xff, b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'H', b'I', b'{', b'Z',
+        ]);
+        rtf.extend_from_slice(br"}\par" as &[u8]);
+        rtf.push(b'\n');
+        rtf.extend_from_slice(br"\pard{\f0 Apres image}\par}" as &[u8]);
+        let pdf = rtf_to_pdf_bytes(&rtf);
+        let text = opens(&pdf).to_text();
+        for word in ["Avant", "image", "Apres"] {
+            assert!(
+                text.contains(word),
+                "{word:?} survives the binary payload: {text:?}"
+            );
+        }
+        assert!(
+            !text.contains("ABCDEFGHI"),
+            "the payload is skipped, never decoded as text: {text:?}"
         );
     }
 

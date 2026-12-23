@@ -18874,18 +18874,18 @@ impl Document {
         if runs.is_empty() {
             return Ok(0);
         }
-        // CID 0 is `.notdef`; assign CID 1.. to each distinct BMP character in a
-        // stable order. Out-of-BMP characters (> U+FFFF) are skipped in v1.
+        // CID 0 is `.notdef`; assign CID 1.. to each distinct character in a
+        // stable order. Out-of-BMP characters (> U+FFFF) are carried too — the
+        // `/ToUnicode` CMap writes them as UTF-16 surrogate pairs, so an emoji
+        // stays extractable instead of being dropped from the text layer.
         let mut cid_of: std::collections::HashMap<char, u16> = std::collections::HashMap::new();
         let mut chars: Vec<char> = Vec::new(); // chars[i] has CID i+1
         for run in runs {
             for ch in run.text.chars() {
-                if (ch as u32) <= 0xFFFF {
-                    cid_of.entry(ch).or_insert_with(|| {
-                        chars.push(ch);
-                        chars.len() as u16
-                    });
-                }
+                cid_of.entry(ch).or_insert_with(|| {
+                    chars.push(ch);
+                    chars.len() as u16
+                });
             }
         }
         if chars.is_empty() {
@@ -18909,7 +18909,7 @@ impl Document {
                 }
             }
             if hex.is_empty() {
-                continue; // every character was out-of-BMP
+                continue;
             }
             let (sin, cos) = run.rotation_deg.to_radians().sin_cos();
             inner.extend_from_slice(

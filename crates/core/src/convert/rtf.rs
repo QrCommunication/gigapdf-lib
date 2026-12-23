@@ -352,6 +352,14 @@ fn decode_shape_text(bytes: &[u8], start: usize, uc: i64) -> (String, usize) {
 
 // ─────────────────────────────── the parser ────────────────────────────────
 
+/// Read a byte slice as ASCII text — RTF control words, their numeric
+/// parameters and `\'hh` escapes are ASCII by construction, so this never
+/// splits a character. A slice that is not ASCII (a malformed document) reads
+/// as empty, which the callers treat as "no control word / no parameter".
+fn ascii(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or("")
+}
+
 /// Per-group snapshot pushed at `{` and restored at `}`.
 #[derive(Clone)]
 struct Group {
@@ -364,7 +372,6 @@ struct Group {
 
 struct Parser<'a> {
     bytes: &'a [u8],
-    src: &'a str,
     i: usize,
     /// Open-group stack of saved states.
     stack: Vec<Group>,
@@ -376,6 +383,10 @@ struct Parser<'a> {
     skip: bool,
     /// `\ucN`: count of fallback bytes to skip after each `\uN`.
     uc: i64,
+    /// A high surrogate seen in a `\uN` escape, waiting for its low half: RTF
+    /// carries UTF-16 **code units**, so a supplementary character (emoji, rare
+    /// CJK…) arrives as two consecutive `\uN` escapes.
+    pending_high_surrogate: Option<u16>,
     /// `\binN`: count of raw payload bytes the scanner must skip *verbatim* after
     /// the control word (they may embed `{`/`}`/`\`). Set by [`Self::apply_control`],
     /// consumed by [`Self::control`] right after it advances past the word.
@@ -453,16 +464,16 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(bytes: &'a [u8]) -> Self {
         Parser {
-            bytes: src.as_bytes(),
-            src,
+            bytes,
             i: 0,
             stack: Vec::new(),
             chr: CharState::default(),
             par: ParaState::default(),
             skip: false,
             uc: 1,
+            pending_high_surrogate: None,
             bin_skip: 0,
             fonts: Vec::new(),
             colors: Vec::new(),
@@ -702,7 +713,7 @@ impl<'a> Parser<'a> {
         if self.i + 1 < b.len() && !b[self.i + 1].is_ascii_alphanumeric() {
             match b[self.i + 1] {
                 b'\'' if self.i + 3 < b.len() => {
-                    let hex = &self.src[self.i + 2..self.i + 4];
+                    let hex = ascii(&self.bytes[self.i + 2..self.i + 4]);
                     if let Ok(byte) = u8::from_str_radix(hex, 16) {
                         let ch = self.decode_byte(byte);
                         self.push_char(ch);
@@ -743,7 +754,7 @@ impl<'a> Parser<'a> {
         while j < b.len() && b[j].is_ascii_alphabetic() {
             j += 1;
         }
-        let word = &self.src[start..j];
+        let word = ascii(&self.bytes[start..j]);
         let mut k = j;
         let mut neg = false;
         if k < b.len() && b[k] == b'-' {
@@ -754,8 +765,8 @@ impl<'a> Parser<'a> {
         while k < b.len() && b[k].is_ascii_digit() {
             k += 1;
         }
-        let param: Option<i64> = self.src[num_start..k]
-            .parse()
+        let param: Option<i64> = ascii(&self.bytes[num_start..k])
+                            .parse()
             .ok()
             .map(|n: i64| if neg { -n } else { n });
 
@@ -907,8 +918,27 @@ impl<'a> Parser<'a> {
                     } else {
                         n as u32
                     };
-                    if let Some(ch) = char::from_u32(code) {
-                        self.push_char(ch);
+                    // A surrogate pair spans two escapes: buffer the high half
+                    // and combine it with the low one. A lone surrogate is
+                    // dropped (it cannot be a `char`).
+                    let unit = (code & 0xFFFF) as u16;
+                    match (self.pending_high_surrogate.take(), unit) {
+                        (Some(high), low) if (0xDC00..=0xDFFF).contains(&low) => {
+                            let cp = 0x10000
+                                + ((high as u32 - 0xD800) << 10)
+                                + (low as u32 - 0xDC00);
+                            if let Some(ch) = char::from_u32(cp) {
+                                self.push_char(ch);
+                            }
+                        }
+                        (_, high) if (0xD800..=0xDBFF).contains(&high) => {
+                            self.pending_high_surrogate = Some(high);
+                        }
+                        _ => {
+                            if let Some(ch) = char::from_u32(code) {
+                                self.push_char(ch);
+                            }
+                        }
                     }
                     *fallback_skip = self.uc;
                 }
@@ -1110,12 +1140,12 @@ impl<'a> Parser<'a> {
                     while e < b.len() && b[e].is_ascii_alphabetic() {
                         e += 1;
                     }
-                    let w = &self.src[s..e];
+                    let w = ascii(&self.bytes[s..e]);
                     let mut q = e;
                     while q < b.len() && (b[q].is_ascii_digit() || b[q] == b'-') {
                         q += 1;
                     }
-                    let np: Option<usize> = self.src[e..q].parse().ok();
+                    let np: Option<usize> = ascii(&self.bytes[e..q]).parse().ok();
                     match w {
                         "f" => cur_idx = np,
                         // Charset 2 marks a symbol font (Symbol, Wingdings, …).
@@ -1206,12 +1236,12 @@ impl<'a> Parser<'a> {
                     while e < b.len() && b[e].is_ascii_alphabetic() {
                         e += 1;
                     }
-                    let w = &self.src[s..e];
+                    let w = ascii(&self.bytes[s..e]);
                     let mut q = e;
                     while q < b.len() && b[q].is_ascii_digit() {
                         q += 1;
                     }
-                    let np: u16 = self.src[e..q].parse().unwrap_or(0);
+                    let np: u16 = ascii(&self.bytes[e..q]).parse().unwrap_or(0);
                     match w {
                         "red" => {
                             r = np.min(255) as u8;
@@ -1307,7 +1337,7 @@ impl<'a> Parser<'a> {
                     while e < b.len() && b[e].is_ascii_alphabetic() {
                         e += 1;
                     }
-                    let w = &self.src[s..e];
+                    let w = ascii(&self.bytes[s..e]);
                     let mut neg = false;
                     let mut q = e;
                     if q < b.len() && b[q] == b'-' {
@@ -1319,7 +1349,7 @@ impl<'a> Parser<'a> {
                         q += 1;
                     }
                     let np: Option<i64> =
-                        self.src[ns..q]
+                        ascii(&self.bytes[ns..q])
                             .parse()
                             .ok()
                             .map(|n: i64| if neg { -n } else { n });
@@ -1511,7 +1541,7 @@ impl<'a> Parser<'a> {
                         while e < b.len() && b[e].is_ascii_alphabetic() {
                             e += 1;
                         }
-                        let word = &self.src[s..e];
+                        let word = ascii(&self.bytes[s..e]);
                         let mut q = e;
                         let neg = q < b.len() && b[q] == b'-';
                         if neg {
@@ -1524,7 +1554,7 @@ impl<'a> Parser<'a> {
                         let n: usize = if neg {
                             0
                         } else {
-                            self.src[ns..q].parse().unwrap_or(0)
+                            ascii(&self.bytes[ns..q]).parse().unwrap_or(0)
                         };
                         if q < b.len() && b[q] == b' ' {
                             q += 1;
@@ -1547,10 +1577,10 @@ impl<'a> Parser<'a> {
     /// destination) and live character state inherited. Returns the fragment's
     /// recovered blocks; recursion is bounded by [`MAX_FRAG_DEPTH`].
     fn parse_fragment(&self, start: usize, end: usize) -> Vec<RtfBlock> {
-        if start >= end || end > self.src.len() {
+        if start >= end || end > self.bytes.len() {
             return Vec::new();
         }
-        let mut sub = Parser::new(&self.src[start..end]);
+        let mut sub = Parser::new(&self.bytes[start..end]);
         sub.fonts = self.fonts.clone();
         sub.colors = self.colors.clone();
         sub.pstyles = self.pstyles.clone();
@@ -1636,7 +1666,11 @@ impl<'a> Parser<'a> {
                 superscript: true,
                 ..CharState::default()
             };
-            self.push_run(self.footnote_n.to_string(), marker, None, id.clone());
+            // A thin space in front: an extractor rebuilds words from glyph
+            // positions, and a marker glued to the previous word would fuse
+            // with it («note¹» read back as «note1»). The model path drops
+            // this run anyway (it lowers to `Inline::FootnoteRef`).
+            self.push_run(format!("\u{2009}{}", self.footnote_n), marker, None, id.clone());
             if !body.is_empty() {
                 self.push_run(format!(" {body}"), CharState::default(), None, id.clone());
             }
@@ -1776,7 +1810,7 @@ impl<'a> Parser<'a> {
                     while e < b.len() && b[e].is_ascii_alphabetic() {
                         e += 1;
                     }
-                    let w = &self.src[s..e];
+                    let w = ascii(&self.bytes[s..e]);
                     let mut q = e;
                     let neg = q < b.len() && b[q] == b'-';
                     if neg {
@@ -1787,7 +1821,7 @@ impl<'a> Parser<'a> {
                         q += 1;
                     }
                     let np: Option<i64> =
-                        self.src[ns..q]
+                        ascii(&self.bytes[ns..q])
                             .parse()
                             .ok()
                             .map(|n: i64| if neg { -n } else { n });
@@ -2170,6 +2204,20 @@ fn decode_dib(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 fn para_html(p: &Parser, para: &Para, out: &mut String) {
     let mut style = String::from(align_css(para.align));
+    // `\rtlpar` — the paragraph's writing direction. Without it the layout
+    // resolves the line against an LTR base and a right-to-left paragraph is
+    // laid out (and read back) in the wrong order. The model path already
+    // lowers it to `ParagraphStyle::direction`.
+    if para.rtl {
+        style.push_str("direction:rtl;");
+        // `direction: rtl` moves the block's default alignment to the right
+        // edge, but RTF's default alignment is *left* (`\ql`), so the resolved
+        // alignment has to be spelled out — otherwise a left-aligned RTL
+        // paragraph silently becomes right-aligned on the way back.
+        if matches!(para.align, Align::Left) {
+            style.push_str("text-align:left;");
+        }
+    }
     if para.indent_left > 0 {
         style.push_str(&format!(
             "margin-left:{:.1}pt;",
@@ -2192,6 +2240,17 @@ fn para_html(p: &Parser, para: &Para, out: &mut String) {
         out.push_str("&#160;");
     }
     for run in &para.runs {
+        // A review-comment anchor: an in-flow superscript marker linking to the
+        // body in the trailing comments aside (the shape the HTML export of the
+        // model already emits). The run carries no text of its own.
+        if let Some(id) = &run.comment_ref {
+            if let Some(n) = p.comments.iter().position(|c| &c.id == id).map(|i| i + 1) {
+                out.push_str(&format!(
+                    "<sup class=\"cmt-ref\" id=\"cmt-{id}-ref\"><a href=\"#cmt-{id}\">[{n}]</a></sup>"
+                ));
+            }
+            continue;
+        }
         if run.text.is_empty() {
             continue;
         }
@@ -2313,6 +2372,29 @@ fn blocks_html(p: &Parser, blocks: &[RtfBlock], html: &mut String) {
     }
 }
 
+/// Append the recovered review comments as an endnote-style `<aside>`: the
+/// in-flow `<sup class="cmt-ref">` markers link to it, so a conversion never
+/// drops a comment body. Emits nothing when the document has none.
+fn comments_html(p: &Parser, out: &mut String) {
+    if p.comments.is_empty() {
+        return;
+    }
+    out.push_str("<aside class=\"comments\"><h2>Comments</h2><ol>");
+    for c in &p.comments {
+        out.push_str(&format!("<li id=\"cmt-{}\">", c.id));
+        let author = c.author.trim();
+        if !author.is_empty() {
+            out.push_str("<span class=\"cmt-meta\">");
+            esc_html(author, out);
+            out.push_str("</span> ");
+        }
+        esc_html(&c.text, out);
+        out.push_str(&format!(" <a href=\"#cmt-{}-ref\">\u{21a9}</a>", c.id));
+        out.push_str("</li>");
+    }
+    out.push_str("</ol></aside>");
+}
+
 /// The HTML pieces an RTF lowers to: the body, plus the running header and
 /// footer recovered from `{\header …}` / `{\footer …}` groups (`None` when the
 /// document has none, or only Word's blank stubs).
@@ -2326,6 +2408,12 @@ pub struct RtfHtml {
 /// Parse RTF and serialize it to styled HTML for the [`crate::html`] engine,
 /// keeping the running header / footer as separate bands.
 pub fn rtf_to_html_parts(rtf: &str) -> RtfHtml {
+    rtf_to_html_parts_bytes(rtf.as_bytes())
+}
+
+/// [`rtf_to_html_parts`] from raw bytes: a `\binN` payload is not text, and
+/// decoding it as UTF-8 first would shift every offset after it.
+pub fn rtf_to_html_parts_bytes(rtf: &[u8]) -> RtfHtml {
     let mut parser = Parser::new(rtf);
     // `drive` returns the blocks but leaves the parser (and its now-populated
     // `fonts` / `colors` tables) alive, so we can borrow it for serialization.
@@ -2334,6 +2422,7 @@ pub fn rtf_to_html_parts(rtf: &str) -> RtfHtml {
     let mut body =
         String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
     blocks_html(&parser, &blocks, &mut body);
+    comments_html(&parser, &mut body);
     body.push_str("</body></html>");
 
     let band = |slot: &Option<(u8, Vec<RtfBlock>)>| {
@@ -2352,6 +2441,11 @@ pub fn rtf_to_html_parts(rtf: &str) -> RtfHtml {
 /// Parse RTF and serialize it to styled HTML for the [`crate::html`] engine.
 pub fn rtf_to_html(rtf: &str) -> String {
     rtf_to_html_parts(rtf).body
+}
+
+/// [`rtf_to_html`] from raw bytes (see [`rtf_to_html_parts_bytes`]).
+pub fn rtf_to_html_bytes(rtf: &[u8]) -> String {
+    rtf_to_html_parts_bytes(rtf).body
 }
 
 // ─────────────────────── unified Document model lowering ────────────────────
@@ -2376,6 +2470,11 @@ use std::collections::BTreeMap;
 /// One section / one page of *flow* blocks (A4 default geometry), mirroring
 /// [`crate::html::to_model`].
 pub fn rtf_to_model(rtf: &str) -> Document {
+    rtf_to_model_bytes(rtf.as_bytes())
+}
+
+/// [`rtf_to_model`] from raw bytes (see [`rtf_to_html_parts_bytes`]).
+pub fn rtf_to_model_bytes(rtf: &[u8]) -> Document {
     let mut parser = Parser::new(rtf);
     let rtf_blocks = parser.drive();
 
@@ -2722,6 +2821,77 @@ fn fnv1a(data: &[u8]) -> u64 {
 mod tests {
     use super::*;
 
+    /// A `\rtlpar` paragraph must reach the HTML with its writing direction:
+    /// without it the layout resolves the line against an LTR base, so the words
+    /// of a right-to-left paragraph are laid out (and read back) in the wrong
+    /// order. The model path already carries it (`ParagraphStyle::direction`),
+    /// the HTML path must not drop it.
+    #[test]
+    fn rtlpar_paragraph_carries_direction_rtl_into_html() {
+        let rtf = r"{\rtf1\ansi\rtlpar \u1502?\u1491?\u1497?\u1504?\u1514?\par}";
+        let html = rtf_to_html(rtf);
+        assert!(
+            html.contains("direction:rtl"),
+            "RTL paragraph keeps its direction: {html}"
+        );
+        // `direction: rtl` moves the block default to the right edge, but RTF's
+        // default alignment is *left* — it has to be spelled out.
+        assert!(
+            html.contains("text-align:left"),
+            "RTL paragraph keeps its resolved alignment: {html}"
+        );
+        // A plain paragraph stays LTR (no direction at all).
+        let ltr = rtf_to_html(r"{\rtf1\ansi plain\par}");
+        assert!(
+            !ltr.contains("direction:rtl"),
+            "LTR paragraph gains no direction: {ltr}"
+        );
+        // …and a cell of an RTL row carries it too.
+        let table = rtf_to_html(r"{\rtf1\ansi\trowd\cellx3000{\rtlpar \u1502?\u1491?}\cell\row}");
+        assert!(
+            table.contains("direction:rtl"),
+            "RTL table cell keeps its direction: {table}"
+        );
+    }
+
+    /// The review-comment body must be **rendered**: a superscript marker at the
+    /// anchor plus the body in a trailing `<aside>`, exactly as the HTML export
+    /// of the model does. The *model* keeps the body out of the paragraph text
+    /// (it lives in `Document::comments`).
+    #[test]
+    fn annotation_body_is_rendered_and_anchored() {
+        let rtf = concat!(
+            r"{\rtf1\ansi Le contrat est signe.",
+            r"{\*\atnid JD}{\*\atnauthor John Doe}\chatn",
+            r"{\*\annotation{\*\atnref 1}\pard\plain A verifier avant envoi.\par}",
+            r" Fin.\par}",
+        );
+        let html = rtf_to_html(rtf);
+        assert!(
+            html.contains("cmt-ref"),
+            "an in-flow superscript marker is rendered: {html}"
+        );
+        assert!(
+            html.contains("<aside class=\"comments\">"),
+            "the comment body lands in a trailing aside: {html}"
+        );
+        assert!(
+            html.contains("A verifier avant envoi."),
+            "the comment body is visible: {html}"
+        );
+        assert!(
+            html.contains("John Doe"),
+            "the comment author is visible: {html}"
+        );
+        // The model path is unchanged: the body never enters the paragraph text.
+        let doc = rtf_to_model(rtf);
+        let BlockKind::Paragraph(p0) = &blocks(&doc)[0].kind else {
+            panic!("paragraph");
+        };
+        assert_eq!(para_text(p0), "Le contrat est signe. Fin.");
+        assert_eq!(doc.comments.len(), 1, "one recovered comment");
+    }
+
     #[test]
     fn bold_italic_runs_become_styled_spans() {
         let rtf = r"{\rtf1\ansi {\b gras}{\i italique} normal\par}";
@@ -2867,7 +3037,7 @@ mod tests {
         // here are only ~3 MiB, so the pre-fix run is safe; the assertion is
         // what fails before the bound lands.
         let rtf = r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}{\f65536 Rogue;}}\f0 hi\par}";
-        let mut parser = Parser::new(rtf);
+        let mut parser = Parser::new(rtf.as_bytes());
         let _ = parser.drive();
         assert!(
             parser.fonts.len() <= 65_536,
@@ -2882,7 +3052,7 @@ mod tests {
         // In-range indices (\f65535 included, by the same u16 bound — not
         // exercised here to keep the test allocation tiny) still register.
         let rtf = r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}{\f2\fswiss Arial;}}\f2 hi\par}";
-        let mut parser = Parser::new(rtf);
+        let mut parser = Parser::new(rtf.as_bytes());
         let _ = parser.drive();
         assert_eq!(parser.fonts.get(2).map(|f| f.name.as_str()), Some("Arial"));
     }
@@ -3846,11 +4016,19 @@ mod tests {
             .expect("an Inline::CommentRef anchor");
         assert_eq!(anchor, c.id);
 
-        // The comment body never leaks into the visible text (model or HTML).
+        // The comment body never leaks into the *model* paragraph text — it
+        // lives in `Document::comments` — but the HTML/PDF path renders it
+        // (marker + trailing aside), so a conversion loses nothing.
         assert_eq!(para_text(p0), "Le contrat est signe. Fin.");
         let html = rtf_to_html(rtf);
-        assert!(!html.contains("A verifier"), "body leaked: {html}");
-        assert!(!html.contains("John Doe"), "author leaked: {html}");
+        assert!(
+            html.contains("A verifier"),
+            "the body is rendered in the comments aside: {html}"
+        );
+        assert!(
+            html.contains("John Doe"),
+            "the author is rendered in the comments aside: {html}"
+        );
 
         // Initials alone still name the author.
         let doc = rtf_to_model(
