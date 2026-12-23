@@ -164,6 +164,9 @@ pub fn flow_to_pdf(sections: &[Vec<String>]) -> Vec<u8> {
 
     let mut opts = crate::html::RenderOptions::new(W, H);
     opts.margins = crate::html::Margins::uniform(MARGIN);
+    // Browser print behaviour: a line that cannot wrap onto the content area
+    // is scaled onto the sheet rather than emitted past the page edge.
+    opts.fit_to_page = true;
     crate::html::render_with(&html, &[], &opts)
 }
 
