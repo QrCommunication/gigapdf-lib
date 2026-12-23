@@ -36576,9 +36576,11 @@ mod tests {
         assert!(gx < mx, "Milieu ({mx}) is right of Gauche ({gx})");
         assert!(mx < dx, "Droite ({dx}) is right of Milieu ({mx})");
         // A collapsed single space would leave the words ~one glyph-run apart; the
-        // tab stop pushes them substantially further.
+        // tab stop pushes them substantially further. The threshold is relative to
+        // the 12pt default font size the engine now lays out at (CSS `medium` =
+        // 16px), so it is lower than the 40pt it was calibrated to at 16pt.
         assert!(
-            mx - gx > 40.0,
+            mx - gx > 30.0,
             "tab advance to stop 1 is substantial: {}",
             mx - gx
         );

@@ -7,6 +7,51 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- **Script coverage: a run falls back to a family that carries its script, and phase 1 asks for
+  it.** The renderer resolved **one** face per style, so a document whose declared family has no
+  CJK or Arabic glyph drew `.notdef`/`?` for every character of that script — and
+  `needed_fonts()` only reported *declared* families, so a document declaring `sans-serif` asked
+  the host for nothing at all and the words were lost. The font catalog now carries a
+  **script → family** table (`catalog::SCRIPT_FAMILIES`, `font::script` classifies characters by
+  Unicode block); `needed_fonts()` reports the catalog family of every script the text contains
+  (Han follows the `lang` attribute: JP / SC / TC / KR); the measurer and the painter walk the
+  **same** per-character candidate chain, so a mixed run is drawn exactly as it was measured
+  (Latin in the declared family, CJK in the host's script face) instead of being measured on
+  `.notdef` advances and painted with another face. Latin, Greek and Cyrillic stay on the bundled
+  fallback and are never requested.
+
+- **`uncovered_glyphs(html, fonts)` and an `/Info /GigaPDFUncoveredGlyphs` marker.** When no
+  available face carries a character, the loss is no longer silent: phase 2 can list the exact
+  characters, and the produced PDF records their code points (`U+XXXX …`) in its `/Info`
+  dictionary. A fully covered document is byte-identical to before.
+
+### Fixed
+
+- **Positioned Arabic runs keep their visual order and full source text.** Runs carrying GPOS
+  offsets are mirrored geometrically instead of being emitted in logical order; baseline glyphs
+  stay grouped for bidi-aware readers, shaping clusters restore the source `/ToUnicode` entries,
+  and `/ActualText` keeps a word whole across separately positioned marks.
+
+- **`<body>` / `<html>` take part in the cascade, and the initial font size is 16px.** Layout used
+  to start at the body's *children* against `Style::default()`, so neither an author rule nor the
+  user-agent rule on `body`/`html` ever reached a descendant, and the initial `font-size` was 16pt
+  instead of the CSS `medium` = 16px = 12pt. A document that sized nothing therefore rendered a
+  third larger than a browser's — an 18-page report came out as 32. The root element is laid out
+  as a real block now (its margin, padding, max-width and background shape the page), the initial
+  size is 12pt, and an `em`/`%` `font-size` resolves against the **inherited** size instead of the
+  element's own user-agent size. Measured against Chrome on an authored flow corpus: the
+  18-page/32-page pagination gap closes.
+
+- **A face the document never declared no longer shadows the engine's generic default.** The
+  per-character chain prefers a declared family, then the catalog family for the character's
+  script, then the bundled substitutes; "any provided face at all" is the last band, so a host
+  that supplies only a CJK face for a `sans-serif` document no longer has its Latin text set in
+  the CJK face.
+
 ## [0.127.30] - 2026-12-23
 
 Everything below shipped after `v0.127.29` was tagged; the long-form write-ups of
