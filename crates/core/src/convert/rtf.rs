@@ -2267,14 +2267,9 @@ fn image_html(pic: &RtfPicture, out: &mut String) {
     out.push_str("></p>");
 }
 
-/// Parse RTF and serialize it to styled HTML for the [`crate::html`] engine.
-pub fn rtf_to_html(rtf: &str) -> String {
-    let mut parser = Parser::new(rtf);
-    // `drive` returns the blocks but leaves the parser (and its now-populated
-    // `fonts` / `colors` tables) alive, so we can borrow it for serialization.
-    let blocks = parser.drive();
-
-    let mut html = String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
+/// Serialize a recovered block list as an HTML fragment (no document
+/// scaffolding) — the body, and the running header / footer bands.
+fn blocks_html(p: &Parser, blocks: &[RtfBlock], html: &mut String) {
     let mut i = 0;
     while i < blocks.len() {
         match &blocks[i] {
@@ -2300,24 +2295,63 @@ pub fn rtf_to_html(rtf: &str) -> String {
                     } else {
                         html.push_str("<li>");
                     }
-                    para_html(&parser, q, &mut html);
+                    para_html(p, q, html);
                     html.push_str("</li>");
                     i += 1;
                 }
                 html.push_str(&format!("</{tag}>"));
                 continue;
             }
-            RtfBlock::Para(para) => para_html(&parser, para, &mut html),
-            RtfBlock::Table(rows) => table_html(&parser, rows, &mut html),
-            RtfBlock::Image(pic) => image_html(pic, &mut html),
+            RtfBlock::Para(para) => para_html(p, para, html),
+            RtfBlock::Table(rows) => table_html(p, rows, html),
+            RtfBlock::Image(pic) => image_html(pic, html),
             RtfBlock::PageBreak => {
                 html.push_str("<div style=\"page-break-before:always;break-before:page\"></div>");
             }
         }
         i += 1;
     }
-    html.push_str("</body></html>");
-    html
+}
+
+/// The HTML pieces an RTF lowers to: the body, plus the running header and
+/// footer recovered from `{\header …}` / `{\footer …}` groups (`None` when the
+/// document has none, or only Word's blank stubs).
+#[derive(Debug)]
+pub struct RtfHtml {
+    pub body: String,
+    pub header: Option<String>,
+    pub footer: Option<String>,
+}
+
+/// Parse RTF and serialize it to styled HTML for the [`crate::html`] engine,
+/// keeping the running header / footer as separate bands.
+pub fn rtf_to_html_parts(rtf: &str) -> RtfHtml {
+    let mut parser = Parser::new(rtf);
+    // `drive` returns the blocks but leaves the parser (and its now-populated
+    // `fonts` / `colors` tables) alive, so we can borrow it for serialization.
+    let blocks = parser.drive();
+
+    let mut body =
+        String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
+    blocks_html(&parser, &blocks, &mut body);
+    body.push_str("</body></html>");
+
+    let band = |slot: &Option<(u8, Vec<RtfBlock>)>| {
+        let (_, blocks) = slot.as_ref()?;
+        let mut html = String::new();
+        blocks_html(&parser, blocks, &mut html);
+        (!html.trim().is_empty()).then_some(html)
+    };
+    RtfHtml {
+        body,
+        header: band(&parser.header),
+        footer: band(&parser.footer),
+    }
+}
+
+/// Parse RTF and serialize it to styled HTML for the [`crate::html`] engine.
+pub fn rtf_to_html(rtf: &str) -> String {
+    rtf_to_html_parts(rtf).body
 }
 
 // ─────────────────────── unified Document model lowering ────────────────────

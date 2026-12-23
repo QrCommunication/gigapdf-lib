@@ -1534,9 +1534,24 @@ pub(crate) fn rtf_to_paragraphs(rtf: &str) -> Vec<String> {
 /// size), paragraph alignment/indents and tables, then renders the styled HTML
 /// with the in-house [`crate::html`] engine. (The RTF→model importer is the rich
 /// [`super::rtf::rtf_to_model`].)
+///
+/// A `{\header …}` / `{\footer …}` group is painted as a **running** band in the
+/// page margins, so its text is part of the PDF instead of being dropped.
 pub fn rtf_to_pdf(rtf: &str) -> Vec<u8> {
-    let html = super::rtf::rtf_to_html(rtf);
-    crate::html::render(&html, &[], 612.0, 792.0, 36.0)
+    let parts = super::rtf::rtf_to_html_parts(rtf);
+    let mut opts = crate::html::RenderOptions::new(612.0, 792.0);
+    opts.margins = crate::html::Margins::uniform(36.0);
+    // A running band lives in the margin: give it room so it never collides
+    // with the body.
+    if parts.header.is_some() {
+        opts.margins.top = 60.0;
+    }
+    if parts.footer.is_some() {
+        opts.margins.bottom = 60.0;
+    }
+    opts.header = parts.header;
+    opts.footer = parts.footer;
+    crate::html::render_with(&parts.body, &[], &opts)
 }
 
 #[cfg(test)]
@@ -2557,6 +2572,44 @@ mod tests {
         // And the pipeline still yields a valid PDF.
         let pdf = rtf_to_pdf(r"{\rtf1\ansi Prix: 10\'80\par}");
         assert!(opens(&pdf).page_count() >= 1);
+    }
+
+    /// An RTF paragraph in a right-to-left language must keep its words apart in
+    /// the PDF. The painter draws a right-to-left run in visual order, so a space
+    /// glued to the end of such a run is drawn on the wrong side and the two
+    /// neighbouring words touch — every extractor then reads them as one word.
+    #[test]
+    fn rtf_to_pdf_keeps_rtl_words_apart() {
+        // `מדינת ישראל` — two Hebrew words in an RTL paragraph.
+        let rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Helvetica;}}\n\
+                   \\rtlpar \\u1502?\\u1491?\\u1497?\\u1504?\\u1514? \\u1497?\\u1513?\\u1512?\\u1488?\\u1500?\\par}";
+        let pdf = rtf_to_pdf(rtf);
+        let doc = opens(&pdf);
+        let is_rtl = |c: char| {
+            matches!(
+                crate::html::bidi::bidi_class(c),
+                crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al
+            )
+        };
+        let runs: Vec<String> = doc
+            .page_elements(1)
+            .expect("page elements")
+            .into_iter()
+            .filter(|e| e.kind == crate::content::ElementKind::Text)
+            .map(|e| e.label)
+            .collect();
+        for run in &runs {
+            assert!(
+                !(run.contains(' ') && run.chars().any(is_rtl)),
+                "no drawn run may mix a space with right-to-left glyphs: {run:?} in {runs:?}"
+            );
+        }
+        // …and the extracted text still carries both words, space included.
+        let text = doc.to_text();
+        assert!(
+            text.contains("מדינת ישראל"),
+            "both Hebrew words survive, space included: {text:?}"
+        );
     }
 
     #[test]

@@ -2813,6 +2813,19 @@ impl Flow<'_> {
                 None => {
                     // Inline highlight behind the glyphs (see the LTR path).
                     push_run_highlight(&mut self.out, cx, *y, w);
+                    // L'écart entre deux mots n'est que POSITIONNEL : sans
+                    // l'espace dans le flux émis, l'extraction du PDF collait
+                    // les mots (« Titulaire du compte » →
+                    // « Titulaireducompte »). Le glyphe espace est invisible
+                    // et le mot suivant est posé en absolu, donc le rendu
+                    // visuel est inchangé.
+                    //
+                    // Il est émis comme un run **à part**, posé dans l'écart :
+                    // une boîte droite-à-gauche est peinte en ordre visuel
+                    // (les glyphes sont inversés), si bien qu'un espace collé
+                    // à la fin de son texte serait dessiné à GAUCHE du mot —
+                    // hors de l'écart — et le mot toucherait son voisin de
+                    // droite (« מדינת ישראל » → « מדינתישראל »).
                     self.out.push(Abs {
                         z: 1,
                         zk: Vec::new(),
@@ -2821,28 +2834,26 @@ impl Flow<'_> {
                             y: *y + w.style.valign_shift + inline_valign_delta(&w.style, line_h),
                             w: w.w,
                             style: w.style.clone(),
-                            // L'écart entre deux mots n'est que POSITIONNEL : sans
-                            // l'espace dans le texte émis, l'extraction du PDF
-                            // produit collait les mots (« Titulaire du compte » →
-                            // « Titulaireducompte »). Le glyphe espace est
-                            // invisible et le mot suivant est posé en absolu,
-                            // donc le rendu visuel est inchangé.
-                            text: if spaced {
-                                let mut spaced_text = String::with_capacity(w.text.len() + 1);
-                                spaced_text.push_str(&w.text);
-                                spaced_text.push(' ');
-                                spaced_text
-                            } else {
-                                w.text.clone()
-                            },
+                            text: w.text.clone(),
                         },
                     });
-                    cx += w.w
-                        + if spaced {
-                            self.m.width(" ", &w.style) + gap_extra + w.style.word_spacing
-                        } else {
-                            0.0
-                        };
+                    if spaced {
+                        let space_w = self.m.width(" ", &w.style);
+                        self.out.push(Abs {
+                            z: 1,
+                            zk: Vec::new(),
+                            frag: Fragment::Text {
+                                x: cx + w.w,
+                                y: *y + w.style.valign_shift + inline_valign_delta(&w.style, line_h),
+                                w: space_w,
+                                style: w.style.clone(),
+                                text: " ".to_string(),
+                            },
+                        });
+                        cx += w.w + space_w + gap_extra + w.style.word_spacing;
+                    } else {
+                        cx += w.w;
+                    }
                 }
             }
         }
@@ -8276,6 +8287,54 @@ mod tests {
             a_first > n1 && a_last < n2,
             "Arabic frames the numbers (first={a_first}, last={a_last})"
         );
+    }
+
+    /// A right-to-left box must not carry its inter-word space **inside** its
+    /// text: the painter draws such a run in visual order (it reverses the glyph
+    /// ids), so a space appended to the run lands on the LEFT of the word —
+    /// outside the gap it belongs to. The word then touches its right-hand
+    /// neighbour and every extractor reads the two glued together
+    /// («מדינת ישראל» → «מדינתישראל»). The space must be its own fragment,
+    /// positioned in the gap, whatever the box's direction.
+    #[test]
+    fn bidi_rtl_box_keeps_its_inter_word_space_out_of_the_run() {
+        let is_rtl = |c: char| {
+            matches!(
+                super::super::bidi::bidi_class(c),
+                super::super::bidi::BidiClass::R | super::super::bidi::BidiClass::Al
+            )
+        };
+        for html in [
+            r#"<p>מדינת ישראל</p>"#,
+            r#"<p dir="rtl">מדינת ישראל</p>"#,
+            r#"<p dir="rtl">مرحبا بالعالم اليوم</p>"#,
+            r#"<p>the שלום עולם end</p>"#,
+        ] {
+            let layout = run(html);
+            let frags: Vec<(f64, f64, String)> = layout
+                .pages
+                .iter()
+                .flatten()
+                .filter_map(|f| match f {
+                    Fragment::Text { x, w, text, .. } => Some((*x, *w, text.clone())),
+                    _ => None,
+                })
+                .collect();
+            for (_, _, text) in &frags {
+                assert!(
+                    !(text.contains(' ') && text.chars().any(is_rtl)),
+                    "no run may mix a space with right-to-left glyphs \
+                     (the painter reverses such a run): {text:?} in {html:?}"
+                );
+            }
+            let words = frags.iter().filter(|(_, _, t)| t != " ").count();
+            let spaces = frags.iter().filter(|(_, _, t)| t == " ").count();
+            assert_eq!(
+                spaces,
+                words.saturating_sub(1),
+                "one space fragment per inter-word gap ({html:?}): {frags:?}"
+            );
+        }
     }
 
     #[test]
