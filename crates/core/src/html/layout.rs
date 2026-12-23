@@ -336,14 +336,42 @@ pub fn layout_document_framed_with_resources(
         last_decor: None,
     };
     // Find <body> if present, else lay out the whole forest.
-    let roots = find_body(nodes).unwrap_or(nodes);
     let root_style = Style {
         display: Display::Block,
         ..Style::default()
     };
     let mut y = frame.top;
-    // The page (root) is the top-level block formatting context.
-    y = flow.block_children(roots, &root_style, frame.left, content_w, y, &[], true);
+    // The page (root) is the top-level block formatting context. `<body>` — or
+    // `<html>` when there is no body — is laid out as a **real block**, so its own
+    // declarations (author and user-agent) and its box — margin, padding,
+    // max-width, background — shape the page and everything inherits from it.
+    // Laying its *children* out against `Style::default()` dropped all of that:
+    // an author `html { font-size: 11pt }` never reached a single descendant.
+    match find_root_element(nodes) {
+        Some((root, ancestors)) => {
+            // The root's own parent style: `<html>`'s computed style when the
+            // document has one, so `html { … }` declarations reach `<body>` and
+            // everything below it.
+            let parent_style = match ancestors.first() {
+                Some(html) => flow.style_of(html, &root_style, &[]),
+                None => root_style.clone(),
+            };
+            let root_style_el = flow.style_of(root, &parent_style, &ancestors);
+            y = flow.block(
+                root,
+                &root_style_el,
+                &parent_style,
+                frame.left,
+                content_w,
+                y,
+                &ancestors,
+                0,
+            );
+        }
+        None => {
+            y = flow.block_children(nodes, &root_style, frame.left, content_w, y, &[], true);
+        }
+    }
     let _ = y;
 
     // `position: fixed` is viewport-attached: repeat each fixed subtree on every
@@ -377,16 +405,38 @@ pub fn layout_document_framed_with_resources(
     }
 }
 
-fn find_body(nodes: &[Node]) -> Option<&[Node]> {
+/// The element the document is laid out from: `<body>` when present (with
+/// `<html>` as its ancestor), else `<html>`, else `None` — the caller then lays
+/// out the whole forest. Returning the element (not its children) is what lets
+/// its own style and box reach the page.
+fn find_root_element(nodes: &[Node]) -> Option<(&Element, Vec<&Element>)> {
     for n in nodes {
         if let Node::Element(e) = n {
             if e.tag == "body" {
-                return Some(&e.children);
+                return Some((e, Vec::new()));
             }
             if e.tag == "html" {
-                if let Some(b) = find_body(&e.children) {
-                    return Some(b);
-                }
+                return match find_body_element(&e.children) {
+                    Some(body) => Some((body, vec![e])),
+                    None => Some((e, Vec::new())),
+                };
+            }
+            if let Some(found) = find_root_element(&e.children) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_body_element(nodes: &[Node]) -> Option<&Element> {
+    for n in nodes {
+        if let Node::Element(e) = n {
+            if e.tag == "body" {
+                return Some(e);
+            }
+            if let Some(b) = find_body_element(&e.children) {
+                return Some(b);
             }
         }
     }
@@ -6064,8 +6114,10 @@ mod tests {
 
     #[test]
     fn nowrap_adjacent_spans_have_no_phantom_gap() {
+        // `font-size` is pinned: this test measures the gap between two adjacent
+        // runs, not the default size (which is the CSS `medium` = 16px = 12pt).
         let layout = run(
-            r#"<div style="white-space:nowrap"><span>A</span><span>B</span></div>"#,
+            r#"<div style="white-space:nowrap;font-size:16pt"><span>A</span><span>B</span></div>"#,
         );
         let mut texts = layout.pages.iter().flatten().filter_map(|fragment| {
             match fragment {
@@ -6112,7 +6164,7 @@ mod tests {
 
     #[test]
     fn normal_adjacent_spans_without_whitespace_have_no_gap() {
-        let layout = run(r#"<div><span>A</span><span>B</span></div>"#);
+        let layout = run(r#"<div style="font-size:16pt"><span>A</span><span>B</span></div>"#);
         let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
             Fragment::Text { x, .. } => Some(*x),
             _ => None,
@@ -6125,7 +6177,7 @@ mod tests {
     #[test]
     fn empty_inline_block_reserves_its_exact_width_without_an_extra_space() {
         let layout = run(
-            r#"<div style="white-space:nowrap"><span>A</span><span style="display:inline-block;width:24pt"></span><span>B</span></div>"#,
+            r#"<div style="white-space:nowrap;font-size:16pt"><span>A</span><span style="display:inline-block;width:24pt"></span><span>B</span></div>"#,
         );
         let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
             Fragment::Text { x, .. } => Some(*x),
@@ -6595,12 +6647,12 @@ mod tests {
         // span) with and without a tall rowspan in rows 0–1.
         let tall = "line ".repeat(40);
         let with_tall = run(&format!(
-            "<table>\
+            "<table style=\"font-size:16pt\">\
              <tr><td rowspan=\"2\">{tall}</td><td>B0</td></tr>\
              <tr><td>C1</td></tr>\
              <tr><td>R2L</td><td>R2R</td></tr></table>"
         ));
-        let short = run("<table>\
+        let short = run("<table style=\"font-size:16pt\">\
              <tr><td rowspan=\"2\">x</td><td>B0</td></tr>\
              <tr><td>C1</td></tr>\
              <tr><td>R2L</td><td>R2R</td></tr></table>");
@@ -8072,8 +8124,8 @@ mod tests {
         // The same word in an RTL block hugs the right edge; in an LTR block it
         // starts at the left content edge (x = 36). Right edge = 576, word = 32pt,
         // so the RTL run's left corner lands near 576 - 32 = 544.
-        let rtl = run_x(&run(r#"<p dir="rtl">word</p>"#), "word");
-        let ltr = run_x(&run(r#"<p>word</p>"#), "word");
+        let rtl = run_x(&run(r#"<p dir="rtl" style="font-size:16pt">word</p>"#), "word");
+        let ltr = run_x(&run(r#"<p style="font-size:16pt">word</p>"#), "word");
         assert!(
             (ltr - 36.0).abs() < 0.01,
             "LTR word starts at the left content edge (x={ltr})"
@@ -8117,7 +8169,7 @@ mod tests {
         // A Hebrew word (logical order preserved in the fragment text) is placed
         // with its left corner one word-width in from the right edge. The glyphs
         // themselves are whatever the font yields — we never reorder the string.
-        let layout = run(r#"<p dir="rtl">שלום</p>"#);
+        let layout = run(r#"<p dir="rtl" style="font-size:16pt">שלום</p>"#);
         let (x, _, text) = text_xy(&layout)
             .into_iter()
             .find(|(_, _, s)| s == "שלום")

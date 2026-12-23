@@ -790,7 +790,10 @@ impl Default for Style {
             color_alpha: 1.0,
             background: None,
             background_alpha: 1.0,
-            font_size: 16.0,
+            // The CSS initial value is `medium` = 16px = 12pt (1px = 0.75pt), the
+            // same anchor [`ROOT_EM_PT`] gives `rem`. A document that declares no
+            // font size must lay out at the browser's 16px, not at 16pt.
+            font_size: 12.0,
             font_family: String::new(),
             generic_serif: false,
             generic_mono: false,
@@ -2311,6 +2314,9 @@ impl Stylesheet {
     /// ancestor chain (root-first, excluding `el`).
     pub fn computed(&self, el: &Element, parent: &Style, ancestors: &[&Element]) -> Style {
         let mut style = inherit(parent);
+        // `em` / `%` in a `font-size` declaration resolve against the INHERITED
+        // size; the element's own user-agent size must never be the base.
+        let parent_font_size = parent.font_size;
 
         // The `dir` HTML attribute is a presentational hint: apply it before the
         // author stylesheet and inline `style` so an explicit `direction:` rule (or
@@ -2368,16 +2374,16 @@ impl Stylesheet {
         // themselves), inline `!important`s — the CSS origin order for
         // author-level styles.
         for (_, rule) in &hits {
-            apply_decls(&mut style, &rule.decls);
+            apply_decls(&mut style, &rule.decls, parent_font_size);
         }
         if let Some((normal, _)) = &inline {
-            apply_decls(&mut style, normal);
+            apply_decls(&mut style, normal, parent_font_size);
         }
         for (_, rule) in &hits {
-            apply_decls(&mut style, &rule.important);
+            apply_decls(&mut style, &rule.important, parent_font_size);
         }
         if let Some((_, important)) = &inline {
-            apply_decls(&mut style, important);
+            apply_decls(&mut style, important, parent_font_size);
         }
         // `opacity` composes down the tree: the element's own declaration (the
         // last to cascade, if any) multiplies the inherited effective opacity —
@@ -2937,9 +2943,43 @@ fn inherit(parent: &Style) -> Style {
     }
 }
 
-fn apply_decls(style: &mut Style, decls: &[(String, String)]) {
+fn apply_decls(style: &mut Style, decls: &[(String, String)], parent_font_size: f64) {
     for (k, v) in decls {
-        apply_one(style, k, v);
+        apply_one_with_parent(style, k, v, parent_font_size);
+    }
+}
+
+/// [`apply_one`] with an explicit base for a relative `font-size`: an `em` / `%`
+/// size resolves against the **inherited** size, never against the element's own
+/// user-agent size (which a lower-priority rule in the same cascade may already
+/// have replaced — `h1 { font-size: 24pt }` from the user agent must not become
+/// the base of an author's `h1 { font-size: 1.5em }`).
+fn apply_one_with_parent(style: &mut Style, prop: &str, value: &str, parent_font_size: f64) {
+    if prop != "font-size" && prop != "font" {
+        return apply_one(style, prop, value);
+    }
+    // Same `var()` substitution [`apply_one`] performs before dispatching, so a
+    // `font-size: var(--x)` still resolves (a reference that resolves to nothing
+    // stays invalid at computed-value time and is skipped).
+    let v = value.trim();
+    let substituted;
+    let v = if v.contains("var(") {
+        match substitute_vars(v, &style.custom_props, 0) {
+            Some(s) => {
+                substituted = s;
+                substituted.trim()
+            }
+            None => return,
+        }
+    } else {
+        v
+    };
+    if prop == "font-size" {
+        if let Some(px) = parse_len_px(v, parent_font_size) {
+            style.font_size = px;
+        }
+    } else {
+        apply_font_shorthand(style, v, parent_font_size);
     }
 }
 
@@ -3780,16 +3820,16 @@ fn apply_font_weight(style: &mut Style, v: &str) {
 /// style/variant/weight prefix and everything after it is the family list. The
 /// `font: inherit|caption|menu|…` system/keyword forms carry no size and are left
 /// to the cascade (a no-op here, which keeps the inherited font intact).
-fn apply_font_shorthand(style: &mut Style, v: &str) {
+fn apply_font_shorthand(style: &mut Style, v: &str, parent_font_size: f64) {
     let v = v.trim();
     let tokens: Vec<&str> = v.split_whitespace().collect();
     // Locate the size token: the first token whose head (before any `/`) is a
     // genuine `<font-size>`. Crucially this must NOT match a bare unitless number
     // (e.g. the `600` weight in `font: 600 14pt Arial`) — `font-size` requires a
     // unit/`%` or an absolute size keyword, so a unitless number stays a weight.
-    let size_idx = tokens
-        .iter()
-        .position(|t| is_font_size_token(t.split('/').next().unwrap_or(t), style.font_size));
+    let size_idx = tokens.iter().position(|t| {
+        is_font_size_token(t.split('/').next().unwrap_or(t), parent_font_size)
+    });
     let Some(size_idx) = size_idx else {
         return; // no size → system font / keyword form: leave the font as-is.
     };
@@ -4217,7 +4257,7 @@ fn apply_one(style: &mut Style, prop: &str, value: &str) {
         }
         "font-weight" => apply_font_weight(style, v),
         "font-style" => style.italic = matches!(v, "italic" | "oblique"),
-        "font" => apply_font_shorthand(style, v),
+        "font" => apply_font_shorthand(style, v, style.font_size),
         "font-family" => apply_font_family(style, v),
         "text-align" => {
             style.align = match v {
@@ -5847,7 +5887,8 @@ fn named_color(name: &str) -> Option<[f64; 3]> {
 
 /// The minimal user-agent stylesheet (tag defaults). Sizes in points.
 const UA_CSS: &str = "
-body { display: block; font-size: 12pt; line-height: 1.3; color: #000; }
+html { font-size: 12pt; }
+body { display: block; line-height: 1.3; color: #000; }
 div, p, section, article, header, footer, nav, main, ul, ol, li, blockquote, figure, figcaption, table, form, fieldset { display: block; }
 p { margin-top: 8pt; margin-bottom: 8pt; }
 h1 { display: block; font-size: 24pt; font-weight: bold; margin-top: 14pt; margin-bottom: 10pt; }
@@ -7777,8 +7818,8 @@ mod tests {
             "div",
         );
         assert!(
-            (s2.font_size - 16.0).abs() < 1e-9,
-            "cycle without fallback → declaration skipped (16pt root default kept), got {}",
+            (s2.font_size - 12.0).abs() < 1e-9,
+            "cycle without fallback → declaration skipped (12pt root default kept), got {}",
             s2.font_size
         );
     }

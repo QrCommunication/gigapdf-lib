@@ -439,8 +439,9 @@ Google fonts**, so the host fetches fonts in two phases.
 
 | Rust (`html`) | ABI / SDK | Notes |
 |------|------|------|
-| `needed_fonts(html) -> Vec<FontRequest>` | `gp_html_needed_fonts` · `htmlNeededFonts` | phase 1: fonts to download (after running `<script>`s) |
+| `needed_fonts(html) -> Vec<FontRequest>` | `gp_html_needed_fonts` · `htmlNeededFonts` | phase 1: fonts to download (after running `<script>`s) — declared families **and** the catalog family for every script the text contains, so a document that declares only `sans-serif` still asks for a CJK/Arabic face |
 | `needed_fonts_with(html, header, footer)` | `gp_html_needed_fonts_ex` · `htmlNeededFontsWith` | phase 1 incl. the header/footer fonts |
+| `uncovered_glyphs(html, &[ProvidedFont]) -> Vec<char>` | — | phase 2 check: the characters no available face can draw (sorted, deduplicated). The PDF also carries them in `/Info /GigaPDFUncoveredGlyphs` as `U+XXXX` code points |
 | `needed_resources(html, header, footer) -> Vec<ResourceNeed>` | `gp_html_needed_resources` · `htmlNeededResources` | phase 1 (unified): fonts **and** external `<img src>` images to fetch |
 | `render(html, &[ProvidedFont], page_w, page_h, margin) -> Vec<u8>` | `gp_html_render` · `htmlRender` | phase 2: HTML+CSS → PDF (uniform margin) |
 | `render_with(html, &[ProvidedFont], &RenderOptions) -> Vec<u8>` | `gp_html_render_opts` · `htmlRenderWith` | phase 2 with size, per-side margins, header/footer, numbering |

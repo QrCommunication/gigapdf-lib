@@ -18257,7 +18257,48 @@ impl Document {
                         .chars()
                         .find(|c| matches!(crate::html::bidi::bidi_class(*c), crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al))
                         .is_some();
-                    self.shaped_glyph_ops(font_obj, &ttf, &shaped, upm, size, rtl)
+                    let ops = self.shaped_glyph_ops(font_obj, &ttf, &shaped, upm, size, rtl);
+                    // Contextual forms created by Arabic joining have no cmap
+                    // entry of their own. Recover their source text from the
+                    // shaping clusters; for a multiple substitution, the glyph
+                    // carrying the advance owns the character and its zero-width
+                    // mark stays invisible to extraction.
+                    let chars: Vec<char> = text.chars().collect();
+                    let mut clusters: BTreeMap<usize, Vec<&crate::font::shape::ShapedGlyph>> =
+                        BTreeMap::new();
+                    for glyph in &shaped {
+                        clusters.entry(glyph.cluster).or_default().push(glyph);
+                    }
+                    let bounds: Vec<usize> = clusters.keys().copied().collect();
+                    let mut additions = Vec::new();
+                    for (i, cluster) in bounds.iter().copied().enumerate() {
+                        let end = bounds.get(i + 1).copied().unwrap_or(chars.len());
+                        let Some(glyph) = clusters[&cluster]
+                            .iter()
+                            .find(|glyph| glyph.x_advance != 0)
+                        else {
+                            continue;
+                        };
+                        if cluster < end && end <= chars.len() {
+                            additions.push((glyph.gid, chars[cluster..end].iter().collect()));
+                        }
+                    }
+                    if !additions.is_empty() {
+                        self.augment_wrapper_to_unicode(font_obj, &additions);
+                    }
+                    if rtl && shaped.iter().any(|g| g.x_offset != 0 || g.y_offset != 0) {
+                        // A positioned mark splits the baseline into several text
+                        // operations. ActualText keeps copy/extraction at the run
+                        // granularity without changing a single drawn glyph.
+                        let visual_text: String = text.chars().rev().collect();
+                        let actual: String = crate::font::encode_pdf_text(&visual_text)
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect();
+                        format!("/Span << /ActualText <{actual}> >> BDC\n{ops}EMC\n")
+                    } else {
+                        ops
+                    }
                 })
             }
             _ => None,
@@ -18373,9 +18414,104 @@ impl Document {
         // A PDF stores a right-to-left run in **visual** order (what a producer
         // writes, and what every bidi-aware extractor expects to un-mirror). The
         // shaper hands back logical order with negative advances, so a baseline-only
-        // RTL run is reversed here and its advances made positive. A run carrying
-        // placed marks keeps the logical emission: its offsets are relative to the
-        // logical pen and cannot be mirrored without re-anchoring every mark.
+        // RTL run is reversed here and its advances made positive.
+        //
+        // A run that carries placed marks cannot be mirrored by reversing the
+        // array: every mark is anchored to the **logical** pen, so reversing the
+        // glyphs alone would leave each mark on the wrong side of its base — and
+        // leaving the run in logical order (what this used to do) emits the word
+        // mirrored, its last letter at the right. Such a run is laid out in the
+        // shaper's own coordinates, the geometry is mirrored (`w - x`), and every
+        // glyph is emitted at its mirrored position, left to right.
+        if rtl && shaped.iter().any(|g| g.x_offset != 0 || g.y_offset != 0) {
+            // Lay the run out in the shaper's own coordinates (logical order, RTL
+            // advances negative), remember each glyph's **right** edge, then mirror
+            // the geometry: a glyph whose logical box ends at `right` starts at
+            // `max_right - right` in visual space and extends right by its own
+            // advance. The mirrored run spans `[0, max_right - min_left]` and so
+            // starts at the caller's origin, exactly like a baseline-only run.
+            let mut items: Vec<(f64, f64, u16, usize, bool, f64)> =
+                Vec::with_capacity(shaped.len());
+            let mut pen = 0.0f64;
+            let mut max_right = f64::NEG_INFINITY;
+            for (i, g) in shaped.iter().enumerate() {
+                let x0 = pen + g.x_offset as f64 * to_pts;
+                let adv = g.x_advance as f64 * to_pts;
+                let right = if adv >= 0.0 { x0 + adv } else { x0 };
+                max_right = max_right.max(right);
+                items.push((
+                    right,
+                    g.y_offset as f64 * to_pts,
+                    g.gid,
+                    i,
+                    g.x_offset != 0 || g.y_offset != 0,
+                    adv.abs(),
+                ));
+                pen += adv;
+            }
+            let mut visual: Vec<(f64, f64, u16, usize, bool, f64)> = items
+                .into_iter()
+                .map(|(right, y, gid, i, positioned, advance)| {
+                    (max_right - right, y, gid, i, positioned, advance)
+                })
+                .collect();
+            visual.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    // A mark must be painted after the base it sits on.
+                    .then(a.4.cmp(&b.4))
+                    .then(a.3.cmp(&b.3))
+            });
+            let mut out = String::new();
+            let mut cur_x = 0.0f64;
+            let mut cur_y = 0.0f64;
+            let mut i = 0;
+            while i < visual.len() {
+                let (x, y, gid, _, positioned, _) = visual[i];
+                used.insert(gid);
+                if positioned {
+                    out.push_str(&format!(
+                        "{} {} Td <{:04X}> Tj\n",
+                        content::num(x - cur_x),
+                        content::num(y - cur_y),
+                        gid
+                    ));
+                    cur_x = x;
+                    cur_y = y;
+                    i += 1;
+                    continue;
+                }
+                // Keep adjacent baseline glyphs in one text-showing operation.
+                // Besides producing a cleaner stream, this lets bidi-aware PDF
+                // readers reorder the whole word instead of isolated letters.
+                out.push_str(&format!(
+                    "{} {} Td\n",
+                    content::num(x - cur_x),
+                    content::num(-cur_y)
+                ));
+                cur_x = x;
+                cur_y = 0.0;
+                let mut tj = String::from("[<");
+                while i < visual.len() && !visual[i].4 {
+                    let (_, _, gid, _, _, advance) = visual[i];
+                    used.insert(gid);
+                    tj.push_str(&format!("{gid:04X}"));
+                    if i + 1 < visual.len() && !visual[i + 1].4 {
+                        let natural = ttf.advance_width(gid) * to_pts;
+                        let adj = -(advance - natural) * 1000.0 / size;
+                        if adj.abs() >= 0.001 {
+                            tj.push_str(&format!("> {} <", content::num(adj)));
+                        } else {
+                            tj.push_str("><");
+                        }
+                    }
+                    i += 1;
+                }
+                tj.push_str(">] TJ\n");
+                out.push_str(&tj);
+            }
+            return out;
+        }
         let visual: Vec<crate::font::shape::ShapedGlyph> =
             if rtl && shaped.iter().all(|g| g.x_offset == 0 && g.y_offset == 0) {
                 shaped

@@ -8,6 +8,13 @@
 //! standard families are `google = false` (the host substitutes a local or
 //! metric-compatible face). Generated from the public Google Fonts metadata;
 //! re-run `tools/gen_catalog.py` to refresh.
+//!
+//! The bottom of this module also holds the **script → family** table
+//! ([`SCRIPT_FAMILIES`]): which families cover which writing system, so a run
+//! whose declared family carries no glyph for its script can fall back to one
+//! that does.
+
+use super::script::Script;
 
 /// Generic classification of a family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11796,6 +11803,110 @@ pub fn is_google(family: &str) -> bool {
     lookup(family).is_some_and(|f| f.google)
 }
 
+// ─── script → family ──────────────────────────────────────────────────────────
+
+/// The families that cover each script, best first.
+///
+/// The renderer resolves **one** face per style, so a document whose declared
+/// family carries no CJK or Arabic glyph would draw `.notdef` (or `?`) for
+/// every character of that script. This table is what lets a run fall back to a
+/// family that covers it, and what [`crate::html::needed_fonts`] asks the host
+/// for when the document declares nothing but a generic family.
+///
+/// Every entry is a Google-Fonts family (see [`is_google`]), so the two-phase
+/// contract works unchanged: the engine names the family, the host downloads the
+/// TTF and hands it back. Only regular (400) is requested — a CJK face is
+/// megabytes and a heavier weight is synthesised.
+pub static SCRIPT_FAMILIES: &[(Script, &[&str])] = &[
+    (Script::Latin, &["Noto Sans"]),
+    (Script::Greek, &["Noto Sans"]),
+    (Script::Cyrillic, &["Noto Sans"]),
+    (Script::Armenian, &["Noto Sans Armenian"]),
+    (Script::Georgian, &["Noto Sans Georgian"]),
+    (Script::Hebrew, &["Noto Sans Hebrew"]),
+    // Naskh is the traditional reading face; the UI sans comes first because a
+    // mixed Latin/Arabic document measures better with a matching sans.
+    (Script::Arabic, &["Noto Sans Arabic", "Noto Naskh Arabic"]),
+    (Script::Syriac, &["Noto Sans Syriac"]),
+    (Script::Devanagari, &["Noto Sans Devanagari"]),
+    (Script::Bengali, &["Noto Sans Bengali"]),
+    (Script::Gurmukhi, &["Noto Sans Gurmukhi"]),
+    (Script::Gujarati, &["Noto Sans Gujarati"]),
+    (Script::Oriya, &["Noto Sans Oriya"]),
+    (Script::Tamil, &["Noto Sans Tamil"]),
+    (Script::Telugu, &["Noto Sans Telugu"]),
+    (Script::Kannada, &["Noto Sans Kannada"]),
+    (Script::Malayalam, &["Noto Sans Malayalam"]),
+    (Script::Sinhala, &["Noto Sans Sinhala"]),
+    (Script::Thai, &["Noto Sans Thai"]),
+    (Script::Lao, &["Noto Sans Lao"]),
+    (Script::Tibetan, &["Noto Serif Tibetan"]),
+    (Script::Myanmar, &["Noto Sans Myanmar"]),
+    (Script::Khmer, &["Noto Sans Khmer"]),
+    (Script::Ethiopic, &["Noto Sans Ethiopic"]),
+    // Han is ambiguous without a language: the four CJK families cover
+    // different ideograph sets. [`preferred_family`] picks one from the `lang`
+    // attribute; the painter takes whichever of them the host provided.
+    (
+        Script::Han,
+        &[
+            "Noto Sans JP",
+            "Noto Sans SC",
+            "Noto Sans TC",
+            "Noto Sans KR",
+        ],
+    ),
+    (Script::Hiragana, &["Noto Sans JP"]),
+    (Script::Katakana, &["Noto Sans JP"]),
+    (Script::Hangul, &["Noto Sans KR"]),
+];
+
+/// The families that cover `script`, best first (empty for a script the
+/// catalog maps to nothing).
+pub fn fallback_families(script: Script) -> &'static [&'static str] {
+    SCRIPT_FAMILIES
+        .iter()
+        .find(|(s, _)| *s == script)
+        .map(|(_, fams)| *fams)
+        .unwrap_or(&[])
+}
+
+/// The family to **request** for `script` in a document whose `lang` is
+/// `lang` — the first entry of [`fallback_families`], except for Han, where the
+/// language decides which ideograph set is the right one.
+pub fn preferred_family(script: Script, lang: Option<&str>) -> Option<&'static str> {
+    let fams = fallback_families(script);
+    if fams.is_empty() {
+        return None;
+    }
+    if script != Script::Han {
+        return Some(fams[0]);
+    }
+    let Some(lang) = lang else {
+        return Some(fams[0]); // no language in scope: the table's first entry
+    };
+    let lang = lang.to_ascii_lowercase();
+    let wanted = if lang.starts_with("ja") {
+        "Noto Sans JP"
+    } else if lang.starts_with("zh-hant") || lang.starts_with("zh-tw") || lang.starts_with("zh-hk") {
+        "Noto Sans TC"
+    } else if lang.starts_with("zh") {
+        "Noto Sans SC"
+    } else if lang.starts_with("ko") {
+        "Noto Sans KR"
+    } else {
+        return Some(fams[0]);
+    };
+    fams.iter().copied().find(|f| *f == wanted).or(Some(fams[0]))
+}
+
+/// Whether `family` is one of the families the catalog maps to `script`.
+pub fn family_covers_script(family: &str, script: Script) -> bool {
+    fallback_families(script)
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(family.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11839,5 +11950,69 @@ mod tests {
         assert!(is_google("inter"));
         assert!(!is_google("Helvetica"));
         assert!(!is_google("Times"));
+    }
+
+    /// Every family the script table names must be fetchable: the engine asks
+    /// the host for it by name, and a name the catalog cannot resolve would
+    /// silently drop the request (and the script with it).
+    #[test]
+    fn every_script_family_is_in_the_catalog_and_fetchable() {
+        for (script, families) in SCRIPT_FAMILIES {
+            assert!(!families.is_empty(), "{script:?} maps to no family");
+            for family in *families {
+                let info = lookup(family)
+                    .unwrap_or_else(|| panic!("{family} ({script:?}) is not in the catalog"));
+                assert!(
+                    info.google,
+                    "{family} ({script:?}) must be host-fetchable from Google Fonts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_scripts_the_renderer_routes_have_a_family() {
+        for script in [
+            Script::Latin,
+            Script::Greek,
+            Script::Cyrillic,
+            Script::Hebrew,
+            Script::Arabic,
+            Script::Han,
+            Script::Hiragana,
+            Script::Katakana,
+            Script::Hangul,
+            Script::Devanagari,
+            Script::Thai,
+        ] {
+            assert!(
+                !fallback_families(script).is_empty(),
+                "{script:?} must map to at least one family"
+            );
+        }
+        assert_eq!(fallback_families(Script::Arabic)[0], "Noto Sans Arabic");
+        assert_eq!(fallback_families(Script::Han)[0], "Noto Sans JP");
+        assert_eq!(fallback_families(Script::Hangul)[0], "Noto Sans KR");
+    }
+
+    #[test]
+    fn han_follows_the_language_and_defaults_to_japanese() {
+        assert_eq!(preferred_family(Script::Han, Some("ja")), Some("Noto Sans JP"));
+        assert_eq!(preferred_family(Script::Han, Some("zh-CN")), Some("Noto Sans SC"));
+        assert_eq!(preferred_family(Script::Han, Some("zh-Hant")), Some("Noto Sans TC"));
+        assert_eq!(preferred_family(Script::Han, Some("ko")), Some("Noto Sans KR"));
+        assert_eq!(preferred_family(Script::Han, None), Some("Noto Sans JP"));
+        // A non-Han script ignores the language.
+        assert_eq!(
+            preferred_family(Script::Arabic, Some("ja")),
+            Some("Noto Sans Arabic")
+        );
+    }
+
+    #[test]
+    fn family_covers_script_is_case_insensitive() {
+        assert!(family_covers_script("noto sans jp", Script::Han));
+        assert!(family_covers_script(" Noto Sans Arabic ", Script::Arabic));
+        assert!(!family_covers_script("Roboto", Script::Han));
     }
 }

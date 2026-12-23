@@ -25,6 +25,6 @@ pub mod paint;
 pub use model::to_model;
 pub use page::{page_size, Margins, RenderOptions};
 pub use paint::{
-    needed_fonts, needed_fonts_with, needed_resources, render, render_with, FontRequest,
-    ProvidedFont, ResourceNeed,
+    needed_fonts, needed_fonts_with, needed_resources, render, render_with, uncovered_glyphs,
+    FontRequest, ProvidedFont, ResourceNeed,
 };
