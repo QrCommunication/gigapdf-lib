@@ -7,6 +7,56 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.30] - 2026-12-23
+
+Everything below shipped after `v0.127.29` was tagged; the long-form write-ups of
+the OCR, linearization, RTF and export work sit in the section that follows.
+
+### Fixed
+
+- **Linearization never traps on a dangling reference, and measures the trailer it
+  actually writes.** A reference to an object the document does not contain is
+  treated as the null it is (ISO 32000-1 §7.3.10) instead of panicking — under
+  `panic = "abort"` that panic was a WASM `RuntimeError: unreachable`, which is
+  what made `/api/pdf/compress?linearize=true` answer **500** on `pitch-deck.pdf`.
+  The first-page trailer is measured with the `/Root` and `/Info` the file really
+  carries, so the offsets no longer drift, and an object that only held a stream's
+  `/Length` is no longer laid out.
+- **RTF keeps its right-to-left flow, renders its comments, falls back per glyph
+  and writes `\binN` byte-exactly.**
+- **OCR reads a full-width block where it stands, and keeps 3- and 4-column pages
+  column by column.** A box crossing a gutter (a title, a banner, a figure) is no
+  longer folded into the leftmost column, and boxes much wider than a typical line
+  are set aside when looking for the gutter, so a header and a footer can no
+  longer hide it and drop the page back to row-major order.
+- **A line of pure figures goes to a Latin-script recognizer.** When no candidate
+  read its own script the line carries no letter at all, and the Latin-script
+  recognizers are the ones trained on digits: measured on a Hebrew payslip, `en`
+  reads 86 % of the figures where the Hebrew model reads 31 %. Word recall on the
+  two Hebrew pages measured goes from 14.2 % to 14.6 % and from 31.9 % to 32.5 %;
+  every other page measured is unchanged.
+- **Hebrew training lines are rendered the way a scan shows them**, so image and
+  label agree; `check_hebrew_labels.py` now fails when they do not.
+- **A page is read column by column**, and a grid of cells (a table, a form) still
+  reads row by row.
+- **A page range past the end is clamped, and an appearance-less annotation stays
+  live.**
+- **A real table stays a real grid, a list stays a list, and a column is never
+  narrower than the widest word it holds**, so no word is cut in two.
+
+### Added
+
+- **A second signature is appended as an incremental update** instead of
+  overwriting the first one.
+- **`docs/OCR_ARCHITECTURE.md` §8** records why two readings of a mixed
+  right-to-left line are not merged.
+
+### Changed
+
+- **Clippy is clean again under `-D warnings`** — the page-operations audit
+  harness, the table border helper, and the HTML painter's dead `face_covers_text`
+  helper.
+
 ## [0.127.29] - 2026-12-23
 
 ### Fixed
