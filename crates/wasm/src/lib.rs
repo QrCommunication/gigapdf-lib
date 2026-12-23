@@ -5055,6 +5055,23 @@ pub extern "C" fn gp_rtf_to_pdf(
     unsafe { bytes_into_host(gigapdf_core::convert::reverse::rtf_to_pdf(rtf), out_len) }
 }
 
+/// RTF → PDF from **raw bytes**. Buffer-returning.
+///
+/// [`gp_rtf_to_pdf`] decodes its argument as UTF-8, which is wrong for a
+/// document carrying a `\binN` payload: those bytes are arbitrary (they may
+/// hold `{`, `}`, `\` and sequences that are not UTF-8) and decoding them
+/// first shifts every offset after the payload. This entry hands the bytes to
+/// the parser untouched.
+#[no_mangle]
+pub extern "C" fn gp_rtf_to_pdf_bytes(
+    rtf_ptr: *const u8,
+    rtf_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let rtf = unsafe { opt_slice(rtf_ptr, rtf_len) };
+    unsafe { bytes_into_host(gigapdf_core::convert::reverse::rtf_to_pdf_bytes(rtf), out_len) }
+}
+
 /// Office (DOCX/ODT/PPTX/XLSX/ODS) → PDF, auto-detected. Null if unrecognized.
 #[no_mangle]
 pub extern "C" fn gp_office_to_pdf(
@@ -7137,6 +7154,44 @@ fn layers_json(layers: &[Layer]) -> String {
 mod tests {
     use super::*;
     use gigapdf_core::Object;
+
+    /// The byte-taking RTF entry must exist and keep a `\binN` payload verbatim:
+    /// a payload holding `{`, `}`, `\` and bytes that are not UTF-8 reaches the
+    /// parser untouched, so the document after it survives.
+    #[test]
+    fn gp_rtf_to_pdf_bytes_keeps_a_binary_payload_verbatim() {
+        let mut rtf: Vec<u8> = Vec::new();
+        rtf.extend_from_slice(br"{\rtf1\ansi\deff0{\fonttbl{\f0 Helvetica;}}\fs22" as &[u8]);
+        rtf.push(b'\n');
+        rtf.extend_from_slice(br"\pard{\f0 Avant image}\par" as &[u8]);
+        rtf.push(b'\n');
+        rtf.extend_from_slice(br"\pard{\pict\pngblip\picwgoal800\pichgoal600\bin16 " as &[u8]);
+        rtf.extend_from_slice(&[
+            0xff, 0xfe, b'{', b'}', b'\\', b'p', b'a', b'r', 0x80, b'A', b'}', b'}', b'X',
+            b'X', b'X', b'X',
+        ]);
+        rtf.extend_from_slice(br"}\par" as &[u8]);
+        rtf.push(b'\n');
+        rtf.extend_from_slice(br"\pard{\f0 Apres image fin complete}\par}" as &[u8]);
+
+        let mut out_len = 0usize;
+        let ptr = gp_rtf_to_pdf_bytes(rtf.as_ptr(), rtf.len(), &mut out_len);
+        assert!(!ptr.is_null(), "a PDF buffer comes back");
+        let pdf = unsafe { std::slice::from_raw_parts(ptr, out_len) }.to_vec();
+        gp_free(ptr, out_len);
+
+        let doc = gigapdf_core::Document::open(&pdf).expect("valid PDF");
+        let text = doc.to_text();
+        assert_eq!(
+            text.split_whitespace().collect::<Vec<_>>(),
+            ["Avant", "image", "Apres", "image", "fin", "complete"],
+            "all text before and after the exact 16-byte skip survives: {text:?}"
+        );
+        assert!(
+            !text.contains("XXXX"),
+            "the payload is skipped, not decoded: {text:?}"
+        );
+    }
 
     #[test]
     fn path_style_json_preserves_dash_phase() {

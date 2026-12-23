@@ -468,6 +468,23 @@ export class GigaPdfEngine {
   rtfToPdf(rtf: string): Uint8Array {
     return this._withStr(rtf, (p, l) => this._buffer((o) => this.ex.gp_rtf_to_pdf(p, l, o)));
   }
+  /**
+   * RTF → PDF from **raw bytes** — the entry to use for a file that may carry a
+   * `\binN` payload. {@link rtfToPdf} decodes its argument as UTF-8, which
+   * corrupts such a payload (its bytes are arbitrary: they may hold `{`, `}`,
+   * `\` and sequences that are not UTF-8) and shifts every offset after it;
+   * this entry hands the bytes to the parser untouched, so the payload is
+   * skipped verbatim and the rest of the document survives.
+   *
+   * ```ts
+   * const pdf = giga.rtfToPdfBytes(new Uint8Array(await file.arrayBuffer()));
+   * ```
+   */
+  rtfToPdfBytes(rtf: Uint8Array): Uint8Array {
+    return this._withBytes(rtf, (p, l) =>
+      this._buffer((o) => this.ex.gp_rtf_to_pdf_bytes(p, l, o))
+    );
+  }
   /** Office (DOCX/ODT/PPTX/XLSX/ODS) → PDF, auto-detected. Empty array if unrecognized. */
   officeToPdf(office: Uint8Array): Uint8Array {
     return this._withBytes(office, (p, l) =>

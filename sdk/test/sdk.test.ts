@@ -116,6 +116,35 @@ describe("@qrcommunication/gigapdf-lib", () => {
     doc.close();
   });
 
+  it("preserves a raw RTF \\binN payload and all following text", () => {
+    const enc = new TextEncoder();
+    const rtf = new Uint8Array([
+      ...enc.encode("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Helvetica;}}\\fs22\n"),
+      ...enc.encode("\\pard{\\f0 Avant image}\\par\n"),
+      ...enc.encode("\\pard{\\pict\\pngblip\\picwgoal800\\pichgoal600\\bin16 "),
+      0xff, 0xfe, 0x7b, 0x7d, 0x5c, 0x70, 0x61, 0x72,
+      0x80, 0x41, 0x7d, 0x7d, 0x58, 0x58, 0x58, 0x58,
+      ...enc.encode("}\\par\n"),
+      ...enc.encode("\\pard{\\f0 Apres image fin complete}\\par}"),
+    ]);
+
+    const pdf = giga.rtfToPdfBytes(rtf);
+    expect(new TextDecoder().decode(pdf.subarray(0, 5))).toBe("%PDF-");
+    const doc = giga.open(pdf);
+    const text = doc.toText();
+    doc.close();
+    expect(text.trim().split(/\s+/)).toEqual([
+      "Avant", "image", "Apres", "image", "fin", "complete",
+    ]);
+    expect(text).not.toContain("XXXX");
+
+    const legacyPdf = giga.rtfToPdf(new TextDecoder().decode(rtf));
+    const legacyDoc = giga.open(legacyPdf);
+    const legacyText = legacyDoc.toText();
+    legacyDoc.close();
+    expect(legacyText).toContain("XXXX");
+  });
+
   it("extracts rich text elements (font, size, colour, bounds)", () => {
     const doc = giga.open(giga.txtToPdf("Rich text"));
     const els = doc.textElements(1);

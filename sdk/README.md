@@ -54,6 +54,7 @@ doc.close();
 const fromDocx = giga.officeToPdf(officeBytes); // docx/xlsx/pptx/odt/ods/odp auto-detected
 const fromHtml = giga.htmlToPdf("<h1>Hello</h1>");
 const fromRtf = giga.rtfToPdf(rtfString);
+const fromBinaryRtf = giga.rtfToPdfBytes(rtfBytes); // preserves arbitrary \binN payloads
 ```
 
 ### Build an interactive form (no `pdf-lib`)
@@ -480,7 +481,7 @@ Or call `GigaPdfEngine.load(bytes)` with bytes you read yourself.
 > signatures and defaults also ship in the bundled `.d.ts`.
 
 - **`GigaPdfEngine`** — `load`/`loadDefault`, `open`/`openEncrypted`,
-  `txtToPdf`/`htmlToPdf`/`rtfToPdf`/`officeToPdf`/`imageToPdf` (PNG/JPEG/GIF/WebP/AVIF → A4 page),
+  `txtToPdf`/`htmlToPdf`/`rtfToPdf`/`rtfToPdfBytes`/`officeToPdf`/`imageToPdf` (PNG/JPEG/GIF/WebP/AVIF → A4 page),
   `mergePdfs` (concatenate many PDFs), `fontCatalog`/`fontRequestUrl`/`parseCssFontUrl`.
 - **`GigaPdfDoc`** — text intelligence (`textRuns`, `structuredText`,
   `pageBlocks`, `search`, `toText`, `elements`, `elementAt`, `documentLanguage`),

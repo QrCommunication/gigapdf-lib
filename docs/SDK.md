@@ -62,7 +62,8 @@ try {
 | `encryptionInfo(pdf)` | `{ encrypted, permissions, version, revision }` | Inspect a PDF's `/Encrypt` dictionary without opening it. |
 | `txtToPdf(text)` | `Uint8Array` | Render plain text to a fresh single-/multi-page PDF (standard Helvetica, word-wrapped). |
 | `htmlToPdf(html)` / `htmlRender(html, fonts, w, h, margin)` | `Uint8Array` | Render HTML+CSS to PDF with the **native** engine (no browser). See [HTML-CSS.md](HTML-CSS.md). |
-| `rtfToPdf(rtf)` | `Uint8Array` | Render RTF to PDF. |
+| `rtfToPdf(rtf)` | `Uint8Array` | Render RTF text to PDF. |
+| `rtfToPdfBytes(rtf)` | `Uint8Array` | Render raw RTF bytes to PDF without UTF-8 decoding; required for arbitrary `\binN` payloads. |
 | `officeToPdf(office)` | `Uint8Array` | Convert an Office/ODF file (docx/xlsx/pptx/doc/xls/ppt/odt/ods/odp) to PDF; format auto-detected by magic bytes. Faces the container embeds itself are de-obfuscated and used; families it only *references* fall back to a bundled face (use the two-phase variant below for an exact match). |
 | `officeNeededFonts(office)` | `HtmlFontRequest[] \| null` | **Phase 1** for an exact Office render: the Google/system fonts the container **references but doesn't embed** (e.g. Calibri). Download each `url` → TTF and pass them to `officeToPdfWith`. `null` if not a recognized Office container; `[]` if none are needed. |
 | `officeToPdfWith(office, fonts?)` | `Uint8Array` | **Phase 2**: render an Office container to PDF with the host-fetched `fonts` embedded, so referenced-but-not-embedded families lay out with the right metrics (e.g. Carlito for Calibri). The container's own embedded faces win on conflict, so `fonts = []` yields exactly `officeToPdf`'s output. |

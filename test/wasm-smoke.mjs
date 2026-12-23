@@ -8,8 +8,18 @@ import { readFileSync } from "node:fs";
 const WASM =
   "target/wasm32-unknown-unknown/release/gigapdf_wasm.wasm";
 
-const { instance } = await WebAssembly.instantiate(readFileSync(WASM), {});
-const ex = instance.exports;
+let ex;
+const { instance } = await WebAssembly.instantiate(readFileSync(WASM), {
+  env: {
+    gp_host_random(ptr, len) {
+      const mem = new Uint8Array(ex.memory.buffer, ptr, len);
+      for (let off = 0; off < len; off += 65536) {
+        globalThis.crypto.getRandomValues(mem.subarray(off, Math.min(off + 65536, len)));
+      }
+    },
+  },
+});
+ex = instance.exports;
 
 const u8 = () => new Uint8Array(ex.memory.buffer);
 const dv = () => new DataView(ex.memory.buffer);
@@ -668,6 +678,34 @@ const reopenPdf = (bytes, label) => {
     freeArg(q);
     check(hits.length > 0 && hits[0].page >= 1 && typeof hits[0].x === "number", `gp_search_json finds "${word}" (${hits.length} hits)`);
   }
+}
+
+// 15. RTF → PDF from raw bytes: a \binN payload must not break the document
+{
+  const rtf = new Uint8Array([
+    ...enc.encode("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Helvetica;}}\\fs22\n"),
+    ...enc.encode("\\pard{\\f0 Avant image}\\par\n"),
+    ...enc.encode("\\pard{\\pict\\pngblip\\picwgoal800\\pichgoal600\\bin16 "),
+    // 16 raw bytes: non-UTF-8, both braces and a fake \par control word.
+    0xff, 0xfe, 0x7b, 0x7d, 0x5c, 0x70, 0x61, 0x72,
+    0x80, 0x41, 0x7d, 0x7d, 0x58, 0x58, 0x58, 0x58,
+    ...enc.encode("}\\par\n"),
+    ...enc.encode("\\pard{\\f0 Apres image fin complete}\\par}"),
+  ]);
+  const rp = toWasm(rtf);
+  const pdf = readBufferReturning((lp) => ex.gp_rtf_to_pdf_bytes(rp, rtf.length, lp));
+  ex.gp_free(rp, rtf.length);
+  check(pdf.length > 0 && dec.decode(pdf.slice(0, 5)) === "%PDF-", "gp_rtf_to_pdf_bytes → a PDF");
+  const hp = toWasm(pdf);
+  const h = ex.gp_open(hp, pdf.length);
+  ex.gp_free(hp, pdf.length);
+  const text = h !== 0 ? dec.decode(readBufferReturning((lp) => ex.gp_to_text(h, lp))) : "";
+  if (h !== 0) ex.gp_close(h);
+  check(
+    text.trim().split(/\s+/).join(" ") === "Avant image Apres image fin complete",
+    `binary \\binN payload does not break the document: ${JSON.stringify(text)}`
+  );
+  check(!text.includes("XXXX"), "the payload is skipped, not decoded as text");
 }
 
 ex.gp_close(mh);
