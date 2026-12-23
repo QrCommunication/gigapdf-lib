@@ -9,6 +9,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Auto script selection no longer lets an out-of-domain recognizer hijack a page.** Each
+  recognizer now reports a probability-scale confidence (a model whose output is not a
+  distribution is softmaxed) and only competes when at least half the letters it read belong to
+  its own script (`Script` in `REC_MODELS`). Measured on real scans, our Hebrew CRNN — reading
+  Latin gibberish at a logit-scale score — used to win every line of a French page and take its
+  word recall from 86 % down to 1.5 %. `Line::confidence` / the service's `confidence` field are
+  now always a finite probability in `[0, 1]`, as the host contract documents. `REC_MODELS`
+  entries carry a fifth `Script` field; `add_rec` / `add_rec_profiled` keep their signature and
+  declare `Script::Any` (never gated), `add_rec_scripted` takes the script explicitly.
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.

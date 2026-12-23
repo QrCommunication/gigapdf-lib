@@ -182,7 +182,7 @@ fn handle(mut stream: TcpStream, engine: &OcrEngine) -> Result<(), Box<dyn std::
                 l.bbox.y0,
                 l.bbox.x1.saturating_sub(l.bbox.x0),
                 l.bbox.y1.saturating_sub(l.bbox.y0),
-                l.confidence,
+                json_confidence(l.confidence),
                 json_str(&l.model),
             ));
         }
@@ -190,6 +190,17 @@ fn handle(mut stream: TcpStream, engine: &OcrEngine) -> Result<(), Box<dyn std::
     }
 
     write_response(&mut stream, 404, "text/plain", b"not found")
+}
+
+/// The `confidence` field, guaranteed to stay a finite probability in `[0, 1]`: a `NaN` or an
+/// infinity would serialise as a bare token no JSON parser accepts, and the host contract
+/// documents the field as a probability.
+fn json_confidence(c: f32) -> f32 {
+    if c.is_finite() {
+        c.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn write_response(
@@ -238,7 +249,16 @@ fn json_str(s: &str) -> String {
 mod tests {
     use std::io::Cursor;
 
-    use super::read_bounded_line;
+    use super::{json_confidence, read_bounded_line};
+
+    #[test]
+    fn confidence_stays_a_finite_probability() {
+        assert_eq!(json_confidence(0.87), 0.87);
+        assert_eq!(json_confidence(16.6), 1.0);
+        assert_eq!(json_confidence(-0.5), 0.0);
+        assert_eq!(json_confidence(f32::NAN), 0.0);
+        assert_eq!(json_confidence(f32::INFINITY), 0.0);
+    }
 
     #[test]
     fn bounded_lines_accept_normal_input() {

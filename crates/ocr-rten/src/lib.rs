@@ -16,41 +16,305 @@ const REC_H: usize = 48; // PP-OCRv4 recognition input height
 const DET_MAX_SIDE: u32 = 960; // cap the detection input's long side
 const DET_BIN_THRESH: f32 = 0.3; // DBNet probability-map binarization threshold
 
-/// Language manifest: (display name, models-dir subdirectory, RTL?, input profile). PaddleOCR
-/// PP-OCRv3/v4 rec models (shared DBNet detector) + our own Hebrew model (PaddleOCR has none) +
-/// our own Latin/Cyrillic/Greek handwriting recognizer (grayscale H32 CRNN). One DBNet detector
-/// covers every script; only the recognizer + dict (+ input profile) vary.
-pub const REC_MODELS: &[(&str, &str, bool, Profile)] = &[
-    ("ar", "arabic_PP-OCRv3_rec", true, Profile::PaddleStd), // Arabic — RTL
-    ("he", "hebrew", true, Profile::PaddleStd),              // Hebrew — our model, RTL
-    ("zh", "ch_PP-OCRv4_rec", false, Profile::PaddleStd), // Simplified Chinese (+ Latin + digits)
+/// The writing system a recognizer was trained for. Auto script selection uses it to discard a
+/// recognizer that is confidently reading a script it does not know (see [`select_candidate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Script {
+    Latin,
+    Cyrillic,
+    Arabic,
+    Hebrew,
+    /// Han ideographs plus the Japanese kana.
+    Cjk,
+    Hangul,
+    Devanagari,
+    Tamil,
+    Telugu,
+    Kannada,
+    /// No gate: a recognizer registered through [`OcrEngine::add_rec`] /
+    /// [`OcrEngine::add_rec_profiled`] competes on confidence alone, as before.
+    Any,
+}
+
+impl Script {
+    /// Whether `c` belongs to this script.
+    pub fn contains(self, c: char) -> bool {
+        let cp = c as u32;
+        match self {
+            Script::Any => true,
+            // Basic Latin letters + Latin-1/Extended-A/B + Latin Extended Additional.
+            Script::Latin => {
+                c.is_ascii_alphabetic() || matches!(cp, 0x00C0..=0x024F | 0x1E00..=0x1EFF)
+            }
+            Script::Cyrillic => {
+                matches!(cp, 0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F)
+            }
+            Script::Arabic => matches!(
+                cp,
+                0x0600..=0x06FF
+                    | 0x0750..=0x077F
+                    | 0x08A0..=0x08FF
+                    | 0xFB50..=0xFDFF
+                    | 0xFE70..=0xFEFF
+            ),
+            Script::Hebrew => matches!(cp, 0x0590..=0x05FF | 0xFB1D..=0xFB4F),
+            Script::Cjk => matches!(
+                cp,
+                0x3040..=0x30FF
+                    | 0x3400..=0x4DBF
+                    | 0x4E00..=0x9FFF
+                    | 0xF900..=0xFAFF
+                    | 0x20000..=0x2FA1F
+            ),
+            Script::Hangul => matches!(
+                cp,
+                0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF
+            ),
+            Script::Devanagari => matches!(cp, 0x0900..=0x097F | 0xA8E0..=0xA8FF),
+            Script::Tamil => matches!(cp, 0x0B80..=0x0BFF),
+            Script::Telugu => matches!(cp, 0x0C00..=0x0C7F),
+            Script::Kannada => matches!(cp, 0x0C80..=0x0CFF),
+        }
+    }
+}
+
+/// Minimum share of a line's alphabetic characters that must belong to a recognizer's OWN script
+/// for that recognizer to compete in auto script selection. Digits and punctuation never count,
+/// so a line of pure figures stays readable by every model.
+pub const NATIVE_SCRIPT_MIN_RATIO: f32 = 0.5;
+
+/// Share of `text`'s alphabetic characters that belong to `script` (`0.0` when `text` carries no
+/// letter at all).
+pub fn native_script_ratio(text: &str, script: Script) -> f32 {
+    let (mut letters, mut native) = (0u32, 0u32);
+    for c in text.chars() {
+        if !c.is_alphabetic() {
+            continue;
+        }
+        letters += 1;
+        if script.contains(c) {
+            native += 1;
+        }
+    }
+    if letters == 0 {
+        0.0
+    } else {
+        native as f32 / letters as f32
+    }
+}
+
+/// What one recognizer read for a line, as auto script selection sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Candidate<'a> {
+    /// Recognizer name (`RecModel::name`).
+    pub model: &'a str,
+    /// The decoded line.
+    pub text: &'a str,
+    /// Confidence reported by the decoder.
+    pub confidence: f32,
+    /// The recognizer's own script.
+    pub script: Script,
+}
+
+/// Pick the recognizer whose reading wins auto script selection. Returns the index of the winner
+/// in `cands`, or `None` when there is no candidate.
+///
+/// A recognizer only competes when at least [`NATIVE_SCRIPT_MIN_RATIO`] of the letters it read
+/// belong to its OWN script: measured on a French scan, our Hebrew CRNN — confidently reading
+/// Latin gibberish at a logit-scale score — won every line and took the page's word recall from
+/// 86 % down to 1.5 %. A recognizer declared [`Script::Any`] is never gated. When no candidate
+/// passes (a line of pure figures, say) the most confident reading stands, so the line is never
+/// dropped.
+pub fn select_candidate(cands: &[Candidate<'_>]) -> Option<usize> {
+    let rank = |c: &Candidate<'_>| {
+        if c.confidence.is_finite() {
+            c.confidence
+        } else {
+            f32::NEG_INFINITY
+        }
+    };
+    let in_domain = |c: &Candidate<'_>| {
+        c.script == Script::Any || native_script_ratio(c.text, c.script) >= NATIVE_SCRIPT_MIN_RATIO
+    };
+    cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| in_domain(c))
+        .max_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
+        .or_else(|| {
+            cands
+                .iter()
+                .enumerate()
+                .max_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
+        })
+        .map(|(i, _)| i)
+}
+
+/// Decode one CTC output tensor (`[1, T, C]`) into its text plus a **probability-scale**
+/// confidence (mean per-step max probability, in `[0, 1]`). Reverses the token sequence for RTL
+/// recognizers (the model emits visual L→R order).
+///
+/// PaddleOCR recognizers emit a probability distribution per step, but a hand-trained CRNN emits
+/// raw logits — reading both as-is made a logit-scale model win every line of an auto-selected
+/// page, and broke the service's `confidence ∈ [0, 1]` contract. The scale is read off the tensor
+/// itself: values all inside `[0, 1]` are a distribution, anything else is softmaxed.
+pub fn ctc_decode(
+    logits: &NdTensor<f32, 3>,
+    chars: &[String],
+    blank: usize,
+    rtl: bool,
+) -> (String, f32) {
+    let (t_len, n_cls) = (logits.shape()[1], logits.shape()[2]);
+    let probability_scale = (0..t_len).all(|t| {
+        (0..n_cls).all(|c| {
+            let v = logits[[0, t, c]];
+            (0.0..=1.0).contains(&v)
+        })
+    });
+    let mut prev = usize::MAX;
+    let (mut chars_out, mut conf_sum) = (Vec::<&str>::new(), 0f32);
+    for t in 0..t_len {
+        let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+        for c in 0..n_cls {
+            let v = logits[[0, t, c]];
+            if v > bv {
+                (bv, bi) = (v, c);
+            }
+        }
+        let step = if probability_scale {
+            bv
+        } else {
+            // Max softmax probability, summed stably around the argmax.
+            let mut sum_exp = 0f32;
+            for c in 0..n_cls {
+                sum_exp += (logits[[0, t, c]] - bv).exp();
+            }
+            if sum_exp.is_finite() && sum_exp > 0.0 {
+                1.0 / sum_exp
+            } else {
+                0.0
+            }
+        };
+        conf_sum += if step.is_finite() { step } else { 0.0 };
+        if bi != prev && bi != blank {
+            if let Some(ch) = chars.get(bi) {
+                chars_out.push(ch);
+            }
+        }
+        prev = bi;
+    }
+    if rtl {
+        chars_out.reverse();
+    }
+    let conf = conf_sum / t_len.max(1) as f32;
+    (
+        chars_out.concat(),
+        if conf.is_finite() {
+            conf.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+    )
+}
+
+/// Language manifest: (display name, models-dir subdirectory, RTL?, input profile, script).
+/// PaddleOCR PP-OCRv3/v4 rec models (shared DBNet detector) + our own Hebrew model (PaddleOCR has
+/// none) + our own Latin/Cyrillic/Greek handwriting recognizer (grayscale H32 CRNN). One DBNet
+/// detector covers every script; only the recognizer + dict (+ input profile) vary.
+pub const REC_MODELS: &[(&str, &str, bool, Profile, Script)] = &[
+    (
+        "ar",
+        "arabic_PP-OCRv3_rec",
+        true,
+        Profile::PaddleStd,
+        Script::Arabic,
+    ),
+    ("he", "hebrew", true, Profile::PaddleStd, Script::Hebrew),
+    (
+        "zh",
+        "ch_PP-OCRv4_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Cjk,
+    ),
     (
         "zh_tw",
         "chinese_cht_PP-OCRv3_rec",
         false,
         Profile::PaddleStd,
-    ), // Traditional Chinese
+        Script::Cjk,
+    ),
     (
         "cyrillic",
         "cyrillic_PP-OCRv3_rec",
         false,
         Profile::PaddleStd,
-    ), // Russian/Ukrainian/…
+        Script::Cyrillic,
+    ),
     (
         "devanagari",
         "devanagari_PP-OCRv3_rec",
         false,
         Profile::PaddleStd,
-    ), // Hindi/Marathi/…
-    ("en", "en_PP-OCRv4_rec", false, Profile::PaddleStd), // English
-    ("ja", "japan_PP-OCRv3_rec", false, Profile::PaddleStd), // Japanese
-    ("kn", "ka_PP-OCRv3_rec", false, Profile::PaddleStd), // Kannada
-    ("ko", "korean_PP-OCRv3_rec", false, Profile::PaddleStd), // Korean
-    ("latin", "latin_PP-OCRv3_rec", false, Profile::PaddleStd), // French/German/Spanish/… (printed Latin)
-    ("ta", "ta_PP-OCRv3_rec", false, Profile::PaddleStd),       // Tamil
-    ("te", "te_PP-OCRv3_rec", false, Profile::PaddleStd),       // Telugu
+        Script::Devanagari,
+    ),
+    (
+        "en",
+        "en_PP-OCRv4_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Latin,
+    ),
+    (
+        "ja",
+        "japan_PP-OCRv3_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Cjk,
+    ),
+    (
+        "kn",
+        "ka_PP-OCRv3_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Kannada,
+    ),
+    (
+        "ko",
+        "korean_PP-OCRv3_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Hangul,
+    ),
+    (
+        "latin",
+        "latin_PP-OCRv3_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Latin,
+    ),
+    (
+        "ta",
+        "ta_PP-OCRv3_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Tamil,
+    ),
+    (
+        "te",
+        "te_PP-OCRv3_rec",
+        false,
+        Profile::PaddleStd,
+        Script::Telugu,
+    ),
     // Our Latin/Cyrillic/Greek handwriting CRNN (tools/train_handwriting.py) — grayscale H32.
-    ("latin_hw", "latin_hw", false, Profile::Gray32),
+    (
+        "latin_hw",
+        "latin_hw",
+        false,
+        Profile::Gray32,
+        Script::Latin,
+    ),
 ];
 
 /// Recognizer input/output convention. PaddleOCR: RGB H48, CTC blank-first, dict = `[blank]+chars+[space]`.
@@ -79,7 +343,8 @@ pub struct BBox {
     pub y1: u32,
 }
 
-/// One recognized line: its box, decoded text, mean per-step confidence, and which rec model won.
+/// One recognized line: its box, decoded text, mean per-step confidence (a probability in
+/// `[0, 1]`), and which rec model won.
 #[derive(Clone, Debug)]
 pub struct Line {
     pub bbox: BBox,
@@ -112,10 +377,13 @@ pub struct RecModel {
     profile: Profile,
     /// True for RTL scripts — the CTC output is in visual L→R order, so we reverse to logical.
     pub rtl: bool,
+    /// The script this recognizer was trained for — gates it in auto script selection.
+    pub script: Script,
 }
 
 /// A shared (language-agnostic) DBNet detector plus one or more recognition models. With several
-/// recs loaded, lines are routed by **confidence-based script selection** (highest mean CTC logit).
+/// recs loaded, lines are routed by **script-gated confidence selection** (see
+/// [`select_candidate`]): the most confident recognizer among those that read their own script.
 pub struct OcrEngine {
     det: Model,
     recs: Vec<RecModel>,
@@ -164,7 +432,9 @@ impl OcrEngine {
         self.add_rec_profiled(name, rec, dict, rtl, Profile::PaddleStd)
     }
 
-    /// Register a recognition model with an explicit input [`Profile`].
+    /// Register a recognition model with an explicit input [`Profile`]. The model competes in auto
+    /// script selection on confidence alone ([`Script::Any`]); use [`OcrEngine::add_rec_scripted`]
+    /// to declare the script it was trained for.
     pub fn add_rec_profiled(
         &mut self,
         name: impl Into<String>,
@@ -172,6 +442,19 @@ impl OcrEngine {
         dict: impl AsRef<Path>,
         rtl: bool,
         profile: Profile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.add_rec_scripted(name, rec, dict, rtl, profile, Script::Any)
+    }
+
+    /// Register a recognition model with an explicit input [`Profile`] and [`Script`].
+    pub fn add_rec_scripted(
+        &mut self,
+        name: impl Into<String>,
+        rec: impl AsRef<Path>,
+        dict: impl AsRef<Path>,
+        rtl: bool,
+        profile: Profile,
+        script: Script,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (chars, blank) = load_charlist(dict, profile)?;
         self.recs.push(RecModel {
@@ -181,6 +464,7 @@ impl OcrEngine {
             blank,
             profile,
             rtl,
+            script,
         });
         Ok(())
     }
@@ -190,11 +474,11 @@ impl OcrEngine {
     pub fn load_models_dir(dir: impl AsRef<Path>) -> Result<OcrEngine, Box<dyn std::error::Error>> {
         let dir = dir.as_ref();
         let mut e = OcrEngine::new(dir.join("det.rten"))?;
-        for (name, subdir, rtl, profile) in REC_MODELS {
+        for (name, subdir, rtl, profile, script) in REC_MODELS {
             let rec = dir.join(subdir).join("model.rten");
             let dict = dir.join(subdir).join("dict.txt");
             if rec.exists() && dict.exists() {
-                e.add_rec_profiled(*name, rec, dict, *rtl, *profile)?;
+                e.add_rec_scripted(*name, rec, dict, *rtl, *profile, *script)?;
             }
         }
         if e.recs.is_empty() {
@@ -299,18 +583,30 @@ impl OcrEngine {
         &self,
         line: &RgbImage,
     ) -> Result<(String, f32, String), Box<dyn std::error::Error>> {
-        let (mut best, mut best_conf, mut best_name) = (String::new(), f32::NEG_INFINITY, "");
         // Only PaddleStd (printed) recognizers compete by confidence. Legacy handwriting models
         // are overconfident on out-of-domain input, so they are opt-in via `recognize_*_with`
         // (the caller selects them when the input is known to be handwriting) — matching how the
         // old engine required the host to explicitly load the HW model.
+        let mut readings: Vec<(String, f32, &RecModel)> = Vec::new();
         for m in self.recs.iter().filter(|m| m.profile == Profile::PaddleStd) {
             let (text, conf) = self.decode(m, line)?;
-            if conf > best_conf {
-                (best, best_conf, best_name) = (text, conf, m.name.as_str());
-            }
+            readings.push((text, conf, m));
         }
-        Ok((best, best_conf.max(0.0), best_name.to_string()))
+        if readings.is_empty() {
+            return Ok((String::new(), 0.0, String::new()));
+        }
+        let cands: Vec<Candidate<'_>> = readings
+            .iter()
+            .map(|(text, conf, m)| Candidate {
+                model: m.name.as_str(),
+                text: text.as_str(),
+                confidence: *conf,
+                script: m.script,
+            })
+            .collect();
+        let pick = select_candidate(&cands).unwrap_or(0);
+        let (text, conf, m) = &readings[pick];
+        Ok((text.clone(), conf.max(0.0), m.name.clone()))
     }
 
     /// Recognize one cropped line with a SPECIFIC recognizer by name (e.g. `"latin_hw"` for
@@ -445,33 +741,7 @@ impl OcrEngine {
             }
         };
         let logits: NdTensor<f32, 3> = m.model.run_one((&input).into(), None)?.try_into()?;
-        let (t_len, n_cls) = (logits.shape()[1], logits.shape()[2]);
-        let mut prev = usize::MAX;
-        let (mut chars_out, mut conf_sum) = (Vec::<&str>::new(), 0f32);
-        for t in 0..t_len {
-            // argmax + its raw logit. Confidence = mean argmax-logit: this is what auto script
-            // selection compares across the (same-architecture) PaddleOCR recognizers. NB: softmax
-            // max-prob is NOT used — it biases toward small-alphabet models (e.g. en=95 vs ko=3688).
-            let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
-            for c in 0..n_cls {
-                let v = logits[[0, t, c]];
-                if v > bv {
-                    (bv, bi) = (v, c);
-                }
-            }
-            conf_sum += bv;
-            if bi != prev && bi != m.blank {
-                if let Some(ch) = m.chars.get(bi) {
-                    chars_out.push(ch);
-                }
-            }
-            prev = bi;
-        }
-        // RTL: the model emits glyphs in visual L→R order; reverse the token sequence to logical.
-        if m.rtl {
-            chars_out.reverse();
-        }
-        Ok((chars_out.concat(), conf_sum / t_len.max(1) as f32))
+        Ok(ctc_decode(&logits, &m.chars, m.blank, m.rtl))
     }
 
     /// DBNet text detection → axis-aligned line boxes (original-image coords).
@@ -576,4 +846,112 @@ fn connected_boxes(bin: &[bool], w: usize, h: usize) -> Vec<(usize, usize, usize
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chars(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The measured defect: on a French scan the Hebrew recognizer won every line — it reports raw
+    /// logits (~16) where the PaddleOCR models report probabilities (~0.95), and nothing checked
+    /// that a recognizer actually read its own script.
+    #[test]
+    fn out_of_domain_recognizer_does_not_hijack_selection() {
+        let cands = vec![
+            Candidate {
+                model: "he",
+                text: "ERETSIMlM",
+                confidence: 16.6,
+                script: Script::Hebrew,
+            },
+            Candidate {
+                model: "latin",
+                text: "M/MME : BELOLO",
+                confidence: 0.95,
+                script: Script::Latin,
+            },
+        ];
+        let pick = select_candidate(&cands).expect("a winner");
+        assert_eq!(
+            cands[pick].model, "latin",
+            "a recognizer that read another script must not win, whatever its confidence"
+        );
+    }
+
+    /// Our own CRNNs emit raw logits; the reported confidence must stay a probability so the
+    /// service contract (`confidence` in [0, 1]) holds and models stay comparable.
+    #[test]
+    fn ctc_decode_reports_a_probability_for_raw_logit_models() {
+        let logits = NdTensor::from_data([1, 2, 3], vec![15.0, 1.0, 0.5, 0.2, 16.0, 0.1]);
+        let (text, conf) = ctc_decode(&logits, &chars(&["", "B", "C"]), 0, false);
+        assert_eq!(text, "B");
+        assert!(
+            (0.0..=1.0).contains(&conf),
+            "confidence must be a probability, got {conf}"
+        );
+    }
+
+    /// A PaddleOCR recognizer already emits a distribution — it must be read as-is.
+    #[test]
+    fn ctc_decode_keeps_a_probability_scale_output_unchanged() {
+        let logits = NdTensor::from_data([1, 2, 3], vec![0.9, 0.05, 0.05, 0.02, 0.93, 0.05]);
+        let (text, conf) = ctc_decode(&logits, &chars(&["", "B", "C"]), 0, false);
+        assert_eq!(text, "B");
+        assert!(
+            (conf - 0.915).abs() < 1e-4,
+            "expected the mean max probability 0.915, got {conf}"
+        );
+    }
+
+    /// A non-finite score would serialise as `NaN` in the service's NDJSON — invalid JSON.
+    #[test]
+    fn ctc_decode_never_reports_a_non_finite_confidence() {
+        let logits = NdTensor::from_data([1, 1, 2], vec![f32::NAN, f32::NAN]);
+        let (_text, conf) = ctc_decode(&logits, &chars(&["", "B"]), 0, false);
+        assert!(
+            conf.is_finite(),
+            "confidence must stay serialisable, got {conf}"
+        );
+    }
+
+    #[test]
+    fn ctc_decode_reverses_rtl_output() {
+        let logits = NdTensor::from_data([1, 2, 3], vec![0.1, 0.8, 0.1, 0.1, 0.1, 0.8]);
+        let (text, _) = ctc_decode(&logits, &chars(&["", "א", "ב"]), 0, true);
+        assert_eq!(text, "בא");
+    }
+
+    #[test]
+    fn native_script_ratio_ignores_digits_and_punctuation() {
+        assert_eq!(native_script_ratio("2 2270702 8", Script::Latin), 0.0);
+        assert!((native_script_ratio("BELOLO", Script::Latin) - 1.0).abs() < 1e-6);
+        assert!((native_script_ratio("שלום", Script::Hebrew) - 1.0).abs() < 1e-6);
+        assert!(native_script_ratio("ERETSIMlM", Script::Hebrew) < NATIVE_SCRIPT_MIN_RATIO);
+    }
+
+    /// A line of pure figures carries no script, so no candidate passes the gate and the most
+    /// confident reading stands rather than the line being dropped.
+    #[test]
+    fn digits_only_line_still_gets_a_reading() {
+        let cands = vec![
+            Candidate {
+                model: "he",
+                text: "2270702",
+                confidence: 0.99,
+                script: Script::Hebrew,
+            },
+            Candidate {
+                model: "latin",
+                text: "2 2270702 8",
+                confidence: 0.91,
+                script: Script::Latin,
+            },
+        ];
+        let pick = select_candidate(&cands).expect("a winner");
+        assert_eq!(cands[pick].model, "he");
+    }
 }

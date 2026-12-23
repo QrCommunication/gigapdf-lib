@@ -25,7 +25,7 @@ PDF page ──render_page(scale)──▶ PNG ──▶ RGB image
                               │
                               ▼
               ┌─ per line: run EVERY loaded recognizer (PaddleOCR SVTR/CRNN + CTC)
-              │     pick the result with the highest mean CTC confidence  ◀── auto script selection
+              │     keep the readings that read their OWN script, pick the most confident  ◀── auto selection
               ▼
         decoded text (RTL recognizers reverse visual→logical) + box + confidence + winning model
 ```
@@ -38,8 +38,14 @@ PDF page ──render_page(scale)──▶ PNG ──▶ RGB image
   line crop resized to height 48, RGB, normalized `(px/255 − 0.5)/0.5`, `[1,3,48,W]`. Output
   `[1,T,C]` → CTC greedy decode (argmax per step, collapse repeats, drop blank).
 - **Automatic script selection** — with several recognizers loaded, each line is run through all of
-  them and the highest-mean-confidence result wins. No separate script-classifier model is needed;
-  the shared detector is script-agnostic, only the recognizer + dict vary.
+  them; a recognizer only competes when at least half of the letters it read belong to **its own
+  script** (`Script` in `REC_MODELS`, `NATIVE_SCRIPT_MIN_RATIO`), and the most confident survivor
+  wins. Confidence is a **probability in `[0, 1]`**: a recognizer whose output is not a
+  distribution (our hand-trained CRNNs emit raw logits) is softmaxed first, so its score stays
+  comparable with the PaddleOCR models. Without the gate, a recognizer that is confidently reading
+  a script it does not know wins every line — measured on a French scan, the Hebrew model took the
+  page's word recall from 86 % to 1.5 %. No separate script-classifier model is needed; the shared
+  detector is script-agnostic, only the recognizer + dict vary.
 
 ## 2. CTC charlist convention
 
@@ -85,13 +91,16 @@ CRNN (trained on real IAM/RIMES/… lines + synthetic). Each recognizer declares
 | `ta` / `te` / `kn` | Tamil / Telugu / Kannada | | PaddleStd | `ta`/`te`/`ka_PP-OCRv3_rec` |
 | `latin_hw` | **Latin/Cyrillic/Greek handwriting** | | Gray32 | **our trained CRNN** (`tools/train_handwriting.py`, real IAM/RIMES/… + synthetic) |
 
-The manifest is `REC_MODELS` in `crates/ocr-rten/src/lib.rs`. Add a language by appending an entry
-and dropping its `<subdir>/{model.rten,dict.txt}` into the models dir — PaddleOCR covers 100+ scripts.
+The manifest is `REC_MODELS` in `crates/ocr-rten/src/lib.rs` — `(name, subdir, rtl, profile,
+script)`. Add a language by appending an entry (its `script` is what gates it in auto selection)
+and dropping its `<subdir>/{model.rten,dict.txt}` into the models dir — PaddleOCR covers 100+
+scripts. A model registered through `add_rec` / `add_rec_profiled` declares `Script::Any` and is
+never gated; `add_rec_scripted` takes the script explicitly.
 
 ### Handwriting is opt-in (not in auto-selection)
 
-Auto script selection (`recognize_page`) competes **only PaddleStd printed recognizers** by mean
-argmax-logit. Handwriting (`Gray32`) models are **excluded** from that competition: an
+Auto script selection (`recognize_page`) competes **only PaddleStd printed recognizers** by
+probability-scale confidence. Handwriting (`Gray32`) models are **excluded** from that competition: an
 undertrained/specialized CRNN is overconfident on out-of-domain input and would hijack routing
 (and mean-logit isn't comparable across alphabet sizes anyway). So handwriting is **explicit** —
 the caller selects it when the input is known to be handwriting, via `recognize_page_with(img,
