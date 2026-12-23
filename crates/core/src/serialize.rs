@@ -1377,6 +1377,16 @@ pub fn to_linearized_with_header(
         m
     };
 
+    // The shared-object hint table's anchor (ISO 32000-1 §F.3.3, header items
+    // 1/2): the first object of the shared object section — `part8`, which sits
+    // after the other pages' private objects — and its location, measured like
+    // every other hint anchor (absolute offset minus the hint stream length).
+    let first_shared_anchor: Option<(u32, u32)> = part.part8.first().and_then(|id| {
+        let num = remap.get(id).copied()?;
+        let rel = rel_off.get(&num).copied()?;
+        Some((num, (off_hint + rel) as u32))
+    });
+
     // Generic hint tables for the contiguous outline / thread runs (part 9). The
     // first object owns the lowest offset in its run, so it is `first_object`.
     let generic_hint = |group: &[ObjectId]| -> Option<GenericHint> {
@@ -1447,7 +1457,8 @@ pub fn to_linearized_with_header(
             page_shared_idx: &page_shared_idx,
             nshared_first_page,
             shared_group_len: &shared_group_len,
-            first_shared_obj_num: shared_obj_nums.first().copied().unwrap_or(0),
+            first_shared_obj_num: first_shared_anchor.map(|(num, _)| num).unwrap_or(0),
+            first_shared_obj_off: first_shared_anchor.map(|(_, off)| off).unwrap_or(0),
             outline: outline_hint,
             thread: thread_hint,
         });
@@ -1823,9 +1834,13 @@ struct HintInput<'a> {
     /// Group (= object) byte length of each shared object, in shared-table order
     /// (`part6` then `part8`).
     shared_group_len: &'a [usize],
-    /// Object number of the first shared object in `part8` region — only used (and
-    /// only meaningful) when `nshared_total > nshared_first_page`.
+    /// Object number of the first object of the **shared object section**
+    /// (`part8`) — only used (and only meaningful) when
+    /// `nshared_total > nshared_first_page`. `0` when there is no `part8`.
     first_shared_obj_num: u32,
+    /// Location of that first `part8` object, measured like every other hint
+    /// anchor: its absolute offset minus the hint stream object's length.
+    first_shared_obj_off: u32,
     /// Document-outline generic hint table (`/O`), if the document has one.
     outline: Option<GenericHint>,
     /// Thread-information generic hint table (`/A`), if the document has threads.
@@ -1969,19 +1984,11 @@ fn build_hint_payload(input: HintInput) -> (Vec<u8>, HintOffsets) {
     let nbits_delta_group_length = bit_width((max_group_length - min_group_length) as u64);
     let nbits_nobjects = 0u32; // one object per group
     let nshared_first_page = input.nshared_first_page as u32;
-    // first_shared_obj / first_shared_offset only matter when part 8 is non-empty.
+    // The anchor (header items 1/2) is the first object of the shared object
+    // section — `part8`, which physically sits *after* the other pages' private
+    // objects — so it only exists when `part8` is non-empty.
     let (first_shared_obj, first_shared_offset) = if nshared_total as u32 > nshared_first_page {
-        // Offset of the first part-8 shared object, minus the hint length.
-        let off = input
-            .shared_group_len
-            .iter()
-            .take(input.nshared_first_page)
-            .sum::<usize>()
-            + input.first_page_obj_off;
-        (
-            input.first_shared_obj_num,
-            off.saturating_sub(input.hint_total_len) as u32,
-        )
+        (input.first_shared_obj_num, input.first_shared_obj_off)
     } else {
         (0u32, 0u32)
     };
@@ -3251,14 +3258,7 @@ mod tests {
     /// Three pages: page 1 has its own font, pages 2 and 3 share another one
     /// (the part-8 shape of every real document with a common typeface).
     ///
-    /// Ignored: the shared-object hint table still disagrees with a strict
-    /// reader on documents that have a part 8 — qpdf reports the header anchor
-    /// (items 1/2 name `part6[0]` and an offset that skips part 7) and the
-    /// per-page shared identifiers. The file itself is linearized, opens and
-    /// renders identically; only the hint-table *optimisation data* is off, so
-    /// this stays a known gap rather than a red test.
     #[test]
-    #[ignore = "shared-object hint table does not yet match qpdf's recomputation (part-8 anchor + identifiers)"]
     fn linearizes_document_with_shared_objects() {
         let mut objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
         objects.insert(
