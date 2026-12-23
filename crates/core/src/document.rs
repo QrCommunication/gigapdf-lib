@@ -4141,16 +4141,32 @@ impl Document {
         contact_info: &str,
         nonce: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let (bytes, lt, gt, signed) = self.build_signature_layout(
-            name,
-            reason,
-            date,
-            location,
-            contact_info,
-            crate::sign::SubFilter::EtsiCAdESDetached,
-            CONTENTS_BYTES_TIMESTAMPED,
-            None,
-        )?;
+        // Same incremental base as `sign()`: a B-T signature added to an
+        // already-signed document must leave the earlier signature's bytes where
+        // they are. Phase 2 only fills `/Contents`, so it is unaffected.
+        let (bytes, lt, gt, signed) = match self.incremental_signing_base() {
+            Some(base) => self.build_incremental_signature_layout(
+                &base,
+                name,
+                reason,
+                date,
+                location,
+                contact_info,
+                crate::sign::SubFilter::EtsiCAdESDetached,
+                CONTENTS_BYTES_TIMESTAMPED,
+                None,
+            )?,
+            None => self.build_signature_layout(
+                name,
+                reason,
+                date,
+                location,
+                contact_info,
+                crate::sign::SubFilter::EtsiCAdESDetached,
+                CONTENTS_BYTES_TIMESTAMPED,
+                None,
+            )?,
+        };
 
         // Sign over the real byte range and build the RFC 3161 request from the
         // resulting (deterministic) signature value.
@@ -33523,6 +33539,79 @@ mod tests {
             range_before, range_after,
             "the first signature's /ByteRange must not move when a second signature is added"
         );
+    }
+
+    /// The two-phase PAdES-B-T flow must take the same incremental base as
+    /// `sign()`, so a B-T signature added to an already-signed document keeps
+    /// the earlier signature valid.
+    #[test]
+    fn pades_b_t_signature_preserves_an_existing_signature() {
+        use crate::sign::{der, timestamp};
+
+        let randomness: Vec<u8> = (0..256).map(|i| (i * 53 + 7) as u8).collect();
+        let signer = crate::sign::Signer::generate(
+            "CN BT",
+            "260614000000Z",
+            "360614000000Z",
+            1024,
+            &randomness,
+        )
+        .unwrap();
+
+        // First signature: a plain CMS one.
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let once = doc
+            .sign(&signer, "CN BT", "first", "D:20260614120000Z")
+            .unwrap();
+
+        // Second signature: PAdES-B-T over the already-signed document.
+        let mut reopened = Document::open(&once).unwrap();
+        let request = reopened
+            .sign_prepare_timestamped(
+                signer.key(),
+                signer.certificate(),
+                "CN BT",
+                "second",
+                "D:20260614120001Z",
+                "Paris",
+                "tester@example.com",
+                Some(&[0x11, 0x22, 0x33, 0x44]),
+            )
+            .unwrap();
+        assert_eq!(request[0], 0x30, "TimeStampReq is a SEQUENCE");
+
+        // Stand-in TSA: a real CMS ContentInfo wrapped in a granted response.
+        let tsa = crate::sign::Signer::generate(
+            "Mock TSA",
+            "260101000000Z",
+            "360101000000Z",
+            1024,
+            &(0..256).map(|i| (i * 7 + 3) as u8).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let resp = der::sequence(&[
+            der::sequence(&[der::integer_u32(0)]),
+            tsa.detached_cms(b"TSTInfo stand-in"),
+        ]);
+        let parsed = timestamp::parse_response(&resp).expect("granted token");
+        let twice = reopened.sign_finish_timestamped(&parsed.token_der).unwrap();
+
+        // The base bytes must be untouched — the first signature still covers
+        // exactly what it covered.
+        assert!(
+            twice.len() > once.len() && twice[..once.len()] == once[..],
+            "the PAdES-B-T signature must be appended, not re-serialised"
+        );
+
+        let doc2 = Document::open(&twice).expect("the twice-signed PDF still parses");
+        let reports = doc2.verify_signatures(&twice);
+        assert_eq!(reports.len(), 2, "both signatures are present — got {reports:?}");
+        for r in &reports {
+            assert!(
+                r.byte_range_ok && r.digest_ok && r.signature_ok,
+                "every signature must verify — {r:?}"
+            );
+        }
     }
 
     /// The two signature fields must not collide on the same `/T` name.
