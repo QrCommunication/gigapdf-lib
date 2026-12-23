@@ -564,6 +564,106 @@ fn hebrew_pdf() -> Vec<u8> {
     ])
 }
 
+/// A one-page PDF whose single run decodes to Hebrew letters **and** a slash.
+fn hebrew_mixed_pdf() -> Vec<u8> {
+    let tounicode = "/CIDInit /ProcSet findresource begin\n\
+        12 dict begin\nbegincmap\n\
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+        /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+        1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+        5 beginbfchar\n<0001> <05E9>\n<0002> <05DC>\n<0003> <05D5>\n<0004> <05DD>\n<0005> <002F>\nendbfchar\n\
+        endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend";
+    pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+         /Resources << /Font << /F1 5 0 R >> >> >>"
+            .to_string(),
+        stream("BT /F1 12 Tf 72 700 Td <0001000200030004 0005 00010002> Tj ET"),
+        "<< /Type /Font /Subtype /Type0 /BaseFont /David /Encoding /Identity-H \
+         /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>"
+            .to_string(),
+        "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /David \
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+         /DW 600 >>"
+            .to_string(),
+        stream(tounicode),
+    ])
+}
+
+#[test]
+fn a_mixed_direction_fragment_is_split_into_chunks_that_keep_the_drawn_order() {
+    // Measured on LibreOffice 26.8: inside a `draw:text-box`, a left-to-right
+    // override survives RTL text and spaces, but the first character that is
+    // neither makes LibreOffice lay out the rest of the paragraph
+    // right-to-left — the text layer of the exported PDF then comes out
+    // mirrored. One frame per directional chunk keeps every chunk as written.
+    let doc = Document::open(&hebrew_mixed_pdf()).unwrap();
+    let run = &doc.page_text_elements(1)[0];
+    assert_eq!(run.direction, gigapdf_core::Direction::Rtl, "fixture must be RTL: {run:?}");
+
+    let content = part(&doc.to_odt_fixed(), "content.xml");
+    let boxes = text_boxes(&content);
+    assert!(
+        boxes.len() >= 2,
+        "a fragment mixing RTL text and a slash must become one frame per chunk, got {boxes:?}"
+    );
+    for frame in &boxes {
+        let props = para_props(&content, frame);
+        assert!(
+            !props.contains("style:writing-mode=\"rl-tb\""),
+            "every chunk is laid out left-to-right: {props}"
+        );
+        let rtl_chunk = frame.text.chars().any(is_hebrew);
+        assert_eq!(
+            frame.text.contains('\u{202D}'),
+            rtl_chunk,
+            "only the RTL chunks carry the override, got {:?}",
+            frame.text
+        );
+        if rtl_chunk {
+            assert!(
+                frame.text.starts_with('\u{202D}') && frame.text.ends_with('\u{202C}'),
+                "an RTL chunk is written in drawn order inside an override: {:?}",
+                frame.text
+            );
+        }
+    }
+    // The chunks together still carry the fragment's text, in drawn order.
+    let joined: String = boxes.iter().map(|f| f.text.replace('\u{202D}', "").replace('\u{202C}', "")).collect();
+    let drawn: String = run.text.chars().collect();
+    assert!(
+        drawn.chars().all(|c| joined.contains(c)),
+        "every character of the fragment must survive the split: {joined:?} vs {drawn:?}"
+    );
+}
+
+#[test]
+fn the_text_style_declares_the_complex_font_family() {
+    // Measured: without `style:font-family-complex`, LibreOffice sets Hebrew and
+    // Arabic in its own default CTL font instead of the embedded program, which
+    // costs the whole geometry (a Hebrew form fell to Noto Sans + DejaVu Sans and
+    // 27 % of the words matched).
+    let doc = Document::open(&hebrew_pdf()).unwrap();
+    for package in [doc.to_odt_fixed(), doc.to_odp_fixed()] {
+        let content = part(&package, "content.xml");
+        let frame = text_boxes(&content).into_iter().next().expect("a text box");
+        let props = para_props(&content, &frame);
+        assert!(
+            props.contains("style:font-family-complex="),
+            "the run must declare its complex-script face: {props}"
+        );
+        assert!(
+            props.contains("style:font-size-complex="),
+            "the run must declare its complex-script size: {props}"
+        );
+    }
+}
+
+fn is_hebrew(c: char) -> bool {
+    ('\u{0590}'..='\u{05FF}').contains(&c)
+}
+
 #[test]
 fn rotated_runs_are_painted_in_the_page_picture_not_boxed() {
     let doc = Document::open(&pages_pdf(&[(

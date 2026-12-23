@@ -56,6 +56,18 @@
 //!   left-to-right override (`U+202D … U+202C`) renders exactly like the source
 //!   drew it (measured: identical glyph boxes to the logical-order rendering of
 //!   the same line), so no consumer bidi pass can re-order or mirror it.
+//! * **Mixed directions inside a frame** — that override only survives inside a
+//!   `draw:text-box` while the text is RTL characters and spaces: the first
+//!   character that is neither (a punctuation mark, a digit, a Latin letter)
+//!   makes LibreOffice lay out the rest of the paragraph right-to-left, and the
+//!   text layer of the exported PDF comes out mirrored — measured on a Hebrew
+//!   form, where the DOCX writer (whose text boxes take another layout path)
+//!   reaches 100 % of the words matched and this one 27 %. A paragraph *outside*
+//!   a frame does not have that defect, but nothing in ODF positions one
+//!   absolutely. The exporter therefore emits **one frame per directional
+//!   chunk** — RTL-and-space runs, and everything else — each of which
+//!   LibreOffice lays out as written, at the advance the embedded program
+//!   measures for it.
 
 use std::collections::BTreeMap;
 
@@ -200,10 +212,16 @@ fn esc_attr(text: &str, out: &mut String) {
 
 // ── geometry ────────────────────────────────────────────────────────────────
 
-/// A fragment's text frame in the displayed page frame (points, origin
-/// top-left, y down).
-#[derive(Debug, Clone, Copy)]
+/// One text frame of a fragment, in the displayed page frame (points, origin
+/// top-left, y down). A fragment that mixes directions yields several.
+#[derive(Debug, Clone)]
 struct Placed {
+    /// The text this frame carries — the fragment, or one of its chunks.
+    text: String,
+    /// Write it inside a left-to-right override (drawn order).
+    force_ltr: bool,
+    /// Lay the paragraph out right-to-left (logical order, no override).
+    right_to_left: bool,
     /// Frame left edge — the fragment's pen origin.
     x: f64,
     /// Frame top edge, placed so the first line's baseline lands on the source
@@ -363,38 +381,58 @@ fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
     Some(total / upem)
 }
 
-/// Whether a fragment's text is laid out as a complex script (Hebrew, Arabic,
-/// …) — the scripts LibreOffice refuses to draw with an embedded font.
-fn is_complex_script(text: &str) -> bool {
-    text.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x0590..=0x05FF
-                | 0x0600..=0x06FF
-                | 0x0700..=0x074F
-                | 0x0750..=0x077F
-                | 0x0780..=0x07BF
-                | 0x07C0..=0x07FF
-                | 0x0800..=0x083F
-                | 0x0840..=0x085F
-                | 0x08A0..=0x08FF
-                | 0xFB1D..=0xFDFF
-                | 0xFE70..=0xFEFF
-                | 0x10800..=0x10FFF
-                | 0x1E800..=0x1EFFF
-        )
-    })
+/// Whether a character is laid out as a complex script (Hebrew, Arabic, …).
+fn is_complex_script_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0700..=0x074F
+            | 0x0750..=0x077F
+            | 0x0780..=0x07BF
+            | 0x07C0..=0x07FF
+            | 0x0800..=0x083F
+            | 0x0840..=0x085F
+            | 0x08A0..=0x08FF
+            | 0xFB1D..=0xFDFF
+            | 0xFE70..=0xFEFF
+            | 0x10800..=0x10FFF
+            | 0x1E800..=0x1EFFF
+    )
 }
 
-/// Place one fragment's frame.
+/// Whether a fragment's text is laid out as a complex script — the scripts
+/// LibreOffice refuses to draw with an embedded font.
+fn is_complex_script(text: &str) -> bool {
+    text.chars().any(is_complex_script_char)
+}
+
+/// Split a fragment's text into the chunks LibreOffice lays out as written.
 ///
-/// The frame is sized to the fragment's advance **plus a guard**: ODF cannot
-/// switch wrapping off inside a text box (see the module docs), so the box must
-/// be wider than the text it carries. The guard is small when the run's own
-/// program is embedded — LibreOffice then lays the text out with the source
-/// font's metrics — and generous when the text falls back to a substitute
-/// font, whose width is unknown.
-fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Placed {
+/// A chunk is a maximal run of RTL characters and spaces, or of everything
+/// else. Spaces stay with the RTL side because they do not break the override;
+/// any other character does (see the module docs), so it opens a new chunk.
+fn directional_chunks(text: &str) -> Vec<(String, bool)> {
+    let mut chunks: Vec<(String, bool)> = Vec::new();
+    for c in text.chars() {
+        let rtl = is_complex_script_char(c) || c.is_whitespace();
+        match chunks.last_mut() {
+            Some((buf, kind)) if *kind == rtl => buf.push(c),
+            _ => chunks.push((c.to_string(), rtl)),
+        }
+    }
+    chunks
+}
+
+/// Place one fragment's frames.
+///
+/// A fragment whose text stays inside one direction yields a single frame; a
+/// fragment that mixes RTL text with punctuation, digits or Latin letters
+/// yields one frame per directional chunk, because LibreOffice's text-frame
+/// layout loses the left-to-right override at the first such character (see the
+/// module docs). The chunk offsets come from the embedded program's own
+/// advances, scaled by the same factor as the fragment.
+fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<Placed> {
     let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
     let (ox, oy) = frame.point(quad.origin.0, quad.origin.1);
 
@@ -429,6 +467,7 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Plac
         _ => matrix_ratio,
     };
     let text_scale = (ratio * 100.0).round().clamp(50.0, 200.0) as u32;
+
     // The guard is what keeps the paragraph on one line. Three regimes, all
     // measured:
     // * a run backed by its own program — LibreOffice lays it out with the
@@ -458,6 +497,7 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Plac
     // so covering it costs nothing but a slightly wider box.
     let w = (advance + guard).max(natural.unwrap_or(0.0) + 1.0).max(1.0);
     let h = line_height.max(quad.height).max(1.0) + 1.0;
+    let y = oy - (line_height - descent * size);
 
     // A right-to-left paragraph is right-aligned inside its frame, so the
     // frame's right edge — not its left edge — has to land on the fragment's
@@ -465,15 +505,74 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Plac
     let right_aligned = fragment.direction == Direction::Rtl && !fragment.force_ltr;
     let x = if right_aligned { ox - (w - advance) } else { ox };
 
-    Placed {
+    let single = Placed {
+        text: fragment.text.clone(),
+        force_ltr: fragment.force_ltr,
+        right_to_left: right_aligned,
         x,
-        y: oy - (line_height - descent * size),
+        y,
         w,
         h,
         size,
         line_height,
         text_scale,
+    };
+
+    // Splitting only helps a fragment written in drawn order, and only when the
+    // program can measure every chunk — otherwise the chunk offsets would be
+    // guesses.
+    if !fragment.force_ltr {
+        return vec![single];
     }
+    let chunks = directional_chunks(&fragment.text);
+    if chunks.len() < 2 || !chunks.iter().any(|(_, rtl)| *rtl) {
+        return vec![single];
+    }
+    // Chunk offsets: the program's own advances when it can measure them, and
+    // otherwise a share of the fragment's advance proportional to the character
+    // count — a guess, but a far smaller error than a mirrored text layer.
+    let measured: Option<Vec<f64>> = face.and_then(|program| {
+        chunks
+            .iter()
+            .map(|(text, _)| natural_width_em(&program.bytes, text).map(|em| em * size * ratio))
+            .collect()
+    });
+    let total_chars = fragment.text.chars().count().max(1) as f64;
+    let widths: Vec<f64> = measured.unwrap_or_else(|| {
+        chunks
+            .iter()
+            .map(|(text, _)| advance * (text.chars().count() as f64 / total_chars))
+            .collect()
+    });
+    let mut offsets = Vec::with_capacity(chunks.len());
+    let mut cursor = 0.0;
+    for width in &widths {
+        offsets.push(cursor);
+        cursor += width;
+    }
+    chunks
+        .into_iter()
+        .zip(offsets)
+        .zip(widths)
+        .map(|(((text, rtl), offset), chunk_advance)| {
+            let chunk_advance = chunk_advance.max(0.0);
+            let chunk_guard = if complex { chunk_advance + 10.0 } else { (chunk_advance * 0.02).max(1.0) };
+            Placed {
+                // A chunk of punctuation, digits or Latin letters needs no
+                // override: LibreOffice already sets it left-to-right.
+                force_ltr: rtl,
+                right_to_left: false,
+                text,
+                x: ox + offset,
+                y,
+                w: (chunk_advance + chunk_guard).max(1.0),
+                h,
+                size,
+                line_height,
+                text_scale,
+            }
+        })
+        .collect()
 }
 
 // ── styles ──────────────────────────────────────────────────────────────────
@@ -532,13 +631,19 @@ fn fragment_style_body(
     family: &str,
     face_is_embedded: bool,
 ) -> String {
-    let rtl = fragment.direction == Direction::Rtl && !fragment.force_ltr;
-    let writing_mode = if rtl { "rl-tb" } else { "lr-tb" };
+    let writing_mode = if placed.right_to_left { "rl-tb" } else { "lr-tb" };
     let mut family_attr = String::new();
     esc_attr(family, &mut family_attr);
+    // ODF resolves a run's face per script slot: `style:font-name` covers
+    // Western text, but Hebrew and Arabic are set with the **complex** family.
+    // Without `style:font-family-complex`, LibreOffice silently sets them in its
+    // default CTL font (measured: Noto Sans + DejaVu Sans instead of the
+    // embedded program, which costs the whole geometry).
+    let size_pt = num(placed.size);
     let mut text = format!(
-        "style:font-name=\"{family_attr}\" fo:font-size=\"{}pt\" fo:color=\"{}\"",
-        num(placed.size),
+        "style:font-name=\"{family_attr}\" fo:font-size=\"{size_pt}pt\" fo:color=\"{}\" \
+style:font-family-asian=\"{family_attr}\" style:font-family-complex=\"{family_attr}\" \
+style:font-size-asian=\"{size_pt}pt\" style:font-size-complex=\"{size_pt}pt\"",
         hex_color(fragment.color)
     );
     if placed.text_scale != 100 {
@@ -662,31 +767,32 @@ xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>"
                 .get(&fragment.font_key)
                 .and_then(|i| *i)
                 .and_then(|i| faces.get(i));
-            let placed = place(fragment, &page.frame, face);
             let family = match face {
                 Some(f) => f.family.clone(),
                 None => fragment.fallback_family.clone(),
             };
-            let para = styles.paragraph(
-                "P",
-                fragment_style_body(fragment, &placed, &family, face.is_some()),
-            );
-            let mut text = String::new();
-            push_fragment_text(&mut text, &fragment.text, fragment.force_ltr);
-            frame_id += 1;
-            frames.push_str(&frame(
-                kind,
-                page_no,
-                "frTx",
-                &format!("tx{frame_id}"),
-                placed.x,
-                placed.y,
-                placed.w,
-                placed.h,
-                &format!(
-                    "<draw:text-box><text:p text:style-name=\"{para}\">{text}</text:p></draw:text-box>"
-                ),
-            ));
+            for placed in place(fragment, &page.frame, face) {
+                let para = styles.paragraph(
+                    "P",
+                    fragment_style_body(fragment, &placed, &family, face.is_some()),
+                );
+                let mut text = String::new();
+                push_fragment_text(&mut text, &placed.text, placed.force_ltr);
+                frame_id += 1;
+                frames.push_str(&frame(
+                    kind,
+                    page_no,
+                    "frTx",
+                    &format!("tx{frame_id}"),
+                    placed.x,
+                    placed.y,
+                    placed.w,
+                    placed.h,
+                    &format!(
+                        "<draw:text-box><text:p text:style-name=\"{para}\">{text}</text:p></draw:text-box>"
+                    ),
+                ));
+            }
         }
 
         match kind {
