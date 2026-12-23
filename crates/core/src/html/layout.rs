@@ -2491,8 +2491,12 @@ impl Flow<'_> {
     /// model, which classified a token by its first character only).
     ///
     /// Returns owned [`Word`] segments in visual (left→right) order:
-    /// * a segment's `text` keeps the **logical** character order (the painter
-    ///   draws glyph runs; intra-run glyph mirroring stays its concern);
+    /// * a segment's `text` keeps the **logical** character order when the bidi
+    ///   algorithm reversed its characters — the writer mirrors any run carrying
+    ///   a right-to-left character, which is exactly what such a segment needs.
+    ///   A segment the algorithm did **not** reverse (an explicit `LRO` override,
+    ///   or an LTR run inside an RTL line) is already in visual order, so it is
+    ///   emitted reversed to cancel the writer's mirror;
     /// * `space_after` is set on the segment to the left of each inter-word
     ///   space, so split fragments of one token stay glued (no phantom gap);
     /// * replaced boxes (images/SVG) travel as opaque one-atom units.
@@ -2537,6 +2541,12 @@ impl Flow<'_> {
             lo: usize,
             hi: usize,
             prev: usize,
+            /// `true` when the walk ran this group's characters **backwards** —
+            /// the algorithm reversed them, so the logical slice still has to be
+            /// mirrored by the writer. `false` when it ran forwards: the slice is
+            /// already in visual order (an explicit `LRO`/`RLO` override, or an
+            /// LTR run inside an RTL line).
+            reversed: bool,
         }
         let m = self.m;
         let mut segments: Vec<Word> = Vec::new();
@@ -2544,7 +2554,20 @@ impl Flow<'_> {
         let flush = |cur: &mut Option<Group>, segments: &mut Vec<Word>| {
             if let Some(g) = cur.take() {
                 let w = line[g.word];
-                let text: String = w.text.chars().skip(g.lo).take(g.hi - g.lo + 1).collect();
+                let mut text: String = w.text.chars().skip(g.lo).take(g.hi - g.lo + 1).collect();
+                // The writer mirrors every run that carries a right-to-left
+                // character, assuming logical order. A segment the algorithm did
+                // NOT reverse is already visual, so hand the writer the reverse
+                // and let its mirror land the glyphs where the walk put them.
+                // (Without this, a fragment stored in visual order under an
+                // explicit `LRO` — what the fixed-layout DOCX exporter writes —
+                // came out mirrored.)
+                let writer_mirrors = text.chars().any(|c| {
+                    matches!(bidi::bidi_class(c), bidi::BidiClass::R | bidi::BidiClass::Al)
+                });
+                if writer_mirrors && !g.reversed {
+                    text = text.chars().rev().collect();
+                }
                 let n_chars = (g.hi - g.lo + 1) as f64;
                 let width = m.width(&text, &w.style) + w.style.letter_spacing * n_chars.max(1.0);
                 segments.push(Word {
@@ -2579,6 +2602,7 @@ impl Flow<'_> {
                     Some(g) if g.word == word && ci.abs_diff(g.prev) == 1 => {
                         g.lo = g.lo.min(ci);
                         g.hi = g.hi.max(ci);
+                        g.reversed |= ci < g.prev;
                         g.prev = ci;
                     }
                     _ => {
@@ -2588,6 +2612,7 @@ impl Flow<'_> {
                             lo: ci,
                             hi: ci,
                             prev: ci,
+                            reversed: false,
                         });
                     }
                 },
@@ -2612,7 +2637,8 @@ impl Flow<'_> {
     /// punctuation lands on its correct side), and the visually-ordered
     /// segments are placed left-to-right from a start `x` that encodes the
     /// resolved alignment (the RTL default hugs the right edge). The glyphs
-    /// *inside* a segment keep logical order (the painter's concern).
+    /// *inside* a segment arrive in visual order, so the painter can draw them
+    /// left to right as they come.
     #[allow(clippy::too_many_arguments)]
     fn emit_line(
         &mut self,
@@ -3238,6 +3264,15 @@ impl Flow<'_> {
                     vertical_align: cstyle.vertical_align,
                     opacity: cstyle.opacity,
                 });
+            }
+            // A `<tr>` height is a **minimum**, as CSS defines it: a spreadsheet
+            // row that declares 236 pt stays 236 pt even when its cells are
+            // shorter. It was ignored entirely, so every sheet row was sized by
+            // its content and a fixed-layout sheet's rows collapsed.
+            if let Some(declared) = self.style_of(rows[r], style, &na).height {
+                if declared > single_row_h {
+                    single_row_h = declared;
+                }
             }
             row_h[r] = single_row_h;
             y += single_row_h;
@@ -6457,6 +6492,23 @@ mod tests {
         assert!(
             (b - (CELL_INSET + 432.0)).abs() < 1.0,
             "cell B starts at scaled col[0] width (~471), not avail_w/2 ({b})"
+        );
+    }
+
+    #[test]
+    fn table_row_height_is_a_minimum() {
+        // A `<tr>` that declares 100pt stays 100pt tall even though its cell
+        // holds a single short line, so the next row starts one declared row
+        // height lower. (Ignored before: every row was content-sized.)
+        let layout = run(
+            "<table><tr style=\"height:100pt\"><td>A</td></tr>\
+             <tr><td>B</td></tr></table>",
+        );
+        let a = cell_y(&layout, "A");
+        let b = cell_y(&layout, "B");
+        assert!(
+            (b - a - 100.0).abs() < 1.5,
+            "second row starts one declared row height below the first ({a} → {b})"
         );
     }
 
