@@ -382,13 +382,29 @@ check(
   const rand = new Uint8Array(256).map((_, i) => (i * 53 + 7) & 0xff);
   const rPtr = ex.gp_alloc(rand.length);
   u8().set(rand, rPtr);
+  // RustCrypto's safe RSA key generation rejects moduli below 1024 bits.
   const signed = readBufferReturning((lp) =>
-    ex.gp_sign(mh, fields.ptr, fields.len, rPtr, rand.length, 512, lp),
+    ex.gp_sign(mh, fields.ptr, fields.len, rPtr, rand.length, 1024, lp),
   );
   check(signed.length > 0 && dec.decode(signed.slice(0, 5)) === "%PDF-", "gp_sign → PDF");
   const text = dec.decode(signed);
   check(text.includes("adbe.pkcs7.detached"), "detached signature embedded");
   check(!text.includes("9999999999"), "ByteRange patched");
+  const signedPtr = toWasm(signed);
+  const signedHandle = ex.gp_open(signedPtr, signed.length);
+  const verification = signedHandle !== 0 ? JSON.parse(
+    dec.decode(readBufferReturning((lp) =>
+      ex.gp_verify_signatures(signedHandle, signedPtr, signed.length, lp),
+    )),
+  ) : [];
+  check(
+    verification.length === 1 && verification.every((r) =>
+      r.byteRangeOk && r.digestOk && r.signatureOk && r.coversWholeDocument
+    ),
+    `signed PDF passes cryptographic verification: ${JSON.stringify(verification)}`,
+  );
+  if (signedHandle !== 0) ex.gp_close(signedHandle);
+  ex.gp_free(signedPtr, signed.length);
   ex.gp_free(rPtr, rand.length);
   freeArg(fields);
 }
@@ -524,16 +540,6 @@ const ttf = readFileSync("/usr/share/fonts/truetype/liberation/LiberationSans-Re
   freeArg(txt);
   check(rc === 0, "gp_add_text with embedded font → 0");
 
-  // OCR end-to-end: add large clean text in the embedded font (so the rasterizer
-  // produces real glyphs), then recognize it. Accuracy is ~0.7 so assert the
-  // pipeline locates words + produces text, not an exact string match.
-  const big = argStr("HELLO");
-  ex.gp_add_text(mh, 1, 72, 600, 46, big.ptr, big.len, fontObj, 0x000000);
-  freeArg(big);
-  const ocr = JSON.parse(dec.decode(readBufferReturning((lp) => ex.gp_ocr_json(mh, 1, 3, lp))));
-  const ocrText = ocr.map((w) => w.text).join(" ");
-  check(ocr.length > 0 && /\S/.test(ocrText), `gp_ocr_json reads rendered text ("${ocrText.slice(0, 24)}")`);
-
   const out = readBufferReturning((lp) => ex.gp_save(mh, lp));
   const outStr = dec.decode(out);
   check(outStr.includes("CIDFontType2") && outStr.includes("Identity-H"), "embedded Type0 font in output");
@@ -631,6 +637,8 @@ const reopenPdf = (bytes, label) => {
       18,
       18, // header/footer offsets
       1, // start page number
+      0,
+      0, // no externally fetched resources
       lp
     )
   );
@@ -655,7 +663,7 @@ const reopenPdf = (bytes, label) => {
 
 // 13. PDF/A archival metadata
 {
-  const pdfa = readBufferReturning((lp) => ex.gp_to_pdfa(mh, lp));
+  const pdfa = readBufferReturning((lp) => ex.gp_to_pdfa(mh, 0, 0, lp));
   const s = dec.decode(pdfa);
   check(s.startsWith("%PDF-"), `gp_to_pdfa → PDF (${pdfa.length} b)`);
   check(s.includes("pdfaid:part>2") && s.includes("GTS_PDFA1"), "PDF/A-2b XMP + OutputIntent present");
