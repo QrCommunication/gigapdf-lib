@@ -16,6 +16,7 @@ pub mod encoding;
 pub mod glyphless;
 pub mod google;
 pub mod shape;
+pub mod script;
 pub(crate) mod sfnt_names;
 pub mod truetype;
 pub mod type1;

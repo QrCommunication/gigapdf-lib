@@ -10,7 +10,7 @@
 use crate::content::num;
 use crate::convert::build::PdfBuilder;
 use crate::document::Document;
-use crate::font::{bundled, catalog, google, shape::Shaper, truetype::TrueTypeFont};
+use crate::font::{bundled, catalog, google, script::Script, shape::Shaper, truetype::TrueTypeFont};
 
 use super::css::{
     collect_style_css, BorderStyle, ConicGradient, CssGradient, Display, LinearGradient,
@@ -51,6 +51,247 @@ fn key(family: &str, bold: bool, italic: bool) -> Key {
     (family.to_ascii_lowercase(), bold, italic)
 }
 
+// ─── face selection per character ─────────────────────────────────────────────
+
+/// One face a run may be drawn with.
+///
+/// The measurer and the painter build the **same ordered candidate list** for a
+/// style and walk it with the **same rule** ([`pick_candidate`]), so a run is
+/// measured with exactly the faces it is painted with. Before this existed the
+/// measurer took the style's own face even when it carried none of the run's
+/// glyphs (a declared Latin family measuring Japanese on `.notdef` advances)
+/// while the painter looked for any face that did carry them — so the line was
+/// laid out on widths that were never drawn.
+trait Candidate {
+    /// Whether this face carries a real glyph for `ch` (not `.notdef`).
+    fn covers(&self, ch: char) -> bool;
+    /// The style's own face — the first candidate.
+    fn is_primary(&self) -> bool;
+    /// A host-provided face (inline `@font-face` or caller-supplied).
+    fn is_provided(&self) -> bool;
+    /// The provided face's family, lower-cased; `None` for a bundled face.
+    fn family(&self) -> Option<&str>;
+    /// The bundled metric-compatible substitute for the style's family
+    /// (Liberation Serif / Mono for a Times / Courier run).
+    fn is_bundled_base14(&self) -> bool;
+    /// The bundled last-resort face (Liberation Sans).
+    fn is_bundled_sans(&self) -> bool;
+}
+
+/// The candidate that draws `ch`, in priority order:
+///
+/// 1. the style's own face (a **declared** family), when it carries the character;
+/// 2. the catalog's family for the character's script ([`catalog::fallback_families`]),
+///    among the faces the host provided — only for a script the bundled fallback
+///    does not already cover;
+/// 3. the bundled substitute for the style's family, then the bundled
+///    last-resort face — a browser draws an undeclared family with its generic
+///    default, so a face the document never asked for must not shadow it;
+/// 4. any other provided face that carries the character.
+///
+/// `None` when nothing carries the character — the caller must then **signal**
+/// the loss instead of letting it pass silently.
+fn pick_candidate<C: Candidate>(cands: &[C], ch: char) -> Option<usize> {
+    if let Some(i) = cands.iter().position(|c| c.is_primary() && c.covers(ch)) {
+        return Some(i);
+    }
+    if let Some(script) = crate::font::script::script_of(ch) {
+        if !bundled_covers(script) {
+            for fam in catalog::fallback_families(script) {
+                if let Some(i) = cands.iter().position(|c| {
+                    c.is_provided()
+                        && c.family().is_some_and(|f| f.eq_ignore_ascii_case(fam))
+                        && c.covers(ch)
+                }) {
+                    return Some(i);
+                }
+            }
+        }
+    }
+    if let Some(i) = cands
+        .iter()
+        .position(|c| c.is_bundled_base14() && c.covers(ch))
+    {
+        return Some(i);
+    }
+    if let Some(i) = cands.iter().position(|c| c.is_bundled_sans() && c.covers(ch)) {
+        return Some(i);
+    }
+    cands.iter().position(|c| c.is_provided() && c.covers(ch))
+}
+
+/// Split `text` into runs of one face each: `(candidate index, text)`, where
+/// `None` marks a stretch no candidate carries. Whitespace stays with the run
+/// before it, so a space never starts a new face run.
+fn segment_by_face<C: Candidate>(text: &str, cands: &[C]) -> Vec<(Option<usize>, String)> {
+    let mut out: Vec<(Option<usize>, String)> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut started = false;
+    for ch in text.chars() {
+        let pick = if ch.is_whitespace() && started {
+            open
+        } else {
+            pick_candidate(cands, ch)
+        };
+        if started && pick == open {
+            if let Some(last) = out.last_mut() {
+                last.1.push(ch);
+            }
+        } else {
+            out.push((pick, ch.to_string()));
+            open = pick;
+            started = true;
+        }
+    }
+    out
+}
+
+/// Whether the bundled fallback carries `script`, so a document containing it
+/// needs no host face at all. Liberation Sans covers Latin, Greek and
+/// Cyrillic; every other script the renderer routes has to come from the host.
+fn bundled_covers(script: crate::font::script::Script) -> bool {
+    use crate::font::script::Script;
+    matches!(script, Script::Latin | Script::Greek | Script::Cyrillic)
+}
+
+/// The provided face a style resolves to, as an index into `objs`: the same
+/// rule the measurer applies — each family of the `font-family` list in source
+/// order (same italic + best weight, then same family any italic), then any
+/// provided face at all.
+fn provided_index(objs: &[(String, u16, bool, u32)], style: &Style) -> Option<usize> {
+    declared_index(objs, style).or_else(|| (!objs.is_empty()).then_some(0))
+}
+
+/// [`provided_index`] without the "any provided face at all" last resort: the
+/// face a **declared** family resolves to. The candidate chain uses this, so an
+/// undeclared family never shadows the engine's generic default (a browser draws
+/// it with its own default face and only falls back per script).
+fn declared_index(objs: &[(String, u16, bool, u32)], style: &Style) -> Option<usize> {
+    let want = style.font_weight;
+    let single = [style.font_family.clone()];
+    let families: &[String] = if style.font_families.is_empty() {
+        &single
+    } else {
+        &style.font_families
+    };
+    let by_family = |fam: &str| -> Option<usize> {
+        let fam = fam.to_ascii_lowercase();
+        objs.iter()
+            .enumerate()
+            .filter(|(_, (f, _, it, _))| *f == fam && *it == style.italic)
+            .min_by_key(|(_, (_, w, _, _))| weight_pref(*w, want))
+            .map(|(i, _)| i)
+            .or_else(|| {
+                objs.iter()
+                    .enumerate()
+                    .filter(|(_, (f, _, _, _))| *f == fam)
+                    .min_by_key(|(_, (_, w, _, _))| weight_pref(*w, want))
+                    .map(|(i, _)| i)
+            })
+    };
+    families.iter().find_map(|fam| by_family(fam))
+}
+
+/// Which band of the candidate chain a painter face belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaintKind {
+    Primary,
+    Provided,
+    BundledBase14,
+    BundledSans,
+}
+
+/// A painter-side candidate: an embedded font object, the program parsed back
+/// from it (for coverage questions) and what [`pick_candidate`] needs to know.
+struct PaintCand<'a> {
+    id: u32,
+    family: Option<&'a str>,
+    weight: u16,
+    kind: PaintKind,
+    face: &'a crate::font::truetype::TrueTypeFont,
+}
+
+impl Candidate for PaintCand<'_> {
+    fn covers(&self, ch: char) -> bool {
+        self.face
+            .gid_for_unicode(ch as u32)
+            .is_some_and(|g| g != 0)
+    }
+    fn is_primary(&self) -> bool {
+        self.kind == PaintKind::Primary
+    }
+    fn is_provided(&self) -> bool {
+        matches!(self.kind, PaintKind::Primary | PaintKind::Provided)
+    }
+    fn family(&self) -> Option<&str> {
+        self.family
+    }
+    fn is_bundled_base14(&self) -> bool {
+        self.kind == PaintKind::BundledBase14
+    }
+    fn is_bundled_sans(&self) -> bool {
+        self.kind == PaintKind::BundledSans
+    }
+}
+
+/// The painter's candidate chain for `style` — the same order
+/// [`MeasureBook::candidates`] builds, so a run is drawn with the faces it was
+/// measured with.
+fn paint_candidates<'a>(
+    style: &Style,
+    objs: &'a [(String, u16, bool, u32)],
+    faces: &'a [(u32, crate::font::truetype::TrueTypeFont)],
+    bundled_for_style: Option<u32>,
+    fallback: Option<u32>,
+) -> Vec<PaintCand<'a>> {
+    let face_of = |id: u32| -> Option<&'a crate::font::truetype::TrueTypeFont> {
+        faces.iter().find(|(fid, _)| *fid == id).map(|(_, f)| f)
+    };
+    let mut out: Vec<PaintCand<'a>> = Vec::new();
+    let primary = declared_index(objs, style);
+    if let Some(i) = primary {
+        let (fam, w, _, id) = &objs[i];
+        if let Some(face) = face_of(*id) {
+            out.push(PaintCand {
+                id: *id,
+                family: Some(fam.as_str()),
+                weight: *w,
+                kind: PaintKind::Primary,
+                face,
+            });
+        }
+    }
+    for (i, (fam, w, _, id)) in objs.iter().enumerate() {
+        if Some(i) == primary {
+            continue;
+        }
+        if let Some(face) = face_of(*id) {
+            out.push(PaintCand {
+                id: *id,
+                family: Some(fam.as_str()),
+                weight: *w,
+                kind: PaintKind::Provided,
+                face,
+            });
+        }
+    }
+    for (id, kind) in [
+        (bundled_for_style, PaintKind::BundledBase14),
+        (fallback, PaintKind::BundledSans),
+    ] {
+        if let (Some(id), Some(face)) = (id, id.and_then(face_of)) {
+            out.push(PaintCand {
+                id,
+                family: None,
+                weight: style.font_weight,
+                kind,
+                face,
+            });
+        }
+    }
+    out
+}
+
 // ─── font resolution + measurement ────────────────────────────────────────────
 
 /// A parsed face plus its OpenType-Layout shaper (kerning + ligatures), built
@@ -62,7 +303,13 @@ struct Face {
 
 impl Face {
     fn parse(bytes: &[u8]) -> Option<Face> {
-        let ttf = TrueTypeFont::parse(bytes)?;
+        // A CFF OpenType face carries no `glyf`; `parse_metrics` still reads its
+        // `hmtx` advances and `cmap`, which is what measuring and coverage need.
+        // Without this fallback the measurer dropped such a face while the
+        // painter kept it, and a run was laid out on one face's advances and
+        // drawn with another's.
+        let ttf =
+            TrueTypeFont::parse(bytes).or_else(|| TrueTypeFont::parse_metrics(bytes))?;
         let shaper = Shaper::new(&ttf);
         Some(Face { ttf, shaper })
     }
@@ -78,33 +325,46 @@ struct ProvidedFace {
     face: Face,
 }
 
-/// Whether `ttf` carries a real glyph for `c` (glyph 0 is `.notdef`).
-fn face_has_glyph(ttf: &crate::font::truetype::TrueTypeFont, c: char) -> bool {
-    ttf.gid_for_unicode(c as u32).is_some_and(|g| g != 0)
+/// Which band of the candidate chain a measurer face belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeasKind {
+    Primary,
+    Provided,
+    BundledBase14,
+    BundledSans,
 }
 
-/// Split `text` into maximal segments, each tagged with the index of the first
-/// candidate that carries it — `None` when no candidate does. Whitespace rides
-/// with the segment it follows, so a fallback never splits a word in the middle
-/// of a space.
-///
-/// The measurer and the painter must agree on this split: the painter draws
-/// each segment with its own face, so measuring the run with a single face
-/// would place the next box inside it.
-fn segment_by_coverage(text: &str, has: &dyn Fn(char) -> Option<usize>) -> Vec<(String, Option<usize>)> {
-    let mut out: Vec<(String, Option<usize>)> = Vec::new();
-    for ch in text.chars() {
-        let idx = if ch.is_whitespace() {
-            out.last().and_then(|(_, i)| *i).or_else(|| has(ch))
-        } else {
-            has(ch)
-        };
-        match out.last_mut() {
-            Some((seg, cur)) if *cur == idx => seg.push(ch),
-            _ => out.push((ch.to_string(), idx)),
-        }
+/// A measurer-side candidate: a parsed face plus what [`pick_candidate`] needs
+/// to know about it.
+struct MeasCand<'a> {
+    face: &'a Face,
+    weight: u16,
+    family: Option<&'a str>,
+    kind: MeasKind,
+}
+
+impl Candidate for MeasCand<'_> {
+    fn covers(&self, ch: char) -> bool {
+        self.face
+            .ttf
+            .gid_for_unicode(ch as u32)
+            .is_some_and(|g| g != 0)
     }
-    out
+    fn is_primary(&self) -> bool {
+        self.kind == MeasKind::Primary
+    }
+    fn is_provided(&self) -> bool {
+        matches!(self.kind, MeasKind::Primary | MeasKind::Provided)
+    }
+    fn family(&self) -> Option<&str> {
+        self.family
+    }
+    fn is_bundled_base14(&self) -> bool {
+        self.kind == MeasKind::BundledBase14
+    }
+    fn is_bundled_sans(&self) -> bool {
+        self.kind == MeasKind::BundledSans
+    }
 }
 
 /// Parsed faces used for line-breaking before any PDF object exists.
@@ -172,6 +432,22 @@ impl MeasureBook {
     /// face) apply. `None` when no font was provided at all (the caller then
     /// falls back to the bundled face).
     fn provided_match(&self, style: &Style) -> Option<(&Face, u16)> {
+        self.provided_match_index(style)
+            .map(|i| (&self.faces[i].face, self.faces[i].weight))
+    }
+
+    /// [`MeasureBook::provided_match`] as an index into `self.faces`, so the
+    /// candidate chain can name the face that won.
+    fn provided_match_index(&self, style: &Style) -> Option<usize> {
+        self.declared_match_index(style)
+            // 3. Any provided face at all (last resort before the bundled font).
+            .or_else(|| (!self.faces.is_empty()).then_some(0))
+    }
+
+    /// The face a **declared** family resolves to, without the "any provided
+    /// face" last resort — what the candidate chain treats as the run's own
+    /// face.
+    fn declared_match_index(&self, style: &Style) -> Option<usize> {
         let want = style.font_weight;
         // The fallback list; a style set before `font-family` ever cascaded
         // has an empty list and resolves by its single `font_family`.
@@ -181,27 +457,86 @@ impl MeasureBook {
         } else {
             &style.font_families
         };
-        let by_family = |fam: &str| -> Option<&ProvidedFace> {
+        let by_family = |fam: &str| -> Option<usize> {
             let fam = fam.to_ascii_lowercase();
             // 1. Same family + same italic: pick the best weight.
             self.faces
                 .iter()
-                .filter(|f| f.family == fam && f.italic == style.italic)
-                .min_by_key(|f| weight_pref(f.weight, want))
+                .enumerate()
+                .filter(|(_, f)| f.family == fam && f.italic == style.italic)
+                .min_by_key(|(_, f)| weight_pref(f.weight, want))
+                .map(|(i, _)| i)
                 // 2. Same family, ignore italic: still honour weight matching.
                 .or_else(|| {
                     self.faces
                         .iter()
-                        .filter(|f| f.family == fam)
-                        .min_by_key(|f| weight_pref(f.weight, want))
+                        .enumerate()
+                        .filter(|(_, f)| f.family == fam)
+                        .min_by_key(|(_, f)| weight_pref(f.weight, want))
+                        .map(|(i, _)| i)
                 })
         };
-        families
-            .iter()
-            .find_map(|fam| by_family(fam))
-            // 3. Any provided face at all (last resort before the bundled font).
-            .or_else(|| self.faces.first())
-            .map(|f| (&f.face, f.weight))
+        families.iter().find_map(|fam| by_family(fam))
+    }
+
+    /// The face [`pick_candidate`] tries first for `style`: a **declared**
+    /// family's provided face, else the bundled substitute for the style's
+    /// family, else the bundled last-resort face. Used by the measurement fast
+    /// path, so it must stay the head of [`MeasureBook::candidates`].
+    fn primary_face(&self, style: &Style) -> Option<(&Face, u16)> {
+        if let Some(i) = self.declared_match_index(style) {
+            let f = &self.faces[i];
+            return Some((&f.face, f.weight));
+        }
+        self.bundled_for(style)
+            .map(|f| (f, style.font_weight))
+            .or_else(|| self.fallback.as_ref().map(|f| (f, style.font_weight)))
+    }
+
+    /// The faces a run of `style` may be drawn with, in the order
+    /// [`pick_candidate`] walks them: the style's own face, every other provided
+    /// face, the bundled substitute for the style's family, the bundled
+    /// last-resort face.
+    fn candidates(&self, style: &Style) -> Vec<MeasCand<'_>> {
+        let mut out: Vec<MeasCand<'_>> = Vec::new();
+        let primary = self.declared_match_index(style);
+        if let Some(i) = primary {
+            let f = &self.faces[i];
+            out.push(MeasCand {
+                face: &f.face,
+                weight: f.weight,
+                family: Some(f.family.as_str()),
+                kind: MeasKind::Primary,
+            });
+        }
+        for (i, f) in self.faces.iter().enumerate() {
+            if Some(i) == primary {
+                continue;
+            }
+            out.push(MeasCand {
+                face: &f.face,
+                weight: f.weight,
+                family: Some(f.family.as_str()),
+                kind: MeasKind::Provided,
+            });
+        }
+        if let Some(f) = self.bundled_for(style) {
+            out.push(MeasCand {
+                face: f,
+                weight: style.font_weight,
+                family: None,
+                kind: MeasKind::BundledBase14,
+            });
+        }
+        if let Some(f) = self.fallback.as_ref() {
+            out.push(MeasCand {
+                face: f,
+                weight: style.font_weight,
+                family: None,
+                kind: MeasKind::BundledSans,
+            });
+        }
+        out
     }
 
     /// The face (font + shaper) to *measure and draw* a run with, plus the weight
@@ -213,28 +548,6 @@ impl MeasureBook {
         self.provided_match(style)
             .or_else(|| self.bundled_for(style).map(|f| (f, style.font_weight)))
             .or_else(|| self.fallback.as_ref().map(|f| (f, style.font_weight)))
-    }
-
-    /// The candidate faces for a run, in the order **the painter tries them** —
-    /// the style's own face, then the bundled substitute that matches its
-    /// family, then the bundled last resort, then any provided face. Measuring
-    /// and painting must walk the same list, otherwise the box the layout
-    /// reserves and the glyphs the painter draws disagree and neighbouring runs
-    /// overlap.
-    fn candidates(&self, style: &Style) -> Vec<&Face> {
-        let mut out: Vec<&Face> = Vec::new();
-        let mut candidates: Vec<Option<&Face>> = vec![
-            self.provided_match(style).map(|(f, _)| f),
-            self.bundled_for(style),
-            self.fallback.as_ref(),
-        ];
-        candidates.extend(self.faces.iter().map(|f| Some(&f.face)));
-        for f in candidates.into_iter().flatten() {
-            if !out.iter().any(|o| std::ptr::eq(*o, f)) {
-                out.push(f);
-            }
-        }
-        out
     }
 
     /// The face (font + shaper) to *measure and draw* a run with: a host-provided
@@ -252,47 +565,47 @@ impl MeasureBook {
 
 impl Measure for MeasureBook {
     fn width(&self, text: &str, style: &Style) -> f64 {
-        let candidates = self.candidates(style);
-        let matched_weight = self
-            .resolve_face_weight(style)
-            .map(|(_, w)| w)
-            .unwrap_or(style.font_weight);
-        let bold = synthetic_bold_factor(style.font_weight, matched_weight);
-        // The painter draws each segment with the first face that carries it, so
-        // the advance has to be the sum of the per-segment advances — measuring
-        // the whole run with one face would under- or over-shoot and the next
-        // box would land inside this one.
-        let segments = segment_by_coverage(text, &|c| {
-            candidates.iter().position(|f| face_has_glyph(&f.ttf, c))
-        });
-        if segments.len() <= 1 {
-            let Some(face) = segments
-                .first()
-                .and_then(|(_, i)| i.and_then(|i| candidates.get(i)).copied())
-                .or_else(|| self.resolve_face(style))
-            else {
-                // Neither a provided nor the bundled face is available — rough
-                // estimate (should not happen in practice).
-                let per = if style.generic_mono { 0.6 } else { 0.5 };
-                return text.chars().count() as f64 * style.font_size * per;
-            };
-            return shaped_run_width(&face.ttf, &face.shaper, text, style.font_size) * bold;
+        // Fast path — the face the chain would pick first (a **declared**
+        // family, else the bundled substitute) carries the whole run: the common
+        // case, measured in one piece exactly as before.
+        if let Some((face, matched_weight)) = self.primary_face(style) {
+            if text.chars().all(|c| {
+                c.is_whitespace() || face.ttf.gid_for_unicode(c as u32).is_some_and(|g| g != 0)
+            }) {
+                let w = shaped_run_width(&face.ttf, &face.shaper, text, style.font_size);
+                // Synthetic-bold widening graded by how much heavier the requested
+                // weight is than the face that actually matched: a request served by a
+                // real same-or-heavier face needs none; the lighter the matched face,
+                // the more it widens (e.g. 700 onto a 400-only family).
+                return w * synthetic_bold_factor(style.font_weight, matched_weight);
+            }
         }
-        segments
-            .iter()
-            .map(|(seg, idx)| {
-                let face = idx
-                    .and_then(|i| candidates.get(i))
-                    .copied()
-                    .or_else(|| self.resolve_face(style));
-                match face {
-                    Some(face) => {
-                        shaped_run_width(&face.ttf, &face.shaper, seg, style.font_size) * bold
-                    }
-                    None => seg.chars().count() as f64 * style.font_size * 0.5,
-                }
-            })
-            .sum()
+        // The declared face does not carry every glyph: measure each stretch
+        // with the face that will draw it, so the line is laid out on the
+        // advances the painter produces.
+        let cands = self.candidates(style);
+        if cands.is_empty() {
+            // Neither a provided nor the bundled face is available — rough
+            // estimate (should not happen in practice).
+            let per = if style.generic_mono { 0.6 } else { 0.5 };
+            return text.chars().count() as f64 * style.font_size * per;
+        }
+        let mut total = 0.0;
+        for (pick, seg) in segment_by_face(text, &cands) {
+            let (face, matched_weight) = match pick {
+                Some(i) => (cands[i].face, cands[i].weight),
+                // Nothing carries this stretch: keep measuring it with the
+                // style's own face (`.notdef` advances) — the painter signals
+                // the loss, the layout keeps its previous geometry.
+                None => match self.resolve_face_weight(style) {
+                    Some((f, w)) => (f, w),
+                    None => continue,
+                },
+            };
+            total += shaped_run_width(&face.ttf, &face.shaper, &seg, style.font_size)
+                * synthetic_bold_factor(style.font_weight, matched_weight);
+        }
+        total
     }
 }
 
@@ -402,6 +715,7 @@ pub fn needed_fonts_with(
     // Run inline <script>s on the body first so script-generated content is seen.
     let body = crate::js::run_inline_scripts(html);
     let mut seen: Vec<Key> = Vec::new();
+    let mut scripts: Vec<(Script, Option<String>)> = Vec::new();
     let root = Style {
         display: Display::Block,
         ..Style::default()
@@ -409,30 +723,122 @@ pub fn needed_fonts_with(
     for src in [Some(body.as_str()), header, footer].into_iter().flatten() {
         let nodes = dom::parse(src);
         let sheet = Stylesheet::new(&collect_style_css(&nodes));
-        collect_fonts(&nodes, &sheet, &root, &[], &mut seen);
+        collect_fonts(&nodes, &sheet, &root, &[], &mut seen, &mut scripts);
     }
 
     let mut out = Vec::new();
-    for (fam, bold, italic) in seen {
+    for (fam, bold, italic) in &seen {
         // base-14 standard families are drawn natively from the bundled
         // substitute (the render path uses `add_text_standard`), so the host
         // must NOT fetch or supply them — otherwise they'd be embedded/
         // referenced as a normal provided face. Skip them from the fetch list.
-        if bundled::base14_kind(&fam).is_some() {
+        if bundled::base14_kind(fam).is_some() {
             continue;
         }
         // Resolve to a real catalogue family (handles aliases / casing).
-        let canonical = catalog::lookup(&fam).map(|f| f.family.to_string());
+        let canonical = catalog::lookup(fam).map(|f| f.family.to_string());
         let Some(family) = canonical else { continue };
-        let weight = if bold { 700 } else { 400 };
+        let weight = if *bold { 700 } else { 400 };
         out.push(FontRequest {
-            url: google::css_url(&family, weight, italic),
+            url: google::css_url(&family, weight, *italic),
             family,
             weight,
-            italic,
+            italic: *italic,
+        });
+    }
+
+    // The scripts the document actually contains. A document that declares only
+    // a generic family (`sans-serif`) names no fetchable face at all, so the
+    // host has nothing to download and every CJK / Arabic word is lost — the
+    // contract is only complete when phase 1 reports the **scripts** too.
+    for (script, lang) in scripts {
+        // Latin, Greek and Cyrillic are carried by the bundled fallback.
+        if bundled_covers(script) {
+            continue;
+        }
+        // A family the document already declares covers this script.
+        if seen
+            .iter()
+            .any(|(fam, _, _)| catalog::family_covers_script(fam, script))
+        {
+            continue;
+        }
+        let Some(family) = catalog::preferred_family(script, lang.as_deref()) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|r| r.family.eq_ignore_ascii_case(family))
+        {
+            continue;
+        }
+        // Regular only: a CJK face is megabytes, and a heavier weight is
+        // synthesised from the regular one.
+        out.push(FontRequest {
+            url: google::css_url(family, 400, false),
+            family: family.to_string(),
+            weight: 400,
+            italic: false,
         });
     }
     out
+}
+
+/// Every character of `html` that no available face can draw — the host
+/// provided none that covers it and the bundled fallback does not either.
+///
+/// The counterpart of [`needed_fonts`] for phase 2: after the host has fetched
+/// what phase 1 asked for, this says what is still missing, so a document is
+/// never quietly rendered with `?` in place of words.
+pub fn uncovered_glyphs(html: &str, fonts: &[ProvidedFont]) -> Vec<char> {
+    let body = crate::js::run_inline_scripts(html);
+    let nodes = dom::parse(&body);
+    let fonts = fonts_with_inline_faces(&nodes, fonts);
+    let book = MeasureBook::new(&fonts);
+    let sheet = Stylesheet::new(&collect_style_css(&nodes));
+    let root = Style {
+        display: Display::Block,
+        ..Style::default()
+    };
+    let mut out: Vec<char> = Vec::new();
+    collect_uncovered(&nodes, &sheet, &root, &[], &book, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn collect_uncovered(
+    nodes: &[Node],
+    sheet: &Stylesheet,
+    parent: &Style,
+    ancestors: &[&Element],
+    book: &MeasureBook,
+    out: &mut Vec<char>,
+) {
+    for n in nodes {
+        match n {
+            Node::Text(t) => {
+                if t.trim().is_empty() {
+                    continue;
+                }
+                let cands = book.candidates(parent);
+                for ch in t.chars() {
+                    if !ch.is_whitespace() && pick_candidate(&cands, ch).is_none() {
+                        out.push(ch);
+                    }
+                }
+            }
+            Node::Element(e) => {
+                if matches!(e.tag.as_str(), "style" | "script" | "head") {
+                    continue;
+                }
+                let st = sheet.computed(e, parent, ancestors);
+                let mut na = ancestors.to_vec();
+                na.push(e);
+                collect_uncovered(&e.children, sheet, &st, &na, book, out);
+            }
+        }
+    }
 }
 
 /// One external thing the document needs the host to fetch. Fonts carry their
@@ -502,6 +908,7 @@ fn collect_fonts(
     parent: &Style,
     ancestors: &[&Element],
     seen: &mut Vec<Key>,
+    scripts: &mut Vec<(Script, Option<String>)>,
 ) {
     for n in nodes {
         match n {
@@ -512,6 +919,14 @@ fn collect_fonts(
                         seen.push(k);
                     }
                 }
+                // The scripts this text actually uses, with the language in
+                // scope — Han needs it to pick JP / SC / TC / KR.
+                let lang = lang_of(ancestors);
+                for s in crate::font::script::scripts_in(t) {
+                    if !scripts.iter().any(|(known, l)| *known == s && *l == lang) {
+                        scripts.push((s, lang.clone()));
+                    }
+                }
             }
             Node::Element(e) => {
                 if matches!(e.tag.as_str(), "style" | "script" | "head") {
@@ -520,10 +935,19 @@ fn collect_fonts(
                 let st = sheet.computed(e, parent, ancestors);
                 let mut na = ancestors.to_vec();
                 na.push(e);
-                collect_fonts(&e.children, sheet, &st, &na, seen);
+                collect_fonts(&e.children, sheet, &st, &na, seen, scripts);
             }
         }
     }
+}
+
+/// The `lang` in scope for a node: the innermost ancestor that declares one.
+fn lang_of(ancestors: &[&Element]) -> Option<String> {
+    ancestors
+        .iter()
+        .rev()
+        .find_map(|e| e.attr("lang").map(|l| l.trim().to_string()))
+        .filter(|l| !l.is_empty())
 }
 
 // ─── render (phase 2) ──────────────────────────────────────────────────────────
@@ -881,22 +1305,12 @@ fn paint(
         }
     }
     // Resolve a run to a *provided* font object id (no fallback), using the same
-    // CSS nearest-weight matching as the measurer so painting picks the very face
-    // the layout measured: same family + same italic, closest weight per
-    // `weight_pref`; then same family any italic; then any provided face.
+    // rule as the measurer ([`provided_index`]) so painting picks the very face
+    // the layout measured: each family of the `font-family` list in source
+    // order, same italic + closest weight per `weight_pref`, then same family
+    // any italic, then any provided face.
     let resolve_provided = |objs: &[(String, u16, bool, u32)], style: &Style| -> Option<u32> {
-        let fam = style.font_family.to_ascii_lowercase();
-        let want = style.font_weight;
-        objs.iter()
-            .filter(|(f, _, it, _)| *f == fam && *it == style.italic)
-            .min_by_key(|(_, w, _, _)| weight_pref(*w, want))
-            .or_else(|| {
-                objs.iter()
-                    .filter(|(f, _, _, _)| *f == fam)
-                    .min_by_key(|(_, w, _, _)| weight_pref(*w, want))
-            })
-            .or_else(|| objs.first())
-            .map(|(_, _, _, id)| *id)
+        provided_index(objs, style).map(|i| objs[i].3)
     };
     // Embed the bundled last-resort face only when some painted text run has no
     // matching provided font — so runs render real, selectable glyphs offline /
@@ -925,12 +1339,16 @@ fn paint(
                     .all(|c| face.gid_for_unicode(c as u32).is_some_and(|g| g != 0))
             })
     };
-    let any_provided_covers = |style: &Style, text: &str| -> bool {
-        resolve_provided(&objs, style).is_some_and(|id| covers(&embedded_faces, id, text))
-            || objs
-                .iter()
-                .any(|(_, _, _, id)| covers(&embedded_faces, *id, text))
+    let covers_char = |font_obj: u32, ch: char| -> bool {
+        embedded_faces
+            .iter()
+            .find(|(id, _)| *id == font_obj)
+            .is_some_and(|(_, face)| face.gid_for_unicode(ch as u32).is_some_and(|g| g != 0))
     };
+    // A bundled face is embedded only when some painted character is carried by
+    // no provided face. A run can now be drawn by two faces (Latin in the
+    // declared family, CJK in the host's script face), so the question is asked
+    // per character rather than per run.
     let needs_fallback = layout
         .pages
         .iter()
@@ -940,7 +1358,12 @@ fn paint(
         .any(|frag| match frag {
             Fragment::Text { style, text, .. } => {
                 let trimmed = text.trim_end_matches('\n');
-                !style.hidden && !trimmed.is_empty() && !any_provided_covers(style, trimmed)
+                !style.hidden
+                    && !trimmed.is_empty()
+                    && trimmed
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .any(|c| !objs.iter().any(|(_, _, _, id)| covers_char(*id, c)))
             }
             _ => false,
         });
@@ -974,6 +1397,9 @@ fn paint(
         .iter()
         .find(|(kind, _)| kind.is_none())
         .map(|(_, id)| *id);
+    let resolve = |style: &Style| -> Option<u32> {
+        resolve_provided(&objs, style).or(fallback_id)
+    };
     let bundled_for = |style: &Style| -> Option<u32> {
         let single = [style.font_family.clone()];
         let families: &[String] = if style.font_families.is_empty() {
@@ -997,37 +1423,12 @@ fn paint(
             }
         }
     }
-    // The candidate faces for a run, in the order the **measurer** tries them
-    // (style face → bundled substitute for the family → bundled last resort →
-    // any provided face). Painting and measuring must walk the same list, or the
-    // box the layout reserved and the glyphs drawn disagree and neighbouring runs
-    // overlap.
-    let candidates_for = |style: &Style| -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::new();
-        let mut push = |id: Option<u32>| {
-            if let Some(id) = id {
-                if !out.contains(&id) {
-                    out.push(id);
-                }
-            }
-        };
-        push(resolve_provided(&objs, style));
-        push(bundled_for(style));
-        push(fallback_id);
-        for (_, _, _, id) in &objs {
-            push(Some(*id));
-        }
-        out
-    };
-    let face_of = |id: u32| -> Option<&crate::font::truetype::TrueTypeFont> {
-        embedded_faces
-            .iter()
-            .find(|(fid, _)| *fid == id)
-            .map(|(_, face)| face)
-    };
+    // Characters no available face carries, collected while painting and
+    // reported in the produced PDF (see the marker written before saving).
+    let mut uncovered: Vec<char> = Vec::new();
 
     // Paint one fragment list onto a page (shared by body, header and footer).
-    let paint_frags = |doc: &mut Document, page: u32, frags: &[Fragment]| {
+    let mut paint_frags = |doc: &mut Document, page: u32, frags: &[Fragment]| {
         for frag in frags {
             // Unwrap nested `Clipped` / `Transformed` layers: emit one graphics-
             // state op per layer — a `q … re W n` clip or a `q … cm` transform
@@ -1171,117 +1572,181 @@ fn paint(
                     // Fold the colour's alpha (`rgba`/`hsla`/`#rgba`) into the
                     // element opacity for this run.
                     let text_opacity = (style.opacity * style.color_alpha).clamp(0.0, 1.0);
-                    // The style-matched face when it carries every glyph of the
-                    // run, else any provided face that does, else the bundled
-                    // face — never a face that would paint `.notdef`.
-                    let run_candidates = candidates_for(style);
-                    let id = match run_candidates
-                        .iter()
-                        .copied()
-                        .find(|id| covers(&embedded_faces, *id, trimmed))
-                    {
-                        Some(id) => id,
-                        None => {
-                            // No single face carries the whole run: draw it
-                            // segment by segment, each with the first face that
-                            // carries it. What **no** face carries is painted as
-                            // « ? » (last resort) *and* as an invisible text layer
-                            // carrying the real characters, so the text is never
-                            // lost — only its ink is.
-                            if !run_candidates.is_empty() {
-                                let segments = segment_by_coverage(trimmed, &|c| {
-                                    run_candidates.iter().position(|id| {
-                                        face_of(*id).is_some_and(|f| face_has_glyph(f, c))
-                                    })
-                                });
-                                let mut pen = *x;
-                                let mut layer: Vec<crate::document::TextLayerRun> = Vec::new();
-                                for (seg, idx) in &segments {
-                                    let w = book.width(seg, style);
-                                    match idx.and_then(|i| run_candidates.get(i)).copied() {
-                                        Some(seg_id) => {
+                    // The face the whole-run chain would pick: the style-matched
+                    // face when it carries every glyph of the run, else any
+                    // provided face that does, else the bundled one.
+                    let whole_run_id = resolve(style)
+                        .filter(|id| covers(&embedded_faces, *id, trimmed))
+                        .or_else(|| {
+                            objs.iter()
+                                .map(|(_, _, _, id)| *id)
+                                .find(|id| covers(&embedded_faces, *id, trimmed))
+                        })
+                        .or_else(|| {
+                            bundled_for(style).filter(|id| covers(&embedded_faces, *id, trimmed))
+                        })
+                        .or_else(|| {
+                            fallback_id.filter(|id| covers(&embedded_faces, *id, trimmed))
+                        });
+                    // Per-character selection, walked exactly as the measurer
+                    // walked it: a run that needs two faces (Latin in the
+                    // declared family, CJK in the host's script face) is drawn
+                    // as it was measured, and a stretch no face carries is
+                    // signalled instead of quietly becoming `?`.
+                    let cands = paint_candidates(
+                        style,
+                        &objs,
+                        &embedded_faces,
+                        bundled_for(style),
+                        fallback_id,
+                    );
+                    let segs = segment_by_face(trimmed, &cands);
+                    let single_id = match segs.as_slice() {
+                        [(Some(i), _)] => Some(cands[*i].id),
+                        _ => None,
+                    };
+                    if single_id.is_none() || single_id != whole_run_id {
+                        let base14 = base14_for(style);
+                        let mut pen = *x;
+                        let mut layer: Vec<crate::document::TextLayerRun> = Vec::new();
+                        for (pick, seg) in &segs {
+                            let seg_w = book.width(seg, style);
+                            match pick {
+                                Some(i) => {
+                                    let c = &cands[*i];
+                                    let faux = style.bold && style.font_weight > c.weight;
+                                    for sh in style.text_shadows.iter().rev() {
+                                        let a = (style.opacity * sh.alpha).clamp(0.0, 1.0);
+                                        for (ox, oy, sc) in text_shadow_passes(sh.blur) {
+                                            if sc <= 0.0 {
+                                                continue;
+                                            }
                                             let _ = doc.add_text(
+                                                page,
+                                                pen + sh.dx + ox,
+                                                baseline - sh.dy + oy,
+                                                style.font_size,
+                                                seg,
+                                                c.id,
+                                                sh.color,
+                                                a * sc,
+                                                0.0,
+                                            );
+                                        }
+                                    }
+                                    let _ = if crate::font::shape::detect_complex_script(seg)
+                                        .is_some()
+                                    {
+                                        if faux {
+                                            doc.add_text_shaped_faux_bold(
                                                 page,
                                                 pen,
                                                 baseline,
                                                 style.font_size,
                                                 seg,
-                                                seg_id,
+                                                c.id,
                                                 style.color,
                                                 text_opacity,
                                                 0.0,
-                                            );
-                                        }
-                                        None => {
-                                            let _ = doc.add_text_standard(
+                                            )
+                                        } else {
+                                            doc.add_text_shaped(
                                                 page,
                                                 pen,
                                                 baseline,
                                                 style.font_size,
-                                                "?",
-                                                base14_for(style),
+                                                seg,
+                                                c.id,
                                                 style.color,
                                                 text_opacity,
                                                 0.0,
-                                            );
-                                            layer.push(crate::document::TextLayerRun {
-                                                x: pen,
-                                                y: baseline,
-                                                size: style.font_size,
-                                                text: seg.clone(),
-                                                rotation_deg: 0.0,
-                                            });
+                                            )
+                                        }
+                                    } else if faux {
+                                        doc.add_text_faux_bold(
+                                            page,
+                                            pen,
+                                            baseline,
+                                            style.font_size,
+                                            seg,
+                                            c.id,
+                                            style.color,
+                                            text_opacity,
+                                            0.0,
+                                        )
+                                    } else {
+                                        doc.add_text(
+                                            page,
+                                            pen,
+                                            baseline,
+                                            style.font_size,
+                                            seg,
+                                            c.id,
+                                            style.color,
+                                            text_opacity,
+                                            0.0,
+                                        )
+                                    };
+                                }
+                                None => {
+                                    // No face carries these characters: draw a visible
+                                    // base-14 fallback, keep the real characters in an
+                                    // invisible text layer for extraction, and record
+                                    // the loss in the document metadata.
+                                    for ch in seg.chars() {
+                                        if !ch.is_whitespace() {
+                                            uncovered.push(ch);
                                         }
                                     }
-                                    pen += w;
-                                }
-                                if !layer.is_empty() {
-                                    let _ = doc.add_text_layer(page, &layer);
-                                }
-                                let w = book.width(trimmed, style);
-                                paint_text_decorations(doc, page, page_h, *x, *y, w, style);
-                                continue;
-                            }
-                            // Deep safety net: not even the bundled fallback face
-                            // could be embedded. Fall back to a built-in base-14
-                            // standard font so text still renders — picked from the
-                            // run's serif/mono + bold/italic, mapped to WinAnsi.
-                            let base14 = base14_for(style);
-                            for sh in style.text_shadows.iter().rev() {
-                                let a = (style.opacity * sh.alpha).clamp(0.0, 1.0);
-                                for (ox, oy, sc) in text_shadow_passes(sh.blur) {
-                                    if sc <= 0.0 {
-                                        continue;
+                                    for sh in style.text_shadows.iter().rev() {
+                                        let a = (style.opacity * sh.alpha).clamp(0.0, 1.0);
+                                        for (ox, oy, sc) in text_shadow_passes(sh.blur) {
+                                            if sc <= 0.0 {
+                                                continue;
+                                            }
+                                            let _ = doc.add_text_standard(
+                                                page,
+                                                pen + sh.dx + ox,
+                                                baseline - sh.dy + oy,
+                                                style.font_size,
+                                                seg,
+                                                base14,
+                                                sh.color,
+                                                a * sc,
+                                                0.0,
+                                            );
+                                        }
                                     }
                                     let _ = doc.add_text_standard(
                                         page,
-                                        *x + sh.dx + ox,
-                                        baseline - sh.dy + oy,
+                                        pen,
+                                        baseline,
                                         style.font_size,
-                                        trimmed,
+                                        seg,
                                         base14,
-                                        sh.color,
-                                        a * sc,
+                                        style.color,
+                                        text_opacity,
                                         0.0,
                                     );
+                                    layer.push(crate::document::TextLayerRun {
+                                        x: pen,
+                                        y: baseline,
+                                        size: style.font_size,
+                                        text: seg.clone(),
+                                        rotation_deg: 0.0,
+                                    });
                                 }
                             }
-                            let _ = doc.add_text_standard(
-                                page,
-                                *x,
-                                baseline,
-                                style.font_size,
-                                trimmed,
-                                base14,
-                                style.color,
-                                text_opacity,
-                                0.0,
-                            );
-                            let w = book.width(trimmed, style);
-                            paint_text_decorations(doc, page, page_h, *x, *y, w, style);
-                            continue;
+                            pen += seg_w;
                         }
-                    };
+                        if !layer.is_empty() {
+                            let _ = doc.add_text_layer(page, &layer);
+                        }
+                        let w = book.width(trimmed, style);
+                        paint_text_decorations(doc, page, page_h, *x, *y, w, style);
+                        continue;
+                    }
+                    let id = single_id.expect("a single covered segment");
 
                     let matched_weight = book
                         .provided_match(style)
@@ -1591,6 +2056,28 @@ fn paint(
         if let Some(ft) = footers.get(pi) {
             paint_frags(&mut doc, page, ft);
         }
+    }
+
+    // Signal what could not be drawn: a character no available face carries is
+    // printed as `?`, and the reader of the PDF must be able to tell that the
+    // word is missing rather than believe the document says `?????`. The key is
+    // written only when something is missing, so a fully covered document keeps
+    // byte-identical output.
+    if !uncovered.is_empty() {
+        uncovered.sort_unstable();
+        uncovered.dedup();
+        let mut value = String::new();
+        for (n, ch) in uncovered.iter().enumerate() {
+            if n == 128 {
+                value.push_str(" …");
+                break;
+            }
+            if n > 0 {
+                value.push(' ');
+            }
+            value.push_str(&format!("U+{:04X}", *ch as u32));
+        }
+        let _ = doc.set_metadata("GigaPDFUncoveredGlyphs", &value);
     }
 
     doc.save_compressed().into()
@@ -4918,5 +5405,47 @@ mod tests {
         };
         let (_, w2) = book.provided_match(&lone).expect("last resort");
         assert_eq!(w2, 300, "any-face last resort unchanged");
+    }
+
+    /// The declared family covers Latin only, but the host also supplied a
+    /// Japanese face: the run must be **measured** with the face that carries
+    /// its glyphs. Measuring with the declared face would lay the line out on
+    /// `.notdef` advances the painter never draws.
+    #[test]
+    fn measure_uses_the_script_face_when_the_declared_family_lacks_the_script() {
+        let jp: &[u8] = include_bytes!("../font/fixtures/notosansjp-subset.ttf");
+        let fonts = [
+            ProvidedFont {
+                family: "Latin Face".into(),
+                weight: 400,
+                italic: false,
+                ttf: bundled::FALLBACK_TTF.to_vec(),
+            },
+            ProvidedFont {
+                family: "Noto Sans JP".into(),
+                weight: 400,
+                italic: false,
+                ttf: jp.to_vec(),
+            },
+        ];
+        let book = MeasureBook::new(&fonts);
+        let style = Style {
+            font_family: "Latin Face".into(),
+            font_families: vec!["Latin Face".into()],
+            font_size: 20.0,
+            font_weight: 400,
+            bold: false,
+            italic: false,
+            ..Style::default()
+        };
+        let jp_face = Face::parse(jp).expect("the Japanese subset parses");
+        let expect = shaped_run_width(&jp_face.ttf, &jp_face.shaper, "日本語", 20.0);
+        let latin = Face::parse(bundled::FALLBACK_TTF).expect("the bundled face parses");
+        let notdef = shaped_run_width(&latin.ttf, &latin.shaper, "日本語", 20.0);
+        let got = book.width("日本語", &style);
+        assert!(
+            (got - expect).abs() < 0.01,
+            "measured {got} pt, script face {expect} pt (declared face .notdef {notdef} pt)"
+        );
     }
 }
