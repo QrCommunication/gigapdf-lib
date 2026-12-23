@@ -808,7 +808,7 @@ xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>"
             ));
         }
 
-        for fragment in &page.fragments {
+        for fragment in page.fragments.iter().filter(|fragment| !fragment.hidden) {
             let face = face_of
                 .get(&fragment.font_key)
                 .and_then(|i| *i)
