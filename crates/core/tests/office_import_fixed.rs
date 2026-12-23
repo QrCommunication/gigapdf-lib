@@ -585,8 +585,9 @@ fn ods_without_page_layout_prints_a4_portrait_with_running_bands() {
         text.contains("Sheet1"),
         "the default page style's running header carries the sheet name: {text}"
     );
+    let normalised = text.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        text.contains("Page 1"),
+        normalised.contains("Page 1"),
         "the default page style's running footer carries the page number: {text}"
     );
 }
@@ -638,5 +639,109 @@ fn lro_wrapped_visual_fragment_is_painted_as_stored() {
     assert!(
         strip(&painted).contains("\u{05DD}\u{05D5}\u{05DC}\u{05E9}"),
         "the stored visual order must survive to the page, painted {painted:?}"
+    );
+}
+
+/// The text of one page of `pdf`, runs joined by a space.
+fn page_text(pdf: &[u8], page: usize) -> String {
+    text_elements(pdf)
+        .into_iter()
+        .filter(|(p, _, _, _)| *p == page)
+        .map(|(_, t, _, _)| t)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `0 → A`, `25 → Z`, `26 → AA` — the XLSX column letter of a 0-based index.
+fn col_letter(mut i: usize) -> String {
+    let mut s = String::new();
+    i += 1;
+    while i > 0 {
+        let r = (i - 1) % 26;
+        s.insert(0, (b'A' + r as u8) as char);
+        i = (i - 1) / 26;
+    }
+    s
+}
+
+/// A sheet wider than the page prints as **column blocks**: as many columns as
+/// fit the content width, then the next block on a fresh page (top to bottom,
+/// then right — the order a spreadsheet application prints). Without it the
+/// layout squeezed every column into the page, which is what took bulletin.xlsx
+/// from 41 % to 22 % of matched words.
+#[test]
+fn xlsx_wide_sheet_prints_in_column_blocks() {
+    let mut cells = String::new();
+    for c in 0..30 {
+        cells.push_str(&format!(
+            "<c r=\"{}1\" t=\"inlineStr\"><is><t>R{c:02}</t></is></c>",
+            col_letter(c)
+        ));
+    }
+    let sheet = format!("<sheetData><row r=\"1\">{cells}</row></sheetData>");
+    let pdf = office_to_pdf_opts(&xlsx_sheet(&sheet), &[], false).expect("xlsx converts");
+    let doc = Document::open(&pdf).expect("open");
+    // 30 columns of 48.189 pt on a 487 pt content box ⇒ 10 columns per block.
+    assert_eq!(doc.page_count(), 3, "three column blocks, one page each");
+    let first = page_text(&pdf, 1);
+    assert!(
+        first.contains("R00") && first.contains("R09") && !first.contains("R10"),
+        "the first block holds the first ten columns: {first}"
+    );
+    let second = page_text(&pdf, 2);
+    assert!(
+        second.contains("R10") && second.contains("R19") && !second.contains("R20"),
+        "the second block holds the next ten: {second}"
+    );
+}
+
+/// Spreadsheet cells do not wrap unless their style explicitly enables it.
+/// LibreOffice prints this two-column merge on one baseline and clips the text
+/// at the page's right edge; wrapping it made every later row drift downwards.
+#[test]
+fn xlsx_merged_cell_does_not_wrap_by_default() {
+    let words = "WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW";
+    let sheet = format!(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{words}</t></is></c><c r="C1" t="inlineStr"><is><t>T</t></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells>"#
+    );
+    let pdf = office_to_pdf_opts(&xlsx_sheet(&sheet), &[], false).expect("xlsx converts");
+    let mut lines: Vec<f64> = text_elements(&pdf)
+        .into_iter()
+        .filter(|(_, t, _, _)| t.contains('W'))
+        .map(|(_, _, _, y)| y)
+        .collect();
+    lines.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    lines.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    assert_eq!(lines.len(), 1, "the merged cell stays on one line: {lines:?}");
+}
+
+/// An ODS `table:number-columns-spanned` merge: the anchor must really SPAN the
+/// covered columns and keep the spreadsheet's default no-wrap behaviour. The
+/// covered cell must not add a column of its own.
+#[test]
+fn ods_spanned_cell_spans_its_columns() {
+    // Eight words make any accidental rewrap visible as extra baselines.
+    let words = "WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW WWWWWWWW";
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:spreadsheet><table:table table:name="Sheet1"><table:table-column/><table:table-column/><table:table-column/><table:table-row><table:table-cell table:number-columns-spanned="2" office:value-type="string"><text:p>{words}</text:p></table:table-cell><table:covered-table-cell/><table:table-cell office:value-type="string"><text:p>T</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let pdf = office_to_pdf_opts(&ods(&content), &[], false).expect("ods converts");
+    let mut lines: Vec<f64> = text_elements(&pdf)
+        .into_iter()
+        .filter(|(_, t, _, _)| t.contains('W'))
+        .map(|(_, _, _, y)| y)
+        .collect();
+    lines.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    lines.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+    assert_eq!(
+        lines.len(),
+        1,
+        "LibreOffice keeps the two-column anchor on one line, got {lines:?}"
+    );
+    let wide = left_of(&pdf, "W").expect("anchor rendered");
+    let third = left_of(&pdf, "T").expect("third cell rendered");
+    assert!(
+        (third - wide - 2.0 * ODS_COL_W).abs() < 2.0,
+        "the covered cell must not add a column of its own: anchor at {wide}, third cell at {third}"
     );
 }

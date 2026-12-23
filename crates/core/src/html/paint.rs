@@ -1942,6 +1942,24 @@ fn paint(
                         if !seg.is_empty() {
                             let _ = paint_plain(doc, seg_x, &seg);
                         }
+                    } else if style.letter_spacing != 0.0
+                        && crate::font::shape::detect_complex_script(trimmed).is_none()
+                    {
+                        // `letter-spacing` (tracking) on a simple-script run: the
+                        // layout already widened the run by one step per character,
+                        // so the glyphs have to
+                        // be placed at those positions — a run painted as one
+                        // string renders untracked, which is why a deck title that
+                        // sets `a:rPr@spc` came out as one tight word while every
+                        // other renderer spreads its letters.
+                        let mut pen = *x;
+                        let mut buf = String::new();
+                        for ch in trimmed.chars() {
+                            buf.clear();
+                            buf.push(ch);
+                            let _ = paint_plain(doc, pen, &buf);
+                            pen += book.width(&buf, style) + style.letter_spacing;
+                        }
                     } else if crate::font::shape::detect_complex_script(trimmed).is_some() {
                         // Arabic-family joining, Hebrew, or any combining diacritic:
                         // draw the run shaped so GPOS mark attachment / cursive forms
@@ -1976,8 +1994,11 @@ fn paint(
                         let _ = paint_plain(doc, *x, trimmed);
                     }
 
-                    // Decoration rules (underline / line-through / overline).
-                    let w = book.width(trimmed, style);
+                    // Decoration rules (underline / line-through / overline), over
+                    // the run's full width — tracking included, as the layout
+                    // measured it.
+                    let w = book.width(trimmed, style)
+                        + style.letter_spacing * trimmed.chars().count().max(1) as f64;
                     paint_text_decorations(doc, page, page_h, *x, *y, w, style);
                 }
                 Fragment::Image {
@@ -3860,6 +3881,48 @@ mod tests {
             w < rough,
             "proportional metrics are tighter than the estimate (w={w})"
         );
+    }
+
+    /// `letter-spacing` (tracking) must place the glyphs where the layout
+    /// measured them — the run is painted glyph by glyph. Painted as one string
+    /// a tracked title renders untracked: a deck that sets `a:rPr@spc` came out
+    /// as one tight word while every other renderer spreads its letters, and the
+    /// reference renderer's letter-per-word extraction then matched nothing.
+    #[test]
+    fn letter_spacing_paints_one_run_per_glyph() {
+        let pdf = render(
+            r#"<p style="letter-spacing:8pt">ABC</p>"#,
+            &[],
+            612.0,
+            792.0,
+            36.0,
+        );
+        let doc = Document::open(&pdf).expect("re-open the rendered PDF");
+        let runs = doc.page_text_runs(1).expect("page text runs");
+        let letters: Vec<&str> = runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            letters.contains(&"A") && letters.contains(&"B") && letters.contains(&"C"),
+            "a tracked run paints one run per glyph, got {letters:?}"
+        );
+    }
+
+    #[test]
+    fn tracked_complex_script_still_uses_the_shaper() {
+        let pdf = render(
+            r#"<p style="letter-spacing:2pt">שלום</p>"#,
+            &[],
+            612.0,
+            792.0,
+            36.0,
+        );
+        let doc = Document::open(&pdf).expect("re-open the rendered PDF");
+        let runs = doc.page_text_runs(1).expect("page text runs");
+        assert_eq!(
+            runs.len(),
+            1,
+            "tracking must not split a Hebrew run into independent glyphs: {runs:?}"
+        );
+        assert_eq!(runs[0].text.chars().count(), 4, "the whole run survives");
     }
 
     #[test]
