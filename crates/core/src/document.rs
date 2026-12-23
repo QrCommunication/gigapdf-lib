@@ -35527,6 +35527,30 @@ mod tests {
     }
 
     #[test]
+    fn cmyk_fill_survives_appending_to_compressed_page_content() {
+        let source = crate::convert::reverse::txt_to_pdf("Colour");
+        let mut doc = Document::open(&source).unwrap();
+        assert!(doc.page_content_is_compressed(1));
+        doc.add_filled_rectangle(
+            1,
+            [40.0, 700.0, 200.0, 40.0],
+            &Color::Cmyk([0.1, 0.8, 0.9, 0.0]),
+            1.0,
+        )
+        .unwrap();
+
+        let saved = Document::open(&doc.save()).unwrap();
+        assert!(saved.page_content_is_compressed(1));
+        let content = saved.page_content(1).unwrap();
+        assert!(
+            content
+                .windows(b"0.1 0.8 0.9 0 k\n".len())
+                .any(|window| window == b"0.1 0.8 0.9 0 k\n"),
+            "the decoded content carries the DeviceCMYK non-stroking operator"
+        );
+    }
+
+    #[test]
     fn save_optimized_round_trips_through_object_and_xref_streams() {
         let original = Document::open(&fixture("simple-text.pdf")).unwrap();
         let want: String = original

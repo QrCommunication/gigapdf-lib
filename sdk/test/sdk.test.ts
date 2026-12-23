@@ -950,15 +950,26 @@ describe("@qrcommunication/gigapdf-lib", () => {
     const bytes = doc.save();
     doc.close();
     const s = new TextDecoder("latin1").decode(bytes);
-    expect(s).toContain(" k\n");
     expect(s).toContain("/Separation");
-    expect(s).toContain("0.5 g");
     expect(s).toContain("/ICCBased");
     expect(s).toContain("/OutputIntent");
     expect(s).toContain("/OPM");
 
     const r = giga.open(bytes);
     expect(r.pageCount()).toBe(1);
+    // The source page's Flate-compressed content stays compressed after editing;
+    // inspect the decoded vector layer rather than searching its bytes for k/g.
+    const paths = r.vectorPaths(1);
+    expect(paths.some((p) => {
+      const fill = p.fill ?? [];
+      return fill.length === 3 &&
+        Math.abs(fill[0] - 0.9) < 1e-9 &&
+        Math.abs(fill[1] - 0.2) < 1e-9 &&
+        Math.abs(fill[2] - 0.1) < 1e-9;
+    })).toBe(true);
+    expect(paths.some((p) =>
+      p.fill?.every((component) => Math.abs(component - 0.5) < 1e-9)
+    )).toBe(true);
     r.close();
   });
 
