@@ -37,7 +37,10 @@ PDF page ──render_page(scale)──▶ PNG ──▶ RGB image
 - **Reading order** — `reading_order` splits a page into columns when a vertical band that almost
   no box crosses separates groups of comparable size (a gutter), then forms rows by vertical
   overlap and reads each row left to right. A grid of cells (a table, a form) keeps reading row by
-  row. Measured on a real two-column paper: 24.7 % of line pairs out of order before, 1.0 % after.
+  row. A box that crosses a gutter (a full-width title, a banner, a figure) is read where it
+  stands: the columns above it, the box, then the columns below it. Boxes much wider than a
+  typical line are set aside when looking for the gutter, so a header and a footer cannot hide it.
+  Measured on a real two-column paper: 24.7 % of line pairs out of order before, 1.0 % after.
 - **Recognition** — per-language **SVTR/CRNN + CTC** (`<lang>/model.rten` + `dict.txt`). Input is a
   line crop resized to height 48, RGB, normalized `(px/255 − 0.5)/0.5`, `[1,3,48,W]`. Output
   `[1,T,C]` → CTC greedy decode (argmax per step, collapse repeats, drop blank).

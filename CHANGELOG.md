@@ -135,7 +135,10 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   overlap instead of a fixed 10 px bucket. Measured on a real two-column paper, the old
   `(y0 / 10, x0)` order interleaved the columns: 24.7 % of line pairs were out of order and the
   reader switched column 79 times, against 1.0 % and 1 switch after the fix. A grid of cells
-  (a table, a form) keeps reading row by row.
+  (a table, a form) keeps reading row by row. Three and four columns are read the same way, and a
+  box that crosses a gutter (a full-width title, a banner, a figure) is read where it stands —
+  the columns above it, the box, then the columns below it — instead of being folded into the
+  left column. Full-width blocks no longer hide the gutter they all cross.
 - **Reversing a right-to-left line no longer mirrors its numbers and Latin words.** The bidi
   algorithm keeps left-to-right runs in their own order inside a right-to-left line, so the plain
   reversal returned `6202` for `2026` and `65.432,1` for `1,234.56`. `visual_to_logical` restores

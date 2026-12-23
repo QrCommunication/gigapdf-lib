@@ -515,65 +515,130 @@ pub struct RecModel {
 /// Indices of `boxes` in reading order: column by column (left to right), top to bottom inside a
 /// column, left to right inside a visual row.
 ///
-/// A page is split into columns only when a vertical band that almost no box crosses separates
+/// A page is split into columns when a vertical band that almost no box crosses separates
 /// groups of comparable size — a gutter. Rows are formed by vertical overlap, never by a fixed
-/// pixel bucket, so a line stays a line whatever its height. Measured on a real two-column paper,
-/// the previous `(y0 / 10, x0)` order interleaved the columns on 79 of 101 lines.
+/// pixel bucket, so a line stays a line whatever its height. A box that crosses a gutter (a
+/// full-width title, a banner, a figure) is read **where it stands**: the columns above it
+/// first, then the box, then the columns below it. Measured on a real two-column paper, the
+/// previous `(y0 / 10, x0)` order interleaved the columns on 79 of 101 lines.
 pub fn reading_order(boxes: &[BBox]) -> Vec<usize> {
     if boxes.len() < 2 {
         return (0..boxes.len()).collect();
     }
-    let gutters = find_gutters(boxes);
+    let mut skip = vec![false; boxes.len()];
+    let mut gutters = find_gutters(boxes, &skip);
+    if gutters.is_empty() {
+        // Boxes much wider than a typical line (a full-width title, a banner, a footer) hide the
+        // gutter they all cross: look for it without them.
+        let mut widths: Vec<u32> = boxes.iter().map(|b| b.x1.saturating_sub(b.x0)).collect();
+        widths.sort_unstable();
+        let median = widths[widths.len() / 2].max(1);
+        for (i, b) in boxes.iter().enumerate() {
+            if b.x1.saturating_sub(b.x0) > median.saturating_mul(2) {
+                skip[i] = true;
+            }
+        }
+        gutters = find_gutters(boxes, &skip);
+    }
+    if gutters.is_empty() {
+        return order_rows(boxes, (0..boxes.len()).collect());
+    }
+
+    // A box that crosses a gutter is full width; everything else belongs to the column its
+    // centre falls in.
+    let mut spanning: Vec<usize> = Vec::new();
     let mut bands: Vec<Vec<usize>> = vec![Vec::new(); gutters.len() + 1];
     for (i, b) in boxes.iter().enumerate() {
-        // A box that crosses a gutter (a spanning title, a full-width figure) stays with the
-        // column its left edge is in.
+        if gutters.iter().any(|g| b.x0 < g.0 && b.x1 > g.1) {
+            spanning.push(i);
+            continue;
+        }
+        let cx = (f64::from(b.x0) + f64::from(b.x1)) / 2.0;
         let band = gutters
             .iter()
-            .filter(|g| f64::from(b.x0) >= (f64::from(g.0) + f64::from(g.1)) / 2.0)
+            .filter(|g| cx >= (f64::from(g.0) + f64::from(g.1)) / 2.0)
             .count();
         bands[band].push(i);
     }
+
     let min_band = (boxes.len() / 10).max(2);
-    if gutters.is_empty() || bands.len() > 4 || bands.iter().any(|b| b.len() < min_band) {
+    if bands.len() > 4 || bands.iter().any(|b| b.len() < min_band) {
         return order_rows(boxes, (0..boxes.len()).collect());
     }
+    let rows: Vec<Vec<Vec<usize>>> = bands
+        .iter()
+        .map(|band| row_groups(boxes, band.clone()))
+        .collect();
     // A column of running text holds one line per row; a grid of cells (a table, a form) does
     // not, and a table must keep reading row by row. Measured: 98 % single-box rows on a real
     // two-column paper, 10 % on the first band of a payslip table.
-    let text_like = bands.iter().all(|band| {
-        let rows = row_groups(boxes, band.clone());
-        !rows.is_empty() && rows.iter().filter(|r| r.len() == 1).count() * 5 >= rows.len() * 4
+    let text_like = rows.iter().all(|band_rows| {
+        !band_rows.is_empty()
+            && band_rows.iter().filter(|r| r.len() == 1).count() * 5 >= band_rows.len() * 4
     });
     if !text_like {
         return order_rows(boxes, (0..boxes.len()).collect());
     }
+
+    spanning.sort_by_key(|&i| (boxes[i].y0, boxes[i].x0));
+    let row_centre = |row: &Vec<usize>| -> f64 {
+        let (mut lo, mut hi) = (u32::MAX, 0u32);
+        for &i in row {
+            lo = lo.min(boxes[i].y0);
+            hi = hi.max(boxes[i].y1);
+        }
+        (f64::from(lo) + f64::from(hi)) / 2.0
+    };
     let mut out = Vec::with_capacity(boxes.len());
-    for band in bands {
-        out.extend(order_rows(boxes, band));
+    let mut next = vec![0usize; rows.len()];
+    for s in spanning {
+        let top = f64::from(boxes[s].y0);
+        for (b, band_rows) in rows.iter().enumerate() {
+            while next[b] < band_rows.len() && row_centre(&band_rows[next[b]]) < top {
+                out.extend(band_rows[next[b]].iter().copied());
+                next[b] += 1;
+            }
+        }
+        out.push(s);
+    }
+    for (b, band_rows) in rows.iter().enumerate() {
+        while next[b] < band_rows.len() {
+            out.extend(band_rows[next[b]].iter().copied());
+            next[b] += 1;
+        }
     }
     out
 }
 
 /// Vertical bands that almost no box crosses, at least as wide as a line is tall and strictly
-/// inside the text extent — the gutters between columns.
-fn find_gutters(boxes: &[BBox]) -> Vec<(u32, u32)> {
-    let xmin = boxes.iter().map(|b| b.x0).min().unwrap_or(0);
-    let xmax = boxes.iter().map(|b| b.x1).max().unwrap_or(0);
+/// inside the text extent — the gutters between columns. Boxes flagged in `skip` are left out,
+/// so a caller can look for a gutter without the full-width blocks that cross it.
+fn find_gutters(boxes: &[BBox], skip: &[bool]) -> Vec<(u32, u32)> {
+    let kept: Vec<&BBox> = boxes
+        .iter()
+        .zip(skip)
+        .filter(|(_, s)| !**s)
+        .map(|(b, _)| b)
+        .collect();
+    if kept.len() < 2 {
+        return Vec::new();
+    }
+    let xmin = kept.iter().map(|b| b.x0).min().unwrap_or(0);
+    let xmax = kept.iter().map(|b| b.x1).max().unwrap_or(0);
     if xmax <= xmin.saturating_add(2) {
         return Vec::new();
     }
-    let mut heights: Vec<u32> = boxes
+    let mut heights: Vec<u32> = kept
         .iter()
         .map(|b| b.y1.saturating_sub(b.y0).max(1))
         .collect();
     heights.sort_unstable();
     let min_width = heights[heights.len() / 2].max(8);
-    // Up to 5 % of the boxes may cross a gutter (a spanning title, a full-width figure).
-    let tol = (boxes.len() / 20).max(1) as u32;
+    // Up to 5 % of the boxes may cross a gutter.
+    let tol = (kept.len() / 20).max(1) as u32;
     let width = (xmax - xmin) as usize + 1;
     let mut cover = vec![0u32; width];
-    for b in boxes {
+    for b in &kept {
         let start = (b.x0 - xmin) as usize;
         let end = ((b.x1 - xmin) as usize).min(width - 1);
         for c in cover.iter_mut().take(end + 1).skip(start) {
@@ -1371,6 +1436,88 @@ mod tests {
         assert_eq!(parse_emission_order("  LOGICAL "), Some(false));
         assert_eq!(parse_emission_order("sideways"), None);
         assert_eq!(parse_emission_order(""), None);
+    }
+
+    /// Three columns are read one after the other.
+    #[test]
+    fn three_column_page_reads_column_by_column() {
+        let mut boxes = Vec::new();
+        for r in 0..3u32 {
+            for c in 0..3u32 {
+                let x = 40 + c * 180;
+                boxes.push(bbox(x, 100 + r * 40, x + 140, 120 + r * 40));
+            }
+        }
+        assert_eq!(reading_order(&boxes), vec![0, 3, 6, 1, 4, 7, 2, 5, 8]);
+    }
+
+    /// Four columns too.
+    #[test]
+    fn four_column_page_reads_column_by_column() {
+        let mut boxes = Vec::new();
+        for r in 0..2u32 {
+            for c in 0..4u32 {
+                let x = 40 + c * 150;
+                boxes.push(bbox(x, 100 + r * 40, x + 110, 120 + r * 40));
+            }
+        }
+        assert_eq!(reading_order(&boxes), vec![0, 4, 1, 5, 2, 6, 3, 7]);
+    }
+
+    /// A full-width block between two rows of columns is read where it stands: the columns
+    /// above it first, then the block, then the columns below it.
+    #[test]
+    fn full_width_block_between_columns_is_read_in_place() {
+        let boxes = vec![
+            bbox(40, 100, 280, 120),  // 0 left, row 1
+            bbox(320, 100, 560, 120), // 1 right, row 1
+            bbox(40, 140, 560, 200),  // 2 full width, between the rows
+            bbox(40, 220, 280, 240),  // 3 left, row 2
+            bbox(320, 220, 560, 240), // 4 right, row 2
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// A header and a footer frame the columns they span.
+    #[test]
+    fn header_and_footer_frame_the_columns() {
+        let boxes = vec![
+            bbox(40, 40, 560, 70),    // 0 header
+            bbox(40, 100, 280, 120),  // 1 left, row 1
+            bbox(320, 100, 560, 120), // 2 right, row 1
+            bbox(40, 140, 280, 160),  // 3 left, row 2
+            bbox(320, 140, 560, 160), // 4 right, row 2
+            bbox(40, 200, 560, 230),  // 5 footer
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 1, 3, 2, 4, 5]);
+    }
+
+    /// A tall block inside a column (a floating figure) stays in that column.
+    #[test]
+    fn floating_figure_stays_in_its_column() {
+        let boxes = vec![
+            bbox(40, 100, 280, 120),  // 0 left line
+            bbox(60, 140, 260, 220),  // 1 figure inside the left column
+            bbox(40, 240, 280, 260),  // 2 left line
+            bbox(320, 100, 560, 120), // 3 right line
+            bbox(320, 240, 560, 260), // 4 right line
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// Several full-width blocks must not hide the gutter they all cross.
+    #[test]
+    fn full_width_blocks_do_not_hide_the_gutter() {
+        let mut boxes = vec![bbox(40, 40, 560, 70)]; // 0 header
+        for r in 0..6u32 {
+            boxes.push(bbox(40, 100 + r * 40, 280, 120 + r * 40)); // 1..=6 left
+        }
+        for r in 0..6u32 {
+            boxes.push(bbox(320, 100 + r * 40, 560, 120 + r * 40)); // 7..=12 right
+        }
+        boxes.push(bbox(40, 360, 560, 390)); // 13 footer
+        let expected: Vec<usize> = (0..14).collect();
+        assert_eq!(reading_order(&boxes), expected);
     }
 
     #[test]
