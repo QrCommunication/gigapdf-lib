@@ -791,30 +791,6 @@ fn lighten(c: [f64; 3]) -> [f64; 3] {
     c.map(|v| v + (1.0 - v) * 0.45)
 }
 
-/// The rightmost x reached by a fragment's bounding box (its `x + width`),
-/// using `m` to measure the advance of a [`Fragment::Text`] run (which stores
-/// only its origin `x`, not its width). Used to measure a float's intrinsic
-/// (max-content) width: the widest right edge among the fragments produced when
-/// the content is laid out at a very large available width.
-fn fragment_right(frag: &Fragment, m: &dyn Measure) -> f64 {
-    match frag {
-        Fragment::Text { x, style, text, .. } => *x + m.width(text, style),
-        Fragment::Rect { x, w, .. }
-        | Fragment::Image { x, w, .. }
-        | Fragment::Svg { x, w, .. }
-        | Fragment::Border { x, w, .. }
-        | Fragment::Gradient { x, w, .. } => *x + *w,
-        // Decoration wrappers: the inner fragment carries the geometry. A clip
-        // only cuts (it doesn't move content), and the float max-content path
-        // never wraps its content in these — recurse for an exhaustive, sensible
-        // bound. (`Transformed` ignores the affine here; transformed content is
-        // not part of intrinsic float sizing.)
-        Fragment::Clipped { inner, .. } | Fragment::Transformed { inner, .. } => {
-            fragment_right(inner, m)
-        }
-    }
-}
-
 /// Whether `el` is a replaced element (`<img>` / `<svg>`): its box is sized from
 /// an intrinsic width, not from laying out child content. A replaced float keeps
 /// its intrinsic width rather than shrink-to-fit measuring (it has no text run
@@ -1579,24 +1555,41 @@ impl Flow<'_> {
         // would otherwise read as the max-content width. Content fragments start
         // at the inner content edge (`x + border-left + padding-left`), so their
         // extent already accounts for the left padding/border.
-        let content_right = self.out[probe..]
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a.frag,
-                    Fragment::Text { .. } | Fragment::Image { .. } | Fragment::Svg { .. }
-                )
-            })
-            .map(|a| fragment_right(&a.frag, self.m))
-            .fold(x, f64::max);
+        // Widest **line**, measured as its own extent: with `text-align:
+        // right|center` the line sits at the far end of the probe band, so
+        // taking the right edge alone measures the band (a right-aligned
+        // numeric cell claimed the whole content width and swallowed the
+        // table's other columns).
+        let mut lines: Vec<(f64, f64, f64)> = Vec::new();
+        for a in &self.out[probe..] {
+            if !matches!(
+                a.frag,
+                Fragment::Text { .. } | Fragment::Image { .. } | Fragment::Svg { .. }
+            ) {
+                continue;
+            }
+            let b = fragment_bbox(&a.frag);
+            match lines.iter_mut().find(|(y, _, _)| (y - b.1).abs() < 0.5) {
+                Some((_, lo, hi)) => {
+                    *lo = lo.min(b.0);
+                    *hi = hi.max(b.2);
+                }
+                None => lines.push((b.1, b.0, b.2)),
+            }
+        }
+        let widest = lines.iter().map(|(_, lo, hi)| hi - lo).fold(0.0, f64::max);
         // Discard the throwaway fragments; the real layout re-runs at the
         // clamped width.
         self.out.truncate(probe);
         self.fixed_templates.truncate(fixed_mark);
         self.floats = saved_floats;
-        // The used box width adds the right padding/border (the left side is
-        // already in `content_right`).
-        let box_w = (content_right - x) + bstyle.padding.right + bstyle.border_width.right;
+        // The line extent is the content's own width; the box adds the padding
+        // and border on both sides.
+        let box_w = widest
+            + bstyle.padding.left
+            + bstyle.padding.right
+            + bstyle.border_width.left
+            + bstyle.border_width.right;
         box_w.clamp(1.0, cap.max(1.0))
     }
 
@@ -4110,6 +4103,44 @@ impl Flow<'_> {
             }
         }
 
+        // A cell spanning several columns pins the SUM of the columns it covers
+        // (CSS 2.1 §17.5.2.2): its min/max content widths are distributed over
+        // them. Without this a wide `colspan` header wraps inside a column pair
+        // sized only by the narrow cells below it, where a browser widens the
+        // pair and keeps the header on one line.
+        for gc in &grid {
+            if gc.col_span <= 1 || gc.col >= ncols {
+                continue;
+            }
+            let span = gc.col_span.min(ncols - gc.col);
+            let cols: Vec<usize> = (gc.col..gc.col + span)
+                .filter(|c| decl[*c].is_none())
+                .collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let cstyle = self.style_of(gc.el, style, na);
+            let cell_max =
+                self.measure_intrinsic_width(gc.el, &cstyle, 0.0, 0.0, na, 1.0e6, avail_w);
+            let cell_min = self.measure_intrinsic_width(gc.el, &cstyle, 0.0, 0.0, na, 1.0, avail_w);
+            for (want, have) in [(cell_max, &mut max_c), (cell_min, &mut min_c)] {
+                let sum: f64 = cols.iter().map(|c| have[*c]).sum();
+                if want > sum + 0.01 {
+                    // Share the deficit proportionally to what each column
+                    // already asks for (an equal share when they are all zero).
+                    let extra = want - sum;
+                    for c in &cols {
+                        let share = if sum > 0.0 {
+                            have[*c] / sum
+                        } else {
+                            1.0 / cols.len() as f64
+                        };
+                        have[*c] += extra * share;
+                    }
+                }
+            }
+        }
+
         // Distribute `rest` over the undeclared columns proportionally to their
         // max-content, then floor at min-content: floored columns freeze and the
         // remainder is re-shared among the rest (bounded rounds). If the floors
@@ -6554,6 +6585,66 @@ mod tests {
     // border 1pt ⇒ cell text sits 3pt inside its column, so a cell starting at
     // column x renders its text at 36 + x + 3.
     const CELL_INSET: f64 = 36.0 + 3.0;
+
+    #[test]
+    fn colspan_cell_widens_the_columns_it_spans() {
+        // A `colspan` cell pins the SUM of the columns it covers (CSS 2.1
+        // §17.5.2.2): a wide header over two narrow columns must widen them
+        // instead of wrapping inside a pair that is too small. Chrome puts the
+        // whole header on one line; the engine wrapped it.
+        let layout = run(
+            "<table style=\"width:540pt\">\
+             <tr><td colspan=\"2\">En-tête fusionné sur deux colonnes</td><td>Troisième</td></tr>\
+             <tr><td>a</td><td>b</td><td>c</td></tr></table>",
+        );
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|f| match f {
+                Fragment::Text { y, text, .. }
+                    if text.contains("En-tête")
+                        || text.contains("fusionné")
+                        || text.contains("colonnes") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ys.len() >= 2 && ys.iter().all(|y| (y - ys[0]).abs() < 0.01),
+            "the colspan header must stay on one line: {ys:?}"
+        );
+    }
+
+    #[test]
+    fn right_aligned_cell_measures_its_content_not_the_probe_band() {
+        // A `text-align: right` cell lays its line at the far end of the probe
+        // band, so measuring the band's right edge gave that column the whole
+        // content width and crushed the others. The longest text must stay on
+        // one line, the way Chrome lays it out.
+        let layout = run(
+            "<table style=\"width:540pt\">\
+             <tr><td>un texte assez long dans la première colonne</td>\
+             <td style=\"text-align:right\">1 234,56</td></tr></table>",
+        );
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|f| match f {
+                Fragment::Text { y, text, .. } if text.contains("première") || text.contains("texte") => {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ys.len() >= 2 && ys.iter().all(|y| (y - ys[0]).abs() < 0.01),
+            "the first column must keep its content on one line: {ys:?}"
+        );
+    }
 
     #[test]
     fn table_honours_colgroup_widths() {
