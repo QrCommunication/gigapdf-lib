@@ -25,9 +25,9 @@ use crate::model::sheet::{MergeRange, SheetRow};
 use crate::model::CellVAlign;
 use crate::model::{
     Align, Block, BlockKind, Blockquote, BorderStyle, Cell, CharStyle, CodeBlock, Document,
-    Heading, ImageRef, Inline, InlineRun, LineHeight, LinkTarget, List, ListMarker, ParaBorder,
-    Paragraph, Row, Section, Shape, Sheet, SheetBlock, SheetCell, Slide, SlideBlock, Table,
-    TextBox, VAlign,
+    Heading, ImageRef, Inline, InlineRun, LineHeight, LinkTarget, List, ListItem, ListMarker,
+    ParaBorder, Paragraph, Row, Section, Shape, Sheet, SheetBlock, SheetCell, Slide, SlideBlock,
+    Table, TextBox, VAlign,
 };
 use crate::model::{
     CellValue, NamedStyle, PageGeometry, ParagraphStyle, PlaceholderRole, StyleId, StyleTable,
@@ -8690,9 +8690,30 @@ const SHEET_MIN_COL_PT: f64 = 42.0;
 /// very long cell from starving its neighbours.
 const SHEET_MAX_COL_PT: f64 = 240.0;
 
-/// The average advance of one 11 pt glyph, in points — the unit the column
-/// widths are estimated in (a 12 pt bold run needs proportionally more).
-const SHEET_CHAR_PT: f64 = 6.2;
+/// The advance of one glyph, in ems — the unit the column widths are estimated
+/// in. A flat per-character average is too narrow for exactly the words that
+/// matter: an upper-case Latin letter is wider than a lower-case one, and an
+/// East Asian glyph is a full em, so a column sized on the average breaks
+/// `RECOMMANDÉS` across two lines.
+fn glyph_advance_em(ch: char) -> f64 {
+    match ch {
+        // Hangul, CJK, kana, fullwidth forms.
+        '\u{1100}'..='\u{115F}'
+        | '\u{2E80}'..='\u{A4CF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE30}'..='\u{FE4F}'
+        | '\u{FF00}'..='\u{FF60}'
+        | '\u{FFE0}'..='\u{FFE6}' => 1.0,
+        _ if ch.is_uppercase() => 0.68,
+        _ => 0.56,
+    }
+}
+
+/// The width `text` needs at `size_pt`, in points.
+fn text_width_pt(text: &str, size_pt: f64) -> f64 {
+    text.chars().map(glyph_advance_em).sum::<f64>() * size_pt
+}
 
 /// The widest a column is stretched to keep a single token unbroken, in
 /// points — past it a very long token (a URL, a hash) may still be broken
@@ -8798,7 +8819,7 @@ fn render_column_widths(sheet: &Sheet, prose_rows: &[usize]) -> Vec<f64> {
             continue;
         }
         for (c, cell) in row.cells.iter().enumerate() {
-            let scale = run_size(&cell.style) / DEFAULT_SIZE_PT;
+            let size = run_size(&cell.style);
             match &cell.value {
                 CellValue::Text(text) => {
                     // The widest unbreakable token: a column narrower than it
@@ -8806,19 +8827,15 @@ fn render_column_widths(sheet: &Sheet, prose_rows: &[usize]) -> Vec<f64> {
                     // a word split in two is a word lost for anything that reads
                     // the rendered sheet back (a search, an index, a diff).
                     for word in text.split_whitespace() {
-                        let width = word.chars().count() as f64 * SHEET_CHAR_PT * scale;
-                        token[c] = token[c].max(width);
+                        token[c] = token[c].max(text_width_pt(word, size));
                     }
-                    let width = text.chars().count() as f64 * SHEET_CHAR_PT * scale;
-                    want[c] = want[c].max(width.min(SHEET_MAX_COL_PT));
+                    want[c] = want[c].max(text_width_pt(text, size).min(SHEET_MAX_COL_PT));
                 }
                 CellValue::Number(_) | CellValue::Bool(_) => {
                     // A number never wraps: too narrow a column shows `###`. Its
                     // formatted rendering (a date, a currency) is wider than the
                     // stored digits, hence the floor above the measured length.
-                    let width = (cell_display_len(&cell.value) as f64).max(10.0)
-                        * SHEET_CHAR_PT
-                        * scale;
+                    let width = (cell_display_len(&cell.value) as f64).max(10.0) * 0.56 * size;
                     floor[c] = floor[c].max(width);
                     token[c] = token[c].max(width);
                 }
@@ -8855,14 +8872,38 @@ fn render_column_widths(sheet: &Sheet, prose_rows: &[usize]) -> Vec<f64> {
 fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet, prose_rows: &mut Vec<usize>) {
     match &block.kind {
         BlockKind::Table(t) => {
+            // The columns of the rows below that a row span started here still
+            // covers, as `(last sheet row, first column, last column)`.
+            let mut pending: Vec<(usize, usize, usize)> = Vec::new();
             for row in &t.rows {
                 let r = sheet.rows.len();
                 let mut cells: Vec<SheetCell> = Vec::new();
-                for cell in &row.cells {
-                    let c0 = cells.len();
+                let mut col = 0usize;
+                let mut items = row.cells.iter();
+                loop {
+                    // A span from a row above covers this column: the covered
+                    // row keeps its grid, so the filler cells come first and the
+                    // row's own cells stay in their own columns.
+                    if let Some(&(_, _, c1)) = pending
+                        .iter()
+                        .find(|&&(end, c0, c1)| end >= r && col >= c0 && col <= c1)
+                    {
+                        while col <= c1 {
+                            cells.push(SheetCell::default());
+                            col += 1;
+                        }
+                        continue;
+                    }
+                    let Some(cell) = items.next() else {
+                        break;
+                    };
+                    let c0 = col;
                     let text = cell_plain_text(cell);
                     let mut sc = SheetCell {
                         fill: cell.shading,
+                        vertical_align: cell.vertical_align,
+                        align: sheet_cell_align(cell),
+                        border: cell_border(cell, &t.border),
                         ..SheetCell::default()
                     };
                     if !text.is_empty() {
@@ -8891,13 +8932,18 @@ fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet, prose_rows: &mut Vec<
                     for _ in 1..span {
                         cells.push(SheetCell::default());
                     }
-                    if span > 1 {
+                    col += span;
+                    let row_span = (cell.row_span.max(1)) as usize;
+                    if span > 1 || row_span > 1 {
                         sheet.merges.push(MergeRange {
                             r0: r,
                             c0,
-                            r1: r,
+                            r1: r + row_span - 1,
                             c1: c0 + span - 1,
                         });
+                    }
+                    if row_span > 1 {
+                        pending.push((r + row_span - 1, c0, c0 + span - 1));
                     }
                 }
                 sheet.rows.push(SheetRow {
@@ -8912,28 +8958,7 @@ fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet, prose_rows: &mut Vec<
         BlockKind::Heading(h) => {
             push_sheet_text_row(sheet, para_plain_text(&h.para), true, prose_rows)
         }
-        BlockKind::List(list) => {
-            let mut n = list.start.max(1);
-            for item in &list.items {
-                let marker = if list.ordered {
-                    format!("{n}{} ", list.suffix())
-                } else if let ListMarker::Bullet(c) = list.marker {
-                    format!("{c} ")
-                } else {
-                    "• ".to_string()
-                };
-                let text: String = blocks_to_paras(&item.blocks)
-                    .iter()
-                    .map(para_plain_text)
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !text.is_empty() {
-                    push_sheet_text_row(sheet, format!("{marker}{text}"), false, prose_rows);
-                }
-                n += 1;
-            }
-        }
+        BlockKind::List(list) => sheet_list_rows(list, sheet, prose_rows, 0),
         BlockKind::CodeBlock(code) => {
             for line in code.code.lines() {
                 if !line.trim().is_empty() {
@@ -9177,6 +9202,155 @@ fn normalize_grouped_number(s: &str) -> Option<(String, bool, usize)> {
 }
 
 /// Append a single-cell text row (skipping empty text); `bold` marks headings.
+/// A table cell's horizontal alignment, from its first paragraph. `Left` is the
+/// model's default and is left unset, so a cell the source did not align keeps
+/// the suite's own general alignment (numbers right, text left).
+fn sheet_cell_align(cell: &Cell) -> Option<Align> {
+    cell.blocks.iter().find_map(|block| match &block.kind {
+        BlockKind::Paragraph(p) => Some(p.style.align),
+        BlockKind::Heading(h) => Some(h.para.style.align),
+        _ => None,
+    })
+    .filter(|align| *align != Align::Left)
+}
+
+/// A table cell's border: its own when all four sides agree, else the
+/// table-wide one — the spreadsheet cell carries a single all-edges border, so
+/// a cell that paints only some sides falls back to the table's grid.
+fn cell_border(cell: &Cell, table: &crate::model::BorderStyle) -> Option<crate::model::BorderStyle> {
+    let sides: Vec<&crate::model::style::ParaBorder> = cell.borders.iter().flatten().collect();
+    if sides.len() == 4 && sides.windows(2).all(|pair| pair[0] == pair[1]) {
+        let side = sides[0];
+        if side.width_pt > 0.0 {
+            return Some(crate::model::BorderStyle {
+                width: side.width_pt,
+                color: side.color,
+            });
+        }
+        return None;
+    }
+    (table.width > 0.0).then(|| crate::model::BorderStyle {
+        width: table.width,
+        color: table.color,
+    })
+}
+
+/// Append a list's rows: one row per item, in order, each carrying the item's
+/// own marker and indented by its nesting level. A sub-list inside an item
+/// becomes its own rows one level deeper instead of being flattened into its
+/// parent.
+fn sheet_list_rows(list: &List, sheet: &mut Sheet, prose_rows: &mut Vec<usize>, depth: usize) {
+    let mut ordinal = list.start.max(1);
+    for item in &list.items {
+        let level = depth + item.level as usize;
+        let marker = list_item_marker(list, item, ordinal);
+        let indent = "  ".repeat(level);
+        let mut text = String::new();
+        let mut nested: Vec<&Block> = Vec::new();
+        for block in &item.blocks {
+            if matches!(block.kind, BlockKind::List(_)) {
+                nested.push(block);
+                continue;
+            }
+            for para in blocks_to_paras(std::slice::from_ref(block)) {
+                let line = para_plain_text(&para);
+                if line.is_empty() {
+                    continue;
+                }
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&line);
+            }
+        }
+        if !text.is_empty() {
+            push_sheet_text_row(sheet, format!("{indent}{marker} {text}"), false, prose_rows);
+        }
+        for block in nested {
+            if let BlockKind::List(sub) = &block.kind {
+                sheet_list_rows(sub, sheet, prose_rows, level + 1);
+            }
+        }
+        ordinal += 1;
+    }
+}
+
+/// The marker a list item carries in the sheet: the **painted** label when the
+/// model kept one (the reconstruction captures the glyph run the PDF actually
+/// drew), else the list's own scheme for the item's depth.
+fn list_item_marker(list: &List, item: &ListItem, ordinal: u32) -> String {
+    if let Some(label) = item
+        .label
+        .as_ref()
+        .map(|run| run.text.trim())
+        .filter(|label| !label.is_empty())
+    {
+        return label.to_string();
+    }
+    let style = list.levels.get(item.level as usize);
+    let marker = style.map(|s| s.marker).unwrap_or(list.marker);
+    let suffix = style
+        .and_then(|s| s.suffix)
+        .unwrap_or_else(|| list.suffix());
+    match marker {
+        ListMarker::Bullet(c) => c.to_string(),
+        ListMarker::Decimal => format!("{ordinal}{suffix}"),
+        ListMarker::LowerAlpha => format!("{}{suffix}", alpha_ordinal(ordinal, false)),
+        ListMarker::UpperAlpha => format!("{}{suffix}", alpha_ordinal(ordinal, true)),
+        ListMarker::LowerRoman => format!("{}{suffix}", roman_ordinal(ordinal, false)),
+        ListMarker::UpperRoman => format!("{}{suffix}", roman_ordinal(ordinal, true)),
+    }
+}
+
+/// `1 → a`, `27 → aa` (spreadsheet-column style, so the sequence never repeats).
+fn alpha_ordinal(n: u32, upper: bool) -> String {
+    let mut n = n.max(1);
+    let mut out = Vec::new();
+    while n > 0 {
+        n -= 1;
+        let letter = if upper { b'A' } else { b'a' } + (n % 26) as u8;
+        out.push(letter);
+        n /= 26;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// `1 → i`, `4 → iv`, `1990 → mcmxc`; out-of-range values fall back to decimal.
+fn roman_ordinal(n: u32, upper: bool) -> String {
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    if n == 0 || n > 3999 {
+        return n.to_string();
+    }
+    let mut out = String::new();
+    let mut rest = n;
+    for (value, numeral) in TABLE {
+        while rest >= value {
+            out.push_str(numeral);
+            rest -= value;
+        }
+    }
+    if upper {
+        out.to_uppercase()
+    } else {
+        out
+    }
+}
+
 fn push_sheet_text_row(sheet: &mut Sheet, text: String, bold: bool, prose_rows: &mut Vec<usize>) {
     if text.trim().is_empty() {
         return;
@@ -13432,6 +13606,309 @@ mod tests {
         assert!(
             !ods_styles_xml("", false).contains("scale-to-X"),
             "a workbook that fits the page declares no print scaling"
+        );
+    }
+
+    /// A model table carrying everything a real PDF table does: a bold header
+    /// row, a column span, a **row** span, a right-aligned cell, a vertically
+    /// centred cell, a shaded cell and a table-wide border.
+    fn rich_table_doc() -> Document {
+        let cell = |text: &str, col_span: u16, row_span: u16| Cell {
+            blocks: vec![para(text)],
+            col_span,
+            row_span,
+            ..Cell::default()
+        };
+        let mut right = cell("r1c2", 1, 1);
+        if let BlockKind::Paragraph(p) = &mut right.blocks[0].kind {
+            p.style.align = Align::Right;
+        }
+        let mut middle = cell("r2c1", 1, 1);
+        middle.vertical_align = Some(CellVAlign::Middle);
+        let mut shaded = cell("r2c2", 1, 1);
+        shaded.shading = Some([0.9, 0.9, 0.9]);
+
+        let table = Block {
+            kind: BlockKind::Table(Table {
+                rows: vec![
+                    Row {
+                        cells: vec![cell("Header A", 2, 1), cell("Header C", 1, 1)],
+                        height: None,
+                        is_header: true,
+                    },
+                    Row {
+                        cells: vec![cell("r1c0", 1, 2), cell("r1c1", 1, 1), right],
+                        height: None,
+                        is_header: false,
+                    },
+                    // Column 0 is covered by the row span above, so this row's
+                    // first cell belongs in column **B**.
+                    Row {
+                        cells: vec![middle, shaded],
+                        height: None,
+                        is_header: false,
+                    },
+                ],
+                col_widths: vec![100.0, 100.0, 100.0],
+                border: crate::model::BorderStyle {
+                    width: 1.0,
+                    color: [0.0, 0.0, 0.0],
+                },
+            }),
+            ..Default::default()
+        };
+        Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![table],
+                    absolute: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The `r="…"` reference of the worksheet cell that carries `text`.
+    fn cell_ref_of(sheet_xml: &str, text: &str) -> Option<String> {
+        for chunk in sheet_xml.split("<c ").skip(1) {
+            let end = chunk.find('>').unwrap_or(chunk.len());
+            let head = &chunk[..end];
+            let body = &chunk[end..];
+            if !body.contains(text) {
+                continue;
+            }
+            let at = head.find("r=\"")? + 3;
+            return Some(head[at..].split('"').next()?.to_string());
+        }
+        None
+    }
+
+    /// **A real table stays a real grid.** The Table→Sheet bridge must keep the
+    /// row spans (as two-row merges, with the covered row's cells staying in
+    /// their own columns), the cell alignments and the table border.
+    #[test]
+    fn a_table_keeps_its_grid_merges_alignment_and_border() {
+        let bytes = xlsx_from_model(&rich_table_doc());
+        let sheet = String::from_utf8(entry(&bytes, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let styles = String::from_utf8(entry(&bytes, "xl/styles.xml").unwrap()).unwrap();
+
+        assert!(
+            sheet.contains("<mergeCell ref=\"A1:B1\"/>"),
+            "the header's column span is a merge: {sheet}"
+        );
+        assert!(
+            sheet.contains("<mergeCell ref=\"A2:A3\"/>"),
+            "the row span is a two-row merge: {sheet}"
+        );
+        assert_eq!(
+            cell_ref_of(&sheet, "r2c1").as_deref(),
+            Some("B3"),
+            "the row covered by a span above keeps its grid: {sheet}"
+        );
+        assert!(
+            styles.contains("horizontal=\"right\""),
+            "the right-aligned cell keeps its alignment: {styles}"
+        );
+        assert!(
+            styles.contains("vertical=\"center\""),
+            "the vertically centred cell keeps its alignment: {styles}"
+        );
+        assert!(
+            styles.contains("<left style="),
+            "the table border reaches the cells: {styles}"
+        );
+    }
+
+    /// The ODS twin of [`a_table_keeps_its_grid_merges_alignment_and_border`].
+    #[test]
+    fn an_ods_table_keeps_its_grid_merges_alignment_and_border() {
+        let bytes = ods_from_model(&rich_table_doc());
+        let content = String::from_utf8(entry(&bytes, "content.xml").unwrap()).unwrap();
+
+        assert!(
+            content.contains("table:number-rows-spanned=\"2\""),
+            "the row span is a two-row span: {content}"
+        );
+        let covered = content.find("<table:covered-table-cell/>").expect("covered cell");
+        let first = content.find("r2c1").expect("the covered row's cell");
+        assert!(
+            covered < first,
+            "the covered column is a covered cell before the row's own cells: {content}"
+        );
+        assert!(
+            content.contains("fo:text-align=\"end\""),
+            "the right-aligned cell keeps its alignment: {content}"
+        );
+        assert!(
+            content.contains("style:vertical-align=\"middle\""),
+            "the vertically centred cell keeps its alignment: {content}"
+        );
+        assert!(
+            content.contains("fo:border="),
+            "the table border reaches the cells: {content}"
+        );
+    }
+
+    /// A document whose lists carry what a reconstructed PDF's lists do: literal
+    /// painted markers, a nested sub-list, and an ordered list whose labels are
+    /// `1)` / `2)` rather than the regenerated `1.` / `2.`.
+    fn nested_list_doc() -> Document {
+        let item = |level: u8, label: &str, blocks: Vec<Block>| ListItem {
+            blocks,
+            level,
+            label: Some(InlineRun {
+                text: label.to_string(),
+                ..Default::default()
+            }),
+        };
+        let inner = Block {
+            kind: BlockKind::List(List {
+                ordered: false,
+                marker: ListMarker::Bullet('◦'),
+                items: vec![
+                    item(0, "◦", vec![para("inner one")]),
+                    item(0, "◦", vec![para("inner two")]),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let outer = Block {
+            kind: BlockKind::List(List {
+                ordered: false,
+                marker: ListMarker::Bullet('•'),
+                items: vec![
+                    item(0, "•", vec![para("outer one")]),
+                    item(0, "•", vec![para("outer two"), inner]),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ordered = Block {
+            kind: BlockKind::List(List {
+                ordered: true,
+                marker: ListMarker::Decimal,
+                items: vec![
+                    item(0, "1)", vec![para("step one")]),
+                    item(0, "2)", vec![para("step two")]),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![outer, ordered],
+                    absolute: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// **A list stays a list.** One row per item, in order, with the item's own
+    /// painted marker, and a nested sub-list on its own indented rows instead of
+    /// being flattened into its parent.
+    #[test]
+    fn a_nested_list_keeps_its_markers_levels_and_order() {
+        let bytes = xlsx_from_model(&nested_list_doc());
+        let sheet = String::from_utf8(entry(&bytes, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let rows: Vec<String> = sheet
+            .split("<row ")
+            .skip(1)
+            .map(|row| {
+                let end = row.find("</row>").unwrap_or(row.len());
+                row[..end].to_string()
+            })
+            .collect();
+
+        let expected = [
+            "• outer one",
+            "• outer two",
+            "◦ inner one",
+            "◦ inner two",
+            "1) step one",
+            "2) step two",
+        ];
+        assert_eq!(
+            rows.len(),
+            expected.len(),
+            "one row per item, nested items included: {rows:?}"
+        );
+        for (index, want) in expected.iter().enumerate() {
+            assert!(
+                rows[index].contains(want),
+                "row {index} must carry {want:?}: {rows:?}"
+            );
+        }
+        // The sub-list is indented one level under its parent.
+        let inner = rows[2].find("◦ inner one").expect("the nested item");
+        assert!(
+            rows[2][..inner].ends_with("  "),
+            "a nested item is indented under its parent: {:?}",
+            rows[2]
+        );
+    }
+
+    /// **No word is cut in two.** A column narrower than the widest word it
+    /// holds forces the suite to break that word across two lines, and a word
+    /// split in two is a word a reader — or an index — cannot find. The width
+    /// the layout assigns must therefore cover the word's real advance, upper
+    /// case and wide scripts included.
+    #[test]
+    fn a_column_is_never_narrower_than_its_widest_word() {
+        // A 12-column table, so the printable width is shared out and each
+        // column keeps only what its content needs. One cell holds
+        // "VACCINS RECOMMANDÉS", whose widest word is 11 upper-case glyphs —
+        // about 7 pt each at 11 pt, well above a flat per-character average.
+        let mut cells: Vec<Cell> = (0..11)
+            .map(|_| Cell {
+                blocks: vec![para("x")],
+                ..Cell::default()
+            })
+            .collect();
+        cells.push(Cell {
+            blocks: vec![para("VACCINS RECOMMANDÉS")],
+            ..Cell::default()
+        });
+        let table = Block {
+            kind: BlockKind::Table(Table {
+                rows: vec![Row {
+                    cells,
+                    height: None,
+                    is_header: false,
+                }],
+                col_widths: vec![40.0; 12],
+                border: crate::model::BorderStyle::default(),
+            }),
+            ..Default::default()
+        };
+        let doc = Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![table],
+                    absolute: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let bytes = xlsx_from_model(&doc);
+        let sheet = String::from_utf8(entry(&bytes, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let last = sheet.rfind("width=\"").expect("a column width");
+        let width_chars: f64 = sheet[last + 7..]
+            .split('"')
+            .next()
+            .and_then(|w| w.parse().ok())
+            .expect("a numeric column width");
+        let width_pt = width_chars * 7.0;
+        assert!(
+            width_pt >= 11.0 * 7.0,
+            "the last column must hold RECOMMANDÉS on one line, got {width_pt} pt: {sheet}"
         );
     }
 

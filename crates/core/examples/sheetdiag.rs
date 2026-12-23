@@ -13,7 +13,9 @@ use std::fmt::Write as _;
 fn main() {
     let mut args = std::env::args().skip(1);
     let input = args.next().expect("usage: sheetdiag <in.pdf> [dump]");
-    let dump = args.next().as_deref() == Some("dump");
+    let mode = args.next().unwrap_or_default();
+    let dump = mode == "dump";
+    let structure = mode == "struct";
 
     if input.ends_with(".xlsx") || input.ends_with(".ods") {
         // Import side: a produced workbook must still parse into a model.
@@ -52,6 +54,28 @@ fn main() {
     }
     if dump {
         println!("{report}");
+    }
+    if structure {
+        let mut out = String::new();
+        for section in &model.sections {
+            if let Some(header) = &section.header {
+                for block in header {
+                    describe_structure(block, 0, &mut out);
+                }
+            }
+            for page in &section.pages {
+                for block in &page.blocks {
+                    describe_structure(block, 0, &mut out);
+                }
+            }
+            if let Some(footer) = &section.footer {
+                for block in footer {
+                    describe_structure(block, 0, &mut out);
+                }
+            }
+        }
+        print!("{out}");
+        return;
     }
 
     // Words the reference holds, and where each one appears in the model.
@@ -175,6 +199,105 @@ fn words(text: &str) -> Vec<String> {
         })
         .filter(|w| !w.is_empty())
         .collect()
+}
+
+/// Structural dump: what the reconstruction produced, block by block.
+fn describe_structure(block: &Block, depth: usize, out: &mut String) {
+    let pad = "  ".repeat(depth);
+    match &block.kind {
+        BlockKind::Table(t) => {
+            let cols = t.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "{pad}Table {}x{} border={:?} col_widths={}",
+                t.rows.len(),
+                cols,
+                (t.border.width, t.border.color),
+                t.col_widths.len()
+            );
+            for (r, row) in t.rows.iter().enumerate() {
+                let cells: Vec<String> = row
+                    .cells
+                    .iter()
+                    .map(|c| {
+                        let mut text = String::new();
+                        for b in &c.blocks {
+                            flat(b, &mut text);
+                        }
+                        let align = c
+                            .blocks
+                            .first()
+                            .and_then(|b| match &b.kind {
+                                BlockKind::Paragraph(p) => Some(p.style.align),
+                                BlockKind::Heading(h) => Some(h.para.style.align),
+                                _ => None,
+                            })
+                            .map(|a| format!("{a:?}"))
+                            .unwrap_or_else(|| "-".into());
+                        format!(
+                            "{:?}[c{} r{} {} valign={:?} shade={} borders={}]",
+                            text.trim().chars().take(18).collect::<String>(),
+                            c.col_span,
+                            c.row_span,
+                            align,
+                            c.vertical_align,
+                            c.shading.is_some(),
+                            c.borders.iter().filter(|b| b.is_some()).count()
+                        )
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}  row {r} header={} h={:?}: {}",
+                    row.is_header,
+                    row.height,
+                    cells.join(" | ")
+                );
+            }
+        }
+        BlockKind::List(list) => {
+            let _ = writeln!(
+                out,
+                "{pad}List ordered={} marker={:?} start={} levels={} items={}",
+                list.ordered,
+                list.marker,
+                list.start,
+                list.levels.len(),
+                list.items.len()
+            );
+            for (i, item) in list.items.iter().enumerate() {
+                let mut text = String::new();
+                for b in &item.blocks {
+                    flat(b, &mut text);
+                }
+                let label = item
+                    .label
+                    .as_ref()
+                    .map(|r| r.text.clone())
+                    .unwrap_or_else(|| "-".into());
+                let _ = writeln!(
+                    out,
+                    "{pad}  item {i} level={} label={label:?} text={:?}",
+                    item.level,
+                    text.trim().chars().take(40).collect::<String>()
+                );
+            }
+        }
+        _ => describe(block, depth, out),
+    }
+    match &block.kind {
+        BlockKind::TextBox(tb) => {
+            for b in &tb.blocks {
+                describe_structure(b, depth + 1, out);
+            }
+        }
+        BlockKind::Blockquote(bq) => {
+            for b in &bq.blocks {
+                describe_structure(b, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn describe(block: &Block, depth: usize, out: &mut String) {

@@ -57,6 +57,35 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   (the picture itself ships in the workbook as a drawing). Native
   `Block::Sheet` content (an imported workbook) keeps its own layout.
 
+
+- **A real table stays a real grid, and a list stays a list.** The Table→Sheet
+  and List→Sheet bridges dropped what a reconstructed PDF's tables and lists
+  carry: a **row span** produced no merge at all *and* the rows it covers
+  shifted left, so their cells landed in the wrong columns; a cell's alignment
+  and the table's border were lost, leaving a table with no visible grid; and a
+  list item's painted marker was regenerated from the list-wide scheme while a
+  **nested sub-list was flattened into its parent's row**, markers and all. Row
+  spans now become real two-row merges with the covered rows keeping their grid
+  (on the bulletin de paie, 7 merges now span three rows and a row whose first
+  column is covered starts in column J instead of A), a cell keeps its alignment
+  and the table's border, and every list item is its own row carrying its own
+  marker, indented by its nesting level, with a sub-list on its own rows.
+- **A column is never narrower than the widest word it holds.** Widths were
+  estimated on a flat per-character average, so an upper-case word
+  (`RECOMMANDÉS`) did not fit its column and the suite cut it in two — a word
+  split in two is a word a search, an index or a diff cannot find. Widths are
+  now estimated per glyph, upper case and East Asian wide forms included.
+
+  Measured after a LibreOffice render (words / characters): teum-mass XLSX
+  84,1 % / 99,4 % → **85,0 % / 99,4 %**, ODS 84,6 % / 99,8 % → **85,5 % /
+  99,8 %**; dossier d'inscription XLSX 99,7 % / 100,0 % unchanged (24 → 20 words
+  in excess), ODS 99,5 % / 100,0 % → **99,6 % / 100,0 %**; pitch-deck
+  **100,0 % / 100,0 %** both. The bulletin de paie loses 1,6 pt of words
+  (73,0 % → 71,4 %, characters still 100,0 %) because correcting the grid put
+  three more right-to-left runs on the same line as a number — `pdftotext` reads
+  those back glued, and no column width, indent, padding or separator character
+  separates them (only a forced line break does, which would break the layout).
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.
