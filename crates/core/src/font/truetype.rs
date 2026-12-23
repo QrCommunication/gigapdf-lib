@@ -349,6 +349,44 @@ impl TrueTypeFont {
         be16(&self.data, self.hmtx + i * 4) as f64
     }
 
+    /// Whether the program carries a **Unicode** `cmap` subtable (BMP or full).
+    /// A font with none can only be addressed through its built-in (Macintosh /
+    /// symbol) encoding, so a `code → Unicode → gid` detour has nothing
+    /// authoritative to land on.
+    pub fn has_unicode_cmap(&self) -> bool {
+        self.cmap.iter().any(|sub| sub.score >= 2)
+    }
+
+    /// Glyph id for a raw character **code** in the font's **built-in
+    /// encoding** subtables — Macintosh (1,x) and symbol (3,0). A simple PDF
+    /// font with no `/Encoding` entry is drawn through exactly these
+    /// (ISO 32000-1 §9.6.6.4), and a producer subset keys them by its own
+    /// character codes, so the code must be looked up **as is** rather than
+    /// translated to a Unicode scalar first. Unicode subtables are skipped:
+    /// they are not a built-in encoding. `None` when no built-in subtable maps
+    /// the code.
+    pub fn gid_for_code(&self, code: u32) -> Option<u16> {
+        for sub in &self.cmap {
+            if sub.score > 1 {
+                continue;
+            }
+            if let Some(gid) = self.cmap_lookup(sub.offset, code) {
+                if gid != 0 {
+                    return Some(gid);
+                }
+            }
+            // Symbol fonts map into the 0xF000 private-use block.
+            if sub.score == 1 && sub.platform != 1 {
+                if let Some(gid) = self.cmap_lookup(sub.offset, 0xF000 + (code & 0xFF)) {
+                    if gid != 0 {
+                        return Some(gid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Map a Unicode scalar to a glyph id using the best available cmap.
     pub fn gid_for_unicode(&self, cp: u32) -> Option<u16> {
         for sub in &self.cmap {

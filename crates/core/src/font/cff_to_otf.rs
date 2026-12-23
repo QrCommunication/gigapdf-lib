@@ -202,6 +202,27 @@ pub fn cff_unicode_to_gid(cff: &CffFont) -> std::collections::BTreeMap<u32, u16>
             map.entry(cp).or_insert(gid);
         }
     }
+    // Second pass, through the Adobe Glyph List: `sid_to_unicode` reads the
+    // Standard Strings by SID **number**, which is only equivalent to Unicode
+    // for the plain ASCII run. `quoteright` (SID 8) and `quoteleft` (SID 65)
+    // sit inside that run but are U+2019/U+2018, not U+0027/U+0060 — so a
+    // font whose `/Encoding` maps a code to those scalars (MacRoman 0xD5/0xD4,
+    // WinAnsi 0x92/0x91) found no glyph and drew nothing. The name is the
+    // authoritative glyph identity, so it fills the scalars the numeric pass
+    // missed without displacing an entry a lower glyph id already owns.
+    for gid in 1..cff.num_glyphs() {
+        let sid = cff.gid_to_sid(gid);
+        let Some(name) = cff.sid_name(sid) else {
+            continue;
+        };
+        let Some(text) = crate::font::encoding::glyph_name_to_unicode(name) else {
+            continue;
+        };
+        let mut chars = text.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            map.entry(c as u32).or_insert(gid);
+        }
+    }
     map
 }
 

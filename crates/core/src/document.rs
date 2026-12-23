@@ -13029,7 +13029,14 @@ impl Document {
             } else if is_base14_substitute {
                 (None, None)
             } else {
-                (self.simple_code_to_gid(font, program.as_ref()), None)
+                (
+                    self.simple_code_to_gid(font, program.as_ref())
+                        // A simple TrueType font with no `/Encoding` draws through
+                        // its program's built-in encoding; `simple_code_to_gid`
+                        // only covers the name-charset programs (CFF / Type 1).
+                        .or_else(|| self.builtin_code_to_gid(font, program.as_ref())),
+                    None,
+                )
             };
             // Composite fonts whose `/Encoding` is a predefined CJK CMap (or an
             // embedded CMap) need code → CID before the CID → glyph-id step below;
@@ -13043,11 +13050,13 @@ impl Document {
             // glyphs are found via `code → Unicode → cmap`. Build the simple
             // `/Encoding` (+`/Differences`) map so accented Latin and remapped
             // codes resolve precisely (bare WinAnsi otherwise); embedded fonts
-            // keep `None` (they resolve by glyph id and don't need it).
+            // keep `None` (they resolve by glyph id and don't need it) unless
+            // they declare a base encoding the decoder's WinAnsi default would
+            // misread — `/MacRomanEncoding` puts every accent on another code.
             let simple_encoding = if is_base14_substitute {
                 self.simple_font_encoding(font, program.as_ref())
             } else {
-                None
+                self.declared_base_encoding_map(font)
             };
             // The PDF width table is **authoritative** for the pen advance
             // (ISO 32000-1 §9.2.4): `/W`+`/DW` for composite fonts, `/Widths`+
@@ -13291,6 +13300,86 @@ impl Document {
         out
     }
 
+    /// The base encoding a simple font's `/Encoding` **declares** — a
+    /// `/MacRomanEncoding`-style name, or a dictionary's `/BaseEncoding` — or
+    /// `None` when the font declares none (its built-in encoding then applies,
+    /// per ISO 32000-1 §9.6.6.1). Unlike [`Self::font_base_encoding`] this never
+    /// infers one from a symbolic `/BaseFont`, so a caller that must not disturb
+    /// the existing default behaviour can honour exactly what the font says.
+    fn declared_base_encoding(
+        &self,
+        font: &Dictionary,
+    ) -> Option<crate::font::encoding::BaseEncoding> {
+        use crate::font::encoding::BaseEncoding;
+        match font.get(b"Encoding").map(|o| self.resolve(o)) {
+            Some(Object::Name(name)) => BaseEncoding::from_name(name),
+            Some(Object::Dictionary(enc)) => enc
+                .get(b"BaseEncoding")
+                .and_then(Object::as_name)
+                .and_then(BaseEncoding::from_name),
+            _ => None,
+        }
+    }
+
+    /// The font's declared base `/Encoding` as a `code → Unicode` map for the
+    /// rasterizer's decoder, or `None` when the font declares none — or
+    /// declares WinAnsi, which is the decoder's own default. `/Differences` are
+    /// deliberately left out: this only makes the rasterizer honour the base
+    /// encoding the font names, so a code that resolved before keeps resolving.
+    fn declared_base_encoding_map(&self, font: &Dictionary) -> Option<BTreeMap<u8, String>> {
+        let base = self.declared_base_encoding(font)?;
+        if base == crate::font::encoding::BaseEncoding::WinAnsi {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        for code in 0u8..=255 {
+            if let Some(c) = base.to_char(code) {
+                if !c.is_control() {
+                    map.insert(code, c.to_string());
+                }
+            }
+        }
+        (!map.is_empty()).then_some(map)
+    }
+
+    /// A simple **TrueType** font's `code → glyph id` map built from the
+    /// program's **built-in encoding** — its Macintosh (1,x) / symbol (3,0)
+    /// `cmap` subtable, keyed by the raw character code (ISO 32000-1 §9.6.6.1
+    /// and §9.6.6.4: a simple font with no `/Encoding` entry is drawn through
+    /// its built-in encoding).
+    ///
+    /// Only for a font that declares **no** `/Encoding` and whose program
+    /// exposes **no Unicode `cmap` subtable**: with one, the existing
+    /// `code → Unicode → cmap` route is authoritative and must not be disturbed.
+    /// Without one that route has to guess — and for a producer subset whose
+    /// (1,0) subtable is keyed by its own character codes the guess lands on
+    /// another glyph (the code 0x3E dot of a macOS subset drew the glyph of Mac
+    /// byte 0x2E) or on nothing at all (`dossier`, `D'INSCRIPTION`).
+    fn builtin_code_to_gid(
+        &self,
+        font: &Dictionary,
+        program: Option<&crate::font::GlyphSource>,
+    ) -> Option<BTreeMap<u32, u16>> {
+        if font.get(b"Encoding").is_some() {
+            return None;
+        }
+        let Some(crate::font::GlyphSource::TrueType(ttf)) = program else {
+            return None;
+        };
+        if ttf.has_unicode_cmap() {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        for code in 0u32..=255 {
+            if let Some(gid) = ttf.gid_for_code(code) {
+                if gid != 0 {
+                    map.insert(code, gid);
+                }
+            }
+        }
+        (!map.is_empty()).then_some(map)
+    }
+
     fn simple_code_to_gid(
         &self,
         font: &Dictionary,
@@ -13313,17 +13402,23 @@ impl Document {
         // code → glyph name from the PDF /Encoding /Differences (explicit
         // overrides win over the base encoding).
         let differences = self.encoding_differences(font);
+        // The base encoding the font **declares** (`/MacRomanEncoding` puts the
+        // accents on entirely different codes than WinAnsi — `É` is 0x83, not
+        // 0xC9), falling back to WinAnsi when it declares none or leaves the
+        // code undefined, so no code that resolved before stops resolving.
+        let base = self.declared_base_encoding(font);
 
         let mut map = BTreeMap::new();
         for code in 0u32..=255 {
             let gid = if let Some(name) = differences.get(&(code as u8)) {
                 gid_for_glyph_name(name, &name_to_gid, &unicode_to_gid)
             } else {
-                // Base encoding: the code's Unicode scalar (WinAnsi covers the
-                // simple-Latin fonts that embed CFF), resolved through the
+                // Base encoding: the code's Unicode scalar, resolved through the
                 // charset's Unicode map.
-                let scalar = crate::font::winansi_to_char(code as u8) as u32;
-                unicode_to_gid.get(&scalar).copied()
+                let scalar = base
+                    .and_then(|b| b.to_char(code as u8))
+                    .unwrap_or_else(|| crate::font::winansi_to_char(code as u8));
+                unicode_to_gid.get(&(scalar as u32)).copied()
             };
             if let Some(gid) = gid {
                 if gid != 0 {
@@ -13359,6 +13454,8 @@ impl Document {
             }
         }
         let differences = self.encoding_differences(font);
+        // The base encoding the font declares (see [`simple_code_to_gid`]).
+        let base = self.declared_base_encoding(font);
 
         let mut map = BTreeMap::new();
         for code in 0u32..=255 {
@@ -13370,9 +13467,13 @@ impl Document {
             let gid = if let Some(name) = name {
                 gid_for_glyph_name(&name, &name_to_gid, &unicode_to_gid)
             } else {
-                // Last resort: the code's WinAnsi scalar via the names' Unicode.
-                let scalar = crate::font::winansi_to_char(code as u8) as u32;
-                unicode_to_gid.get(&scalar).copied()
+                // Last resort: the code's scalar under the declared base
+                // encoding (WinAnsi when it declares none) via the names'
+                // Unicode.
+                let scalar = base
+                    .and_then(|b| b.to_char(code as u8))
+                    .unwrap_or_else(|| crate::font::winansi_to_char(code as u8));
+                unicode_to_gid.get(&(scalar as u32)).copied()
             };
             if let Some(gid) = gid {
                 if gid != 0 {
@@ -39698,6 +39799,230 @@ mod tests {
                 "nested={nested}: glyph outline has paper showing through (non-uniform)"
             );
         }
+    }
+
+    /// Render a PDF whose only text is one `<code>`-byte `Tj` in a subset CFF
+    /// (Type1) simple font that declares `/Encoding /<encoding>`, and report the
+    /// device canvas. `sid` is the charset SID that names glyph 1.
+    fn render_cff_code(code: u8, encoding: &str, sid: u16) -> crate::raster::Canvas {
+        let cff = crate::font::cff::tiny_named_cff(sid);
+        let show = format!("BT /F0 80 Tf 10 20 Td <{code:02X}> Tj ET").into_bytes();
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Test \
+             /FontDescriptor 6 0 R /Encoding /{encoding} >>"
+        )
+        .into_bytes();
+        let descriptor = b"<< /Type /FontDescriptor /FontName /ABCDEF+Test /Flags 4 \
+                           /FontFile3 7 0 R >>"
+            .to_vec();
+        let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                     /Resources << /Font << /F0 5 0 R >> >> /Contents 4 0 R >>"
+            .to_vec();
+        let mut content = format!("<< /Length {} >>\nstream\n", show.len()).into_bytes();
+        content.extend_from_slice(&show);
+        content.extend_from_slice(b"\nendstream");
+        let objects: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (3, page),
+            (4, content),
+            (5, font),
+            (6, descriptor),
+            (7, fontfile3_obj(&cff)),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        doc.render_page_canvas(1, 1.0, false).unwrap()
+    }
+
+    /// Dark (inked) pixels in a rendered canvas.
+    fn dark_pixels(canvas: &crate::raster::Canvas) -> usize {
+        (0..canvas.height)
+            .flat_map(|y| (0..canvas.width).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = px(canvas, x, y);
+                p[0] < 120 && p[1] < 120 && p[2] < 120
+            })
+            .count()
+    }
+
+    /// A `/FontFile3`-free sibling of [`render_cff_code`]: a simple **TrueType**
+    /// font whose program carries ONLY a Macintosh (1,0) `cmap` subtable — the
+    /// shape macOS Quartz emits for a subset — with **no** `/Encoding` entry in
+    /// the font dictionary, so the program's built-in encoding is the only one.
+    fn mac_only_truetype(pairs: &[(u8, u8)], num_glyphs: u16) -> Vec<u8> {
+        let mut sub = Vec::with_capacity(262);
+        sub.extend_from_slice(&0u16.to_be_bytes()); // format 0
+        sub.extend_from_slice(&262u16.to_be_bytes()); // length
+        sub.extend_from_slice(&0u16.to_be_bytes()); // language
+        let mut ids = [0u8; 256];
+        for &(code, gid) in pairs {
+            ids[code as usize] = gid;
+        }
+        sub.extend_from_slice(&ids);
+
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+        cmap.extend_from_slice(&1u16.to_be_bytes()); // platformID = Macintosh
+        cmap.extend_from_slice(&0u16.to_be_bytes()); // encodingID = Roman
+        cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+        cmap.extend_from_slice(&sub);
+
+        let mut head = Vec::with_capacity(54);
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        head.extend_from_slice(&0u32.to_be_bytes());
+        head.extend_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head.extend_from_slice(&0x000Bu16.to_be_bytes());
+        head.extend_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head.extend_from_slice(&0u64.to_be_bytes());
+        head.extend_from_slice(&0u64.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes());
+        head.extend_from_slice(&(-200i16).to_be_bytes());
+        head.extend_from_slice(&1000i16.to_be_bytes());
+        head.extend_from_slice(&800i16.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&8u16.to_be_bytes());
+        head.extend_from_slice(&2i16.to_be_bytes());
+        head.extend_from_slice(&0i16.to_be_bytes()); // short loca
+        head.extend_from_slice(&0i16.to_be_bytes());
+
+        let mut hhea = Vec::with_capacity(36);
+        hhea.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea.extend_from_slice(&800i16.to_be_bytes());
+        hhea.extend_from_slice(&(-200i16).to_be_bytes());
+        hhea.extend_from_slice(&0i16.to_be_bytes());
+        hhea.extend_from_slice(&500u16.to_be_bytes());
+        for _ in 0..11 {
+            hhea.extend_from_slice(&0i16.to_be_bytes());
+        }
+        hhea.extend_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&500u16.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+
+        let mut maxp = Vec::with_capacity(32);
+        maxp.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp.extend_from_slice(&num_glyphs.to_be_bytes());
+        for _ in 0..13 {
+            maxp.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let loca = vec![0u8; (num_glyphs as usize + 1) * 2];
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"cmap", cmap),
+            (b"glyf", Vec::new()),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+        ];
+        tables.sort_by(|a, b| a.0.cmp(b.0));
+        crate::font::cff_to_otf::assemble_sfnt(0x0001_0000, &mut tables)
+    }
+
+    /// A simple TrueType font with **no** `/Encoding` entry, whose program
+    /// carries only a Macintosh (1,0) `cmap`: `code → gid` must come from that
+    /// built-in subtable (ISO 32000-1 §9.6.6.1/§9.6.6.4), not from a WinAnsi or
+    /// `/ToUnicode` detour through a Unicode scalar the font cannot map.
+    #[test]
+    fn builtin_encoding_resolves_truetype_codes_without_encoding_entry() {
+        // Raw code 0x21 → glyph 5; 0x41 ('A' in every Latin encoding) → glyph 7.
+        let ttf = mac_only_truetype(&[(0x21, 5), (0x41, 7)], 16);
+        let mut fontfile = format!("<< /Length {} >>\nstream\n", ttf.len()).into_bytes();
+        fontfile.extend_from_slice(&ttf);
+        fontfile.extend_from_slice(b"\nendstream");
+        let show = b"BT /F0 24 Tf 10 40 Td <21> Tj ET".to_vec();
+        let mut content = format!("<< /Length {} >>\nstream\n", show.len()).into_bytes();
+        content.extend_from_slice(&show);
+        content.extend_from_slice(b"\nendstream");
+        let objects: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                  /Resources << /Font << /F0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, content),
+            // No `/Encoding` at all: the program's built-in encoding applies.
+            (
+                5,
+                b"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Test \
+                  /FontDescriptor 6 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                6,
+                b"<< /Type /FontDescriptor /FontName /ABCDEF+Test /Flags 4 \
+                  /FontFile2 7 0 R >>"
+                    .to_vec(),
+            ),
+            (7, fontfile),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let fonts = doc.page_render_fonts(1);
+        let font = fonts.get(b"F0".as_slice()).expect("font resource");
+        let map = font
+            .code_to_gid
+            .as_ref()
+            .expect("built-in encoding must produce a code → gid map");
+        assert_eq!(
+            map.get(&0x21).copied(),
+            Some(5),
+            "code 0x21 must resolve through the program's built-in (1,0) subtable"
+        );
+        assert_eq!(
+            map.get(&0x41).copied(),
+            Some(7),
+            "code 0x41 must resolve through the program's built-in (1,0) subtable"
+        );
+    }
+
+    /// A subset CFF font that declares `/Encoding /MacRomanEncoding` must draw
+    /// its accented glyphs: MacRoman puts `É` at code 0x83, where WinAnsi has
+    /// `ƒ`. Resolving the base encoding as WinAnsi dropped every accent (the
+    /// glyph fell to `.notdef`, which the rasterizer never paints).
+    #[test]
+    fn renders_macroman_accented_subset_cff_glyph() {
+        // SID 178 names glyph 1 "Eacute"; MacRoman code 0x83 is `É`.
+        let canvas = render_cff_code(0x83, "MacRomanEncoding", 178);
+        let dark = dark_pixels(&canvas);
+        assert!(
+            dark > 20,
+            "MacRoman É (code 0x83) must paint ink, got {dark} dark px"
+        );
+    }
+
+    /// The same for a charset glyph whose Unicode only exists through the Adobe
+    /// Glyph List: `quoteright` (SID 8) is MacRoman code 0xD5 = U+2019, which the
+    /// charset's numeric SID → Unicode shortcut resolves to U+0027 instead.
+    #[test]
+    fn renders_macroman_quoteright_subset_cff_glyph() {
+        let canvas = render_cff_code(0xD5, "MacRomanEncoding", 8);
+        let dark = dark_pixels(&canvas);
+        assert!(
+            dark > 20,
+            "MacRoman quoteright (code 0xD5) must paint ink, got {dark} dark px"
+        );
+    }
+
+    /// WinAnsi stays the default: an explicit `/WinAnsiEncoding` font keeps
+    /// resolving its codes the way it always did.
+    #[test]
+    fn renders_winansi_subset_cff_glyph_unchanged() {
+        // SID 34 names glyph 1 "A"; WinAnsi code 0x41 is `A`.
+        let canvas = render_cff_code(0x41, "WinAnsiEncoding", 34);
+        assert!(
+            dark_pixels(&canvas) > 20,
+            "WinAnsi A must keep painting ink"
+        );
     }
 
     #[test]
