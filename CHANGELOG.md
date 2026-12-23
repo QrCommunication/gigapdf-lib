@@ -7,7 +7,7 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
-## [Unreleased]
+## [0.127.29] - 2026-12-23
 
 ### Fixed
 
@@ -62,6 +62,34 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
+
+### Fixed
+
+- **A protected PDF is readable again by every other reader.** A raw carriage
+  return inside `/O`, `/U`, `/OE`, `/UE` or `/Perms` was written unescaped, and
+  ISO 32000-1 §7.3.4.2 makes an unescaped end-of-line inside a literal string
+  read as a single LF — corrupting the key. Measured with `qpdf` on 40 protected
+  files: **16 of 40 AES-256 documents were unopenable with the correct
+  password** (2 of 40 for RC4 and AES-128). All 40 open after the fix, a wrong
+  password is still refused, and no plaintext leaks.
+- **Signing a document that is already signed no longer corrupts it.** The new
+  signature window was located from the first `/Contents <` occurrence, which on
+  an already-signed file belongs to the *previous* signature: the new CMS
+  overwrote it and the new window kept its placeholder. The window is now
+  located from the end, and the new signature verifies.
+
+### Added
+
+- **Rotated text is editable text again in ODT and ODP.** It used to be painted
+  into the page background because a rotated text box was drawn unrotated by
+  LibreOffice. Measured on the 21-page registration file: words in place
+  **88,5 % → 93,2 %** (ODT) and **87,9 % → 92,6 %** (ODP), pixels unchanged.
+- **An RTF rendered to PDF keeps its running header and footer, and the space
+  between right-to-left words.** `{\header}`/`{\footer}` were parsed and then
+  dropped, and a right-to-left run's trailing space was emitted on the wrong side
+  of the gap, gluing words together. Measured: a header/footer RTF goes from
+  57 % to **100 %** of its words, and a Hebrew form from 88,9 % to **90,7 %**.
+
 
 ## [0.127.28] - 2026-12-23
 
