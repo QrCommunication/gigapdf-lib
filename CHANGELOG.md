@@ -75,7 +75,7 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   back into words. Measured against `pdftotext`: the registration file goes from
   4 750 to 4 782 matched words with 29 → 0 glued tokens, the pay slip from 326 to
   334, teum-mass from 185 to 187, and pitch-deck is unchanged.
-## [Unreleased]
+## [0.127.32] - 2026-12-23
 
 ### Added
 

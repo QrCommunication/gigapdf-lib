@@ -4,6 +4,24 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.32] - 2026-12-23
+
+### Added
+
+- Script coverage: a run now falls back to a family that carries its script, and
+  `needed_fonts()` reports the catalog family of every script the text contains —
+  including when the document only declares a generic family. Han follows the
+  `lang` attribute (JP / SC / TC / KR).
+- `uncovered_glyphs(html, fonts)` lists the characters no available face carries,
+  and the produced PDF records their code points in `/Info
+  /GigaPDFUncoveredGlyphs`. A fully covered document is byte-identical to before.
+
+### Fixed
+
+- Positioned Arabic runs keep their visual order and their full source text.
+- `<body>` / `<html>` take part in the cascade, and the initial font size is the
+  CSS `medium` (16px = 12pt) instead of 16pt.
+
 ## [0.127.31] - 2026-12-23
 
 ### Added
