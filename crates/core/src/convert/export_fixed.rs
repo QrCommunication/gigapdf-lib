@@ -29,9 +29,9 @@
 //!   text in both Writer and Impress. Those fragments that stay in the picture
 //!   keep the page identical; only their text is not editable.
 //! * **Not emitted at all** — text that is invisible anyway (rendering mode 3 and
-//!   7, zero fill alpha, empty or whitespace-only runs) and text that the picture
-//!   already carries (annotation appearance text when widget appearances are
-//!   kept in the picture).
+//!   7, zero fill alpha, empty or whitespace-only runs). Annotation text follows
+//!   the same emitted/painted split as page text; the background keeps only the
+//!   appearance's non-text ink, so a filled value stays editable and extractable.
 //!
 //! # Coordinates
 //!
@@ -79,12 +79,11 @@ pub struct FixedLayoutOptions {
     /// keeps a 21-page A4 document around 2.4 MB of background; `1.0` halves it
     /// at the price of visibly soft vectors.
     pub background_scale: f64,
-    /// Keep form-field (`/Subtype /Widget`) appearance streams — and therefore a
-    /// filled field's value — **in** the background picture. When `true` (the
-    /// default) the picture is complete and no annotation text is emitted, so a
-    /// value can never be doubled; the values are then pixels, not editable
-    /// text. When `false` the picture is exactly `render_page_no_text` and the
-    /// values become editable text boxes (the widget's own border is lost).
+    /// Keep form-field (`/Subtype /Widget`) appearance streams' **non-text** ink
+    /// (borders, backgrounds, check marks) in the background picture. The field's
+    /// text is always emitted as an editable box and removed from the picture, so
+    /// it stays extractable without being doubled. When `false`, the widget's own
+    /// border/background is omitted too.
     pub background_keeps_widget_appearances: bool,
     /// How right-to-left fragments are written — see [`RtlTextOrder`].
     pub rtl_text_order: RtlTextOrder,
@@ -601,16 +600,6 @@ pub(crate) fn collect_pages(
         let rotation = doc.page_info(page_no).map(|(_, _, r)| r).unwrap_or(0);
         let frame = Frame::new(media, rotation);
         let elements = doc.page_text_elements(page_no);
-        let widget_rects: Vec<[f64; 4]> = if options.background_keeps_widget_appearances {
-            Vec::new()
-        } else {
-            doc.page_annotations(page_no)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|a| a.subtype == "Widget")
-                .map(|a| a.rect)
-                .collect()
-        };
 
         // Each run's **drawn** character order, recovered from `page_text_runs`
         // (which does not apply the logical reordering `page_text_elements`
@@ -628,7 +617,7 @@ pub(crate) fn collect_pages(
         let mut fragments = Vec::new();
         let mut painted: Vec<Quad> = Vec::new();
         for element in &elements {
-            if !is_emitted(element, &widget_rects) {
+            if !is_emitted(element) {
                 continue;
             }
             // A right-to-left run has no segments (the engine only tiles
@@ -754,37 +743,14 @@ fn normal_blend(element: &TextElementInfo) -> bool {
 }
 
 /// Whether a text element becomes an editable text box.
-fn is_emitted(element: &TextElementInfo, widget_rects: &[[f64; 4]]) -> bool {
+fn is_emitted(element: &TextElementInfo) -> bool {
     if element.rendering_mode == 3 || element.rendering_mode == 7 {
         return false; // invisible / clip only
     }
     if element.fill_alpha <= 0.0 {
         return false;
     }
-    if element.text.trim().is_empty() && element.segments.is_empty() {
-        return false;
-    }
-    if element.from_annotation {
-        // The picture already paints annotation appearances — unless they are
-        // widget appearances the caller asked to leave out, in which case the
-        // value must be re-created as text or it disappears.
-        return widget_rects
-            .iter()
-            .any(|r| box_inside(element, r));
-    }
-    true
-}
-
-fn box_inside(element: &TextElementInfo, rect: &[f64; 4]) -> bool {
-    let [x0, y0, x1, y1] = [
-        rect[0].min(rect[2]),
-        rect[1].min(rect[3]),
-        rect[0].max(rect[2]),
-        rect[1].max(rect[3]),
-    ];
-    let cx = element.x + element.width / 2.0;
-    let cy = element.y + element.height / 2.0;
-    cx >= x0 - 0.5 && cx <= x1 + 0.5 && cy >= y0 - 0.5 && cy <= y1 + 0.5
+    !element.text.trim().is_empty() || !element.segments.is_empty()
 }
 
 /// The page picture: the page without its text, plus the fragments that cannot
@@ -797,13 +763,11 @@ fn render_background(
     painted: &[Quad],
 ) -> Vec<u8> {
     let scale = options.background_scale.max(0.01);
-    let background_options = PageRenderOptions {
-        skip_text: true,
-        widget_appearances: options.background_keeps_widget_appearances,
-        excluded_elements: Vec::new(),
-    };
-    let Ok((mut w, mut h, mut pixels)) = doc.render_page_rgba_options(page_no, scale, &background_options)
-    else {
+    let Ok((mut w, mut h, mut pixels)) = doc.render_page_fixed_background(
+        page_no,
+        scale,
+        options.background_keeps_widget_appearances,
+    ) else {
         return Vec::new();
     };
 

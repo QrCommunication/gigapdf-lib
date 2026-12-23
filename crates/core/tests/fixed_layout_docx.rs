@@ -336,14 +336,15 @@ fn empty_and_whitespace_runs_are_not_emitted() {
 }
 
 #[test]
-fn form_field_values_are_not_duplicated_over_the_background() {
-    // `with-forms.pdf` fills its widgets; their appearance streams are painted in
-    // the page picture, so emitting them as text would double every value.
+fn form_field_values_are_emitted_once_as_editable_text() {
+    // The appearance's borders stay in the picture, but its value must be real
+    // text — baking it into the picture makes it disappear from text extraction.
     let doc = Document::open(&fixture("with-forms.pdf")).unwrap();
     let xml = doc_xml(&doc.to_docx_fixed());
-    assert!(
-        !xml.contains("John Doe"),
-        "a widget value already painted in the page picture must not be emitted again"
+    assert_eq!(
+        count(&xml, "John Doe"),
+        1,
+        "a widget value must be emitted exactly once as editable text: {xml}"
     );
 }
 
@@ -566,6 +567,43 @@ fn the_flowing_export_is_untouched() {
     assert!(
         !xml.contains("<wp:anchor"),
         "to_docx must keep producing flowing paragraphs, not positioned drawings"
+    );
+}
+
+#[test]
+fn flowing_pdf_blocks_do_not_reflow_through_detected_columns() {
+    let block = gigapdf_core::model::Block {
+        kind: gigapdf_core::model::BlockKind::Paragraph(gigapdf_core::model::Paragraph {
+            style: gigapdf_core::model::ParagraphStyle {
+                indent_left_pt: 630.0,
+                ..Default::default()
+            },
+            runs: vec![gigapdf_core::model::Inline::Run(gigapdf_core::model::InlineRun {
+                text: "Branded content factory".to_string(),
+                ..Default::default()
+            })],
+            ..Default::default()
+        }),
+        paint_order: Some(0),
+        ..Default::default()
+    };
+    let mut section = gigapdf_core::model::Section {
+        pages: vec![gigapdf_core::model::Page {
+            blocks: vec![block],
+            absolute: false,
+        }],
+        ..Default::default()
+    };
+    section.geometry.column_count = 2;
+    let model = gigapdf_core::model::Document {
+        sections: vec![section],
+        ..Default::default()
+    };
+
+    let xml = doc_xml(&gigapdf_core::convert::export_model::docx_from_model(&model));
+    assert!(
+        !xml.contains("<w:cols"),
+        "PDF blocks already carry their horizontal position; a column flow moves and clips them: {xml}"
     );
 }
 

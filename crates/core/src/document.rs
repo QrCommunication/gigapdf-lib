@@ -8451,6 +8451,32 @@ impl Document {
         Ok((canvas.width, canvas.height, canvas.pixels))
     }
 
+    /// Background for the fixed-layout Office writers: page text and annotation
+    /// text are removed, while non-text annotation appearances remain. Their
+    /// decoded runs become editable overlays, so filled values stay extractable
+    /// without being painted twice.
+    pub(crate) fn render_page_fixed_background(
+        &self,
+        page_no: u32,
+        scale: f64,
+        widget_appearances: bool,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let media_box = self.read_media_box(self.page_dict(page_no)?);
+        let canvas = self.render_page_canvas_opts(
+            page_no,
+            media_box,
+            scale,
+            true,
+            &[],
+            widget_appearances,
+            None,
+            true,
+            true,
+            None,
+        )?;
+        Ok((canvas.width, canvas.height, canvas.pixels))
+    }
+
     /// Rasterize a page to a PNG at `scale`, **excluding the ops inside a baked
     /// marked-content span** named `marker` — and, when `skip_text` is true, the
     /// page's content-stream text too — in a **single** raster pass.

@@ -1072,10 +1072,18 @@ fn docx_sect_pr(section: &Section, hf: Option<&SectionHf>) -> String {
     // one text column. The model's `column_gap_pt` (when imported) restores the
     // authored gutter; absent, 720 twips (0.5″) approximates the standard
     // gutter between columns when the source PDF's gutter can't be measured.
+    // Reconstructed PDF blocks are the exception: their paragraph indents already
+    // carry their absolute horizontal positions. Sending them through a column
+    // flow moves them to another column and can clip them at the page edge.
     // Individual `column_widths_pt` re-emit as `<w:col w:w>` children with
     // `w:equalWidth="0"` (a non-uniform layout), and `column_separator` as
     // `w:sep="1"` — the symmetric inverse of the importer's `w:cols` read.
-    let cols = if geom.column_count > 1 {
+    let has_positioned_pdf_blocks = section
+        .pages
+        .iter()
+        .flat_map(|page| &page.blocks)
+        .any(|block| block.paint_order.is_some());
+    let cols = if geom.column_count > 1 && !has_positioned_pdf_blocks {
         let space = twips(geom.column_gap_pt.unwrap_or(36.0).max(0.0));
         let sep = if geom.column_separator {
             " w:sep=\"1\""
