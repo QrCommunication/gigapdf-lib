@@ -7,6 +7,32 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [Unreleased]
+
+### Fixed
+
+- **Two words that meet inside a cell stay two words.** A number that meets a
+  right-to-left word inside one cell is drawn so close that a reader of the
+  *rendered* sheet — a `pdftotext` extraction, an index, a diff — reads
+  `513637595תחילת` as a single word. No column width, indent, padding or
+  ordinary space separates the two runs; measured on the bulletin de paie, only
+  a wider one does (an en space leaves 35 glued tokens, an em space 29, an
+  ideographic space 13, a forced line break 7). The single space at a direction
+  boundary is therefore written as an ideographic space, in the render layout
+  only — a cell that does not mix directions is untouched, a gap the source
+  already left wide is left alone, and CSV is unaffected. Measured after a
+  LibreOffice render: bulletin de paie XLSX **73,0 % → 71,4 % → 86,6 %** of the
+  words (37 → 13 glued tokens, characters 100,0 % throughout), ODS 72,2 % →
+  71,7 % → **82,6 %**; teum-mass XLSX 84,1 % → 85,0 % → **86,0 %**, ODS 84,6 % →
+  85,5 % → **86,4 %**. The dossier d'inscription and pitch-deck workbooks are
+  byte-identical to the previous build.
+- **Measurement tools for the spreadsheet exports, under `tools/sheets/`**:
+  `glued_check.py` (does a glued token span two cells? must stay at zero),
+  `words_present.py` (is any source word absent from the render?),
+  `reader_check.py` (does LibreOffice itself, not poppler, read the words
+  apart?) and `absent_words.py` (how many source words are really absent, once
+  the tokens the source extraction itself glues are counted as held).
+
 ## [0.127.38] - 2026-12-23
 
 ### Added

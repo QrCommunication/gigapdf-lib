@@ -8757,7 +8757,10 @@ fn sheet_is_wider_than_a_page(sheet: &Sheet) -> bool {
 ///   instead of a narrow column;
 /// * the columns get explicit widths that fit the printable page, shared in
 ///   proportion to their content, each one at least wide enough for the widest
-///   number it holds (a number that does not fit is drawn as `###`).
+///   number it holds (a number that does not fit is drawn as `###`);
+/// * a direction boundary inside a cell gets a wide gap
+///   ([`separate_direction_runs`]), so the rendered sheet does not read two
+///   words as one.
 ///
 /// Native [`BlockKind::Sheet`] content keeps its own layout: this runs only on
 /// the per-page synthesis of a document that carries no spreadsheet of its own.
@@ -8793,6 +8796,9 @@ fn lay_out_sheet_for_render(sheet: &mut Sheet, prose_rows: &[usize]) {
         for cell in &mut row.cells {
             if cell.value != CellValue::Empty {
                 cell.wrap = true;
+            }
+            if let CellValue::Text(text) = &mut cell.value {
+                *text = separate_direction_runs(text);
             }
         }
     }
@@ -9357,6 +9363,58 @@ fn roman_ordinal(n: u32, upper: bool) -> String {
     } else {
         out
     }
+}
+
+/// Whether `ch` belongs to a right-to-left script.
+fn is_rtl_script(ch: char) -> bool {
+    matches!(ch,
+        '\u{0590}'..='\u{05FF}'   // Hebrew
+        | '\u{0600}'..='\u{06FF}' // Arabic
+        | '\u{0700}'..='\u{074F}' // Syriac
+        | '\u{0750}'..='\u{077F}' // Arabic supplement
+        | '\u{0780}'..='\u{07BF}' // Thaana
+        | '\u{07C0}'..='\u{07FF}' // N'Ko
+        | '\u{08A0}'..='\u{08FF}' // Arabic extended-A
+        | '\u{FB1D}'..='\u{FB4F}' // Hebrew presentation forms
+        | '\u{FB50}'..='\u{FDFF}' // Arabic presentation forms A
+        | '\u{FE70}'..='\u{FEFF}' // Arabic presentation forms B
+    )
+}
+
+/// Widen the gap a cell leaves where a left-to-right run meets a right-to-left
+/// one.
+///
+/// A cell is laid out as one line, and a number that meets a Hebrew word inside
+/// it is drawn so close that a reader of the *rendered* sheet — a `pdftotext`
+/// extraction, an index, a diff — reads `513637595תחילת` as a single word: no
+/// column width, indent, padding or ordinary space separates the two runs, only
+/// a wider one does. So the **single** space at a direction boundary becomes an
+/// ideographic space (a full em, laid out as a real space by every suite).
+///
+/// A cell that does not mix directions is returned unchanged, and a gap the
+/// source already left wide (two spaces or more) is left alone.
+fn separate_direction_runs(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch == ' '
+            && chars.get(index.wrapping_sub(1)) != Some(&' ')
+            && chars.get(index + 1) != Some(&' ')
+        {
+            let before = chars[..index].iter().rev().find(|c| !c.is_whitespace());
+            let after = chars[index + 1..].iter().find(|c| !c.is_whitespace());
+            if let (Some(before), Some(after)) = (before, after) {
+                let boundary = (before.is_ascii_alphanumeric() && is_rtl_script(*after))
+                    || (is_rtl_script(*before) && after.is_ascii_alphanumeric());
+                if boundary {
+                    out.push('\u{3000}');
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn push_sheet_text_row(sheet: &mut Sheet, text: String, bold: bool, prose_rows: &mut Vec<usize>) {
@@ -13917,6 +13975,73 @@ mod tests {
         assert!(
             width_pt >= 11.0 * 7.0,
             "the last column must hold RECOMMANDÉS on one line, got {width_pt} pt: {sheet}"
+        );
+    }
+
+    /// **Two words that meet inside a cell stay two words.** A number that
+    /// meets a right-to-left word inside one cell is drawn so close that a
+    /// reader of the rendered sheet — a `pdftotext` extraction, an index, a
+    /// diff — reads `513637595תחילת` as a single word. The gap at that
+    /// direction boundary is widened to a full em; a cell that does not mix
+    /// directions, and a gap the source already left wide, are untouched.
+    #[test]
+    fn a_direction_boundary_inside_a_cell_gets_a_wide_gap() {
+        let doc = |text: &str| Document {
+            sections: vec![Section {
+                pages: vec![Page {
+                    blocks: vec![Block {
+                        kind: BlockKind::Table(Table {
+                            rows: vec![Row {
+                                cells: vec![Cell {
+                                    blocks: vec![para(text)],
+                                    ..Cell::default()
+                                }],
+                                height: None,
+                                is_header: false,
+                            }],
+                            col_widths: vec![300.0],
+                            border: crate::model::BorderStyle::default(),
+                        }),
+                        ..Default::default()
+                    }],
+                    absolute: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cell_text = |text: &str| {
+            let bytes = xlsx_from_model(&doc(text));
+            let sheet =
+                String::from_utf8(entry(&bytes, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+            let start = sheet.find("<t>").expect("a text cell") + 3;
+            sheet[start..].split("</t>").next().unwrap().to_string()
+        };
+
+        assert_eq!(
+            cell_text("513637595 תחילת עבודה"),
+            "513637595\u{3000}תחילת עבודה",
+            "the number keeps a wide gap before the Hebrew word"
+        );
+        assert_eq!(
+            cell_text("תחילת עבודה 513637595"),
+            "תחילת עבודה\u{3000}513637595",
+            "and the other way round"
+        );
+        assert_eq!(
+            cell_text("total 12 345"),
+            "total 12 345",
+            "a cell that does not mix directions is untouched"
+        );
+        assert_eq!(
+            cell_text("שלום עולם"),
+            "שלום עולם",
+            "a right-to-left cell is untouched"
+        );
+        assert_eq!(
+            cell_text("513637595   תחילת"),
+            "513637595   תחילת",
+            "a gap the source already left wide is left alone"
         );
     }
 
