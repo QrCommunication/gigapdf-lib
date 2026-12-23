@@ -11552,8 +11552,10 @@ impl Document {
     /// flowing paragraphs and drops the page geometry.
     ///
     /// See [`crate::convert::export_fixed`] for what is placed, what is painted
-    /// into the picture instead (rotated / mirrored / translucent text, which no
-    /// Word text box can reproduce) and the knobs in
+    /// into the picture instead (mirrored / translucent text, and rotated text
+    /// at any angle but a quarter turn — LibreOffice draws the text of a rotated
+    /// shape unrotated, but it does turn a `wps:bodyPr@vert` box) and the knobs
+    /// in
     /// [`FixedLayoutOptions`](crate::convert::export_fixed::FixedLayoutOptions).
     pub fn to_docx_fixed(&self) -> Vec<u8> {
         crate::convert::export_fixed::docx_from_document(self, &Default::default())

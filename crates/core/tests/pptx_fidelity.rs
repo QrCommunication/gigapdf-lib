@@ -642,6 +642,32 @@ fn rotated_page_is_exported_in_the_displayed_frame() {
 }
 
 #[test]
+fn a_rotated_run_is_an_editable_rotated_box_not_picture_ink() {
+    // Measured on LibreOffice 26.8: Impress applies `a:xfrm@rot` to the shape
+    // *and* its text, so a rotated run stays editable text drawn rotated.
+    let content = "BT /F1 12 Tf 1 0 0 1 300 60 Tm 0 1 -1 0 300 60 Tm (Side) Tj ET";
+    let doc = Document::open(&one_page(content)).unwrap();
+    let blank = Document::open(&one_page("")).unwrap();
+    let pptx = doc.to_pptx_fixed();
+    let xml = slide_xml(&pptx, 1);
+    let side = text_boxes(&xml)
+        .into_iter()
+        .find(|b| b.runs[0].text == "Side")
+        .expect("the rotated run is an editable box");
+    assert_eq!(side.rot, 16_200_000, "90° CCW becomes 270° clockwise");
+    assert!(
+        !is_hidden(&xml, "Side").expect("the box exists"),
+        "a painted run sits on top of the background picture"
+    );
+    // The background picture must carry no ink of the run at all.
+    assert_eq!(
+        read_zip(&pptx)["ppt/media/bg1.png"],
+        read_zip(&blank.to_pptx_fixed())["ppt/media/bg1.png"],
+        "the rotated run must not be painted into the background picture"
+    );
+}
+
+#[test]
 fn background_is_one_picture_covering_the_page() {
     let doc = Document::open(&one_page(
         "0 0 1 rg 10 10 100 100 re f BT /F1 12 Tf 50 200 Td (Hi) Tj ET",

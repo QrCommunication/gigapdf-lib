@@ -23,6 +23,20 @@
 //!   the same law with the font's own line height). The exporter therefore
 //!   positions the frame's top from the source baseline and never relies on the
 //!   box's height.
+//! * **Rotation** — `draw:transform="rotate (θ)"` turns the frame **and its
+//!   text** by θ radians, counter-clockwise in the page's y-down space, **about
+//!   the page origin**: every point `p` of the frame's box (so `svg:x`/`svg:y`
+//!   included) lands on `(cos θ·p.x + sin θ·p.y, −sin θ·p.x + cos θ·p.y)`
+//!   (measured over a 16-angle sweep, 0/30/45/60/89/90/91/120/135/150/180/200/
+//!   240/270/300/330°, to ≤ 0.03 pt). A rotated frame therefore carries the
+//!   *pre-image* of its corner in `svg:x`/`svg:y`, and the exporter computes it
+//!   by rotating the corner the frame must land on backwards. `translate (…)`
+//!   and `matrix (…)` in the same attribute are **ignored** by LibreOffice.
+//! * **Rotation at the left page edge (Writer only)** — a rotated frame whose
+//!   box would cross `x < 0` is re-anchored by Writer by exactly the overshoot
+//!   (measured twice: −112.13 pt and −94.98 pt overshoots became +112.13 and
+//!   +94.98 pt shifts). Impress does not. Such a fragment stays painted into
+//!   the picture instead, which keeps the page 1:1.
 //! * **Insets** — a Writer text frame has none, but Impress applies its
 //!   defaults (0.25 cm left/right, 0.125 cm top/bottom). `fo:padding="0pt"`
 //!   alone does **not** zero them; only the four `fo:padding-*` attributes do,
@@ -73,7 +87,7 @@ use std::collections::BTreeMap;
 
 use super::export_fixed::{
     build_face_programs, collect_pages, quad_of, FaceProgram, FixedLayoutOptions, Fragment, Frame,
-    Page,
+    Page, RotatedText,
 };
 use crate::convert::zip::ZipWriter;
 use crate::document::Document;
@@ -222,13 +236,19 @@ struct Placed {
     force_ltr: bool,
     /// Lay the paragraph out right-to-left (logical order, no override).
     right_to_left: bool,
-    /// Frame left edge — the fragment's pen origin.
+    /// Frame left edge — the fragment's pen origin, **in the frame's own
+    /// (un-rotated) coordinate system**: the frame's top-left corner once the
+    /// rotation is applied.
     x: f64,
     /// Frame top edge, placed so the first line's baseline lands on the source
     /// baseline: `top = baseline − (line_height − descent · size)`.
     y: f64,
     w: f64,
     h: f64,
+    /// The frame's rotation in the displayed frame: clockwise degrees, `0` for
+    /// upright text. LibreOffice turns the frame *and* its text by
+    /// `draw:transform="rotate (…)"`.
+    rotation_deg: f64,
     /// Font size in points (the engine's effective size, never rounded: ODF
     /// carries a real length, unlike `w:sz`'s half-points).
     size: f64,
@@ -435,6 +455,11 @@ fn directional_chunks(text: &str) -> Vec<(String, bool)> {
 fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<Placed> {
     let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
     let (ox, oy) = frame.point(quad.origin.0, quad.origin.1);
+    // The fragment's baseline direction and glyph "up" axis in the displayed
+    // frame (y down): a rotated frame is the upright one turned by `angle`.
+    let (dx, dy) = frame.direction(quad.dir.0, quad.dir.1);
+    let (ux, uy) = (dy, -dx);
+    let angle = dy.atan2(dx); // clockwise in the y-down displayed frame
 
     let size = fragment.size.max(0.5);
     let (ascent, descent, gap) = match face {
@@ -497,13 +522,20 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<
     // so covering it costs nothing but a slightly wider box.
     let w = (advance + guard).max(natural.unwrap_or(0.0) + 1.0).max(1.0);
     let h = line_height.max(quad.height).max(1.0) + 1.0;
-    let y = oy - (line_height - descent * size);
+    // The frame's top edge sits `below` above the baseline, along the glyph "up"
+    // axis; a rotated frame's corner is that point pushed back along the
+    // baseline for a right-aligned paragraph.
+    let below = line_height - descent * size;
 
     // A right-to-left paragraph is right-aligned inside its frame, so the
     // frame's right edge — not its left edge — has to land on the fragment's
     // right edge: the wrap guard would otherwise shift the text.
     let right_aligned = fragment.direction == Direction::Rtl && !fragment.force_ltr;
-    let x = if right_aligned { ox - (w - advance) } else { ox };
+    let along = if right_aligned { -(w - advance) } else { 0.0 };
+    let corner = |offset: f64| (ox + ux * below + dx * (offset + along), oy + uy * below + dy * (offset + along));
+
+    let (x, y) = corner(0.0);
+    let rotation_deg = angle.to_degrees();
 
     let single = Placed {
         text: fragment.text.clone(),
@@ -513,6 +545,7 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<
         y,
         w,
         h,
+        rotation_deg,
         size,
         line_height,
         text_scale,
@@ -557,16 +590,18 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<
         .map(|(((text, rtl), offset), chunk_advance)| {
             let chunk_advance = chunk_advance.max(0.0);
             let chunk_guard = if complex { chunk_advance + 10.0 } else { (chunk_advance * 0.02).max(1.0) };
+            let (x, y) = corner(offset);
             Placed {
                 // A chunk of punctuation, digits or Latin letters needs no
                 // override: LibreOffice already sets it left-to-right.
                 force_ltr: rtl,
                 right_to_left: false,
                 text,
-                x: ox + offset,
+                x,
                 y,
                 w: (chunk_advance + chunk_guard).max(1.0),
                 h,
+                rotation_deg,
                 size,
                 line_height,
                 text_scale,
@@ -729,7 +764,17 @@ fn master_of<'m>(masters: &'m [Master], frame: &Frame) -> &'m Master {
 }
 
 fn build(doc: &Document, options: &FixedLayoutOptions, kind: Kind) -> Vec<u8> {
-    let pages = collect_pages(doc, options);
+    let pages = collect_pages(
+        doc,
+        options,
+        match kind {
+            // Writer re-anchors a rotated frame whose box crosses the left page
+            // edge (measured), so such a frame stays painted into the picture.
+            Kind::Odt => RotatedText::AnyExceptLeftEdge,
+            // Impress applies the rotation as written.
+            Kind::Odp => RotatedText::Any,
+        },
+    );
     let (faces, face_of) = build_face_programs(doc, &pages);
     let masters = masters_for(&pages);
 
@@ -755,6 +800,7 @@ fn build(doc: &Document, options: &FixedLayoutOptions, kind: Kind) -> Vec<u8> {
                 0.0,
                 page.frame.width,
                 page.frame.height,
+                0.0,
                 &format!(
                     "<draw:image xlink:href=\"{href}\" xlink:type=\"simple\" \
 xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>"
@@ -788,6 +834,7 @@ xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>"
                     placed.y,
                     placed.w,
                     placed.h,
+                    placed.rotation_deg,
                     &format!(
                         "<draw:text-box><text:p text:style-name=\"{para}\">{text}</text:p></draw:text-box>"
                     ),
@@ -865,6 +912,13 @@ style:print-orientation=\"{orientation}\"/></style:page-layout>",
 
 /// One `draw:frame`, anchored to its page in an ODT body and laid out on its
 /// slide in an ODP one.
+///
+/// A rotated frame carries `draw:transform="rotate (θ)"` — LibreOffice turns
+/// the frame **and its text** by θ, counter-clockwise in the page's y-down
+/// space, about the **page origin** (measured: the shape's own `svg:x`/`svg:y`
+/// are the pre-image of that rotation). `x`/`y` are therefore the corner the
+/// frame's top-left lands on once rotated, and the pre-image is the inverse
+/// rotation of that corner.
 #[allow(clippy::too_many_arguments)]
 fn frame(
     kind: Kind,
@@ -875,6 +929,7 @@ fn frame(
     y: f64,
     w: f64,
     h: f64,
+    rotation_deg: f64,
     inner: &str,
 ) -> String {
     let mut attrs = format!("draw:style-name=\"{style}\" draw:name=\"{name}\"");
@@ -885,11 +940,19 @@ fn frame(
             " text:anchor-type=\"page\" text:anchor-page-number=\"{page_no}\""
         ));
     }
+    let (px, py) = if rotation_deg.abs() < 0.01 {
+        (x, y)
+    } else {
+        let theta = -rotation_deg.to_radians();
+        let (sin, cos) = theta.sin_cos();
+        attrs.push_str(&format!(" draw:transform=\"rotate ({theta:.6})\""));
+        (cos * x - sin * y, sin * x + cos * y)
+    };
     format!(
         "<draw:frame {attrs} svg:x=\"{}pt\" svg:y=\"{}pt\" svg:width=\"{}pt\" svg:height=\"{}pt\">\
 {inner}</draw:frame>",
-        num(x),
-        num(y),
+        num(px),
+        num(py),
         num(w),
         num(h)
     )

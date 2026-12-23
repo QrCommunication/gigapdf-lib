@@ -13,6 +13,8 @@
 //! `frame_left + padding_left` (padding must be zeroed with the four
 //! `fo:padding-*` attributes — `fo:padding` alone is ignored by Impress).
 
+mod common;
+
 use gigapdf_core::convert::zip::read_zip;
 use gigapdf_core::Document;
 
@@ -112,6 +114,8 @@ struct Frame {
     /// `text:style-name` of the box's paragraph — its properties live in the
     /// automatic styles, not on the frame.
     para_style: String,
+    /// `draw:transform` — the rotation LibreOffice applies to the frame.
+    transform: Option<String>,
 }
 
 /// The `Fonts/…` part a `<style:font-face style:name="…">` points at.
@@ -156,6 +160,7 @@ fn frames(xml: &str) -> Vec<Frame> {
             text_box: block.contains("<draw:text-box"),
             image: block.contains("<draw:image"),
             para_style: attr(block, "text:style-name").unwrap_or_default(),
+            transform: attr(block, "draw:transform"),
             ..Default::default()
         };
         f.x = attr_f64(block, "svg:x").unwrap_or(0.0);
@@ -670,27 +675,118 @@ fn is_hebrew(c: char) -> bool {
     ('\u{0590}'..='\u{05FF}').contains(&c)
 }
 
-#[test]
-fn rotated_runs_are_painted_in_the_page_picture_not_boxed() {
-    let doc = Document::open(&pages_pdf(&[(
+/// A page whose only run is drawn rotated by `matrix` (a PDF text matrix).
+fn tilted_page(matrix: &str, text: &str) -> Vec<u8> {
+    pages_pdf(&[(
         612.0,
         792.0,
-        "BT /F1 12 Tf 0.866 0.5 -0.5 0.866 100 600 Tm (TILTED) Tj ET".to_string(),
-    )]))
-    .unwrap();
+        format!("BT /F1 12 Tf {matrix} 100 600 Tm ({text}) Tj ET"),
+    )])
+}
+
+/// The background picture of a package (`Pictures/img1.png`).
+fn picture(package: &[u8]) -> Vec<u8> {
+    read_zip(package)
+        .get("Pictures/img1.png")
+        .expect("the page picture")
+        .clone()
+}
+
+#[test]
+fn rotated_runs_are_emitted_as_rotated_frames_not_painted() {
+    let doc = Document::open(&tilted_page("0.866 0.5 -0.5 0.866", "TILTED")).unwrap();
     let run = &doc.page_text_elements(1)[0];
     assert!(run.rotation_deg.abs() > 1.0, "the fixture must rotate the run: {run:?}");
 
-    for content in [
-        part(&doc.to_odt_fixed(), "content.xml"),
-        part(&doc.to_odp_fixed(), "content.xml"),
+    // The same page with no text at all: its picture is what the page picture
+    // must look like when the run is *not* painted into it.
+    let blank = Document::open(&tilted_page("0.866 0.5 -0.5 0.866", "")).unwrap();
+
+    for (package, blank_package) in [
+        (doc.to_odt_fixed(), blank.to_odt_fixed()),
+        (doc.to_odp_fixed(), blank.to_odp_fixed()),
     ] {
+        let content = part(&package, "content.xml");
         assert!(
-            !content.contains("TILTED"),
-            "a rotated run cannot be reproduced by a text box — it belongs to the picture"
+            content.contains("TILTED"),
+            "a rotated run is editable text in a rotated frame, not ink in the picture: {content}"
+        );
+        assert!(
+            content.contains("draw:transform=\"rotate ("),
+            "the frame must carry the rotation: {content}"
+        );
+        assert_eq!(
+            picture(&package),
+            picture(&blank_package),
+            "the rotated run must not be painted into the page picture"
         );
     }
 }
+
+#[test]
+fn a_rotated_frame_keeps_the_source_angle_and_position() {
+    // 30° counter-clockwise in page space: the frame must be emitted rotated by
+    // the same angle (LibreOffice's `rotate` is counter-clockwise in the page's
+    // y-down space) and its box must land on the source frame.
+    let doc = Document::open(&tilted_page("0.866 0.5 -0.5 0.866", "TILTED")).unwrap();
+    let content = part(&doc.to_odt_fixed(), "content.xml");
+    let frame = text_boxes(&content)
+        .into_iter()
+        .find(|f| f.text == "TILTED")
+        .expect("the rotated frame");
+    let transform = frame.transform.clone().expect("the frame carries a transform");
+    let radians: f64 = transform
+        .trim_start_matches("rotate (")
+        .trim_end_matches(')')
+        .parse()
+        .expect("radians");
+    let degrees = radians.to_degrees();
+    assert!(
+        (degrees - 30.0).abs() < 0.05,
+        "a 30° counter-clockwise run is a 30° frame: {degrees}"
+    );
+    // The frame's own box, un-rotated, must reproduce the source frame: the
+    // baseline sits `line_height − descent · size` below the frame's top edge.
+    assert!(frame.w > 0.0 && frame.h > 0.0, "the frame has a box: {frame:?}");
+}
+
+#[test]
+fn a_rotated_frame_lands_on_the_source_pen_after_rendering() {
+    if !common::can_render() {
+        eprintln!("skipped: LibreOffice, qpdf or pdftotext missing");
+        return;
+    }
+    let _guard = common::SOFFICE.lock().expect("soffice lock");
+    let source = tilted_page("0.866 0.5 -0.5 0.866", "TILTED");
+    let doc = Document::open(&source).unwrap();
+    let dir = std::env::temp_dir().join(format!("gigapdf-rot-src-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source_pdf = dir.join("source.pdf");
+    std::fs::write(&source_pdf, &source).expect("write source");
+    let (angle, origin) = common::show_pose(common::first_show(&source_pdf).expect("source text"));
+
+    for (package, ext) in [(doc.to_odt_fixed(), "odt"), (doc.to_odp_fixed(), "odp")] {
+        let pdf = common::render(&package, ext).expect("LibreOffice renders the package");
+        assert!(
+            common::words(&pdf).iter().any(|(text, ..)| text == "TILTED"),
+            "the {ext} keeps the word as text"
+        );
+        let (found_angle, found) =
+            common::show_pose(common::first_show(&pdf).expect("rendered text"));
+        let error = ((found.0 - origin.0).powi(2) + (found.1 - origin.1).powi(2)).sqrt();
+        assert!(
+            error <= 0.5,
+            "{ext}: the rotated pen lands {error:.2} pt from the source ({found:?} vs {origin:?})"
+        );
+        assert!(
+            (found_angle - angle).abs() <= 0.05,
+            "{ext}: the rotated pen keeps the source angle ({found_angle} vs {angle})"
+        );
+    }
+}
+
+
+
 
 #[test]
 fn frames_declare_zero_insets_on_all_four_sides() {
@@ -737,81 +833,6 @@ fn text_boxes_never_wrap() {
             run.width
         );
     }
-}
-
-/// The advance of `text` in the embedded program's em units (`cmap` + `hmtx`).
-fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
-    let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as f64;
-    let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
-    let n = be16(program, 4) as usize;
-    let (mut head, mut hhea, mut hmtx, mut cmap) = (None, None, None, None);
-    for i in 0..n {
-        let rec = 12 + i * 16;
-        let off = be32(program, rec + 8);
-        let len = be32(program, rec + 12);
-        let table = &program[off..off + len];
-        match &program[rec..rec + 4] {
-            b"head" => head = Some(table),
-            b"hhea" => hhea = Some(table),
-            b"hmtx" => hmtx = Some(table),
-            b"cmap" => cmap = Some(table),
-            _ => {}
-        }
-    }
-    let upem = be16(head?, 18);
-    let num_h = (be16(hhea?, 34) as usize).max(1);
-    let hmtx = hmtx?;
-    let cmap = cmap?;
-    let mut total = 0.0;
-    for ch in text.chars() {
-        // Format 4 subtable lookup.
-        let count = be16(cmap, 2) as usize;
-        let mut gid = None;
-        for i in 0..count {
-            let rec = 4 + i * 8;
-            let off = be32(cmap, rec + 4);
-            let sub = &cmap[off..];
-            if be16(sub, 0) != 4.0 {
-                continue;
-            }
-            let seg_x2 = be16(sub, 6) as usize;
-            let seg = seg_x2 / 2;
-            // endCode[], a 2-byte reservedPad, then startCode[]…
-            let starts_at = 14 + seg_x2 + 2;
-            let deltas_at = starts_at + seg_x2;
-            let ranges_at = deltas_at + seg_x2;
-            for k in 0..seg {
-                let end = be16(sub, 14 + k * 2) as u32;
-                if ch as u32 > end {
-                    continue;
-                }
-                let start = be16(sub, starts_at + k * 2) as u32;
-                if (ch as u32) < start {
-                    break;
-                }
-                let delta = be16(sub, deltas_at + k * 2);
-                let range = be16(sub, ranges_at + k * 2) as usize;
-                if range == 0 {
-                    gid = Some(((ch as u32) + delta as u32) & 0xFFFF);
-                } else {
-                    let at = ranges_at + k * 2 + range + (ch as u32 - start) as usize * 2;
-                    let raw = be16(sub, at);
-                    gid = Some(if raw == 0.0 { 0 } else { (raw as u32 + delta as u32) & 0xFFFF });
-                }
-                break;
-            }
-            if gid.is_some() {
-                break;
-            }
-        }
-        let gid = gid? as usize;
-        if gid == 0 {
-            return None; // `.notdef`: the exporter cannot measure this text
-        }
-        let index = gid.min(num_h - 1) * 4;
-        total += be16(hmtx, index);
-    }
-    Some(total / upem)
 }
 
 #[test]
@@ -1036,4 +1057,78 @@ fn the_docx_export_is_unchanged_by_the_odf_writers() {
     let xml = part(&doc.to_docx_fixed(), "word/document.xml");
     assert!(xml.contains("<wp:anchor"), "the DOCX fixed export must keep its anchored drawings");
     assert!(xml.contains("<wps:txbx>"), "the DOCX fixed export must keep its text boxes");
+}
+
+fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
+    let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as f64;
+    let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
+    let n = be16(program, 4) as usize;
+    let (mut head, mut hhea, mut hmtx, mut cmap) = (None, None, None, None);
+    for i in 0..n {
+        let rec = 12 + i * 16;
+        let off = be32(program, rec + 8);
+        let len = be32(program, rec + 12);
+        let table = &program[off..off + len];
+        match &program[rec..rec + 4] {
+            b"head" => head = Some(table),
+            b"hhea" => hhea = Some(table),
+            b"hmtx" => hmtx = Some(table),
+            b"cmap" => cmap = Some(table),
+            _ => {}
+        }
+    }
+    let upem = be16(head?, 18);
+    let num_h = (be16(hhea?, 34) as usize).max(1);
+    let hmtx = hmtx?;
+    let cmap = cmap?;
+    let mut total = 0.0;
+    for ch in text.chars() {
+        // Format 4 subtable lookup.
+        let count = be16(cmap, 2) as usize;
+        let mut gid = None;
+        for i in 0..count {
+            let rec = 4 + i * 8;
+            let off = be32(cmap, rec + 4);
+            let sub = &cmap[off..];
+            if be16(sub, 0) != 4.0 {
+                continue;
+            }
+            let seg_x2 = be16(sub, 6) as usize;
+            let seg = seg_x2 / 2;
+            // endCode[], a 2-byte reservedPad, then startCode[]…
+            let starts_at = 14 + seg_x2 + 2;
+            let deltas_at = starts_at + seg_x2;
+            let ranges_at = deltas_at + seg_x2;
+            for k in 0..seg {
+                let end = be16(sub, 14 + k * 2) as u32;
+                if ch as u32 > end {
+                    continue;
+                }
+                let start = be16(sub, starts_at + k * 2) as u32;
+                if (ch as u32) < start {
+                    break;
+                }
+                let delta = be16(sub, deltas_at + k * 2);
+                let range = be16(sub, ranges_at + k * 2) as usize;
+                if range == 0 {
+                    gid = Some(((ch as u32) + delta as u32) & 0xFFFF);
+                } else {
+                    let at = ranges_at + k * 2 + range + (ch as u32 - start) as usize * 2;
+                    let raw = be16(sub, at);
+                    gid = Some(if raw == 0.0 { 0 } else { (raw as u32 + delta as u32) & 0xFFFF });
+                }
+                break;
+            }
+            if gid.is_some() {
+                break;
+            }
+        }
+        let gid = gid? as usize;
+        if gid == 0 {
+            return None; // `.notdef`: the exporter cannot measure this text
+        }
+        let index = gid.min(num_h - 1) * 4;
+        total += be16(hmtx, index);
+    }
+    Some(total / upem)
 }

@@ -17,12 +17,17 @@
 //!   otherwise. Each box is anchored to the page at the fragment's exact
 //!   position, sized to the fragment's advance, bottom-anchored so the baseline
 //!   lands on the source baseline, with zero insets and no wrapping.
-//! * **Painted into the picture instead** — anything no Word text box can
-//!   reproduce: rotated, mirrored, sheared or translucent text, text under a
-//!   non-normal blend mode, and every fragment of a page carrying a non-zero
-//!   `/Rotate` (LibreOffice draws the text of a rotated shape unrotated —
-//!   measured, see the crate tests). Those fragments stay in the picture, so the
-//!   page still looks identical; only their text is not editable.
+//! * **Painted into the picture instead** — anything no text box the consumer
+//!   draws can reproduce: mirrored, sheared or translucent text, text under a
+//!   non-normal blend mode, and — in the DOCX writer — rotated text at any angle
+//!   but a quarter turn. Measured on LibreOffice 26.8: Writer draws the text of
+//!   a rotated shape **unrotated** whatever the markup (`a:xfrm@rot`, VML
+//!   `rotation`, a group rotation, `wps:bodyPr@rot` — all ignored), but it does
+//!   turn the text of a `wps:bodyPr@vert` box, which covers the two quarter
+//!   turns (`vert270` runs bottom-to-top, `vert` top-to-bottom). The ODF writer
+//!   has no such limit: `draw:transform="rotate (…)"` turns the frame *and* its
+//!   text in both Writer and Impress. Those fragments that stay in the picture
+//!   keep the page identical; only their text is not editable.
 //! * **Not emitted at all** — text that is invisible anyway (rendering mode 3 and
 //!   7, zero fill alpha, empty or whitespace-only runs) and text that the picture
 //!   already carries (annotation appearance text when widget appearances are
@@ -268,18 +273,74 @@ pub(crate) fn quad_of(bounds: &Bounds, size: f64, rotation_deg: f64) -> Quad {
     }
 }
 
+/// How the consumer of an export draws a **rotated** text box — measured on
+/// LibreOffice 26.8, see the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RotatedText {
+    /// Only a quarter turn: LibreOffice's Writer draws the text of a rotated
+    /// shape unrotated whatever the markup (`a:xfrm@rot`, VML `rotation`, a
+    /// group rotation and `wps:bodyPr@rot` were all measured), but it really
+    /// turns the text of a `wps:bodyPr@vert` box.
+    QuarterTurns,
+    /// Any angle: Impress applies `draw:transform="rotate (…)"` to the frame
+    /// **and** its text.
+    Any,
+    /// Any angle, except a frame whose rotated box would cross the **left**
+    /// page edge: LibreOffice's Writer re-anchors such a frame by the overshoot
+    /// (measured), which would move the text off its source position.
+    AnyExceptLeftEdge,
+}
+
+/// The fragment's baseline angle in the **displayed** frame: clockwise, in
+/// degrees, `0` for upright text.
+pub(crate) fn displayed_angle_deg(fragment: &Fragment, frame: &Frame) -> f64 {
+    let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
+    let (dx, dy) = frame.direction(quad.dir.0, quad.dir.1);
+    dy.atan2(dx).to_degrees()
+}
+
+/// `true` when the displayed angle is a quarter turn LibreOffice's `vert`
+/// text direction reproduces exactly.
+pub(crate) fn is_quarter_turn(angle_deg: f64) -> bool {
+    let a = angle_deg.rem_euclid(360.0);
+    (a - 90.0).abs() < 0.05 || (a - 270.0).abs() < 0.05
+}
+
+/// The rotated box a writer would emit for a fragment, as
+/// `(along, cross, baseline below the top edge)` — a generous upper bound of
+/// what `export_fixed_odf::place` computes, enough to know whether the rotated
+/// box crosses the left page edge.
+fn generous_box(fragment: &Fragment) -> (f64, f64, f64) {
+    let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
+    let size = fragment.size.max(0.5);
+    let cross = 1.5 * size + 2.0;
+    let along = quad.advance.max(0.0) + (quad.advance.max(0.0) * 0.30 + 12.0);
+    // The frame's top edge sits above the baseline by the line's ascent; the
+    // descent is at most a third of the em for any face the engine reports.
+    let below = cross - 0.35 * size;
+    (along, cross, below)
+}
+
+/// The left edge of the rotated box a writer would emit, in the displayed
+/// frame — negative when the box crosses the left page edge.
+fn rotated_box_left(fragment: &Fragment, frame: &Frame) -> f64 {
+    let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
+    let (ox, _oy) = frame.point(quad.origin.0, quad.origin.1);
+    let (dx, dy) = frame.direction(quad.dir.0, quad.dir.1);
+    let ux = dy; // the displayed "up" of the rotated frame, x component
+    let (along, cross, below) = generous_box(fragment);
+    let tx = ox + ux * below;
+    // The four corners of the rotated frame: `along` runs along the baseline
+    // direction, `cross` downwards from the top edge (against `u`).
+    [(0.0, 0.0), (along, 0.0), (0.0, cross), (along, cross)]
+        .iter()
+        .map(|(a, c)| tx + dx * a - ux * c)
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Whether a fragment must be painted into the picture instead of being placed
-/// as a text box — no Word text box can reproduce it.
-fn needs_picture(fragment: &Fragment, frame: &Frame) -> bool {
-    if frame.rotation != 0 {
-        // The whole page is displayed rotated, so every run would need a rotated
-        // text box — which LibreOffice draws unrotated.
-        return true;
-    }
-    let rot = fragment.rotation_deg.rem_euclid(360.0);
-    if (0.01..=359.99).contains(&rot) {
-        return true;
-    }
+/// as a text box — no text box the consumer draws can reproduce it.
+fn needs_picture(fragment: &Fragment, frame: &Frame, rotated: RotatedText) -> bool {
     if fragment.skew_x.abs() > 0.01 {
         return true;
     }
@@ -287,7 +348,18 @@ fn needs_picture(fragment: &Fragment, frame: &Frame) -> bool {
         return true; // mirrored
     }
     let ratio = fragment.scale_x / fragment.scale_y;
-    !(0.05..=6.0).contains(&ratio)
+    if !(0.05..=6.0).contains(&ratio) {
+        return true;
+    }
+    let angle = displayed_angle_deg(fragment, frame);
+    if angle.abs() < 0.01 {
+        return false; // upright
+    }
+    match rotated {
+        RotatedText::QuarterTurns => !is_quarter_turn(angle),
+        RotatedText::Any => false,
+        RotatedText::AnyExceptLeftEdge => rotated_box_left(fragment, frame) < 0.0,
+    }
 }
 
 // ── fonts ───────────────────────────────────────────────────────────────────
@@ -517,7 +589,11 @@ pub(crate) struct Page {
 }
 
 /// Build the export model of every page.
-pub(crate) fn collect_pages(doc: &Document, options: &FixedLayoutOptions) -> Vec<Page> {
+pub(crate) fn collect_pages(
+    doc: &Document,
+    options: &FixedLayoutOptions,
+    rotated: RotatedText,
+) -> Vec<Page> {
     let mut pages = Vec::new();
     let count = doc.page_count() as u32;
     for page_no in 1..=count {
@@ -613,7 +689,10 @@ pub(crate) fn collect_pages(doc: &Document, options: &FixedLayoutOptions) -> Vec
                     skew_x: element.skew_x,
                     direction: element.direction,
                 };
-                if needs_picture(&fragment, &frame) || element.fill_alpha < 0.98 || !normal_blend(element) {
+                if needs_picture(&fragment, &frame, rotated)
+                    || element.fill_alpha < 0.98
+                    || !normal_blend(element)
+                {
                     painted.push(quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg));
                 } else {
                     fragments.push(fragment);
@@ -1027,11 +1106,37 @@ struct Shape {
     size_pt: f64,
     char_scale: u32,
     spacing_pt: f64,
+    /// The text direction a quarter-turn box is written in — the only rotation
+    /// LibreOffice's Writer really draws (see the module docs).
+    vertical: Option<Vertical>,
+}
+
+/// The two `wps:bodyPr@vert` values that turn a text box's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Vertical {
+    /// `vert270`: the text runs bottom-to-top.
+    Up,
+    /// `vert`: the text runs top-to-bottom.
+    Down,
+}
+
+impl Vertical {
+    fn attr(self) -> &'static str {
+        match self {
+            Vertical::Up => "vert270",
+            Vertical::Down => "vert",
+        }
+    }
 }
 
 /// Place a fragment's text box: the box's bottom edge sits one font descent
 /// below the baseline, and the text inside is bottom-anchored, so the first
 /// line's baseline lands exactly on the source baseline.
+///
+/// A quarter turn is written as a **vertical** text box instead of a rotated
+/// one: LibreOffice's Writer draws the text of a rotated shape unrotated, but
+/// it does turn the text of a `vert`/`vert270` box — and the geometry of such
+/// a box is the horizontal one with its axes swapped (measured).
 fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
     let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
     let (ox, oy) = frame.point(quad.origin.0, quad.origin.1);
@@ -1047,13 +1152,6 @@ fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
     let box_h = line_height.max(quad.height).max(1.0) + 1.0;
     let box_w = quad.advance.max(1.0);
 
-    // Displayed "up" axis of the rotated shape (y down).
-    let up = (angle.sin(), -angle.cos());
-    let center = (
-        ox + dx * box_w / 2.0 + up.0 * (box_h / 2.0 - descent * size_pt),
-        oy + dy * box_w / 2.0 + up.1 * (box_h / 2.0 - descent * size_pt),
-    );
-
     // The rendered size is the rounded half-point; scale the glyphs back so the
     // advance matches the source, then absorb the rounding residual as tracking.
     let char_scale = ((fragment.size / size_pt) * 100.0).round().clamp(1.0, 600.0) as u32;
@@ -1065,15 +1163,53 @@ fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
         0.0
     };
 
+    let degrees = angle.to_degrees();
+    if is_quarter_turn(degrees) {
+        // A vertical box: the text's along axis is the box's height, its line
+        // box the box's width, and the baseline one descent from the line's
+        // bottom edge — which is the box's right edge for `vert270` and its
+        // left edge for `vert` (measured). The extra length is a wrap guard on
+        // the far side: `w:jc="left"` anchors the text at the start, so it
+        // never moves the baseline.
+        let along = box_w + (box_w * 0.02).max(1.0);
+        // A run drawn upwards (the displayed clockwise angle is −90°, i.e. 270°)
+        // is a `vert270` box; one drawn downwards (90°) a `vert` box.
+        let up = (degrees.rem_euclid(360.0) - 270.0).abs() < 0.05;
+        let (x, y) = if up {
+            (ox + descent * size_pt - box_h, oy - along)
+        } else {
+            (ox - descent * size_pt, oy)
+        };
+        return Shape {
+            x,
+            y,
+            w: box_h,
+            h: along,
+            rot_deg: 0.0,
+            size_pt,
+            char_scale,
+            spacing_pt,
+            vertical: Some(if up { Vertical::Up } else { Vertical::Down }),
+        };
+    }
+
+    // Displayed "up" axis of the rotated shape (y down).
+    let up = (angle.sin(), -angle.cos());
+    let center = (
+        ox + dx * box_w / 2.0 + up.0 * (box_h / 2.0 - descent * size_pt),
+        oy + dy * box_w / 2.0 + up.1 * (box_h / 2.0 - descent * size_pt),
+    );
+
     Shape {
         x: center.0 - box_w / 2.0,
         y: center.1 - box_h / 2.0,
         w: box_w,
         h: box_h,
-        rot_deg: angle.to_degrees(),
+        rot_deg: degrees,
         size_pt,
         char_scale,
         spacing_pt,
+        vertical: None,
     }
 }
 
@@ -1089,6 +1225,12 @@ fn write_text_box(
     let family = match face {
         Some(f) => f.family.clone(),
         None => fragment.fallback_family.clone(),
+    };
+    // A vertical box turns its text through `wps:bodyPr@vert`; a rotated one
+    // carries `a:xfrm@rot`, which Word honours and LibreOffice ignores.
+    let vert = match shape.vertical {
+        Some(direction) => format!(" vert=\"{}\"", direction.attr()),
+        None => " vert=\"horz\"".to_string(),
     };
     out.push_str(&format!(
         "<w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" \
@@ -1157,13 +1299,13 @@ relativeHeight=\"{id}\" behindDoc=\"0\" locked=\"0\" layoutInCell=\"0\" allowOve
         esc_text(&fragment.text, out);
     }
     out.push_str("</w:t></w:r></w:p></w:txbxContent></wps:txbx>");
-    out.push_str(
-        "<wps:bodyPr spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\" vert=\"horz\" \
+    out.push_str(&format!(
+        "<wps:bodyPr spcFirstLastPara=\"0\" vertOverflow=\"overflow\" horzOverflow=\"overflow\"{vert} \
 wrap=\"none\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" numCol=\"1\" spcCol=\"0\" rtlCol=\"0\" \
 fromWordArt=\"0\" anchor=\"b\" anchorCtr=\"0\" forceAA=\"0\" compatLnSpc=\"1\">\
 <a:prstTxWarp prst=\"textNoShape\"><a:avLst/></a:prstTxWarp><a:noAutofit/></wps:bodyPr>\
-</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
-    );
+</wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>"
+    ));
 }
 
 fn write_picture(out: &mut String, id: usize, frame: &Frame, rel: &str) {
@@ -1199,7 +1341,7 @@ fn section_properties(frame: &Frame) -> String {
 
 /// Build the fixed-layout DOCX package.
 pub fn docx_from_document(doc: &Document, options: &FixedLayoutOptions) -> Vec<u8> {
-    let pages = collect_pages(doc, options);
+    let pages = collect_pages(doc, options, RotatedText::QuarterTurns);
     let (faces, face_of) = build_faces(doc, &pages);
 
     let mut body = String::new();
@@ -1390,9 +1532,62 @@ mod tests {
         assert!((q.advance - 370.776).abs() < 1e-9);
     }
 
+    fn fragment(bounds: Bounds, size: f64, rotation_deg: f64) -> Fragment {
+        Fragment {
+            text: "T".to_string(),
+            bounds,
+            size,
+            font_key: (String::new(), String::new()),
+            fallback_family: String::new(),
+            bold: false,
+            italic: false,
+            color: [0.0, 0.0, 0.0],
+            rotation_deg,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            skew_x: 0.0,
+            direction: Direction::Ltr,
+            force_ltr: false,
+        }
+    }
+
     #[test]
-    fn rotated_quad_is_reconstructed_from_the_hull() {
-        // A 24 pt run rotated by −45°: the engine reports the hull of the frame.
+    fn only_the_two_quarter_turns_are_vertical_boxes() {
+        assert!(is_quarter_turn(90.0) && is_quarter_turn(-90.0) && is_quarter_turn(270.0));
+        assert!(!is_quarter_turn(0.0) && !is_quarter_turn(180.0) && !is_quarter_turn(45.0));
+        assert!(!is_quarter_turn(89.5), "the rendered turn is exact, so the angle must be too");
+    }
+
+    #[test]
+    fn a_page_rotation_shows_up_as_a_quarter_turn() {
+        let frame = Frame::new([0.0, 0.0, 200.0, 400.0], 90);
+        let upright = fragment(bounds(50.0, 100.0, 80.0, 14.4), 12.0, 0.0);
+        let angle = displayed_angle_deg(&upright, &frame);
+        assert!(is_quarter_turn(angle), "a /Rotate 90 page turns upright text a quarter turn: {angle}");
+        // …and such a fragment is emitted, not painted, by a writer that can
+        // only turn the text a quarter turn.
+        assert!(!needs_picture(&upright, &frame, RotatedText::QuarterTurns));
+    }
+
+    #[test]
+    fn a_box_crossing_the_left_page_edge_stays_painted() {
+        let frame = Frame::new([0.0, 0.0, 612.0, 792.0], 0);
+        // A run drawn up and to the left, its pen origin 30 pt from the left edge.
+        let tilted = fragment(bounds(0.0, 0.0, 60.0, 60.0), 12.0, 135.0);
+        assert!(
+            rotated_box_left(&tilted, &frame) < 0.0,
+            "the box crosses the left edge"
+        );
+        assert!(needs_picture(&tilted, &frame, RotatedText::AnyExceptLeftEdge));
+        assert!(!needs_picture(&tilted, &frame, RotatedText::Any));
+        // The same run in the middle of the page is emitted.
+        let centred = fragment(bounds(300.0, 300.0, 60.0, 60.0), 12.0, 135.0);
+        assert!(rotated_box_left(&centred, &frame) > 0.0);
+        assert!(!needs_picture(&centred, &frame, RotatedText::AnyExceptLeftEdge));
+    }
+
+    #[test]
+    fn rotated_quad_is_reconstructed_from_the_hull() {        // A 24 pt run rotated by −45°: the engine reports the hull of the frame.
         let size = 12.074;
         let theta = (-45f64).to_radians();
         let (sin, cos) = theta.sin_cos();

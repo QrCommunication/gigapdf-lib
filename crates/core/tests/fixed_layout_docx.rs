@@ -5,6 +5,8 @@
 //! page size, a text-free page picture behind, and one absolutely positioned
 //! text box per visible text fragment at the fragment's exact box.
 
+mod common;
+
 use gigapdf_core::convert::zip::read_zip;
 use gigapdf_core::Document;
 
@@ -425,23 +427,111 @@ fn hebrew_pdf() -> Vec<u8> {
     ])
 }
 
-#[test]
-fn rotated_runs_are_painted_in_the_page_picture_not_boxed() {
-    let doc = Document::open(&pages_pdf(&[(
+/// A page whose only run is drawn with the PDF text matrix `matrix`.
+fn rotated_page(matrix: &str, text: &str) -> Vec<u8> {
+    pages_pdf(&[(
         612.0,
         792.0,
-        "BT /F1 12 Tf 0.866 0.5 -0.5 0.866 100 600 Tm (TILTED) Tj ET".to_string(),
-    )]))
-    .unwrap();
-    let run = &doc.page_text_elements(1)[0];
-    assert!(run.rotation_deg.abs() > 1.0, "the fixture must rotate the run: {run:?}");
+        format!("BT /F1 12 Tf {matrix} 100 600 Tm ({text}) Tj ET"),
+    )])
+}
 
-    let xml = doc_xml(&doc.to_docx_fixed());
+/// The page picture of a package (`word/media/image1.png`).
+fn picture(docx: &[u8]) -> Vec<u8> {
+    read_zip(docx)
+        .get("word/media/image1.png")
+        .expect("the page picture")
+        .clone()
+}
+
+#[test]
+fn quarter_turn_runs_are_emitted_as_vertical_text_boxes() {
+    // Measured on LibreOffice 26.8: a Writer text box is never drawn rotated
+    // (`a:xfrm@rot`, VML `rotation`, a group rotation and `wps:bodyPr@rot` are
+    // all ignored), but `wps:bodyPr@vert` really turns the text: `vert270`
+    // runs it bottom-to-top, `vert` top-to-bottom.
+    let up = Document::open(&rotated_page("0 1 -1 0", "SIDE")).unwrap();
+    let blank = Document::open(&rotated_page("0 1 -1 0", "")).unwrap();
+    let run = &up.page_text_elements(1)[0];
     assert!(
-        !xml.contains("TILTED"),
-        "a rotated run cannot be reproduced by a LibreOffice text box — it belongs to the picture"
+        (run.rotation_deg.abs() - 90.0).abs() < 0.01,
+        "the fixture turns the run a quarter turn: {run:?}"
+    );
+
+    let xml = doc_xml(&up.to_docx_fixed());
+    assert!(xml.contains("SIDE"), "the quarter-turn run is editable text: {xml}");
+    assert!(
+        xml.contains("vert=\"vert270\""),
+        "a run drawn upwards is a bottom-to-top text box: {xml}"
+    );
+    assert_eq!(
+        picture(&up.to_docx_fixed()),
+        picture(&blank.to_docx_fixed()),
+        "the quarter-turn run must not be painted into the page picture"
+    );
+
+    // The mirror case: a run turned the other way runs top-to-bottom.
+    let down = Document::open(&rotated_page("0 -1 1 0", "SIDE")).unwrap();
+    let xml = doc_xml(&down.to_docx_fixed());
+    assert!(
+        xml.contains("vert=\"vert\""),
+        "a run drawn downwards is a top-to-bottom text box: {xml}"
     );
 }
+
+#[test]
+fn a_run_at_an_arbitrary_angle_stays_in_the_picture() {
+    // Measured: LibreOffice draws no rotated Writer text at an arbitrary angle,
+    // whatever the markup (nine variants, VML included), so a 30° run keeps its
+    // ink in the picture — the page stays 1:1, the text is not editable.
+    let tilted = Document::open(&rotated_page("0.866 0.5 -0.5 0.866", "TILTED")).unwrap();
+    let blank = Document::open(&rotated_page("0.866 0.5 -0.5 0.866", "")).unwrap();
+    let xml = doc_xml(&tilted.to_docx_fixed());
+    assert!(
+        !xml.contains("TILTED"),
+        "no Word text box can draw a 30° run in LibreOffice — it belongs to the picture"
+    );
+    assert_ne!(
+        picture(&tilted.to_docx_fixed()),
+        picture(&blank.to_docx_fixed()),
+        "the picture must carry the rotated ink"
+    );
+}
+
+#[test]
+fn a_quarter_turn_box_lands_on_the_source_pen_after_rendering() {
+    if !common::can_render() {
+        eprintln!("skipped: LibreOffice, qpdf or pdftotext missing");
+        return;
+    }
+    let _guard = common::SOFFICE.lock().expect("soffice lock");
+    let source = rotated_page("0 1 -1 0", "SIDE");
+    let dir = std::env::temp_dir().join(format!("gigapdf-rot-docx-src-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source_pdf = dir.join("source.pdf");
+    std::fs::write(&source_pdf, &source).expect("write source");
+    let (angle, origin) = common::show_pose(common::first_show(&source_pdf).expect("source text"));
+
+    let pdf = common::render(&Document::open(&source).unwrap().to_docx_fixed(), "docx")
+        .expect("LibreOffice renders the DOCX");
+    assert!(
+        common::words(&pdf).iter().any(|(text, ..)| text == "SIDE"),
+        "the DOCX keeps the word as text"
+    );
+    let (found_angle, found) = common::show_pose(common::first_show(&pdf).expect("rendered text"));
+    let error = ((found.0 - origin.0).powi(2) + (found.1 - origin.1).powi(2)).sqrt();
+    assert!(
+        error <= 0.5,
+        "the quarter-turn pen lands {error:.2} pt from the source ({found:?} vs {origin:?})"
+    );
+    assert!(
+        (found_angle - angle).abs() <= 0.05,
+        "the quarter-turn keeps the source angle ({found_angle} vs {angle})"
+    );
+}
+
+
+
 
 #[test]
 fn used_font_programs_are_embedded() {
