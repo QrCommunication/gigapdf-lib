@@ -4078,7 +4078,17 @@ fn collect_ref_cells(
             c1.unwrap_or(cmax),
         )
     };
-    let span = (r1 - r0 + 1).saturating_mul(c1 - c0 + 1);
+    // An inverted range (`r1 < r0`) selects nothing, and a hostile bound
+    // (`usize::MAX`) would overflow the `+ 1`: both are ordinary malformed
+    // input, so they must not underflow/overflow — an arithmetic panic here is
+    // an abort that kills a WASM host.
+    let (Some(rows), Some(cols)) = (r1.checked_sub(r0), c1.checked_sub(c0)) else {
+        return Some(Vec::new());
+    };
+    let span = rows
+        .checked_add(1)
+        .and_then(|r| cols.checked_add(1).and_then(|c| r.checked_mul(c)))
+        .unwrap_or(usize::MAX);
     if span > budget {
         return None;
     }

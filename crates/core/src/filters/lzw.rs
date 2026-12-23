@@ -84,10 +84,18 @@ pub fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
             table[code as usize].clone()
         } else if Some(code) == next_code(&table) && previous.is_some() {
             // Special LZW case: code not yet in the table. Rebuild it as the
-            // previous sequence plus its own first byte.
-            let prev_seq = &table[previous.unwrap() as usize];
+            // previous sequence plus its own first byte. The predecessor always
+            // resolves (it was inserted on the previous round), but a decoder
+            // fed hostile bytes must answer with an error rather than index out
+            // of bounds — a panic here is an abort that kills a WASM host.
+            let Some(prev_seq) = previous.and_then(|prev| table.get(prev as usize)) else {
+                return Err(filter_err("invalid LZW code"));
+            };
+            let Some(&first) = prev_seq.first() else {
+                return Err(filter_err("invalid LZW code"));
+            };
             let mut seq = prev_seq.clone();
-            seq.push(prev_seq[0]);
+            seq.push(first);
             seq
         } else {
             return Err(filter_err("invalid LZW code"));
@@ -98,8 +106,13 @@ pub fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
         if let Some(prev) = previous {
             // Add `prev + entry[0]` as a new dictionary entry.
             if table.len() < 4096 {
-                let mut new_entry = table[prev as usize].clone();
-                new_entry.push(entry[0]);
+                let Some(mut new_entry) = table.get(prev as usize).cloned() else {
+                    return Err(filter_err("invalid LZW code"));
+                };
+                let Some(&first) = entry.first() else {
+                    return Err(filter_err("invalid LZW code"));
+                };
+                new_entry.push(first);
                 table.push(new_entry);
             }
         }
