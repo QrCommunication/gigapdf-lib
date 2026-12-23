@@ -1055,10 +1055,6 @@ pub fn render_with(html: &str, fonts: &[ProvidedFont], opts: &RenderOptions) -> 
         }
     }
     let opts = &eff;
-    let sheet = Stylesheet::with_viewport(&css, Some(opts.page_w / 0.75));
-    // Materialise `::before`/`::after` generated content as synthetic children
-    // (an untouched clone when the stylesheet has no such rule).
-    let nodes = super::css::apply_pseudo_elements(&nodes, &sheet);
     let book = MeasureBook::new(fonts);
     let frame = Frame {
         page_w: opts.page_w,
@@ -1068,15 +1064,64 @@ pub fn render_with(html: &str, fonts: &[ProvidedFont], opts: &RenderOptions) -> 
         bottom: opts.margins.bottom,
         left: opts.margins.left,
     };
-    let layout =
-        layout_document_framed_with_resources(&nodes, &sheet, &book, &frame, &opts.resources);
+    let sheet = Stylesheet::with_viewport(&css, Some(opts.page_w / 0.75));
+    // Materialise `::before`/`::after` generated content as synthetic children
+    // (an untouched clone when the stylesheet has no such rule).
+    let body = super::css::apply_pseudo_elements(&nodes, &sheet);
+    let mut layout =
+        layout_document_framed_with_resources(&body, &sheet, &book, &frame, &opts.resources);
+
+    // Fit to page: content wider than the content area is laid out again on a
+    // proportionally larger page and painted under a uniform scale — what a
+    // browser's print does (measured against Chrome: scaled about the
+    // content-box origin, margins unchanged, never below 2/3). Without it the
+    // overflowing runs are emitted outside the page box: nothing of them
+    // reaches the reader, and no extractor can see them.
+    let mut geom = opts.clone();
+    let mut page_box = None;
+    if opts.fit_to_page {
+        let avail = (opts.page_w - opts.margins.left - opts.margins.right).max(1.0);
+        let right = layout
+            .pages
+            .iter()
+            .flatten()
+            .map(|f| fragment_bbox(f).2)
+            .fold(frame.left, f64::max);
+        let needed = right - frame.left;
+        if needed > avail + 0.01 {
+            let scale = (avail / needed).clamp(opts.fit_min_scale, 1.0);
+            geom.page_w = opts.page_w / scale;
+            geom.page_h = opts.page_h / scale;
+            geom.margins = Margins {
+                top: opts.margins.top / scale,
+                right: opts.margins.right / scale,
+                bottom: opts.margins.bottom / scale,
+                left: opts.margins.left / scale,
+            };
+            geom.header_offset = opts.header_offset / scale;
+            geom.footer_offset = opts.footer_offset / scale;
+            let vsheet = Stylesheet::with_viewport(&css, Some(geom.page_w / 0.75));
+            let vbody = super::css::apply_pseudo_elements(&nodes, &vsheet);
+            let vframe = Frame {
+                page_w: geom.page_w,
+                page_h: geom.page_h,
+                top: geom.margins.top,
+                right: geom.margins.right,
+                bottom: geom.margins.bottom,
+                left: geom.margins.left,
+            };
+            layout =
+                layout_document_framed_with_resources(&vbody, &vsheet, &book, &vframe, &opts.resources);
+            page_box = Some((opts.page_w, opts.page_h, scale));
+        }
+    }
     let n_pages = layout.pages.len().max(1);
 
     // Per-page header/footer fragments (token substitution + positioning).
-    let headers = build_running(&opts.header, &book, opts, n_pages, true);
-    let footers = build_running(&opts.footer, &book, opts, n_pages, false);
+    let headers = build_running(&geom.header, &book, &geom, n_pages, true);
+    let footers = build_running(&geom.footer, &book, &geom, n_pages, false);
 
-    paint(&layout, &book, fonts, opts, &headers, &footers).unwrap_or_else(|| {
+    paint(&layout, &book, fonts, &geom, &headers, &footers, page_box).unwrap_or_else(|| {
         // Last-resort: a valid (blank) document of the right page count.
         let mut b = PdfBuilder::new();
         for _ in 0..n_pages {
@@ -1284,14 +1329,19 @@ fn paint(
     opts: &RenderOptions,
     headers: &[Vec<Fragment>],
     footers: &[Vec<Fragment>],
+    page_box: Option<(f64, f64, f64)>,
 ) -> Option<Vec<u8>> {
     let page_w = opts.page_w;
     let page_h = opts.page_h;
+    // The box the PDF page carries, and the uniform scale that maps the
+    // laid-out coordinate space onto it. They differ only under fit-to-page,
+    // where the layout ran on a proportionally larger page.
+    let (box_w, box_h, scale) = page_box.unwrap_or((page_w, page_h, 1.0));
     // Blank pages first (PdfBuilder), then re-open as an editable Document so we
     // can embed fonts and place real text/vector/image content.
     let mut b = PdfBuilder::new();
     for _ in 0..layout.pages.len().max(1) {
-        b.add_page(page_w, page_h);
+        b.add_page(box_w, box_h);
     }
     let mut doc = Document::open(&b.finish()).ok()?;
 
@@ -2070,12 +2120,21 @@ fn paint(
 
     for (pi, frags) in layout.pages.iter().enumerate() {
         let page = (pi + 1) as u32;
+        // Under fit-to-page every fragment was laid out on a larger page: one
+        // `cm` maps the whole page back onto the sheet.
+        let scaled = (scale - 1.0).abs() > 1.0e-9;
+        if scaled {
+            let _ = doc.push_transform(page, [scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        }
         paint_frags(&mut doc, page, frags);
         if let Some(hd) = headers.get(pi) {
             paint_frags(&mut doc, page, hd);
         }
         if let Some(ft) = footers.get(pi) {
             paint_frags(&mut doc, page, ft);
+        }
+        if scaled {
+            let _ = doc.restore_graphics(page);
         }
     }
 
@@ -5509,6 +5568,99 @@ mod tests {
         assert!(
             (got - expect).abs() < 0.01,
             "measured {got} pt, script face {expect} pt (declared face .notdef {notdef} pt)"
+        );
+    }
+
+    // ── fit to page ────────────────────────────────────────────────────────
+    //
+    // A box positioned past the page edge is still emitted by the engine — but
+    // outside the page box, so nothing of it reaches the reader and no
+    // extractor can see it (`pdftotext` skips it, and a converted slide deck
+    // lost 354 of its 927 words that way). A browser's print instead shrinks
+    // the page content until it fits; measured against Chrome 159:
+    //
+    //   scale = max(2/3, content_area_width / content_width)
+    //
+    // applied about the content-box origin, margins unchanged, and only when
+    // the content is wider than the area.
+
+    fn fit_opts() -> RenderOptions {
+        let mut opts = RenderOptions::for_size("A4");
+        opts.margins = Margins::uniform(56.69);
+        opts.fit_to_page = true;
+        opts
+    }
+
+    fn element_x(pdf: &[u8], needle: &str) -> (f64, f64) {
+        let doc = Document::open(pdf).expect("re-open rendered PDF");
+        let el = doc
+            .page_text_elements(1)
+            .into_iter()
+            .find(|e| e.text.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is drawn"));
+        (el.x, el.width)
+    }
+
+    #[test]
+    fn fit_to_page_keeps_overflowing_content_on_the_sheet() {
+        let opts = fit_opts();
+        // left:545pt + the 56.69pt margin puts the run at x=601.69, past the
+        // 595.28pt sheet — invisible, and invisible to every extractor.
+        let html =
+            r#"<div style="position:absolute;left:545pt;top:100pt;width:100pt">HORS</div>"#;
+        let (x, width) = element_x(&render_with(html, &[], &opts), "HORS");
+        assert!(
+            x + width <= opts.page_w + 0.5,
+            "the run must sit on the sheet: x={x} width={width} page={}",
+            opts.page_w
+        );
+    }
+
+    #[test]
+    fn fit_to_page_leaves_content_that_fits_untouched() {
+        let html = r#"<p>Un paragraphe qui tient largement dans la page.</p>"#;
+        let mut plain = RenderOptions::for_size("A4");
+        plain.margins = Margins::uniform(56.69);
+        let mut fit = plain.clone();
+        fit.fit_to_page = true;
+        let a = Document::open(&render_with(html, &[], &plain)).expect("plain");
+        let b = Document::open(&render_with(html, &[], &fit)).expect("fit");
+        assert_eq!(
+            a.page_content(1).expect("plain content"),
+            b.page_content(1).expect("fit content"),
+            "a document that fits must render identically with and without the option"
+        );
+    }
+
+    #[test]
+    fn fit_to_page_scales_about_the_content_origin_like_a_browser() {
+        // Painted content 600pt wide in a 481.58pt content area → scale 0.8026,
+        // applied about the content-box origin: a box at left:300pt lands at
+        // 56.69 + 300 × 0.8026 ≈ 297.5. The far box carries a background so the
+        // measured extent is its full 100pt, not just its text run.
+        let opts = fit_opts();
+        let html = r#"<div style="position:absolute;left:300pt;top:60pt;width:20pt">MARQ</div>
+            <div style="position:absolute;left:500pt;top:120pt;width:100pt;background:#eee">OVER</div>"#;
+        let (x, _) = element_x(&render_with(html, &[], &opts), "MARQ");
+        let expected = 56.69 + 300.0 * (481.58 / 600.0);
+        assert!(
+            (x - expected).abs() < 1.0,
+            "scaled about the content origin: x={x} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn fit_to_page_never_shrinks_below_two_thirds() {
+        // A 2000pt-wide document would need 0.24; Chrome clamps the scale at
+        // 2/3, so a box at left:100pt lands at 56.69 + 100 × 2/3 ≈ 123.4.
+        let opts = fit_opts();
+        let html = r#"<div style="position:absolute;left:100pt;top:60pt;width:20pt">MARQ</div>
+            <div style="position:absolute;left:1900pt;top:120pt;width:100pt">FAR</div>"#;
+        let (x, _) = element_x(&render_with(html, &[], &opts), "MARQ");
+        let expected = 56.69 + 100.0 * (2.0 / 3.0);
+        assert!(
+            (x - expected).abs() < 1.0,
+            "the scale floor is 2/3: x={x} expected={expected}"
         );
     }
 }

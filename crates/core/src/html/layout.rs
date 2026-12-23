@@ -791,30 +791,6 @@ fn lighten(c: [f64; 3]) -> [f64; 3] {
     c.map(|v| v + (1.0 - v) * 0.45)
 }
 
-/// The rightmost x reached by a fragment's bounding box (its `x + width`),
-/// using `m` to measure the advance of a [`Fragment::Text`] run (which stores
-/// only its origin `x`, not its width). Used to measure a float's intrinsic
-/// (max-content) width: the widest right edge among the fragments produced when
-/// the content is laid out at a very large available width.
-fn fragment_right(frag: &Fragment, m: &dyn Measure) -> f64 {
-    match frag {
-        Fragment::Text { x, style, text, .. } => *x + m.width(text, style),
-        Fragment::Rect { x, w, .. }
-        | Fragment::Image { x, w, .. }
-        | Fragment::Svg { x, w, .. }
-        | Fragment::Border { x, w, .. }
-        | Fragment::Gradient { x, w, .. } => *x + *w,
-        // Decoration wrappers: the inner fragment carries the geometry. A clip
-        // only cuts (it doesn't move content), and the float max-content path
-        // never wraps its content in these — recurse for an exhaustive, sensible
-        // bound. (`Transformed` ignores the affine here; transformed content is
-        // not part of intrinsic float sizing.)
-        Fragment::Clipped { inner, .. } | Fragment::Transformed { inner, .. } => {
-            fragment_right(inner, m)
-        }
-    }
-}
-
 /// Whether `el` is a replaced element (`<img>` / `<svg>`): its box is sized from
 /// an intrinsic width, not from laying out child content. A replaced float keeps
 /// its intrinsic width rather than shrink-to-fit measuring (it has no text run
@@ -1579,24 +1555,41 @@ impl Flow<'_> {
         // would otherwise read as the max-content width. Content fragments start
         // at the inner content edge (`x + border-left + padding-left`), so their
         // extent already accounts for the left padding/border.
-        let content_right = self.out[probe..]
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a.frag,
-                    Fragment::Text { .. } | Fragment::Image { .. } | Fragment::Svg { .. }
-                )
-            })
-            .map(|a| fragment_right(&a.frag, self.m))
-            .fold(x, f64::max);
+        // Widest **line**, measured as its own extent: with `text-align:
+        // right|center` the line sits at the far end of the probe band, so
+        // taking the right edge alone measures the band (a right-aligned
+        // numeric cell claimed the whole content width and swallowed the
+        // table's other columns).
+        let mut lines: Vec<(f64, f64, f64)> = Vec::new();
+        for a in &self.out[probe..] {
+            if !matches!(
+                a.frag,
+                Fragment::Text { .. } | Fragment::Image { .. } | Fragment::Svg { .. }
+            ) {
+                continue;
+            }
+            let b = fragment_bbox(&a.frag);
+            match lines.iter_mut().find(|(y, _, _)| (y - b.1).abs() < 0.5) {
+                Some((_, lo, hi)) => {
+                    *lo = lo.min(b.0);
+                    *hi = hi.max(b.2);
+                }
+                None => lines.push((b.1, b.0, b.2)),
+            }
+        }
+        let widest = lines.iter().map(|(_, lo, hi)| hi - lo).fold(0.0, f64::max);
         // Discard the throwaway fragments; the real layout re-runs at the
         // clamped width.
         self.out.truncate(probe);
         self.fixed_templates.truncate(fixed_mark);
         self.floats = saved_floats;
-        // The used box width adds the right padding/border (the left side is
-        // already in `content_right`).
-        let box_w = (content_right - x) + bstyle.padding.right + bstyle.border_width.right;
+        // The line extent is the content's own width; the box adds the padding
+        // and border on both sides.
+        let box_w = widest
+            + bstyle.padding.left
+            + bstyle.padding.right
+            + bstyle.border_width.left
+            + bstyle.border_width.right;
         box_w.clamp(1.0, cap.max(1.0))
     }
 
@@ -1877,6 +1870,13 @@ impl Flow<'_> {
         if style.display == Display::None {
             return y;
         }
+        // A replaced element (`<img>` / `<svg>`) stays a replaced box whatever its
+        // `display`: `display: block` must size it from its own dimensions and
+        // paint it, never fall through to the empty-block path (which dropped the
+        // image entirely).
+        if is_replaced(el) {
+            return self.block_replaced(el, style, x, avail_w, y);
+        }
         // `writing-mode: vertical-rl | vertical-lr` — the rotated-label model:
         // lay the block out horizontally, then rotate the subtree ±90°.
         if style.writing_mode != WritingMode::HorizontalTb {
@@ -1943,12 +1943,14 @@ impl Flow<'_> {
         if let Some(mw) = style.min_width {
             box_w = box_w.max(resolve_w(mw));
         }
-        // `margin: 0 auto` (or `margin-left/right: auto`) on a fixed-width block
-        // centres it in the available width: the auto side(s) split the free
-        // space. With only one auto side, that side pushes the box to the
-        // opposite edge. Falls back to the normal `x + margin-left` otherwise.
-        let box_x = if style.width.is_some() && (style.margin_left_auto || style.margin_right_auto)
-        {
+        // `margin: 0 auto` (or `margin-left/right: auto`) on a block whose used
+        // width is narrower than the available width centres it: the auto side(s)
+        // split the free space. A box narrowed by `max-width` counts too — that is
+        // how `body { max-width: 50em; margin: 0 auto }` centres a column. With
+        // only one auto side, that side pushes the box to the opposite edge.
+        // Falls back to the normal `x + margin-left` otherwise.
+        let narrower = style.width.is_some() || style.max_width.is_some();
+        let box_x = if narrower && (style.margin_left_auto || style.margin_right_auto) {
             let free = (avail_w - box_w).max(0.0);
             match (style.margin_left_auto, style.margin_right_auto) {
                 (true, true) => x + free / 2.0,
@@ -2178,90 +2180,67 @@ impl Flow<'_> {
                     });
                     return;
                 }
-                if st.display == Display::InlineBlock && e.children.is_empty() {
-                    if let Some(w) = st.width.map(|w| w.resolve(avail_w).max(0.0)) {
-                        out.push(InlineItem {
-                            text: String::new(),
-                            style: st.clone(),
-                            media: Some(Media::Spacer(w, st.height.unwrap_or(0.0))),
-                        });
+                if st.display == Display::InlineBlock {
+                    // An inline-block is a box: `width` / `min-width` make it AT
+                    // LEAST that wide, whether or not it has content. Collect the
+                    // content first, then pad with a spacer up to the required
+                    // width — the DOCX tab-stop model (`display:inline-block;
+                    // min-width:<stop>`) and any inline-block column depend on it.
+                    let want = st
+                        .width
+                        .map(|w| w.resolve(avail_w).max(0.0))
+                        .unwrap_or(0.0)
+                        .max(st.min_width.map(|w| w.resolve(avail_w).max(0.0)).unwrap_or(0.0));
+                    if e.children.is_empty() {
+                        if want > 0.0 {
+                            out.push(InlineItem {
+                                text: String::new(),
+                                style: st.clone(),
+                                media: Some(Media::Spacer(want, st.height.unwrap_or(0.0))),
+                            });
+                            return;
+                        }
+                    } else if want > 0.0 {
+                        let mut inner_items: Vec<InlineItem> = Vec::new();
+                        let na = push_ancestor(ancestors, e);
+                        for c in &e.children {
+                            self.collect_inline(c, &st, &na, avail_w, &mut inner_items);
+                        }
+                        let content_w: f64 = self
+                            .build_words(&inner_items)
+                            .iter()
+                            .map(|w| {
+                                w.w + if w.space_after {
+                                    self.m.width(" ", &w.style)
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .sum();
+                        out.extend(inner_items);
+                        if want > content_w {
+                            out.push(InlineItem {
+                                text: String::new(),
+                                style: st.clone(),
+                                media: Some(Media::Spacer(
+                                    want - content_w,
+                                    st.height.unwrap_or(0.0),
+                                )),
+                            });
+                        }
                         return;
                     }
                 }
-                // Inline <svg> → native vector box (sized by width/height or viewBox).
-                if e.tag == "svg" {
-                    if let Some(img) = crate::svg::from_element(e) {
-                        let w = e
-                            .attr("width")
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(img.width.max(1.0));
-                        let h = e
-                            .attr("height")
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(img.height.max(1.0));
+                // A replaced element (`<img>` / `<svg>`) is an opaque box on the
+                // line, sized from its CSS box, its attributes and its bytes.
+                if is_replaced(e) {
+                    if let Some(media) = self.replaced_media(e, &st, avail_w) {
                         out.push(InlineItem {
                             text: String::new(),
                             style: st,
-                            media: Some(Media::Svg(
-                                w,
-                                h,
-                                img,
-                                crate::svg::preserve_aspect_ratio_of(e),
-                            )),
+                            media: Some(media),
                         });
                     }
-                    return;
-                }
-                if e.tag == "img" {
-                    let src = e.attr("src").unwrap_or_default().to_string();
-                    // Intrinsic size from the real image bytes, with the historical
-                    // 64pt fallback only when the resource is unavailable/invalid.
-                    let intrinsic = if src.starts_with("data:") {
-                        super::paint::decode_data_uri(&src)
-                    } else {
-                        self.resources.get(&src).cloned()
-                    }
-                    .and_then(|bytes| crate::content::image::prepare_image(&bytes))
-                    .map(|image| (image.width as f64, image.height as f64));
-                    let attr_w = e.attr("width").and_then(|v| v.parse::<f64>().ok());
-                    let attr_h = e.attr("height").and_then(|v| v.parse::<f64>().ok());
-                    let iw = attr_w
-                        .filter(|v| *v > 0.0)
-                        .or(intrinsic.map(|size| size.0))
-                        .unwrap_or(64.0);
-                    let ih = attr_h
-                        .filter(|v| *v > 0.0)
-                        .or(intrinsic.map(|size| size.1))
-                        .unwrap_or(64.0);
-                    // CSS `width`/`height` override the attributes; a single CSS
-                    // dimension preserves the intrinsic aspect ratio (percentages
-                    // resolve against the inline containing block width).
-                    let resolve = |len: Len| len.resolve(avail_w).max(0.0);
-                    let css_w = st.width.map(resolve);
-                    let css_h = st.height.map(|h| h.max(0.0));
-                    let (mut w, mut h) = match (css_w, css_h) {
-                        (Some(cw), Some(ch)) => (cw, ch),
-                        (Some(cw), None) => (cw, if iw > 0.0 { cw * ih / iw } else { ih }),
-                        (None, Some(ch)) => (if ih > 0.0 { ch * iw / ih } else { iw }, ch),
-                        (None, None) => (iw, ih),
-                    };
-                    // `max-width` clamps the used width, scaling the height to
-                    // keep the (used) ratio.
-                    if let Some(mw) = st.max_width.map(resolve) {
-                        if w > mw && w > 0.0 {
-                            h *= mw / w;
-                            w = mw;
-                        }
-                    }
-                    // A `data:image/svg+xml` source renders as native vector, not a bitmap.
-                    let media = crate::svg::parse_data_uri_with_aspect(&src)
-                        .map(|(img, par)| Media::Svg(w, h, img, par))
-                        .unwrap_or(Media::Raster(w, h, src));
-                    out.push(InlineItem {
-                        text: String::new(),
-                        style: st,
-                        media: Some(media),
-                    });
                     return;
                 }
                 let na = push_ancestor(ancestors, e);
@@ -2270,6 +2249,133 @@ impl Flow<'_> {
                 }
             }
         }
+    }
+
+    /// The replaced content of `<img>` / `<svg>` as a [`Media`] box, sized from
+    /// the CSS box (`width` / `height` / `max-width`), the HTML attributes and
+    /// the intrinsic size of the bytes. `None` when the element carries nothing
+    /// drawable (an `<svg>` that does not parse).
+    fn replaced_media(&self, e: &Element, st: &Style, avail_w: f64) -> Option<Media> {
+        if e.tag == "svg" {
+            let img = crate::svg::from_element(e)?;
+            let w = e
+                .attr("width")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(img.width.max(1.0));
+            let h = e
+                .attr("height")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(img.height.max(1.0));
+            return Some(Media::Svg(
+                w,
+                h,
+                img,
+                crate::svg::preserve_aspect_ratio_of(e),
+            ));
+        }
+        if e.tag != "img" {
+            return None;
+        }
+        let src = e.attr("src").unwrap_or_default().to_string();
+        // Intrinsic size from the real image bytes, with the historical 64pt
+        // fallback only when the resource is unavailable/invalid.
+        let intrinsic = if src.starts_with("data:") {
+            super::paint::decode_data_uri(&src)
+        } else {
+            self.resources.get(&src).cloned()
+        }
+        .and_then(|bytes| crate::content::image::prepare_image(&bytes))
+        .map(|image| (image.width as f64, image.height as f64));
+        let attr_w = e.attr("width").and_then(|v| v.parse::<f64>().ok());
+        let attr_h = e.attr("height").and_then(|v| v.parse::<f64>().ok());
+        let iw = attr_w
+            .filter(|v| *v > 0.0)
+            .or(intrinsic.map(|size| size.0))
+            .unwrap_or(64.0);
+        let ih = attr_h
+            .filter(|v| *v > 0.0)
+            .or(intrinsic.map(|size| size.1))
+            .unwrap_or(64.0);
+        // CSS `width`/`height` override the attributes; a single CSS dimension
+        // preserves the intrinsic aspect ratio (percentages resolve against the
+        // containing block width).
+        let resolve = |len: Len| len.resolve(avail_w).max(0.0);
+        let css_w = st.width.map(resolve);
+        let css_h = st.height.map(|h| h.max(0.0));
+        let (mut w, mut h) = match (css_w, css_h) {
+            (Some(cw), Some(ch)) => (cw, ch),
+            (Some(cw), None) => (cw, if iw > 0.0 { cw * ih / iw } else { ih }),
+            (None, Some(ch)) => (if ih > 0.0 { ch * iw / ih } else { iw }, ch),
+            (None, None) => (iw, ih),
+        };
+        // `max-width` clamps the used width, scaling the height to keep the
+        // (used) ratio.
+        if let Some(mw) = st.max_width.map(resolve) {
+            if w > mw && w > 0.0 {
+                h *= mw / w;
+                w = mw;
+            }
+        }
+        // A `data:image/svg+xml` source renders as native vector, not a bitmap.
+        Some(
+            crate::svg::parse_data_uri_with_aspect(&src)
+                .map(|(img, par)| Media::Svg(w, h, img, par))
+                .unwrap_or(Media::Raster(w, h, src)),
+        )
+    }
+
+    /// A block-level replaced box (`<img>` / `<svg>` with `display: block`): the
+    /// content is placed at the block's position and its margins apply. An image
+    /// is atomic, so it moves to the next page rather than splitting across one.
+    fn block_replaced(
+        &mut self,
+        el: &Element,
+        style: &Style,
+        x: f64,
+        avail_w: f64,
+        mut y: f64,
+    ) -> f64 {
+        let Some(media) = self.replaced_media(el, style, avail_w) else {
+            return y;
+        };
+        let m = &style.margin;
+        y += m.top;
+        let w = media.width();
+        let h = media.height();
+        let box_x = if style.margin_left_auto || style.margin_right_auto {
+            let free = (avail_w - w - m.left - m.right).max(0.0);
+            match (style.margin_left_auto, style.margin_right_auto) {
+                (true, true) => x + m.left + free / 2.0,
+                (true, false) => x + m.left + free,
+                _ => x + m.left,
+            }
+        } else {
+            x + m.left
+        };
+        if self.crosses_page_break(y, y + h) {
+            y = self.break_to_next_page(y);
+        }
+        match media {
+            Media::Raster(iw, ih, src) => self.out.push(Abs {
+                z: 1,
+                zk: Vec::new(),
+                frag: Fragment::Image {
+                    x: box_x,
+                    y,
+                    w: iw,
+                    h: ih,
+                    src,
+                    fit: style.object_fit,
+                },
+            }),
+            Media::Svg(iw, ih, image, par) => self.out.push(Abs {
+                z: 1,
+                zk: Vec::new(),
+                frag: svg_fragment(box_x, y, iw, ih, &image, par),
+            }),
+            Media::Spacer(..) => {}
+        }
+        y + h + m.bottom
     }
 
     /// Tokenise inline items into measured [`Word`]s for line breaking,
@@ -3224,7 +3330,20 @@ impl Flow<'_> {
                 let nca = push_ancestor(&na, gc.el);
                 let p = &cstyle.padding;
                 let bw = cstyle.border_width;
-                let content_top = y + p.top + bw.top;
+                // `border-collapse: collapse` shares a border between adjacent
+                // rows: a boundary costs ONE border, not two, so each row
+                // contributes half of it on each side (the table's outer edges
+                // keep the full width). Chrome's row pitch is content + padding
+                // + one border; counting both made every row 1pt too tall.
+                let (bt, bb) = if collapse {
+                    (
+                        if gc.row > 0 { bw.top / 2.0 } else { bw.top },
+                        if gc.row + gc.row_span < n_rows { bw.bottom / 2.0 } else { bw.bottom },
+                    )
+                } else {
+                    (bw.top, bw.bottom)
+                };
+                let content_top = y + p.top + bt;
                 let frag_lo = self.out.len();
                 let mut cy = self.block_children(
                     &gc.el.children,
@@ -3238,9 +3357,9 @@ impl Flow<'_> {
                 let frag_hi = self.out.len();
                 cy += p.bottom;
                 let content_h = (cy - content_top).max(0.0) + p.top;
-                // Total cell height (content + both borders) the rows it spans
-                // must accommodate.
-                let cell_h = content_h + bw.top + bw.bottom;
+                // Total cell height (content + its share of the borders) the
+                // rows it spans must accommodate.
+                let cell_h = content_h + bt + bb;
                 if gc.row_span <= 1 {
                     single_row_h = single_row_h.max(cell_h);
                 }
@@ -4029,6 +4148,44 @@ impl Flow<'_> {
             if decl[c].is_none() && !measured[c] {
                 max_c[c] = fill.max(1.0);
                 min_c[c] = 0.0;
+            }
+        }
+
+        // A cell spanning several columns pins the SUM of the columns it covers
+        // (CSS 2.1 §17.5.2.2): its min/max content widths are distributed over
+        // them. Without this a wide `colspan` header wraps inside a column pair
+        // sized only by the narrow cells below it, where a browser widens the
+        // pair and keeps the header on one line.
+        for gc in &grid {
+            if gc.col_span <= 1 || gc.col >= ncols {
+                continue;
+            }
+            let span = gc.col_span.min(ncols - gc.col);
+            let cols: Vec<usize> = (gc.col..gc.col + span)
+                .filter(|c| decl[*c].is_none())
+                .collect();
+            if cols.is_empty() {
+                continue;
+            }
+            let cstyle = self.style_of(gc.el, style, na);
+            let cell_max =
+                self.measure_intrinsic_width(gc.el, &cstyle, 0.0, 0.0, na, 1.0e6, avail_w);
+            let cell_min = self.measure_intrinsic_width(gc.el, &cstyle, 0.0, 0.0, na, 1.0, avail_w);
+            for (want, have) in [(cell_max, &mut max_c), (cell_min, &mut min_c)] {
+                let sum: f64 = cols.iter().map(|c| have[*c]).sum();
+                if want > sum + 0.01 {
+                    // Share the deficit proportionally to what each column
+                    // already asks for (an equal share when they are all zero).
+                    let extra = want - sum;
+                    for c in &cols {
+                        let share = if sum > 0.0 {
+                            have[*c] / sum
+                        } else {
+                            1.0 / cols.len() as f64
+                        };
+                        have[*c] += extra * share;
+                    }
+                }
             }
         }
 
@@ -6476,6 +6633,66 @@ mod tests {
     // border 1pt ⇒ cell text sits 3pt inside its column, so a cell starting at
     // column x renders its text at 36 + x + 3.
     const CELL_INSET: f64 = 36.0 + 3.0;
+
+    #[test]
+    fn colspan_cell_widens_the_columns_it_spans() {
+        // A `colspan` cell pins the SUM of the columns it covers (CSS 2.1
+        // §17.5.2.2): a wide header over two narrow columns must widen them
+        // instead of wrapping inside a pair that is too small. Chrome puts the
+        // whole header on one line; the engine wrapped it.
+        let layout = run(
+            "<table style=\"width:540pt\">\
+             <tr><td colspan=\"2\">En-tête fusionné sur deux colonnes</td><td>Troisième</td></tr>\
+             <tr><td>a</td><td>b</td><td>c</td></tr></table>",
+        );
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|f| match f {
+                Fragment::Text { y, text, .. }
+                    if text.contains("En-tête")
+                        || text.contains("fusionné")
+                        || text.contains("colonnes") =>
+                {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ys.len() >= 2 && ys.iter().all(|y| (y - ys[0]).abs() < 0.01),
+            "the colspan header must stay on one line: {ys:?}"
+        );
+    }
+
+    #[test]
+    fn right_aligned_cell_measures_its_content_not_the_probe_band() {
+        // A `text-align: right` cell lays its line at the far end of the probe
+        // band, so measuring the band's right edge gave that column the whole
+        // content width and crushed the others. The longest text must stay on
+        // one line, the way Chrome lays it out.
+        let layout = run(
+            "<table style=\"width:540pt\">\
+             <tr><td>un texte assez long dans la première colonne</td>\
+             <td style=\"text-align:right\">1 234,56</td></tr></table>",
+        );
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|f| match f {
+                Fragment::Text { y, text, .. } if text.contains("première") || text.contains("texte") => {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            ys.len() >= 2 && ys.iter().all(|y| (y - ys[0]).abs() < 0.01),
+            "the first column must keep its content on one line: {ys:?}"
+        );
+    }
 
     #[test]
     fn table_honours_colgroup_widths() {
@@ -9960,5 +10177,270 @@ mod tests {
             })
             .expect("a raster image fragment");
         assert_eq!((w, h), (200.0, 100.0), "no arbitrary 64×64 square");
+    }
+
+    // ── body / html participate in the cascade ──────────────────────────────
+    //
+    // `<body>` used to be dropped from the tree before layout (`find_body`
+    // returned its *children* and they were laid out against `Style::default()`),
+    // so neither the user-agent rule nor an author rule on `body` — `font-size`
+    // first of all — ever reached a descendant.
+
+    fn first_text_font_size(layout: &Layout) -> f64 {
+        layout
+            .pages
+            .iter()
+            .flatten()
+            .find_map(|f| match f {
+                Fragment::Text { style, text, .. } if !text.trim().is_empty() => {
+                    Some(style.font_size)
+                }
+                _ => None,
+            })
+            .expect("a text fragment")
+    }
+
+    fn first_text_x(layout: &Layout) -> f64 {
+        layout
+            .pages
+            .iter()
+            .flatten()
+            .find_map(|f| match f {
+                Fragment::Text { x, text, .. } if !text.trim().is_empty() => Some(*x),
+                _ => None,
+            })
+            .expect("a text fragment")
+    }
+
+    #[test]
+    fn body_inline_font_size_reaches_descendants() {
+        let layout = run(r#"<html><body style="font-size:10pt"><p>Test</p></body></html>"#);
+        assert!(
+            (first_text_font_size(&layout) - 10.0).abs() < 0.01,
+            "an inline font-size on <body> must inherit: {}",
+            first_text_font_size(&layout)
+        );
+    }
+
+    #[test]
+    fn body_author_rule_font_size_reaches_descendants() {
+        let layout = run(
+            r#"<html><head><style>body{font-size:10pt}</style></head><body><p>Test</p></body></html>"#,
+        );
+        assert!(
+            (first_text_font_size(&layout) - 10.0).abs() < 0.01,
+            "an author rule on <body> must inherit: {}",
+            first_text_font_size(&layout)
+        );
+    }
+
+    #[test]
+    fn html_author_rule_font_size_reaches_descendants() {
+        let layout = run(
+            r#"<html><head><style>html{font-size:10pt}</style></head><body><p>Test</p></body></html>"#,
+        );
+        assert!(
+            (first_text_font_size(&layout) - 10.0).abs() < 0.01,
+            "an author rule on <html> must inherit: {}",
+            first_text_font_size(&layout)
+        );
+    }
+
+    #[test]
+    fn default_font_size_is_sixteen_css_pixels() {
+        let layout = run("<html><body><p>Test</p></body></html>");
+        assert!(
+            (first_text_font_size(&layout) - 12.0).abs() < 0.01,
+            "16px is 12pt — the browser default: {}",
+            first_text_font_size(&layout)
+        );
+    }
+
+    #[test]
+    fn em_font_size_resolves_against_the_parent_size() {
+        // The user-agent sheet gives `h1` 24pt; an author `font-size: 2em` must
+        // resolve against the INHERITED size (12pt → 24pt), never against the
+        // element's own user-agent size (which would give 48pt).
+        let layout = run(
+            r#"<html><head><style>h1{font-size:2em}</style></head><body><h1>Titre</h1></body></html>"#,
+        );
+        assert!(
+            (first_text_font_size(&layout) - 24.0).abs() < 0.01,
+            "2em of the inherited 12pt is 24pt: {}",
+            first_text_font_size(&layout)
+        );
+    }
+
+    #[test]
+    fn body_margin_and_max_width_shape_the_content_box() {
+        // 612pt page, 36pt margins → 540pt of content. A 200pt body centred by
+        // `margin: 0 auto` starts at 36 + (540 - 200) / 2 = 206.
+        let layout = run(
+            r#"<html><head><style>body{max-width:200pt;margin:0 auto}</style></head><body><p>Test</p></body></html>"#,
+        );
+        let x = first_text_x(&layout);
+        assert!(
+            (x - 206.0).abs() < 0.5,
+            "a max-width body with auto margins is centred: x={x}"
+        );
+    }
+
+    #[test]
+    fn body_padding_offsets_the_content() {
+        let layout = run(
+            r#"<html><head><style>body{margin:0;padding-left:40pt}</style></head><body><p>Test</p></body></html>"#,
+        );
+        let x = first_text_x(&layout);
+        assert!((x - 76.0).abs() < 0.5, "36pt margin + 40pt padding: x={x}");
+    }
+
+    #[test]
+    fn div_font_size_still_inherits() {
+        let layout = run(r#"<div style="font-size:20pt"><p>Test</p></div>"#);
+        assert!(
+            (first_text_font_size(&layout) - 20.0).abs() < 0.01,
+            "inheritance from an ordinary block must keep working: {}",
+            first_text_font_size(&layout)
+        );
+    }
+
+    #[test]
+    fn block_level_image_is_sized_and_placed() {
+        // `display: block` on an <img> used to fall through to the empty-block
+        // path, and the image vanished from the page entirely.
+        let png = crate::raster::png::encode_png(120, 60, &vec![255; 120 * 60 * 4]);
+        let uri = format!("data:image/png;base64,{}", crate::convert::base64(&png));
+        let layout = run(&format!(
+            r#"<html><head><style>img{{display:block;width:120pt;height:60pt}}</style></head><body><img src="{uri}"></body></html>"#
+        ));
+        let placed = layout.pages.iter().flatten().find_map(|f| match f {
+            Fragment::Image { w, h, .. } => Some((*w, *h)),
+            _ => None,
+        });
+        assert_eq!(placed, Some((120.0, 60.0)), "a display:block image must survive");
+    }
+
+    #[test]
+    fn block_level_image_honours_auto_margins() {
+        let png = crate::raster::png::encode_png(120, 60, &vec![255; 120 * 60 * 4]);
+        let uri = format!("data:image/png;base64,{}", crate::convert::base64(&png));
+        let layout = run(&format!(
+            r#"<html><head><style>img{{display:block;width:120pt;height:60pt;margin:0 auto}}</style></head><body><img src="{uri}"></body></html>"#
+        ));
+        let x = layout.pages.iter().flatten().find_map(|f| match f {
+            Fragment::Image { x, .. } => Some(*x),
+            _ => None,
+        });
+        // 612pt page, 36pt margins → 540pt wide; a 120pt image centred starts at
+        // 36 + (540 - 120) / 2 = 246.
+        assert!((x.expect("image placed") - 246.0).abs() < 0.5, "centred image");
+    }
+
+    #[test]
+    fn inline_block_min_width_pads_its_content() {
+        // `min-width` on a NON-empty inline-block used to be ignored, so a
+        // tab-stop span (`display:inline-block; min-width:<stop>`) collapsed to
+        // its text width and the following segment never reached the stop.
+        let layout = run(
+            r#"<div style="font-size:16pt"><span style="display:inline-block;min-width:120pt">Gauche</span><span>Milieu</span></div>"#,
+        );
+        let xs: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|f| match f {
+                Fragment::Text { x, text, .. } if !text.trim().is_empty() => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs.len(), 2, "both segments survive: {xs:?}");
+        assert!(
+            (xs[1] - xs[0] - 120.0).abs() < 0.5,
+            "the segment after a min-width inline-block starts at the stop: {:?}",
+            xs
+        );
+    }
+
+    // ── the inter-word space of a right-to-left run ────────────────────────
+    //
+    // The gap between two words is positional (the next box starts one space
+    // further right), but an extractor needs a space glyph in the stream, so
+    // one is emitted with the run. A right-to-left run is drawn in VISUAL
+    // order — the painter reverses its glyphs — which moves an appended space
+    // to the LEFT of the word, inside its own box: the word slides one space
+    // to the right, the gap before the next word disappears, and the run
+    // overshoots the line. Such a run must therefore carry its space as a
+    // fragment of its own, sitting in the gap it belongs to.
+
+    fn text_boxes(layout: &Layout) -> Vec<(f64, f64, String)> {
+        layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|f| match f {
+                Fragment::Text { x, w, text, .. } => Some((*x, *w, text.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rtl_inter_word_space_is_a_fragment_of_its_own() {
+        let layout = run(r#"<p dir="rtl">אבג דהו</p>"#);
+        let boxes = text_boxes(&layout);
+        let texts: Vec<&str> = boxes.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["דהו", " ", "אבג"],
+            "visual order, the space between the two words: {texts:?}"
+        );
+        // The space starts where the box to its left ends, and the next word
+        // starts where the space ends — the gap is the space, nothing else.
+        let (x0, w0, _) = &boxes[0];
+        let (x1, w1, _) = &boxes[1];
+        let (x2, _, _) = &boxes[2];
+        assert!(
+            (x1 - (x0 + w0)).abs() < 0.01,
+            "the space sits in the gap: {x0}+{w0} != {x1}"
+        );
+        assert!(
+            (x2 - (x1 + w1)).abs() < 0.01,
+            "the next word starts after the space: {x1}+{w1} != {x2}"
+        );
+    }
+
+    #[test]
+    fn rtl_run_inside_an_ltr_line_keeps_its_gap() {
+        // Same defect, LTR paragraph: the right-to-left run is reordered as a
+        // unit, and its internal space must survive the reversal too.
+        let layout = run(r#"<p>abc אבג דהו</p>"#);
+        let boxes = text_boxes(&layout);
+        let texts: Vec<&str> = boxes.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["abc", " ", "דהו", " ", "אבג"],
+            "every inter-word space travels as its own run: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn no_reversed_run_carries_a_space_in_its_text() {
+        // A run the painter reverses must never hold a leading or trailing
+        // space: either position lands on the wrong side of the word.
+        let layout = run(r#"<p dir="rtl">אבג דהו זחט</p>"#);
+        for (_, _, text) in text_boxes(&layout) {
+            let is_rtl = text.chars().any(|c| {
+                matches!(
+                    bidi::bidi_class(c),
+                    bidi::BidiClass::R | bidi::BidiClass::Al
+                )
+            });
+            if is_rtl {
+                assert!(
+                    !text.starts_with(' ') && !text.ends_with(' '),
+                    "a reversed run must not carry a space: {text:?}"
+                );
+            }
+        }
     }
 }

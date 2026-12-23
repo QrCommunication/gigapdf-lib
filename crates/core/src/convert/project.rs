@@ -1206,6 +1206,11 @@ pub fn pdf_from_model_rich(doc: &Document) -> Vec<u8> {
     };
     let mut opts = crate::html::RenderOptions::new(geometry.width, geometry.height);
     opts.margins = margins;
+    // Browser print behaviour: content wider than the page's content area is
+    // scaled onto the sheet instead of being emitted outside the page box,
+    // where nothing of it reaches the reader and no extractor can see it. A
+    // document that fits is unaffected (the scale stays 1).
+    opts.fit_to_page = true;
     let fonts = model_provided_fonts(doc);
     let pdf = crate::html::render_with(&html, &fonts, &opts);
     let alts = model_image_alts(doc);
