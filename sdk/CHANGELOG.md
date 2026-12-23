@@ -4,6 +4,18 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.34] - 2026-12-23
+
+### Added
+
+- `fit_to_page` now applies to the model-driven paths too, and
+  `RenderOptions::fit_min_scale` lets a caller lower the browser's 2/3 scale
+  floor (the default is unchanged).
+
+### Fixed
+
+- A collapsed table border no longer counts twice in the line pitch.
+
 ## [0.127.33] - 2026-12-23
 
 ### Fixed

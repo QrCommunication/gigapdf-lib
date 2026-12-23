@@ -7,6 +7,26 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.34] - 2026-12-23
+
+### Added
+
+- **`fit_to_page` now applies to the model-driven paths too** (`pdf_from_model_rich`
+  and `flow_to_pdf`): content wider than the sheet is scaled down the way a
+  browser's print does, instead of losing the overflow. Measured: `dossier-md`
+  goes from 35,2 % to 61,0 % matched words with 4 → 0 lost and 8 → 0 cut, and
+  `dossier-csv` from 13,8 % to 54,7 % with 19 → 3 cut. A document that already
+  fits stays byte-identical.
+- **`RenderOptions::fit_min_scale`** lets a caller lower the browser's 2/3 floor
+  (the default is unchanged). On a deck that needs 0,50 the recall goes from
+  0,9425 to 0,9968.
+
+### Fixed
+
+- **A collapsed table border no longer counts twice.** With
+  `border-collapse: collapse` a boundary between two rows costs one border, not
+  two: the engine's line pitch was 23,0 pt where Chrome uses 20,2 pt.
+
 ## [0.127.33] - 2026-12-23
 
 ### Fixed
