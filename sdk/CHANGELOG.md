@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.31] - 2026-12-23
+
+### Added
+
+- `rtfToPdfBytes(Uint8Array)` — convert an RTF file from its raw bytes, so a
+  `\binN` binary payload is never decoded as UTF-8 (and therefore never
+  corrupted) before it reaches the engine.
+
 ## [0.127.30] - 2026-12-23
 
 ### Changed
