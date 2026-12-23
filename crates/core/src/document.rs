@@ -8940,6 +8940,41 @@ impl Document {
         canvas: &mut crate::raster::Canvas,
         base: content::PageMatrix,
     ) {
+        // The subtypes whose appearance ISO 32000-1 fully determines are drawn
+        // exactly as a conforming reader draws them (poppler is the reference
+        // behind `pdftoppm`): /QuadPoints geometry, the Multiply blend mode of
+        // the text-markup subtypes, the border frame of a link. `None` means
+        // the reader paints nothing at all — a Caret, a FileAttachment, a
+        // Popup — so this must not invent an icon.
+        if let Some(reader) = annot::reader_appearance(dict) {
+            let mut resources = Dictionary::new();
+            let mut content = b"q\n".to_vec();
+            if let Some(gs) = reader.gstate {
+                let mut states = Dictionary::new();
+                states.set(b"GS0".to_vec(), Object::Dictionary(gs));
+                resources.set(b"ExtGState".to_vec(), Object::Dictionary(states));
+                content.extend_from_slice(b"/GS0 gs\n");
+            }
+            content.extend_from_slice(&reader.content);
+            content.extend_from_slice(b"Q\n");
+            let fonts = self.render_fonts_for(&resources);
+            let images = self.images_for(&resources);
+            let ctx = PageResourceCtx::new(self, resources, canvas.width, canvas.height, base);
+            crate::raster::render_content_into_ctx(
+                canvas,
+                &content,
+                base,
+                &fonts,
+                &images,
+                1.0,
+                &ctx,
+                0,
+                None,
+                false,
+                &[],
+            );
+            return;
+        }
         let subtype = match dict.get(b"Subtype").and_then(Object::as_name) {
             Some(s) => s.to_vec(),
             None => return,
@@ -8980,22 +9015,6 @@ impl Document {
                 };
                 let font = da_font.unwrap_or_else(|| "Helv".to_string());
                 annot::free_text_default(rect, &text, size, color, quadding, &font)
-            }
-            b"Squiggly" => {
-                let quad = self.read_num_array(dict, b"QuadPoints");
-                let color = rgb3([0.0, 0.0, 0.0]);
-                (
-                    annot::squiggly_default(rect, &quad, color),
-                    Dictionary::new(),
-                )
-            }
-            b"Link" => {
-                let width = self.annotation_border_width(dict);
-                let color = rgb3([0.0, 0.0, 0.0]);
-                (
-                    annot::link_border_default(rect, width, color),
-                    Dictionary::new(),
-                )
             }
             b"Text" => {
                 let color = rgb3([1.0, 0.85, 0.2]); // sticky-note yellow
@@ -9068,38 +9087,6 @@ impl Document {
         );
     }
 
-    /// The effective border width of an annotation (for synthesising a Link
-    /// frame): `/BS /W` if present, else `/Border` element 3 (`[h v w …]`), else
-    /// the spec default `1.0`. ISO 32000-1 §8.4.3 / §12.5.4.
-    fn annotation_border_width(&self, dict: &Dictionary) -> f64 {
-        if let Some(bs) = dict
-            .get(b"BS")
-            .map(|o| self.resolve(o))
-            .and_then(Object::as_dict)
-        {
-            if let Some(w) = bs
-                .get(b"W")
-                .map(|o| self.resolve(o))
-                .and_then(|o| o.as_f64())
-            {
-                return w.max(0.0);
-            }
-        }
-        if let Some(border) = dict
-            .get(b"Border")
-            .map(|o| self.resolve(o))
-            .and_then(Object::as_array)
-        {
-            if let Some(w) = border
-                .get(2)
-                .map(|o| self.resolve(o))
-                .and_then(|o| o.as_f64())
-            {
-                return w.max(0.0);
-            }
-        }
-        1.0
-    }
 
     /// A page's `/Resources` dictionary (empty when absent).
     fn page_resources(&self, page_no: u32) -> Dictionary {
@@ -16966,6 +16953,7 @@ impl Document {
     /// Append `ops` to a page's content stream, on a fresh line.
     fn append_page_content(&mut self, page_no: u32, ops: &[u8]) -> Result<()> {
         let page_id = self.page_object_id(page_no)?;
+        let compressed_before = self.page_content_is_compressed(page_no);
         let existing = self
             .objects
             .get(&page_id)
@@ -16983,14 +16971,14 @@ impl Document {
                     .map(decode_stream)
                     .transpose()?;
                 if let Some(Object::Stream(stream)) = self.objects.get_mut(&id) {
-                    if let Some(decoded) = decoded {
-                        stream.dict = Dictionary::new();
-                        stream.raw = decoded;
-                    }
-                    stream.raw.push(b'\n');
-                    stream.raw.extend_from_slice(ops);
-                    let len = stream.raw.len() as i64;
-                    stream.dict.set(b"Length".to_vec(), Object::Integer(len));
+                    let mut raw = decoded.unwrap_or_else(|| stream.raw.clone());
+                    raw.push(b'\n');
+                    raw.extend_from_slice(ops);
+                    // Appending must not store the decoded bytes: re-encode, or
+                    // a watermarked document grows several times over.
+                    let (dict, raw) = Self::content_stream_dict(raw, compressed_before);
+                    stream.dict = dict;
+                    stream.raw = raw;
                 }
                 return Ok(());
             }
@@ -19871,6 +19859,7 @@ impl Document {
             let rect = self.normalized_rect(self.read_rect(&dict));
 
             let mut inner: Vec<u8> = Vec::new();
+            let mut reader_baked = false;
             match self.annotation_appearance_id(&dict) {
                 Some(form_id) => {
                     let Some(stream) = self.objects.get(&form_id).and_then(Object::as_stream) else {
@@ -19900,17 +19889,87 @@ impl Document {
                     );
                 }
                 None => {
-                    // No `/AP`: the reader draws this annotation from its own
-                    // rules (an icon set, a border geometry, a blend mode), so
-                    // the file cannot reproduce what the reader paints. Baking a
-                    // synthesised appearance alters the page — measured on
-                    // `fixtures/with-annotations.pdf` — so the annotation stays
-                    // live markup and the page keeps rendering exactly as before.
-                    kept.push(item.clone());
-                    continue;
+                    // No `/AP`: bake what a conforming reader draws, when the
+                    // annotation dictionary fully determines it (`annot::
+                    // reader_appearance`). `None` means the reader paints
+                    // nothing (Caret, FileAttachment) or draws something only
+                    // it can produce (a note icon, a stamp, a line ending) —
+                    // those stay live markup rather than being altered.
+                    let Some(reader) = annot::reader_appearance(&dict) else {
+                        kept.push(item.clone());
+                        continue;
+                    };
+                    let name = format!("GpFlat{baked}");
+                    let mut form = Dictionary::new();
+                    form.set(b"Type".to_vec(), annot::name(b"XObject"));
+                    form.set(b"Subtype".to_vec(), annot::name(b"Form"));
+                    form.set(b"FormType".to_vec(), Object::Integer(1));
+                    form.set(b"BBox".to_vec(), annot::real_array(&reader.bbox));
+                    match reader.gstate {
+                        // The reader composites these through a transparency
+                        // group, so the flattened page must too: drawing the
+                        // path directly renders it a pixel off (measured on an
+                        // Underline: 202 pixels).
+                        Some(gstate) => {
+                            // `next_object_number` is a pure "highest id + 1",
+                            // so each id must be taken only once the previous
+                            // object exists — otherwise both forms collide and
+                            // the outer one references itself.
+                            let inner_id = (self.next_object_number(), 0u16);
+                            let inner_name = format!("GpFlatIn{baked}");
+                            let mut group_form = form.clone();
+                            let mut group = Dictionary::new();
+                            group.set(b"S".to_vec(), annot::name(b"Transparency"));
+                            group_form.set(b"Group".to_vec(), Object::Dictionary(group));
+                            group_form.set(
+                                b"Length".to_vec(),
+                                Object::Integer(reader.content.len() as i64),
+                            );
+                            self.objects.insert(
+                                inner_id,
+                                Object::Stream(Stream::new(group_form, reader.content)),
+                            );
+                            let mut xobjs = Dictionary::new();
+                            xobjs.set(inner_name.clone().into_bytes(), Object::Reference(inner_id));
+                            let mut states = Dictionary::new();
+                            states.set(b"GS0".to_vec(), Object::Dictionary(gstate));
+                            let mut resources = Dictionary::new();
+                            resources.set(b"XObject".to_vec(), Object::Dictionary(xobjs));
+                            resources.set(b"ExtGState".to_vec(), Object::Dictionary(states));
+                            let outer = format!("/GS0 gs\n/{inner_name} Do");
+                            form.set(b"Resources".to_vec(), Object::Dictionary(resources));
+                            form.set(b"Length".to_vec(), Object::Integer(outer.len() as i64));
+                            let form_id = (self.next_object_number(), 0u16);
+                            self.objects.insert(
+                                form_id,
+                                Object::Stream(Stream::new(form, outer.into_bytes())),
+                            );
+                            xobjects.set(name.clone().into_bytes(), Object::Reference(form_id));
+                        }
+                        None => {
+                            form.set(
+                                b"Length".to_vec(),
+                                Object::Integer(reader.content.len() as i64),
+                            );
+                            let form_id = (self.next_object_number(), 0u16);
+                            self.objects.insert(
+                                form_id,
+                                Object::Stream(Stream::new(form, reader.content)),
+                            );
+                            xobjects.set(name.clone().into_bytes(), Object::Reference(form_id));
+                        }
+                    }
+                    inner.extend_from_slice(format!("q\n/{name} Do\nQ\n").as_bytes());
+                    // The appearance carries its own `/CA` through its
+                    // `/ExtGState`, so it must not be wrapped again.
+                    reader_baked = true;
                 }
             }
-            let ops = self.with_opacity(page_no, inner, alpha)?;
+            let ops = if reader_baked {
+                inner
+            } else {
+                self.with_opacity(page_no, inner, alpha)?
+            };
             draw.extend_from_slice(&ops);
             baked += 1;
         }
@@ -20237,8 +20296,23 @@ impl Document {
             baked += self.flatten_annotations(page_no)?;
         }
 
-        // Drop the interactive layer: the values are now painted into the
-        // pages, so remove `/AcroForm` (fields, /DR, /NeedAppearances) entirely.
+        // Drop the interactive layer only when it really is gone: the values
+        // are painted into the pages, so `/AcroForm` (fields, /DR,
+        // /NeedAppearances) goes. An `/XFA` form is rendered by Adobe *instead
+        // of* the AcroForm fields — flattening the widgets cannot flatten it,
+        // so dropping `/AcroForm` would erase the form — and a widget that
+        // could not be baked is still live.
+        let widgets_left = (1..=self.page_count() as u32).any(|page_no| {
+            self.page_annotations(page_no)
+                .map(|annots| annots.iter().any(|a| a.subtype == "Widget"))
+                .unwrap_or(false)
+        });
+        let has_xfa = self
+            .acroform()
+            .is_some_and(|(_, acro)| acro.get(b"XFA").is_some());
+        if widgets_left || has_xfa {
+            return Ok(baked);
+        }
         let catalog_id = self.catalog_id()?;
         let mut catalog = self
             .objects
@@ -20635,7 +20709,15 @@ impl Document {
     /// Set a page's rotation (normalized to 0/90/180/270 degrees).
     pub fn rotate_page(&mut self, page_no: u32, degrees: i32) -> Result<()> {
         let page_id = self.page_object_id(page_no)?;
-        let normalized = (degrees.rem_euclid(360) / 90) * 90;
+        // PDF stores `/Rotate` in quarter turns only. Rounding silently would
+        // leave the page unrotated while the caller believes it turned, so an
+        // angle PDF cannot represent is refused. Negative angles are fine.
+        if degrees.rem_euclid(90) != 0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "rotation must be a multiple of 90 degrees, got {degrees}"
+            )));
+        }
+        let normalized = degrees.rem_euclid(360);
         let mut page = self
             .objects
             .get(&page_id)
@@ -25286,6 +25368,10 @@ impl Document {
             .and_then(Object::as_dict)
             .cloned()
             .ok_or(EngineError::PageNotFound(0))?;
+        // The copy must not claim the source's tagged content: two pages
+        // sharing one `/StructParents` index make a reader map both onto the
+        // same structure elements. The copy is simply untagged.
+        page.remove(b"StructParents");
         let new_contents = self.clone_page_contents(&page);
         page.set(b"Contents".to_vec(), new_contents);
         let new_page_id = (self.next_object_number(), 0u16);
@@ -25310,6 +25396,7 @@ impl Document {
                 };
                 let new_annot_id = (self.next_object_number(), 0u16);
                 let mut copy = dict.clone();
+                copy.remove(b"StructParents");
                 copy.set(b"P".to_vec(), Object::Reference(new_page_id));
                 self.objects
                     .insert(new_annot_id, Object::Dictionary(copy));
@@ -26484,8 +26571,50 @@ impl Document {
         shared
     }
 
+    /// Whether the page's current content stream(s) are stored compressed.
+    fn page_content_is_compressed(&self, page_no: u32) -> bool {
+        let Ok(page) = self.page_dict(page_no) else {
+            return false;
+        };
+        let Some(contents) = page.get(b"Contents") else {
+            return false;
+        };
+        let ids: Vec<ObjectId> = match self.resolve(contents) {
+            Object::Reference(id) => vec![*id],
+            Object::Array(items) => items.iter().filter_map(Object::as_reference).collect(),
+            _ => Vec::new(),
+        };
+        ids.into_iter().any(|id| {
+            self.objects
+                .get(&id)
+                .and_then(Object::as_stream)
+                .is_some_and(|stream| stream.dict.contains(b"Filter"))
+        })
+    }
+
+    /// The stream dictionary and bytes for a rewritten page content. A page
+    /// that was stored compressed stays compressed — rewriting it (a
+    /// watermark, a text layer) used to store the decoded bytes, which made a
+    /// watermarked 359-page document five times larger (4.6 MB → 25.4 MB). A
+    /// page that was stored uncompressed stays uncompressed, so a caller
+    /// inspecting the serialized stream still finds its operators.
+    fn content_stream_dict(content: Vec<u8>, compressed_before: bool) -> (Dictionary, Vec<u8>) {
+        let mut dict = Dictionary::new();
+        if compressed_before {
+            let compressed = crate::filters::deflate::flate_encode(&content);
+            if compressed.len() < content.len() {
+                dict.set(b"Filter".to_vec(), Object::Name(b"FlateDecode".to_vec()));
+                dict.set(b"Length".to_vec(), Object::Integer(compressed.len() as i64));
+                return (dict, compressed);
+            }
+        }
+        dict.set(b"Length".to_vec(), Object::Integer(content.len() as i64));
+        (dict, content)
+    }
+
     pub fn set_page_content(&mut self, page_no: u32, content: Vec<u8>) -> Result<()> {
         let page_id = self.page_object_id(page_no)?;
+        let compressed_before = self.page_content_is_compressed(page_no);
         let existing = self
             .objects
             .get(&page_id)
@@ -26497,21 +26626,18 @@ impl Document {
             let shared = self.content_stream_is_shared(page_no, id);
             if !shared {
                 if let Some(Object::Stream(stream)) = self.objects.get_mut(&id) {
-                    stream.dict = Dictionary::new();
-                    stream
-                        .dict
-                        .set(b"Length".to_vec(), Object::Integer(content.len() as i64));
-                    stream.raw = content;
+                    let (dict, raw) = Self::content_stream_dict(content, compressed_before);
+                    stream.dict = dict;
+                    stream.raw = raw;
                 }
                 return Ok(());
             }
         }
 
         let new_id = (self.next_object_number(), 0u16);
-        let mut dict = Dictionary::new();
-        dict.set(b"Length".to_vec(), Object::Integer(content.len() as i64));
+        let (dict, raw) = Self::content_stream_dict(content, compressed_before);
         self.objects
-            .insert(new_id, Object::Stream(Stream::new(dict, content)));
+            .insert(new_id, Object::Stream(Stream::new(dict, raw)));
 
         let mut page = self
             .objects

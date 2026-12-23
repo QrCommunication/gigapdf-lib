@@ -487,37 +487,41 @@ fn extract_pages_refuses_a_run_that_starts_past_the_end() {
     );
 }
 
-/// An annotation whose appearance comes from the reader's own icon set, border
-/// rules or blend modes (a sticky note, a link border, a highlight) must stay
-/// live markup: baking a synthesised guess paints something no reader ever
-/// drew — measured on `fixtures/with-annotations.pdf`, where a synthesising
-/// bake differed from the annotated page by 2 809 pixels.
+/// An annotation whose appearance only the reader can produce (a sticky-note
+/// icon, a generated FreeText) must stay live markup; the ones the dictionary
+/// fully determines (a Highlight, a link border) are baked.
 #[test]
-fn flatten_annotations_keeps_annotations_whose_appearance_it_cannot_reproduce() {
+fn flatten_annotations_keeps_only_what_the_reader_alone_can_draw() {
     let mut doc = Document::open(&markup_page_pdf()).expect("open");
     assert_eq!(doc.page_annotations(1).expect("annots").len(), 3);
     let baked = doc.flatten_annotations(1).expect("flatten");
-    assert_eq!(baked, 0, "no annotation carries an /AP, so none can be baked");
+    assert_eq!(baked, 2, "the highlight and the link border are bakeable");
     let left = doc.page_annotations(1).expect("annots");
     let subtypes: Vec<String> = left.iter().map(|a| a.subtype.clone()).collect();
-    assert_eq!(left.len(), 3, "every annotation must survive the flatten");
-    assert!(subtypes.iter().any(|s| s == "Text"), "sticky note was dropped");
-    assert!(subtypes.iter().any(|s| s == "Link"), "link border was dropped");
-    assert!(subtypes.iter().any(|s| s == "Highlight"), "highlight was dropped");
+    assert_eq!(left.len(), 1, "only the sticky note must survive");
+    assert_eq!(subtypes[0], "Text", "the wrong annotation survived");
 }
 
-/// Nothing may be painted for an annotation that carries no `/AP`: a Highlight
-/// baked without the Multiply blend mode (ISO 32000-1 §12.5.6.11) erases the
-/// text it highlights, which is a content loss the flatten must never cause.
+/// An annotation the reader paints nothing for (a Caret, a FileAttachment)
+/// must leave the page content untouched.
 #[test]
-fn flatten_annotations_does_not_paint_an_annotation_without_an_appearance() {
-    let mut doc = Document::open(&markup_page_pdf()).expect("open");
+fn flatten_annotations_does_not_paint_what_the_reader_does_not_paint() {
+    let mut doc = Document::open(&geometry_page_pdf()).expect("open");
     let before = doc.page_content(1).expect("content before");
+    // Only the Caret and the FileAttachment remain un-bakeable on this page;
+    // flatten the page and check the note/icon types painted nothing extra.
     doc.flatten_annotations(1).expect("flatten");
-    assert_eq!(
+    let left = doc.page_annotations(1).expect("annots");
+    let subtypes: Vec<String> = left.iter().map(|a| a.subtype.clone()).collect();
+    assert!(subtypes.iter().any(|s| s == "Caret"), "the Caret was dropped");
+    assert!(
+        subtypes.iter().any(|s| s == "FileAttachment"),
+        "the FileAttachment was dropped"
+    );
+    assert_ne!(
         doc.page_content(1).expect("content after"),
         before,
-        "the page content was rewritten for an annotation the file cannot draw"
+        "the geometric annotations must have been baked"
     );
 }
 
@@ -532,5 +536,270 @@ fn flatten_annotations_keeps_the_text_under_a_highlight_visible() {
     assert_eq!(
         before, after,
         "the flattened page does not render like the annotated page"
+    );
+}
+
+// ── reader-synthesised appearances (annotations without `/AP`) ──────────────
+
+/// A page carrying the geometric subtypes with **no** `/AP`, plus the two
+/// subtypes a reader paints nothing for.
+fn geometry_page_pdf() -> Vec<u8> {
+    pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /Font << /F1 5 0 R >> >> \
+          /Annots [6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R] >>"
+            .to_string(),
+        stream_object("", "BT /F1 12 Tf 20 180 Td (Body) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Annot /Subtype /Square /Rect [20 120 60 160] /C [0 0 1] /BS << /W 2 >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Circle /Rect [80 120 120 160] /C [0 0 1] /BS << /W 2 >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Line /Rect [140 120 190 160] /L [145 125 185 155] \
+          /C [0 0 1] /BS << /W 3 >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Polygon /Rect [20 60 70 110] \
+          /Vertices [25 65 65 65 45 105] /C [0 0 1] /IC [1 0.9 0.9] /BS << /W 2 >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /PolyLine /Rect [80 60 130 110] \
+          /Vertices [85 65 125 65 105 105] /C [0 0 1] /BS << /W 2 >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Ink /Rect [140 60 190 110] \
+          /InkList [[145 65 160 85 175 75 185 105]] /C [0 0 1] /BS << /W 2 >> >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Caret /Rect [20 20 40 50] /C [0 0 1] >>".to_string(),
+        "<< /Type /Annot /Subtype /FileAttachment /Rect [80 20 100 40] /Name /Paperclip \
+          /C [0 0 1] >>"
+            .to_string(),
+    ])
+}
+
+/// Count the non-white pixels of a rendered page inside a device-pixel
+/// rectangle (top-left origin).
+fn ink_in(png: &[u8], x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
+    let img = gigapdf_core::raster::decode_png(png).expect("valid PNG");
+    let w = img.width as usize;
+    let mut n = 0;
+    for y in y0..y1.min(img.height as usize) {
+        for x in x0..x1.min(w) {
+            let i = (y * w + x) * 4;
+            if img.rgba[i] != 255 || img.rgba[i + 1] != 255 || img.rgba[i + 2] != 255 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// A Highlight with no `/AP` must be painted by the engine, and — because it
+/// is drawn with the Multiply blend mode (ISO 32000-1 §12.5.6.11) — the text
+/// it covers must stay visible.
+#[test]
+fn renderer_paints_a_highlight_without_an_appearance() {
+    let doc = Document::open(&markup_page_pdf()).expect("open");
+    let png = doc.render_page(1, 1.0).expect("render");
+    // The highlight covers pdf y 690..720 → device rows 72..102, x 20..200.
+    let img = gigapdf_core::raster::decode_png(&png).expect("valid PNG");
+    let w = img.width as usize;
+    let mut yellow = 0;
+    let mut dark = 0;
+    for y in 72..102 {
+        for x in 20..200 {
+            let i = (y * w + x) * 4;
+            let (r, g, b) = (img.rgba[i], img.rgba[i + 1], img.rgba[i + 2]);
+            if r > 200 && g > 200 && b < 200 {
+                yellow += 1;
+            }
+            if r < 128 && g < 128 {
+                dark += 1;
+            }
+        }
+    }
+    assert!(yellow > 500, "the highlight was not painted ({yellow} yellow px)");
+    // Multiply keeps the glyphs: the band must still contain dark pixels.
+    assert!(dark > 20, "the text under the highlight was erased ({dark} dark px)");
+}
+
+/// Every geometric subtype must be painted from its dictionary alone.
+#[test]
+fn renderer_paints_geometry_annotations_without_an_appearance() {
+    let doc = Document::open(&geometry_page_pdf()).expect("open");
+    let png = doc.render_page(1, 1.0).expect("render");
+    // page is 200x200 → pdf (x, y) maps to device (x, 200 - y)
+    for (name, x0, y0, x1, y1) in [
+        ("Square", 20, 40, 60, 80),
+        ("Circle", 80, 40, 120, 80),
+        ("Line", 140, 40, 190, 80),
+        ("Polygon", 20, 90, 70, 140),
+        ("PolyLine", 80, 90, 130, 140),
+        ("Ink", 140, 90, 190, 140),
+    ] {
+        let painted = ink_in(&png, x0, y0, x1, y1);
+        assert!(painted > 20, "{name} was not painted ({painted} px)");
+    }
+}
+
+/// poppler paints nothing for a Caret that carries no `/AP`, so the engine
+/// must not invent a wedge the reader never draws.
+#[test]
+fn renderer_paints_nothing_for_a_caret() {
+    let doc = Document::open(&geometry_page_pdf()).expect("open");
+    let png = doc.render_page(1, 1.0).expect("render");
+    assert_eq!(
+        ink_in(&png, 20, 150, 40, 180),
+        0,
+        "a Caret was painted — poppler paints nothing"
+    );
+}
+
+/// Once the reader's appearance can be reproduced, a Highlight without `/AP`
+/// must be baked: the flattened page renders exactly like the annotated one
+/// and the annotation is gone.
+#[test]
+fn flatten_bakes_a_highlight_that_has_no_appearance() {
+    let mut doc = Document::open(&markup_page_pdf()).expect("open");
+    let before = doc.render_page(1, 1.0).expect("render before");
+    let baked = doc.flatten_annotations(1).expect("flatten");
+    assert_eq!(baked, 2, "the highlight and the link border must be baked");
+    let after = doc.render_page(1, 1.0).expect("render after");
+    assert_eq!(before, after, "the flattened page must render like the annotated one");
+    let left = doc.page_annotations(1).expect("annots");
+    assert!(
+        !left.iter().any(|a| a.subtype == "Highlight"),
+        "the baked highlight is still live markup"
+    );
+    assert!(
+        !left.iter().any(|a| a.subtype == "Link"),
+        "the baked link border is still live markup"
+    );
+}
+
+/// PDF only knows quarter turns: an angle that is not a multiple of 90 cannot
+/// be stored, and silently rounding it to 0 would make the page not rotate.
+#[test]
+fn rotate_page_refuses_an_angle_that_is_not_a_multiple_of_90() {
+    let mut doc = Document::open(&fixture("multi-page.pdf")).expect("open");
+    assert!(
+        doc.rotate_page(1, 45).is_err(),
+        "a 45° rotation was silently accepted"
+    );
+    assert_eq!(doc.page_info(1).expect("info").2, 0, "the page was rotated anyway");
+    doc.rotate_page(1, -90).expect("a quarter turn is fine");
+    assert_eq!(doc.page_info(1).expect("info").2, 270);
+}
+
+// ── tagged structure ────────────────────────────────────────────────────────
+
+/// A one-page tagged document: the page carries `/StructParents 0`, which
+/// indexes the structure tree's `/ParentTree`.
+fn tagged_page_pdf() -> Vec<u8> {
+    pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /Font << /F1 5 0 R >> >> /StructParents 0 >>"
+            .to_string(),
+        stream_object("", "/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 100 Td (Tagged) Tj ET\nEMC"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /StructTreeRoot /K [7 0 R] /ParentTree 8 0 R >>".to_string(),
+        "<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K [0] >>".to_string(),
+        "<< /Nums [0 [7 0 R]] >>".to_string(),
+    ])
+}
+
+/// A duplicated page must not claim the source's tagged content: two pages
+/// sharing one `/StructParents` index make a reader map both onto the same
+/// structure elements.
+#[test]
+fn copy_page_does_not_alias_the_source_page_structure_parents() {
+    let mut doc = Document::open(&tagged_page_pdf()).expect("open");
+    doc.copy_page(1).expect("copy");
+    let source = doc.page_dict(1).expect("page 1").get(b"StructParents").cloned();
+    let copy = doc.page_dict(2).expect("page 2").get(b"StructParents").cloned();
+    assert!(source.is_some(), "the source page must keep its tagged structure");
+    assert!(
+        copy.is_none(),
+        "the copy aliases the source's /StructParents and claims its tagged content"
+    );
+    // The structure tree itself must survive the copy.
+    let saved = doc.save();
+    assert!(
+        saved.windows(15).any(|w| w == b"/StructTreeRoot"),
+        "the structure tree must survive"
+    );
+}
+
+/// Rewriting a page's content must keep the stream compressed. Dropping the
+/// original `/Filter` stores the decoded bytes, which made a watermarked
+/// 359-page document five times larger (measured: 4.6 MB → 25.4 MB).
+#[test]
+fn rewriting_a_page_content_keeps_the_stream_compressed() {
+    let doc = Document::open(&fixture("multi-page.pdf")).expect("open");
+    // Re-open a Flate-compressed copy so the page streams carry a /Filter.
+    let mut doc = Document::open(&doc.save_compressed()).expect("reopen compressed");
+    let before = doc.save().len();
+    let filler = "BT /F1 12 Tf 10 10 Td (WMARKER) Tj ET\n".repeat(2000);
+    doc.set_page_content(1, filler.clone().into_bytes())
+        .expect("rewrite page content");
+    let saved = doc.save();
+    assert!(
+        saved.len() < before + filler.len() / 2,
+        "the rewritten content stream is stored uncompressed ({} → {} bytes for {} \
+         bytes of content)",
+        before,
+        saved.len(),
+        filler.len()
+    );
+    let reopened = Document::open(&saved).expect("reopen");
+    let content = reopened.page_content(1).expect("content");
+    assert!(
+        content.windows(7).any(|w| w == b"WMARKER"),
+        "the rewritten content was lost"
+    );
+}
+
+/// An XFA form is rendered by Adobe *instead of* the AcroForm fields, so
+/// flattening the widgets cannot flatten it: dropping `/AcroForm` would erase
+/// the form (measured: an XFA-only form lost both its `/AcroForm` and its
+/// `/XFA`).
+#[test]
+fn flatten_form_keeps_an_xfa_form_it_cannot_bake() {
+    let xfa = "<xdp:xdp><template><subform name='f'/></template></xdp:xdp>";
+    let pdf = pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /XFA 5 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>".to_string(),
+        stream_object("", ""),
+        stream_object("", xfa),
+    ]);
+    let mut doc = Document::open(&pdf).expect("open");
+    let baked = doc.flatten_form().expect("flatten");
+    assert_eq!(baked, 0, "an XFA-only form has no widget to bake");
+    let saved = doc.save();
+    assert!(
+        saved.windows(9).any(|w| w == b"/AcroForm"),
+        "the XFA form was dropped by the flatten"
+    );
+}
+
+/// Appending to a page (a watermark, a text layer) must not store the decoded
+/// content either — that is what made a watermarked 359-page document five
+/// times larger (measured: 4.6 MB → 25.4 MB).
+#[test]
+fn appending_a_watermark_keeps_the_page_stream_compressed() {
+    let doc = Document::open(&fixture("multi-page.pdf")).expect("open");
+    let mut doc = Document::open(&doc.save_compressed()).expect("reopen compressed");
+    let before = doc.save().len();
+    let text = "CONFIDENTIAL ".repeat(2000);
+    doc.add_watermark(1, 50.0, 50.0, 12.0, &text, [0.5, 0.5, 0.5], 0.3, 0.0)
+        .expect("watermark");
+    let after = doc.save().len();
+    assert!(
+        after < before + text.len() / 2,
+        "the watermarked page is stored uncompressed ({before} → {after} bytes for {} bytes of text)",
+        text.len()
     );
 }

@@ -181,6 +181,36 @@ fn main() {
             let doc = Document::open(&read(&args[1])).expect("open");
             write(&args[2], &doc.save_compressed());
         }
+        // Engine render of one page to PNG (to compare against pdftoppm).
+        "render" => {
+            let doc = Document::open(&read(&args[1])).expect("open");
+            let page: u32 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(1);
+            let scale: f64 = args.get(4).and_then(|p| p.parse().ok()).unwrap_or(1.0);
+            let png = doc.render_page(page, scale).expect("render");
+            write(&args[2], &png);
+        }
+        // Image watermark: <in> <out> <image> <pages|all> <opacity> [width]
+        "watermark-image" => {
+            let mut doc = Document::open(&read(&args[1])).expect("open");
+            let image = read(&args[3]);
+            let total = doc.page_count() as u32;
+            let pages: Vec<u32> = if args[4] == "all" {
+                (1..=total).collect()
+            } else {
+                parse_pages(&args[4])
+            };
+            let opacity: f64 = args[5].parse().unwrap();
+            let width: Option<f64> = args.get(6).and_then(|w| w.parse().ok());
+            let opts = gigapdf_core::ImageWatermarkOptions {
+                pages,
+                opacity,
+                width,
+                ..Default::default()
+            };
+            let stamped = doc.add_image_watermark(&image, &opts).expect("image watermark");
+            eprintln!("stamped {stamped} pages");
+            write(&args[2], &doc.save());
+        }
         "labels" => {
             let doc = Document::open(&read(&args[1])).expect("open");
             let labels: Vec<String> = (1..=doc.page_count() as u32)

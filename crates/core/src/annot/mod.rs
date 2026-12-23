@@ -1346,6 +1346,514 @@ pub(crate) fn stamp_default(rect: [f64; 4], label: &str, color: [f64; 3]) -> (Ve
     (out, helv_resources())
 }
 
+/// What a conforming reader paints for an annotation that carries no `/AP`:
+/// the appearance content in **page user space**, the resources it needs (an
+/// `/ExtGState` for the blend mode and the `/CA` opacity) and the page-space
+/// box the reader clips it to.
+pub(crate) struct ReaderAppearance {
+    /// The path operators, in page user space (wrapped in `q … Q`).
+    pub content: Vec<u8>,
+    /// The `/ExtGState` the reader applies when it composites the appearance:
+    /// the `/Multiply` blend mode of the text-markup subtypes, and/or the
+    /// annotation's `/CA`. `Some` for every text-markup annotation — the
+    /// reader always draws those through a transparency group — and for a
+    /// translucent geometry annotation; `None` for an opaque one, which the
+    /// reader draws as a plain form.
+    pub gstate: Option<Dictionary>,
+    pub bbox: [f64; 4],
+}
+
+/// The bezier constant poppler approximates a quarter ellipse with.
+const BEZIER_CIRCLE: f64 = 0.552_284_75;
+
+/// Two decimals, the precision poppler's appearance builder writes.
+fn n2(v: f64) -> String {
+    format!("{v:.2}")
+}
+
+fn push_point(out: &mut Vec<u8>, op: &str, x: f64, y: f64) {
+    out.extend_from_slice(format!("{} {} {}\n", n2(x), n2(y), op).as_bytes());
+}
+
+fn push_color(out: &mut Vec<u8>, c: [f64; 3], fill: bool) {
+    out.extend_from_slice(
+        format!(
+            "{} {} {} {}\n",
+            n2(c[0]),
+            n2(c[1]),
+            n2(c[2]),
+            if fill { "rg" } else { "RG" }
+        )
+        .as_bytes(),
+    );
+}
+
+/// The dash array of the annotation border: `/BS /D`, else `/Border` from
+/// element 4 on. `None` when the border is solid.
+fn border_dash(dict: &Dictionary) -> Option<Vec<f64>> {
+    if let Some(dash) = dict
+        .get(b"BS")
+        .and_then(Object::as_dict)
+        .and_then(|bs| bs.get(b"D"))
+        .and_then(Object::as_array)
+    {
+        let nums: Vec<f64> = dash.iter().filter_map(Object::as_f64).collect();
+        if !nums.is_empty() {
+            return Some(nums);
+        }
+    }
+    if dict.get(b"BS").is_none() {
+        if let Some(border) = dict.get(b"Border").and_then(Object::as_array) {
+            let nums: Vec<f64> = border.iter().skip(3).filter_map(Object::as_f64).collect();
+            if !nums.is_empty() {
+                return Some(nums);
+            }
+        }
+    }
+    None
+}
+
+/// Emit the border's dash pattern and width, returning the width.
+fn push_line_style(out: &mut Vec<u8>, dict: &Dictionary) -> f64 {
+    let width = read_border_width(dict);
+    match border_dash(dict) {
+        Some(dash) => {
+            let mut line = String::from("[");
+            for d in dash {
+                line.push_str(&format!(" {}", n2(d)));
+            }
+            line.push_str(" ] 0 d\n");
+            out.extend_from_slice(line.as_bytes());
+        }
+        None => out.extend_from_slice(b"[] 0 d\n"),
+    }
+    out.extend_from_slice(format!("{} w\n", n2(width)).as_bytes());
+    width
+}
+
+/// The `/ExtGState` the reader applies when it composites the appearance:
+/// the annotation's `/CA` opacity and, for the text-markup subtypes, the
+/// `/Multiply` blend mode (ISO 32000-1 §12.5.6.11). `None` when the reader
+/// draws the appearance as a plain form (an opaque geometry annotation).
+fn reader_gstate(alpha: f64, blend: Option<&[u8]>, always: bool) -> Option<Dictionary> {
+    if alpha >= 1.0 && blend.is_none() && !always {
+        return None;
+    }
+    let mut gs = Dictionary::new();
+    if alpha < 1.0 {
+        let ca = alpha.clamp(0.0, 1.0);
+        gs.set(b"ca".to_vec(), Object::Real(ca));
+        gs.set(b"CA".to_vec(), Object::Real(ca));
+    }
+    if let Some(mode) = blend {
+        gs.set(b"BM".to_vec(), name(mode));
+    }
+    Some(gs)
+}
+
+/// The end point of a segment, rebuilt the way poppler does: through the
+/// segment's rotation matrix rather than from the stored coordinate, which can
+/// round differently in the last decimal and shifts a pixel.
+fn segment_end(from: (f64, f64), to: (f64, f64)) -> (f64, f64) {
+    let (x1, y1) = from;
+    let (x2, y2) = to;
+    let len = ((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)).sqrt();
+    let angle = (y2 - y1).atan2(x2 - x1);
+    (x1 + angle.cos() * len, y1 + angle.sin() * len)
+}
+
+/// Grow `bbox` to cover `(x, y)`.
+fn bbox_extend(bbox: &mut [f64; 4], x: f64, y: f64) {
+    bbox[0] = bbox[0].min(x);
+    bbox[1] = bbox[1].min(y);
+    bbox[2] = bbox[2].max(x);
+    bbox[3] = bbox[3].max(y);
+}
+
+/// The appearance a conforming reader synthesises for `dict` when it carries
+/// no `/AP`, reproducing poppler's `Annot*::draw` appearance builders — the
+/// reference reader behind `pdftoppm`, and therefore what a flattened page
+/// must keep rendering.
+///
+/// Returns `None` when the reader paints nothing at all (Caret, FileAttachment,
+/// Popup, Widget, Screen…) and when the annotation carries data this cannot
+/// reproduce faithfully (line endings, a line caption, a stamp or note icon, a
+/// generated FreeText text) — the caller then keeps the annotation as live
+/// markup rather than painting a guess.
+pub(crate) fn reader_appearance(dict: &Dictionary) -> Option<ReaderAppearance> {
+    let subtype = dict.get(b"Subtype").and_then(Object::as_name)?.to_vec();
+    let raw = read_rect4(dict, b"Rect")?;
+    let rect = [
+        raw[0].min(raw[2]),
+        raw[1].min(raw[3]),
+        raw[0].max(raw[2]),
+        raw[1].max(raw[3]),
+    ];
+    let [rx0, ry0, rx1, ry1] = rect;
+    let color = read_rgb(dict, b"C");
+    let interior = read_rgb(dict, b"IC");
+    let alpha = dict
+        .get(b"CA")
+        .and_then(Object::as_f64)
+        .unwrap_or(1.0);
+    let quads: Vec<[f64; 8]> = read_flat_nums(dict, b"QuadPoints")
+        .chunks_exact(8)
+        .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        .collect();
+
+    let mut body: Vec<u8> = Vec::new();
+    let mut bbox = rect;
+    let mut blend: Option<&[u8]> = None;
+
+    match subtype.as_slice() {
+        b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly" => {
+            if quads.is_empty() {
+                return None; // poppler paints nothing without /QuadPoints
+            }
+            let mut border_width: f64 = 0.0;
+            match subtype.as_slice() {
+                b"Highlight" => {
+                    blend = Some(b"Multiply");
+                    if let Some(c) = color {
+                        push_color(&mut body, c, true);
+                    }
+                    for q in &quads {
+                        let (x1, y1, x2, y2, x3, y3, x4, y4) =
+                            (q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+                        let h4 = (y1 - y3).abs() / 4.0;
+                        border_width = border_width.max(h4);
+                        push_point(&mut body, "m", x3, y3);
+                        body.extend_from_slice(
+                            format!(
+                                "{} {} {} {} {} {} c\n",
+                                n2(x3 - h4),
+                                n2(y3 + h4),
+                                n2(x1 - h4),
+                                n2(y1 - h4),
+                                n2(x1),
+                                n2(y1)
+                            )
+                            .as_bytes(),
+                        );
+                        push_point(&mut body, "l", x2, y2);
+                        body.extend_from_slice(
+                            format!(
+                                "{} {} {} {} {} {} c\n",
+                                n2(x2 + h4),
+                                n2(y2 - h4),
+                                n2(x4 + h4),
+                                n2(y4 + h4),
+                                n2(x4),
+                                n2(y4)
+                            )
+                            .as_bytes(),
+                        );
+                        body.extend_from_slice(b"f\n");
+                        for (x, y) in [(x1, y1), (x2, y2), (x3, y3), (x4, y4)] {
+                            bbox_extend(&mut bbox, x, y);
+                        }
+                    }
+                }
+                b"Underline" => {
+                    blend = Some(b"Multiply");
+                    border_width = 1.0;
+                    if let Some(c) = color {
+                        push_color(&mut body, c, false);
+                    }
+                    body.extend_from_slice(b"[] 0 d 1 w\n");
+                    for q in &quads {
+                        push_point(&mut body, "m", q[4], q[5]);
+                        push_point(&mut body, "l", q[6], q[7]);
+                        body.extend_from_slice(b"S\n");
+                        for i in (0..8).step_by(2) {
+                            bbox_extend(&mut bbox, q[i], q[i + 1]);
+                        }
+                    }
+                }
+                b"StrikeOut" => {
+                    if let Some(c) = color {
+                        push_color(&mut body, c, false);
+                    }
+                    body.extend_from_slice(b"[] 0 d 1 w\n");
+                    for q in &quads {
+                        push_point(&mut body, "m", (q[0] + q[4]) / 2.0, (q[1] + q[5]) / 2.0);
+                        push_point(&mut body, "l", (q[2] + q[6]) / 2.0, (q[3] + q[7]) / 2.0);
+                        body.extend_from_slice(b"S\n");
+                        for i in (0..8).step_by(2) {
+                            bbox_extend(&mut bbox, q[i], q[i + 1]);
+                        }
+                    }
+                }
+                _ => {
+                    blend = Some(b"Multiply");
+                    if let Some(c) = color {
+                        push_color(&mut body, c, false);
+                    }
+                    body.extend_from_slice(b"[] 0 d 1 w\n");
+                    for q in &quads {
+                        let (mut x1, y1, x2, y3) = (q[0], q[1], q[2], q[5]);
+                        let h6 = (y1 - y3) / 6.0;
+                        push_point(&mut body, "m", x1, y3 + h6);
+                        let mut down = false;
+                        loop {
+                            down = !down;
+                            x1 += 2.0;
+                            push_point(&mut body, "l", x1, y3 + if down { 0.0 } else { h6 });
+                            if x1 >= x2 {
+                                break;
+                            }
+                        }
+                        body.extend_from_slice(b"S\n");
+                        for i in (0..8).step_by(2) {
+                            bbox_extend(&mut bbox, q[i], q[i + 1]);
+                        }
+                    }
+                }
+            }
+            if border_width > 0.0 {
+                bbox = [
+                    bbox[0] - border_width,
+                    bbox[1] - border_width,
+                    bbox[2] + border_width,
+                    bbox[3] + border_width,
+                ];
+            }
+        }
+        b"Square" => {
+            if let Some(c) = color {
+                push_color(&mut body, c, false);
+            }
+            let width = push_line_style(&mut body, dict);
+            if let Some(c) = interior {
+                push_color(&mut body, c, true);
+            }
+            // The stroke is inset by half the border width, so the frame fills
+            // the /Rect exactly (poppler's `re` is rect-relative; this content
+            // is in page space, hence the rect origin).
+            body.extend_from_slice(
+                format!(
+                    "{} {} {} {} re\n",
+                    n2(rx0 + width / 2.0),
+                    n2(ry0 + width / 2.0),
+                    n2((rx1 - rx0) - width),
+                    n2((ry1 - ry0) - width)
+                )
+                .as_bytes(),
+            );
+            let fill = interior.is_some();
+            if fill && width > 0.0 {
+                body.extend_from_slice(b"b\n");
+            } else if fill {
+                body.extend_from_slice(b"f\n");
+            } else if width > 0.0 {
+                body.extend_from_slice(b"S\n");
+            }
+            bbox = rect;
+        }
+        b"Circle" => {
+            if let Some(c) = color {
+                push_color(&mut body, c, false);
+            }
+            let width = push_line_style(&mut body, dict);
+            if let Some(c) = interior {
+                push_color(&mut body, c, true);
+            }
+            let rx = (rx1 - rx0) / 2.0;
+            let ry = (ry1 - ry0) / 2.0;
+            let (cx, cy) = (rx0 + rx, ry0 + ry);
+            let (irx, iry) = ((rx - width / 2.0).max(0.0), (ry - width / 2.0).max(0.0));
+            let k = BEZIER_CIRCLE;
+            push_point(&mut body, "m", cx + irx, cy);
+            for (c1, c2, end) in [
+                ((cx + irx, cy + k * iry), (cx + k * irx, cy + iry), (cx, cy + iry)),
+                ((cx - k * irx, cy + iry), (cx - irx, cy + k * iry), (cx - irx, cy)),
+                ((cx - irx, cy - k * iry), (cx - k * irx, cy - iry), (cx, cy - iry)),
+                ((cx + k * irx, cy - iry), (cx + irx, cy - k * iry), (cx + irx, cy)),
+            ] {
+                body.extend_from_slice(
+                    format!(
+                        "{} {} {} {} {} {} c\n",
+                        n2(c1.0),
+                        n2(c1.1),
+                        n2(c2.0),
+                        n2(c2.1),
+                        n2(end.0),
+                        n2(end.1)
+                    )
+                    .as_bytes(),
+                );
+            }
+            let fill = interior.is_some();
+            let stroke = width > 0.0;
+            if !fill && stroke {
+                body.extend_from_slice(b"s\n");
+            } else if fill && !stroke {
+                body.extend_from_slice(b"f\n");
+            } else if fill && stroke {
+                body.extend_from_slice(b"b\n");
+            }
+            bbox = rect;
+        }
+        b"Polygon" | b"PolyLine" => {
+            let vertices = read_points(dict, b"Vertices");
+            if vertices.is_empty() {
+                return None;
+            }
+            if subtype == b"PolyLine" && has_line_ending(dict) {
+                return None; // poppler shortens the end segments — not reproduced
+            }
+            if let Some(c) = color {
+                push_color(&mut body, c, false);
+            }
+            let width = push_line_style(&mut body, dict);
+            if let Some(c) = interior {
+                push_color(&mut body, c, true);
+            }
+            let last = vertices.len() - 1;
+            push_point(&mut body, "m", vertices[0].0, vertices[0].1);
+            bbox_extend(&mut bbox, vertices[0].0, vertices[0].1);
+            if subtype == b"PolyLine" {
+                // poppler emits the interior vertices as stored and rebuilds
+                // the last one from the previous vertex through the segment's
+                // rotation matrix.
+                if vertices.len() < 2 {
+                    return None;
+                }
+                for &(x, y) in &vertices[1..last] {
+                    push_point(&mut body, "l", x, y);
+                    bbox_extend(&mut bbox, x, y);
+                }
+                let (ex, ey) = segment_end(vertices[last - 1], vertices[last]);
+                body.extend_from_slice(
+                    format!("{} {} l S\n", n2(ex), n2(ey)).as_bytes(),
+                );
+                bbox_extend(&mut bbox, ex, ey);
+            } else {
+                for &(x, y) in &vertices[1..] {
+                    push_point(&mut body, "l", x, y);
+                    bbox_extend(&mut bbox, x, y);
+                }
+            }
+            let fill = interior.is_some();
+            if subtype == b"PolyLine" {
+                // already stroked above
+            } else if fill && width > 0.0 {
+                body.extend_from_slice(b"b\n");
+            } else if fill {
+                body.extend_from_slice(b"f\n");
+            } else if width > 0.0 {
+                body.extend_from_slice(b"s\n");
+            }
+            let pad = width.max(1.0);
+            bbox = [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad];
+        }
+        b"Line" => {
+            let coords = read_points(dict, b"L");
+            if coords.len() < 2 {
+                return None;
+            }
+            if has_line_ending(dict) || dict.get(b"Cap").is_some() {
+                return None; // endings and captions are not reproduced
+            }
+            if let Some(c) = color {
+                push_color(&mut body, c, false);
+            }
+            let width = push_line_style(&mut body, dict);
+            let (x1, y1) = coords[0];
+            let (x2, y2) = segment_end(coords[0], coords[1]);
+            push_point(&mut body, "m", x1, y1);
+            body.extend_from_slice(format!("{} {} l S\n", n2(x2), n2(y2)).as_bytes());
+            bbox_extend(&mut bbox, x1, y1);
+            bbox_extend(&mut bbox, x2, y2);
+            let pad = width.max(1.0);
+            bbox = [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad];
+        }
+        b"Ink" => {
+            let list = dict.get(b"InkList").and_then(Object::as_array)?;
+            if let Some(c) = color {
+                push_color(&mut body, c, false);
+            }
+            let width = push_line_style(&mut body, dict);
+            let mut any = false;
+            for path in list.iter().filter_map(Object::as_array) {
+                let nums: Vec<f64> = path.iter().filter_map(Object::as_f64).collect();
+                let points: Vec<(f64, f64)> = nums.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                if points.is_empty() {
+                    continue;
+                }
+                any = true;
+                push_point(&mut body, "m", points[0].0, points[0].1);
+                bbox_extend(&mut bbox, points[0].0, points[0].1);
+                for &(x, y) in &points[1..] {
+                    push_point(&mut body, "l", x, y);
+                    bbox_extend(&mut bbox, x, y);
+                }
+                body.extend_from_slice(b"S\n");
+            }
+            if !any {
+                return None;
+            }
+            let pad = width.max(1.0);
+            bbox = [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad];
+        }
+        b"Link" => {
+            let width = read_border_width(dict);
+            if width <= 0.0 {
+                return None;
+            }
+            if let Some(c) = color {
+                push_color(&mut body, c, false);
+            } else {
+                body.extend_from_slice(b"0 0 0 RG\n");
+            }
+            push_line_style(&mut body, dict);
+            // poppler strokes the frame half a point right and half a point
+            // down from the /Rect, so the right and bottom edges sit outside it.
+            let (x1, y1, x2, y2) = (rx0 + 0.5, ry0 - 0.5, rx1 + 0.5, ry1 - 0.5);
+            body.extend_from_slice(
+                format!("{} {} {} {} re\n", n2(x1), n2(y1), n2(x2 - x1), n2(y2 - y1)).as_bytes(),
+            );
+            body.extend_from_slice(b"S\n");
+            bbox = [
+                bbox[0] - width,
+                bbox[1] - width,
+                bbox[2] + width,
+                bbox[3] + width,
+            ];
+        }
+        _ => return None,
+    }
+
+    if body.is_empty() {
+        return None;
+    }
+
+    let mut content = b"q\n".to_vec();
+    content.extend_from_slice(&body);
+    content.extend_from_slice(b"Q\n");
+    let text_markup = matches!(
+        subtype.as_slice(),
+        b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly"
+    );
+
+    Some(ReaderAppearance {
+        content,
+        gstate: reader_gstate(alpha, blend, text_markup),
+        bbox,
+    })
+}
+
+/// Whether `/LE` asks for a line ending other than `/None`.
+fn has_line_ending(dict: &Dictionary) -> bool {
+    dict.get(b"LE")
+        .and_then(Object::as_array)
+        .map(|le| {
+            le.iter()
+                .any(|o| o.as_name().is_some_and(|n| n != b"None".as_slice()))
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
