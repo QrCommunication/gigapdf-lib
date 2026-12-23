@@ -229,7 +229,12 @@ pub const REC_MODELS: &[(&str, &str, bool, Profile, Script)] = &[
         Profile::PaddleStd,
         Script::Arabic,
     ),
-    ("he", "hebrew", true, Profile::PaddleStd, Script::Hebrew),
+    // Hebrew — our model. NOT reversed: measured against the shipped weights
+    // (`ronylicha/gigapdf-ocr-hebrew`), the recognizer already emits LOGICAL order, so the
+    // visual→logical reversal turned every Hebrew line into visual order (19 of 51 lines of a
+    // real Israeli tax form read better reversed). A model retrained with the visual-order
+    // labels of `tools/train_hebrew.py` needs `true` here.
+    ("he", "hebrew", false, Profile::PaddleStd, Script::Hebrew),
     (
         "zh",
         "ch_PP-OCRv4_rec",

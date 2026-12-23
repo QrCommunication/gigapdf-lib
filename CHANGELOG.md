@@ -21,6 +21,12 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   entries carry a fifth `Script` field; `add_rec` / `add_rec_profiled` keep their signature and
   declare `Script::Any` (never gated), `add_rec_scripted` takes the script explicitly.
 
+- **Hebrew OCR text is no longer served reversed.** The shipped Hebrew weights
+  (`ronylicha/gigapdf-ocr-hebrew`) already emit logical order, so the manifest's `rtl: true`
+  reversal returned visual-order text: 19 of the 51 lines of a real Israeli tax form matched the
+  source better reversed. The entry is now `rtl: false` (a model retrained with the visual-order
+  labels of `tools/train_hebrew.py` needs `true` again).
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.

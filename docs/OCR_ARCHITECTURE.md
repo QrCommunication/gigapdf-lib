@@ -63,8 +63,15 @@ Profile-dependent (see §4):
 A CTC model scans left→right and emits glyphs in **visual** order. For RTL scripts that is the
 reverse of logical (reading) order, so RTL recognizers are flagged `rtl: true` and the decoded token
 sequence is reversed back to logical order. Embedded LTR runs (digits, Latin) are handled by the
-BiDi algorithm at training time (the Hebrew model is trained on visual-order labels via
-`python-bidi`).
+BiDi algorithm at training time.
+
+**The shipped Hebrew weights are the exception and are flagged `rtl: false`.** Measured against
+`ronylicha/gigapdf-ocr-hebrew` on real Israeli scans, the recognizer already emits **logical**
+order, so the reversal returned visual-order text (19 of 51 lines of a tax form matched the source
+better reversed, and un-reversing lifts word recall from 13.3 % to 14.6 % on that page and from
+19.4 % to 26.4 % on a payslip). A model retrained with the visual-order labels of
+`tools/train_hebrew.py` needs `rtl: true`. The Arabic entry keeps `rtl: true` — no Arabic ground
+truth was available to measure it.
 
 ## 4. Languages & input profiles
 
