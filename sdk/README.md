@@ -413,6 +413,16 @@ const fonts = await fetchFonts(giga.htmlNeededFonts(html));
 const pdf = giga.htmlRender(html, fonts, 595, 842, 36);  // A4 in points, 36pt margin
 // Named sizes, per-side margins and a header/footer with {{page}}/{{pages}} tokens:
 // giga.htmlRenderWith(html, fonts, { pageSize: "A4", header, footer });
+
+// Shrink content wider than the page, with an optional scale floor (default 2/3):
+const fitted = giga.htmlRenderWith(html, fonts, {
+  pageSize: "A4",
+  fitToPage: true,
+  fitMinScale: 0.5,
+});
+
+// Characters that neither the supplied fonts nor the bundled fallback cover:
+const missing = giga.uncoveredGlyphs(html, fonts); // sorted and deduplicated
 ```
 
 ### Make a scanned PDF searchable (host OCR → invisible text layer)

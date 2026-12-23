@@ -38,6 +38,8 @@ giga.htmlRenderWith(html, fonts, {
   header: `<div style="text-align:center">My Report</div>`,
   footer: `<div style="text-align:right">Page {{page}} / {{pages}}</div>`,
   startPageNumber: 1,             // number assigned to the first page
+  fitToPage: true,                // shrink horizontal overflow (default false)
+  fitMinScale: 0.5,               // optional scale floor (default 2 / 3)
 });
 ```
 
@@ -62,6 +64,14 @@ resolves one to `{ w, h }` points.
 `{ top, right, bottom, left }` (omitted sides default to 36pt). The content band
 is the page minus these margins; running headers/footers are painted **inside**
 the top/bottom margins, so leave enough room for them there.
+
+### Fit wide content to the page
+
+Set `fitToPage: true` to lay out content wider than the content area a second
+time and paint it at a uniform reduced scale, like browser print. Margins stay
+unchanged and content that already fits is byte-identical. `fitMinScale` sets
+the lower scale bound (default `2 / 3`; lower it, for example to `0.5`, when
+preserving all overflow matters more than text size).
 
 ### Running header & footer + page numbering
 

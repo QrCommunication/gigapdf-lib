@@ -366,8 +366,14 @@ const pdf = giga.htmlRenderWith(html, fonts, {
   footer,                                           // {{page}} / {{pages}} substituted per page
   headerOffset: 24,                                 // pt from the top/bottom edge (default 18)
   startPageNumber: 1,
+  fitToPage: true,                                  // shrink horizontal overflow (default false)
+  fitMinScale: 0.5,                                 // scale floor (default 2 / 3)
 });
 ```
+
+`fitToPage` leaves content that already fits unchanged. To verify font coverage
+before rendering, `giga.uncoveredGlyphs(html, fonts)` returns the sorted,
+deduplicated characters that no supplied or bundled face can draw.
 
 `giga.pageSize("a4-landscape")` resolves a name to `{ w, h }` points if you need
 the dimensions directly. See [`docs/HTML-CSS.md` §1](HTML-CSS.md#1-page-setup)

@@ -87,7 +87,8 @@ try {
 |--------|---------|-------------|
 | `htmlNeededFonts(html)` / `htmlNeededFontsWith(html, header?, footer?)` | `HtmlFontRequest[]` | Which Google Fonts the HTML needs (fetch them, then pass to `htmlRender` / `htmlRenderWith`). The `*With` form also scans the running header/footer. |
 | `htmlNeededResources(html, header?, footer?)` | `HtmlResourceNeed[]` | Unified phase 1: the fonts **and** external `<img>` URLs the document needs, in one list. Fetch each, pass fonts to `htmlRenderWith` and image bytes via `HtmlRenderOptions.resources` (the engine is zero-network); `data:` URIs need no entry. |
-| `htmlRenderWith(html, fonts?, options?)` | `Uint8Array` | Phase 2 with full page control: `options = { pageSize?, pageWidth?, pageHeight?, margin?, header?, footer?, headerOffset?, footerOffset?, startPageNumber?, resources? }`. The header/footer are HTML painted in the page margins with `{{page}}`/`{{pages}}` tokens. |
+| `uncoveredGlyphs(html, fonts?)` | `string[]` | Sorted, deduplicated characters that no supplied or bundled font can draw. |
+| `htmlRenderWith(html, fonts?, options?)` | `Uint8Array` | Phase 2 with full page control: `options = { pageSize?, pageWidth?, pageHeight?, margin?, header?, footer?, headerOffset?, footerOffset?, startPageNumber?, fitToPage?, fitMinScale?, resources? }`. `fitToPage` shrinks horizontal overflow; `fitMinScale` sets its floor (default `2 / 3`). The header/footer are HTML painted in the page margins with `{{page}}`/`{{pages}}` tokens. |
 | `evalJs(src)` | `string` | Run JavaScript in the native ES2021+ engine (Boa); returns the result stringified. |
 | `runInlineScripts(html)` | `string` | Execute the `<script>`s in an HTML string against a native DOM and return the mutated HTML (the render paths do this automatically). |
 | `pageSize(name)` | `{ w, h } \| null` | Look up a named page size (`"A4"`, `"a3-landscape"`, `"letter"`, …) in points; `null` if unknown. |

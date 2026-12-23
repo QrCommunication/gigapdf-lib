@@ -642,11 +642,58 @@ const reopenPdf = (bytes, label) => {
       lp
     )
   );
-  freeArg(body);
-  freeArg(footer);
   check(
     dec.decode(pdf.subarray(0, 5)) === "%PDF-" && pdf.length > 400,
     `gp_html_render_opts → A4 PDF w/ footer (${pdf.length} b)`
+  );
+
+  const defaultExtended = readBufferReturning((lp) =>
+    ex.gp_html_render_opts_ex(
+      body.ptr, body.len, 0, 0, pw, ph, 48, 36, 48, 36,
+      0, 0, footer.ptr, footer.len, 18, 18, 1, 0, 0,
+      0, 2 / 3, lp,
+    )
+  );
+  check(
+    defaultExtended.length === pdf.length && defaultExtended.every((b, i) => b === pdf[i]),
+    "gp_html_render_opts_ex defaults match gp_html_render_opts byte-for-byte",
+  );
+  freeArg(body);
+  freeArg(footer);
+
+  const wide = argStr(
+    '<div style="position:absolute;left:100pt;top:60pt;width:20pt">MARQ</div>' +
+      '<div style="position:absolute;left:1900pt;top:120pt;width:100pt">FAR</div>'
+  );
+  const fitted = readBufferReturning((lp) =>
+    ex.gp_html_render_opts_ex(
+      wide.ptr, wide.len, 0, 0, 595.28, 841.89,
+      56.69, 56.69, 56.69, 56.69, 0, 0, 0, 0, 18, 18, 1, 0, 0,
+      1, 0.5, lp,
+    )
+  );
+  freeArg(wide);
+  const fittedPtr = toWasm(fitted);
+  const fittedHandle = ex.gp_open(fittedPtr, fitted.length);
+  ex.gp_free(fittedPtr, fitted.length);
+  const fittedElements = fittedHandle !== 0 ? JSON.parse(
+    dec.decode(readBufferReturning((lp) => ex.gp_text_elements_json(fittedHandle, 1, lp))),
+  ) : [];
+  const marker = fittedElements.find((e) => e.text.includes("MARQ"));
+  check(
+    marker && Math.abs(marker.x - (56.69 + 100 * 0.5)) < 1,
+    `gp_html_render_opts_ex applies fit_to_page + fit_min_scale=0.5 (x=${marker?.x})`,
+  );
+  if (fittedHandle !== 0) ex.gp_close(fittedHandle);
+
+  const uncoveredHtml = argStr("<p>日本語日本</p>");
+  const uncovered = JSON.parse(dec.decode(readBufferReturning((lp) =>
+    ex.gp_html_uncovered_glyphs(uncoveredHtml.ptr, uncoveredHtml.len, 0, 0, lp)
+  )));
+  freeArg(uncoveredHtml);
+  check(
+    JSON.stringify(uncovered) === JSON.stringify(["日", "本", "語"]),
+    `gp_html_uncovered_glyphs → ${JSON.stringify(uncovered)}`,
   );
 }
 

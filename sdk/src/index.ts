@@ -448,8 +448,9 @@ export class GigaPdfEngine {
   /**
    * HTML → PDF. With no `options` this is the fixed US-Letter portrait / 0.5in
    * path (byte-for-byte unchanged). Pass `options` — a named/explicit page size,
-   * `landscape`, per-side `margin`, or a running `header`/`footer` — to configure
-   * the page; that route delegates to {@link GigaPdfEngine.htmlRenderWith}, the
+   * `landscape`, per-side `margin`, a running `header`/`footer`, or
+   * `fitToPage`/`fitMinScale` — to configure the page; that route delegates to
+   * {@link GigaPdfEngine.htmlRenderWith}, the
    * canonical rich path (use it directly for embedded fonts, host-fetched images,
    * or `{{page}}`/`{{pages}}` tokens). External `<img>`/font URLs are omitted here
    * (no host fetch); supply them through `htmlRenderWith`.
@@ -748,6 +749,20 @@ export class GigaPdfEngine {
   }
 
   /**
+   * Characters in the HTML that neither the supplied fonts nor the bundled
+   * fallback can draw. The result is sorted and deduplicated; an empty array
+   * means every character is covered.
+   */
+  uncoveredGlyphs(html: string, fonts: HtmlFont[] = []): string[] {
+    const blob = packHtmlFonts(fonts);
+    return this._withStr(html, (hp, hl) =>
+      this._withBytes(blob, (fp, fl) =>
+        this._json((o) => this.ex.gp_html_uncovered_glyphs(hp, hl, fp, fl, o))
+      )
+    ) as string[];
+  }
+
+  /**
    * Phase 2 — render HTML + CSS to PDF, with the supplied fonts embedded (real
    * Google fonts, real metrics → identical or nearest match). Block, inline and
    * table layout with pagination. Page size and margin are in points
@@ -849,8 +864,32 @@ export class GigaPdfEngine {
         this._withOptStr(options.header, (hdp, hdl) =>
           this._withOptStr(options.footer, (ftp, ftl) =>
             this._withBytes(resBlob, (rp, rl) =>
-              this._buffer((o) =>
-                this.ex.gp_html_render_opts(
+              this._buffer((o) => {
+                if (options.fitToPage === undefined && options.fitMinScale === undefined) {
+                  return this.ex.gp_html_render_opts(
+                    hp,
+                    hl,
+                    fp,
+                    fl,
+                    pw,
+                    ph,
+                    mg.top,
+                    mg.right,
+                    mg.bottom,
+                    mg.left,
+                    hdp,
+                    hdl,
+                    ftp,
+                    ftl,
+                    headerOffset,
+                    footerOffset,
+                    start,
+                    rp,
+                    rl,
+                    o
+                  );
+                }
+                return this.ex.gp_html_render_opts_ex(
                   hp,
                   hl,
                   fp,
@@ -870,9 +909,11 @@ export class GigaPdfEngine {
                   start,
                   rp,
                   rl,
+                  options.fitToPage ? 1 : 0,
+                  options.fitMinScale ?? 2 / 3,
                   o
-                )
-              )
+                );
+              })
             )
           )
         )
@@ -1217,6 +1258,13 @@ export interface HtmlRenderOptions {
   /** Number assigned to the first page for `{{page}}` (default 1). */
   startPageNumber?: number;
   /**
+   * Shrink content wider than the page's content area, like browser print.
+   * Content that already fits is unchanged. Default `false`.
+   */
+  fitToPage?: boolean;
+  /** Minimum scale used by {@link fitToPage}. Default `2 / 3`. */
+  fitMinScale?: number;
+  /**
    * Host-downloaded external images, keyed by the exact URL referenced in the
    * HTML (`<img src>`). Obtain the list with
    * {@link GigaPdfEngine.htmlNeededResources}, fetch each, and pass the bytes
@@ -1233,7 +1281,15 @@ export interface HtmlRenderOptions {
  */
 export type HtmlToPdfOptions = Pick<
   HtmlRenderOptions,
-  "pageSize" | "pageWidth" | "pageHeight" | "landscape" | "margin" | "header" | "footer"
+  | "pageSize"
+  | "pageWidth"
+  | "pageHeight"
+  | "landscape"
+  | "margin"
+  | "header"
+  | "footer"
+  | "fitToPage"
+  | "fitMinScale"
 >;
 
 export interface FontInfo {
