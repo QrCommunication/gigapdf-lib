@@ -91,6 +91,7 @@ fn attr(block: &str, name: &str) -> Option<String> {
 #[derive(Debug, Default)]
 struct Anchor {
     behind: bool,
+    relative_height: usize,
     x: f64,
     y: f64,
     w: f64,
@@ -109,6 +110,9 @@ fn anchors(xml: &str) -> Vec<Anchor> {
         rest = &after[end..];
         let mut a = Anchor {
             behind: attr(block, "behindDoc").as_deref() == Some("1"),
+            relative_height: attr(block, "relativeHeight")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
             ..Default::default()
         };
         if let Some(extent) = block.find("<wp:extent") {
@@ -307,7 +311,7 @@ fn justified_run_is_tiled_per_segment_without_duplicating_the_run() {
 }
 
 #[test]
-fn invisible_text_is_not_emitted() {
+fn invisible_text_is_kept_under_the_background() {
     let doc = Document::open(&pages_pdf(&[(
         612.0,
         792.0,
@@ -319,8 +323,77 @@ fn invisible_text_is_not_emitted() {
     assert_eq!(doc.page_text_elements(1).len(), 2, "both runs are extracted");
 
     let xml = doc_xml(&doc.to_docx_fixed());
-    assert!(xml.contains("VISIBLE"));
-    assert!(!xml.contains("HIDDEN"), "rendering mode 3 is invisible in the source");
+    let boxes = text_boxes(&xml);
+    let visible = boxes.iter().find(|b| b.text == "VISIBLE").expect("visible box");
+    assert!(!visible.behind, "visible text stays above the background");
+    let hidden = boxes.iter().find(|b| b.text == "HIDDEN").expect("hidden text remains extractable");
+    assert!(hidden.behind && hidden.relative_height < 1, "invisible text sits below the background");
+}
+
+#[test]
+fn invisible_text_is_extractable_after_rendering_without_adding_ink() {
+    if !common::can_convert() {
+        eprintln!("skipped: LibreOffice or pdftotext missing");
+        return;
+    }
+    let _guard = common::SOFFICE.lock().expect("soffice lock");
+    let source = pages_pdf(&[(
+        612.0,
+        792.0,
+        "BT /F1 12 Tf 72 700 Td (VISIBLE) Tj ET \
+         BT 3 Tr /F1 12 Tf 72 650 Td (HIDDEN) Tj ET"
+            .to_string(),
+    )]);
+    let pdf = common::render(&Document::open(&source).unwrap().to_docx_fixed(), "docx")
+        .expect("LibreOffice renders the DOCX");
+    let words = common::words(&pdf);
+    for expected in ["VISIBLE", "HIDDEN"] {
+        assert!(words.iter().any(|(text, ..)| text == expected), "missing {expected}: {words:?}");
+    }
+    let visible_only = pages_pdf(&[(
+        612.0,
+        792.0,
+        "BT /F1 12 Tf 72 700 Td (VISIBLE) Tj ET".to_string(),
+    )]);
+    let visible_pdf = common::render(&Document::open(&visible_only).unwrap().to_docx_fixed(), "docx")
+        .expect("LibreOffice renders the visible-only DOCX");
+    let expected = ink_bbox(&visible_pdf);
+    let found = ink_bbox(&pdf);
+    assert_eq!(expected, found, "invisible text must add no ink");
+}
+
+#[test]
+fn occluded_text_stays_searchable_and_only_its_visible_suffix_is_painted() {
+    let visible_suffix = "HIDDEN....";
+    let content = format!(
+        "BT /F1 12 Tf 50 200 Td ({visible_suffix}) Tj ET \
+         BT /F1 12 Tf 50 120 Td (GONE) Tj ET \
+         1 1 1 rg 45 190 45 30 re f \
+         1 1 1 rg 40 110 120 30 re f"
+    );
+    let doc = Document::open(&pages_pdf(&[(612.0, 792.0, content)])).unwrap();
+    let run = &doc.page_text_elements(1)[0];
+    assert!(run.x < 95.0 && run.x + run.width > 95.0, "the first cover is partial");
+
+    let docx = doc.to_docx_fixed();
+    let xml = doc_xml(&docx);
+    let boxes = text_boxes(&xml);
+    for text in [visible_suffix, "GONE"] {
+        let hidden = boxes.iter().find(|b| b.text == text).unwrap_or_else(|| panic!("missing {text}"));
+        assert!(hidden.behind && hidden.relative_height < 1, "{text} must stay below its cover");
+    }
+
+    let blank = Document::open(&pages_pdf(&[(
+        612.0,
+        792.0,
+        "1 1 1 rg 45 190 45 30 re f 1 1 1 rg 40 110 120 30 re f".to_string(),
+    )]))
+    .unwrap();
+    assert_ne!(
+        picture(&docx),
+        picture(&blank.to_docx_fixed()),
+        "the visible dotted suffix must survive in the page picture"
+    );
 }
 
 #[test]
@@ -447,9 +520,9 @@ fn picture(docx: &[u8]) -> Vec<u8> {
 
 #[test]
 fn quarter_turn_runs_are_emitted_as_vertical_text_boxes() {
-    // Measured on LibreOffice 26.8: a Writer text box is never drawn rotated
-    // (`a:xfrm@rot`, VML `rotation`, a group rotation and `wps:bodyPr@rot` are
-    // all ignored), but `wps:bodyPr@vert` really turns the text: `vert270`
+    // Measured on LibreOffice 26.8: an ordinary Writer text box is not drawn
+    // rotated (`a:xfrm@rot`, VML `rotation`, a group rotation and
+    // `wps:bodyPr@rot` are ignored), but `wps:bodyPr@vert` turns the text: `vert270`
     // runs it bottom-to-top, `vert` top-to-bottom.
     let up = Document::open(&rotated_page("0 1 -1 0", "SIDE")).unwrap();
     let blank = Document::open(&rotated_page("0 1 -1 0", "")).unwrap();
@@ -481,22 +554,94 @@ fn quarter_turn_runs_are_emitted_as_vertical_text_boxes() {
 }
 
 #[test]
-fn a_run_at_an_arbitrary_angle_stays_in_the_picture() {
-    // Measured: LibreOffice draws no rotated Writer text at an arbitrary angle,
-    // whatever the markup (nine variants, VML included), so a 30° run keeps its
-    // ink in the picture — the page stays 1:1, the text is not editable.
+fn arbitrary_angle_runs_keep_source_ink_and_a_searchable_underlay() {
     let tilted = Document::open(&rotated_page("0.866 0.5 -0.5 0.866", "TILTED")).unwrap();
     let blank = Document::open(&rotated_page("0.866 0.5 -0.5 0.866", "")).unwrap();
-    let xml = doc_xml(&tilted.to_docx_fixed());
+    let docx = tilted.to_docx_fixed();
+    let xml = doc_xml(&docx);
+    let boxes: Vec<Anchor> = text_boxes(&xml).into_iter().filter(|b| b.text == "TILTED").collect();
+    assert_eq!(boxes.len(), 1, "one searchable copy of the rotated run: {xml}");
     assert!(
-        !xml.contains("TILTED"),
-        "no Word text box can draw a 30° run in LibreOffice — it belongs to the picture"
+        boxes[0].behind && boxes[0].relative_height < 1,
+        "the searchable copy sits below the background"
     );
+    assert!(!xml.contains("fromWordArt=\"1\""), "WordArt distorts the source glyphs: {xml}");
     assert_ne!(
-        picture(&tilted.to_docx_fixed()),
+        picture(&docx),
         picture(&blank.to_docx_fixed()),
-        "the picture must carry the rotated ink"
+        "the picture keeps the exact rotated source ink"
     );
+}
+
+fn ink_bbox(pdf: &std::path::Path) -> (f64, f64, f64, f64) {
+    let rendered = std::process::Command::new("pdftoppm")
+        .args(["-f", "1", "-l", "1", "-r", "72", "-gray", "-singlefile"])
+        .arg(pdf)
+        .output()
+        .expect("pdftoppm");
+    assert!(rendered.status.success(), "pdftoppm failed");
+    let data = rendered.stdout;
+    let mut cursor = 0usize;
+    let mut token = || {
+        while data[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let start = cursor;
+        while !data[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        &data[start..cursor]
+    };
+    assert_eq!(token(), b"P5");
+    let w = String::from_utf8_lossy(token()).parse::<usize>().unwrap();
+    let h = String::from_utf8_lossy(token()).parse::<usize>().unwrap();
+    assert_eq!(token(), b"255");
+    let pixels = &data[cursor + 1..];
+    assert_eq!(pixels.len(), w * h);
+
+    let mut bbox = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for y in 0..h {
+        for x in 0..w {
+            if pixels[y * w + x] < 200 {
+                bbox.0 = bbox.0.min(x as f64);
+                bbox.1 = bbox.1.min(y as f64);
+                bbox.2 = bbox.2.max(x as f64 + 1.0);
+                bbox.3 = bbox.3.max(y as f64 + 1.0);
+            }
+        }
+    }
+    bbox
+}
+
+#[test]
+fn arbitrary_angle_run_keeps_its_ink_and_stays_searchable() {
+    if !common::can_convert() {
+        eprintln!("skipped: LibreOffice or pdftotext missing");
+        return;
+    }
+    let _guard = common::SOFFICE.lock().expect("soffice lock");
+    let source = rotated_page("0.866 0.5 -0.5 0.866", "TILTED");
+    let pdf = common::render(&Document::open(&source).unwrap().to_docx_fixed(), "docx")
+        .expect("LibreOffice renders the DOCX");
+    assert!(
+        common::words(&pdf).iter().any(|(text, ..)| text == "TILTED"),
+        "the searchable underlay survives the DOCX → PDF round-trip"
+    );
+
+    let dir = std::env::temp_dir().join(format!("gigapdf-arbitrary-src-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source_pdf = dir.join("source.pdf");
+    std::fs::write(&source_pdf, &source).expect("write source");
+    let expected = ink_bbox(&source_pdf);
+    let found = ink_bbox(&pdf);
+    for (name, a, b) in [
+        ("left", expected.0, found.0),
+        ("top", expected.1, found.1),
+        ("right", expected.2, found.2),
+        ("bottom", expected.3, found.3),
+    ] {
+        assert!((a - b).abs() <= 2.0, "{name} ink edge differs: source {a}, output {b}");
+    }
 }
 
 #[test]

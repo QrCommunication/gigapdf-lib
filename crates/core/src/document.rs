@@ -14822,10 +14822,12 @@ impl Document {
         // `code → gid` is authoritative for CFF/Type1 (the spec `/Encoding` vs
         // charset resolution — handles synthetic `gNN` glyph names by name, the
         // exact thing the charset-only `cmap` misses). TrueType has no name
-        // charset, so `simple_code_to_gid` returns `None` and we fall to a donor's
-        // `Unicode → gid` (full-glyph-order subset) or the `code == gid` subset
-        // convention.
-        let code_to_gid = self.simple_code_to_gid(font, Some(program));
+        // charset, so `simple_code_to_gid` returns `None` and we fall to the
+        // program's built-in raw-code map, then to a donor's `Unicode → gid`
+        // (full-glyph-order subset) or the `code == gid` subset convention.
+        let code_to_gid = self
+            .simple_code_to_gid(font, Some(program))
+            .or_else(|| self.builtin_code_to_gid(font, Some(program)));
         let num_glyphs = match program {
             GlyphSource::TrueType(f) => f.num_glyphs(),
             GlyphSource::Cff(f) => f.num_glyphs(),
@@ -15317,7 +15319,9 @@ impl Document {
         program: &crate::font::GlyphSource,
     ) -> SplitCmapPairs {
         use crate::font::GlyphSource;
-        let code_to_gid = self.simple_code_to_gid(font, Some(program));
+        let code_to_gid = self
+            .simple_code_to_gid(font, Some(program))
+            .or_else(|| self.builtin_code_to_gid(font, Some(program)));
         let num_glyphs = match program {
             GlyphSource::TrueType(f) => f.num_glyphs(),
             GlyphSource::Cff(f) => f.num_glyphs(),
@@ -46856,6 +46860,85 @@ mod tests {
         assert!(
             pairs.is_empty(),
             "no cmap, no post names, no /Differences ⇒ no claims (got {pairs:?})"
+        );
+    }
+
+    #[test]
+    fn simple_font_cmap_uses_the_raw_code_glyph_for_tounicode_text() {
+        let original = crate::font::bundled::FALLBACK_TTF;
+        let face = crate::font::truetype::TrueTypeFont::parse(original).unwrap();
+        let raw_gid = face.gid_for_unicode('A' as u32).unwrap();
+        let wrong_gid = face.gid_for_unicode('$' as u32).unwrap();
+        assert_ne!(raw_gid, wrong_gid, "the fixture needs two distinct glyphs");
+
+        // A Macintosh format-0 cmap keyed by the PDF's raw codes, exactly like
+        // the macOS subsets: 0x3E is the real outline, while Unicode '.' would
+        // select the unrelated glyph at 0x2E.
+        let mut sub = vec![0, 0, 1, 0, 0, 0]; // format 0, length 262, language 0
+        let mut ids = [0u8; 256];
+        ids[0x3E] = raw_gid as u8;
+        ids[0x2E] = wrong_gid as u8;
+        sub.extend_from_slice(&ids);
+        let mut cmap = vec![0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 12];
+        cmap.extend_from_slice(&sub);
+
+        let num_tables = u16::from_be_bytes([original[4], original[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag: [u8; 4] = original[rec..rec + 4].try_into().unwrap();
+            if &tag == b"cmap" || &tag == b"DSIG" {
+                continue;
+            }
+            let off = u32::from_be_bytes(original[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(original[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            tables.push((tag, original[off..off + len].to_vec()));
+        }
+        tables.push((*b"cmap", cmap));
+        tables.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut refs: Vec<(&[u8; 4], Vec<u8>)> =
+            tables.iter().map(|(tag, bytes)| (tag, bytes.clone())).collect();
+        let program = crate::font::cff_to_otf::assemble_sfnt(0x0001_0000, &mut refs);
+
+        let content = b"BT /F1 12 Tf 20 100 Td (>) Tj ET";
+        let mut content_obj = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+        content_obj.extend_from_slice(content);
+        content_obj.extend_from_slice(b"\nendstream");
+        let pdf = raw_pdf_binary(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+                   /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, content_obj),
+            (
+                5,
+                b"<< /Type /FontDescriptor /FontName /AAAAAA+RawCodes /Flags 4 \
+                   /FontFile2 7 0 R >>"
+                    .to_vec(),
+            ),
+            (
+                6,
+                b"<< /Type /Font /Subtype /TrueType /BaseFont /AAAAAA+RawCodes \
+                   /FirstChar 62 /LastChar 62 /Widths [500] /FontDescriptor 5 0 R \
+                   /ToUnicode 8 0 R >>"
+                    .to_vec(),
+            ),
+            (7, fontfile2_obj(&program)),
+            (8, tounicode_obj("1 beginbfchar <3E> <002E> endbfchar")),
+        ]);
+        let doc = Document::open(&pdf).unwrap();
+        assert_eq!(doc.page_text_elements(1)[0].text, ".");
+        let font_id = doc.embedded_fonts_v2()[0].font_id.clone();
+        let (bytes, _) = doc.extract_web_font_by_id(&font_id, None).unwrap();
+        let served = crate::font::truetype::TrueTypeFont::parse(&bytes).unwrap();
+        assert_eq!(
+            served.gid_for_unicode('.' as u32),
+            Some(raw_gid),
+            "the served cmap must follow raw code 0x3E, not the native '.' slot"
         );
     }
 

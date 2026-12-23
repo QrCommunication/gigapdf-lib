@@ -9,29 +9,27 @@
 //!
 //! # What goes where
 //!
-//! * **Background picture** — [`Document::render_page_rgba_options`] with
-//!   `skip_text = true`, so the picture carries vectors, images, shadings,
-//!   patterns and annotation appearances but **no** content-stream text.
+//! * **Background picture** — [`Document::render_page_fixed_background`], so the
+//!   picture carries vectors, images, shadings, patterns and the annotations'
+//!   non-text ink, but neither page text nor annotation values.
 //! * **Text boxes** — one per *fragment*: a run's [`TextSegment`](crate::content::TextSegment)s
 //!   when it has any (justified / positioned text tiles per word), the run itself
 //!   otherwise. Each box is anchored to the page at the fragment's exact
 //!   position, sized to the fragment's advance, bottom-anchored so the baseline
 //!   lands on the source baseline, with zero insets and no wrapping.
-//! * **Painted into the picture instead** — anything no text box the consumer
-//!   draws can reproduce: mirrored, sheared or translucent text, text under a
-//!   non-normal blend mode, and — in the DOCX writer — rotated text at any angle
-//!   but a quarter turn. Measured on LibreOffice 26.8: Writer draws the text of
-//!   a rotated shape **unrotated** whatever the markup (`a:xfrm@rot`, VML
-//!   `rotation`, a group rotation, `wps:bodyPr@rot` — all ignored), but it does
-//!   turn the text of a `wps:bodyPr@vert` box, which covers the two quarter
-//!   turns (`vert270` runs bottom-to-top, `vert` top-to-bottom). The ODF writer
-//!   has no such limit: `draw:transform="rotate (…)"` turns the frame *and* its
-//!   text in both Writer and Impress. Those fragments that stay in the picture
-//!   keep the page identical; only their text is not editable.
-//! * **Not emitted at all** — text that is invisible anyway (rendering mode 3 and
-//!   7, zero fill alpha, empty or whitespace-only runs). Annotation text follows
-//!   the same emitted/painted split as page text; the background keeps only the
-//!   appearance's non-text ink, so a filled value stays editable and extractable.
+//! * **Painted into the picture instead** — mirrored, sheared or translucent
+//!   text, and text under a non-normal blend mode. ODF rotates its frames at any
+//!   angle. DOCX uses vertical text boxes for quarter turns. Other angles keep
+//!   their exact source ink in the picture and gain a horizontal searchable
+//!   underlay: LibreOffice only rotates arbitrary text as WordArt, which changes
+//!   the glyphs and is outlined on PDF export.
+//! * **Below the page picture** — invisible runs (rendering mode 3/7, zero fill
+//!   alpha) and text covered by later opaque content. DOCX emits those before the
+//!   background so they remain extractible without resurfacing. The visible part
+//!   of a partially covered run is restored from the paint-order prefix ending
+//!   at its cover. Empty or whitespace-only runs are not emitted. Annotation text
+//!   follows the same emitted/painted split as page text; the background keeps
+//!   only the appearance's non-text ink, so a filled value stays editable.
 //!
 //! # Coordinates
 //!
@@ -43,9 +41,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::content::Bounds;
+use crate::content::{Bounds, ElementKind};
 use crate::convert::zip::ZipWriter;
 use crate::document::{Document, PageRenderOptions, TextElementInfo};
+use crate::raster::Canvas;
 use crate::text::Direction;
 
 /// EMU (English Metric Units) per point — the unit of every DrawingML offset.
@@ -175,6 +174,17 @@ pub(crate) struct Fragment {
     /// The fragment is written in drawn order inside an LRO override, so it must
     /// be laid out left-to-right (no `w:bidi`, no `w:rtl`).
     pub(crate) force_ltr: bool,
+    /// The source does not show this text (invisible mode or a later opaque
+    /// cover). DOCX keeps it below the page picture, where it stays searchable.
+    pub(crate) hidden: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Painted {
+    quad: Quad,
+    /// Paint-order prefix whose full layer carries the visible part of an
+    /// occluded fragment without pulling in any later text.
+    prefix_ops: Option<usize>,
 }
 
 /// A fragment's text frame: the pen origin **on the baseline**, the unit vectors
@@ -276,14 +286,11 @@ pub(crate) fn quad_of(bounds: &Bounds, size: f64, rotation_deg: f64) -> Quad {
 /// LibreOffice 26.8, see the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RotatedText {
-    /// Only a quarter turn: LibreOffice's Writer draws the text of a rotated
-    /// shape unrotated whatever the markup (`a:xfrm@rot`, VML `rotation`, a
-    /// group rotation and `wps:bodyPr@rot` were all measured), but it really
-    /// turns the text of a `wps:bodyPr@vert` box.
-    QuarterTurns,
-    /// Any angle: Impress applies `draw:transform="rotate (…)"` to the frame
-    /// **and** its text.
+    /// Any angle: ODF rotates the frame and its text.
     Any,
+    /// DOCX keeps arbitrary-angle ink in the picture and adds a searchable
+    /// underlay; quarter turns use a real vertical text box.
+    Searchable,
     /// Any angle, except a frame whose rotated box would cross the **left**
     /// page edge: LibreOffice's Writer re-anchors such a frame by the overshoot
     /// (measured), which would move the text off its source position.
@@ -355,8 +362,8 @@ fn needs_picture(fragment: &Fragment, frame: &Frame, rotated: RotatedText) -> bo
         return false; // upright
     }
     match rotated {
-        RotatedText::QuarterTurns => !is_quarter_turn(angle),
         RotatedText::Any => false,
+        RotatedText::Searchable => !is_quarter_turn(angle),
         RotatedText::AnyExceptLeftEdge => rotated_box_left(fragment, frame) < 0.0,
     }
 }
@@ -615,8 +622,9 @@ pub(crate) fn collect_pages(
         }
 
         let mut fragments = Vec::new();
-        let mut painted: Vec<Quad> = Vec::new();
-        for element in &elements {
+        let mut fragment_runs = Vec::new();
+        let mut painted: Vec<Painted> = Vec::new();
+        for (run_index, element) in elements.iter().enumerate() {
             if !is_emitted(element) {
                 continue;
             }
@@ -677,18 +685,40 @@ pub(crate) fn collect_pages(
                     scale_y: element.scale_y,
                     skew_x: element.skew_x,
                     direction: element.direction,
+                    hidden: matches!(element.rendering_mode, 3 | 7) || element.fill_alpha <= 0.0,
                 };
                 if needs_picture(&fragment, &frame, rotated)
                     || element.fill_alpha < 0.98
                     || !normal_blend(element)
                 {
-                    painted.push(quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg));
+                    painted.push(Painted {
+                        quad: quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg),
+                        prefix_ops: None,
+                    });
+                    let arbitrary = matches!(rotated, RotatedText::Searchable)
+                        && !is_quarter_turn(displayed_angle_deg(&fragment, &frame));
+                    if arbitrary {
+                        let mut underlay = fragment.clone();
+                        underlay.hidden = true;
+                        fragment_runs.push(run_index);
+                        fragments.push(underlay);
+                    }
                 } else {
+                    fragment_runs.push(run_index);
                     fragments.push(fragment);
                 }
             }
         }
 
+        apply_occlusion(
+            doc,
+            page_no,
+            media,
+            options,
+            &fragment_runs,
+            &mut fragments,
+            &mut painted,
+        );
         let background = render_background(doc, page_no, options, &frame, &painted);
         pages.push(Page { frame, background, fragments });
     }
@@ -744,13 +774,159 @@ fn normal_blend(element: &TextElementInfo) -> bool {
 
 /// Whether a text element becomes an editable text box.
 fn is_emitted(element: &TextElementInfo) -> bool {
-    if element.rendering_mode == 3 || element.rendering_mode == 7 {
-        return false; // invisible / clip only
+    !element.text.trim().is_empty() || !element.segments.is_empty()
+}
+
+#[derive(Clone, Copy)]
+struct Cover {
+    pos: usize,
+    op_end: usize,
+    bounds: Bounds,
+    /// A filled vector path is opaque by geometry; images and other paths need
+    /// the raster check to avoid treating a hollow stroke as a cover.
+    certain: bool,
+}
+
+fn apply_occlusion(
+    doc: &Document,
+    page_no: u32,
+    media: [f64; 4],
+    options: &FixedLayoutOptions,
+    fragment_runs: &[usize],
+    fragments: &mut [Fragment],
+    painted: &mut Vec<Painted>,
+) {
+    let Ok(elements) = doc.page_elements_deep(page_no) else {
+        return;
+    };
+    let top_level = doc.page_elements(page_no).unwrap_or_default();
+    let filled_paths: BTreeSet<usize> = doc
+        .page_vector_paths(page_no)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| path.fill.is_some() && path.fill_alpha >= 0.999)
+        .filter_map(|path| {
+            top_level
+                .iter()
+                .find(|element| element.index == path.index)
+                .map(|element| element.op_end)
+        })
+        .collect();
+    let mut run_pos = Vec::new();
+    let mut covers = Vec::new();
+    for (pos, element) in elements.iter().enumerate() {
+        match element.kind {
+            ElementKind::Text => run_pos.push(pos),
+            ElementKind::Image | ElementKind::Path => {
+                let opaque = element.fill_alpha.unwrap_or(1.0) >= 0.999
+                    && element
+                        .blend_mode
+                        .as_deref()
+                        .map(|mode| mode.eq_ignore_ascii_case("normal"))
+                        .unwrap_or(true);
+                if let (true, Some(bounds), false) = (opaque, element.bounds, element.nested) {
+                    covers.push(Cover {
+                        pos,
+                        op_end: element.op_end,
+                        bounds,
+                        certain: element.kind == ElementKind::Path && filled_paths.contains(&element.op_end),
+                    });
+                }
+            }
+        }
     }
-    if element.fill_alpha <= 0.0 {
+    if covers.is_empty() {
+        return;
+    }
+
+    let scale = options.background_scale.max(0.01);
+    let mut verified: BTreeMap<usize, Option<(Canvas, Canvas)>> = BTreeMap::new();
+    for (index, fragment) in fragments.iter_mut().enumerate() {
+        if fragment.hidden {
+            continue;
+        }
+        let Some(&run_pos) = fragment_runs.get(index).and_then(|run| run_pos.get(*run)) else {
+            continue;
+        };
+        for cover in covers.iter().filter(|cover| cover.pos > run_pos) {
+            if !overlaps(&fragment.bounds, &cover.bounds) {
+                continue;
+            }
+            if !cover.certain {
+                let layers = verified.entry(cover.op_end).or_insert_with(|| {
+                    doc.render_page_prefix_layers(page_no, media, scale, cover.op_end).ok()
+                });
+                let Some((full, textless)) = layers.as_ref() else {
+                    continue;
+                };
+                let covered = intersection(&fragment.bounds, &cover.bounds);
+                if region_visible(full, textless, media, scale, &covered) {
+                    continue;
+                }
+            }
+            fragment.hidden = true;
+            if !contains(&cover.bounds, &fragment.bounds) {
+                painted.push(Painted {
+                    quad: quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg),
+                    prefix_ops: Some(cover.op_end),
+                });
+            }
+            break;
+        }
+    }
+}
+
+fn contains(outer: &Bounds, inner: &Bounds) -> bool {
+    inner.x >= outer.x - 1e-6
+        && inner.y >= outer.y - 1e-6
+        && inner.x + inner.width <= outer.x + outer.width + 1e-6
+        && inner.y + inner.height <= outer.y + outer.height + 1e-6
+}
+
+fn overlaps(a: &Bounds, b: &Bounds) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+fn intersection(a: &Bounds, b: &Bounds) -> Bounds {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Bounds {
+        x,
+        y,
+        width: (a.x + a.width).min(b.x + b.width) - x,
+        height: (a.y + a.height).min(b.y + b.height) - y,
+    }
+}
+
+/// Does the full/textless pair differ inside the covered region? Equal pixels
+/// prove that the cover really hides the text; a hollow or translucent path
+/// leaves a difference and therefore does not send the fragment below it.
+fn region_visible(
+    full: &Canvas,
+    textless: &Canvas,
+    media: [f64; 4],
+    scale: f64,
+    bounds: &Bounds,
+) -> bool {
+    if full.width != textless.width || full.height != textless.height {
+        return true;
+    }
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return false;
     }
-    !element.text.trim().is_empty() || !element.segments.is_empty()
+    let px0 = ((bounds.x - media[0]) * scale).floor().max(0.0) as u32;
+    let px1 = ((bounds.x + bounds.width - media[0]) * scale).ceil().min(full.width as f64) as u32;
+    let py0 = ((media[3] - bounds.y - bounds.height) * scale).floor().max(0.0) as u32;
+    let py1 = ((media[3] - bounds.y) * scale).ceil().min(full.height as f64) as u32;
+    for y in py0..py1 {
+        for x in px0..px1 {
+            let i = ((y * full.width + x) * 4) as usize;
+            if full.pixels[i..i + 4] != textless.pixels[i..i + 4] {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The page picture: the page without its text, plus the fragments that cannot
@@ -760,7 +936,7 @@ fn render_background(
     page_no: u32,
     options: &FixedLayoutOptions,
     frame: &Frame,
-    painted: &[Quad],
+    painted: &[Painted],
 ) -> Vec<u8> {
     let scale = options.background_scale.max(0.01);
     let Ok((mut w, mut h, mut pixels)) = doc.render_page_fixed_background(
@@ -772,22 +948,41 @@ fn render_background(
     };
 
     if !painted.is_empty() {
-        // Fragments that no text box can reproduce: take their pixels from a
-        // full render, restricted to each fragment's own text frame.
-        let full_options = PageRenderOptions {
-            skip_text: false,
-            widget_appearances: options.background_keeps_widget_appearances,
-            excluded_elements: Vec::new(),
+        let mut copy = |item: &Painted, src: &[u8]| {
+            let corners = item.quad.corners().map(|(x, y)| {
+                let (dx, dy) = (x - frame.left, frame.bottom + frame.h - y);
+                (dx * scale, dy * scale)
+            });
+            copy_quad(&mut pixels, w, h, src, &corners);
         };
-        if let Ok((fw, fh, full)) = doc.render_page_rgba_options(page_no, scale, &full_options) {
-            if fw == w && fh == h {
-                for quad in painted {
-                    let corners = quad.corners().map(|(x, y)| {
-                        let (dx, dy) = (x - frame.left, frame.bottom + frame.h - y);
-                        (dx * scale, dy * scale)
-                    });
-                    copy_quad(&mut pixels, w, h, &full, &corners);
+        // Fragments that no text box can reproduce keep their pixels from the
+        // full page. An occluded fragment instead uses the prefix ending at its
+        // cover, so its visible suffix survives without importing later text.
+        if painted.iter().any(|item| item.prefix_ops.is_none()) {
+            let full_options = PageRenderOptions {
+                skip_text: false,
+                widget_appearances: options.background_keeps_widget_appearances,
+                excluded_elements: Vec::new(),
+            };
+            if let Ok((fw, fh, full)) = doc.render_page_rgba_options(page_no, scale, &full_options) {
+                if fw == w && fh == h {
+                    for item in painted.iter().filter(|item| item.prefix_ops.is_none()) {
+                        copy(item, &full);
+                    }
                 }
+            }
+        }
+        let media = [frame.left, frame.bottom, frame.left + frame.w, frame.bottom + frame.h];
+        let mut prefixes: BTreeMap<usize, Option<Canvas>> = BTreeMap::new();
+        for item in painted.iter().filter(|item| item.prefix_ops.is_some()) {
+            let op = item.prefix_ops.unwrap();
+            let layer = prefixes.entry(op).or_insert_with(|| {
+                doc.render_page_prefix_layers(page_no, media, scale, op)
+                    .ok()
+                    .map(|(full, _)| full)
+            });
+            if let Some(full) = layer.as_ref().filter(|full| full.width == w && full.height == h) {
+                copy(item, &full.pixels);
             }
         }
     }
@@ -1070,8 +1265,8 @@ struct Shape {
     size_pt: f64,
     char_scale: u32,
     spacing_pt: f64,
-    /// The text direction a quarter-turn box is written in — the only rotation
-    /// LibreOffice's Writer really draws (see the module docs).
+    /// The text direction a quarter-turn box is written in. Other angles keep
+    /// their ink and gain a searchable underlay (see the module docs).
     vertical: Option<Vertical>,
 }
 
@@ -1102,10 +1297,26 @@ impl Vertical {
 /// it does turn the text of a `vert`/`vert270` box — and the geometry of such
 /// a box is the horizontal one with its axes swapped (measured).
 fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
-    let quad = quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg);
+    let searchable_arbitrary = fragment.hidden
+        && fragment.rotation_deg.abs() > 0.01
+        && !is_quarter_turn(fragment.rotation_deg);
+    let quad = if searchable_arbitrary {
+        // The underlay is horizontal in the source run's axis-aligned hull, so
+        // extractors associate its words with the visible rotated ink's box.
+        Quad {
+            origin: (fragment.bounds.x, fragment.bounds.y + fragment.bounds.height / 6.0),
+            dir: (1.0, 0.0),
+            up: (0.0, 1.0),
+            advance: fragment.bounds.width,
+            height: fragment.bounds.height,
+            descender: fragment.bounds.height / 6.0,
+        }
+    } else {
+        quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg)
+    };
     let (ox, oy) = frame.point(quad.origin.0, quad.origin.1);
     let (dx, dy) = frame.direction(quad.dir.0, quad.dir.1);
-    let angle = dy.atan2(dx); // clockwise in the y-down displayed frame
+    let angle = if searchable_arbitrary { 0.0 } else { dy.atan2(dx) };
 
     let size_pt = (fragment.size * 2.0).round().max(2.0) / 2.0;
     let (ascent, descent, gap) = match face {
@@ -1185,20 +1396,21 @@ fn write_text_box(
     face: Option<&Face>,
 ) {
     let rot = ((shape.rot_deg * 60000.0).round() as i64).rem_euclid(21_600_000);
+    let (relative_height, behind) = if fragment.hidden { (0, 1) } else { (id, 0) };
     let rtl = fragment.direction == Direction::Rtl && !fragment.force_ltr;
     let family = match face {
         Some(f) => f.family.clone(),
         None => fragment.fallback_family.clone(),
     };
-    // A vertical box turns its text through `wps:bodyPr@vert`; a rotated one
-    // carries `a:xfrm@rot`, which Word honours and LibreOffice ignores.
+    // A vertical box turns its text through `wps:bodyPr@vert`. Arbitrary angles
+    // keep their ink in the picture and use the searchable underlay instead.
     let vert = match shape.vertical {
         Some(direction) => format!(" vert=\"{}\"", direction.attr()),
         None => " vert=\"horz\"".to_string(),
     };
     out.push_str(&format!(
         "<w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" \
-relativeHeight=\"{id}\" behindDoc=\"0\" locked=\"0\" layoutInCell=\"0\" allowOverlap=\"1\">\
+relativeHeight=\"{relative_height}\" behindDoc=\"{behind}\" locked=\"0\" layoutInCell=\"0\" allowOverlap=\"1\">\
 <wp:simplePos x=\"0\" y=\"0\"/>\
 <wp:positionH relativeFrom=\"page\"><wp:posOffset>{}</wp:posOffset></wp:positionH>\
 <wp:positionV relativeFrom=\"page\"><wp:posOffset>{}</wp:posOffset></wp:positionV>\
@@ -1305,7 +1517,7 @@ fn section_properties(frame: &Frame) -> String {
 
 /// Build the fixed-layout DOCX package.
 pub fn docx_from_document(doc: &Document, options: &FixedLayoutOptions) -> Vec<u8> {
-    let pages = collect_pages(doc, options, RotatedText::QuarterTurns);
+    let pages = collect_pages(doc, options, RotatedText::Searchable);
     let (faces, face_of) = build_faces(doc, &pages);
 
     let mut body = String::new();
@@ -1317,10 +1529,22 @@ pub fn docx_from_document(doc: &Document, options: &FixedLayoutOptions) -> Vec<u
             body.push_str(&section_properties(&page.frame));
         }
         body.push_str("</w:pPr>");
+        // Writer uses document order for two objects behind the text. Emit every
+        // invisible run and searchable underlay before the opaque picture, so it
+        // stays invisible after a DOCX → PDF round-trip.
+        for fragment in page.fragments.iter().filter(|fragment| fragment.hidden) {
+            let face = face_of
+                .get(&fragment.font_key)
+                .and_then(|i| *i)
+                .and_then(|i| faces.get(i));
+            let shape = shape_for(fragment, &page.frame, face);
+            id += 1;
+            write_text_box(&mut body, id, fragment, &shape, face);
+        }
         if !page.background.is_empty() {
             write_picture(&mut body, index + 1, &page.frame, &format!("rIdImg{}", index + 1));
         }
-        for fragment in &page.fragments {
+        for fragment in page.fragments.iter().filter(|fragment| !fragment.hidden) {
             let face = face_of
                 .get(&fragment.font_key)
                 .and_then(|i| *i)
@@ -1512,6 +1736,7 @@ mod tests {
             skew_x: 0.0,
             direction: Direction::Ltr,
             force_ltr: false,
+            hidden: false,
         }
     }
 
@@ -1528,9 +1753,8 @@ mod tests {
         let upright = fragment(bounds(50.0, 100.0, 80.0, 14.4), 12.0, 0.0);
         let angle = displayed_angle_deg(&upright, &frame);
         assert!(is_quarter_turn(angle), "a /Rotate 90 page turns upright text a quarter turn: {angle}");
-        // …and such a fragment is emitted, not painted, by a writer that can
-        // only turn the text a quarter turn.
-        assert!(!needs_picture(&upright, &frame, RotatedText::QuarterTurns));
+        // …and such a fragment is emitted as a vertical text box, not painted.
+        assert!(!needs_picture(&upright, &frame, RotatedText::Any));
     }
 
     #[test]
@@ -1654,6 +1878,7 @@ mod tests {
             skew_x: 0.0,
             direction: Direction::Ltr,
             force_ltr: false,
+            hidden: false,
         };
         let frame = Frame::new([0.0, 0.0, 612.0, 792.0], 0);
         let shape = shape_for(&fragment, &frame, None);

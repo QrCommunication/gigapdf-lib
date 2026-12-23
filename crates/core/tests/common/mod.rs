@@ -14,18 +14,24 @@ use std::sync::Mutex;
 /// take a lock.
 pub static SOFFICE: Mutex<()> = Mutex::new(());
 
+fn installed(tool: &str) -> bool {
+    Command::new(tool)
+        .arg(if matches!(tool, "pdftotext" | "pdftoppm") { "-v" } else { "--version" })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// LibreOffice plus the text extractor, without the QPDF-only inspection tools.
+pub fn can_convert() -> bool {
+    installed("soffice") && installed("pdftotext") && installed("pdftoppm")
+}
+
 /// `true` when the three tools the rendering tests need are all installed.
 pub fn can_render() -> bool {
-    let ok = |tool: &str| {
-        Command::new(tool)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    };
-    ok("soffice") && ok("qpdf") && ok("pdftotext")
+    can_convert() && installed("qpdf")
 }
 
 /// Render a package with LibreOffice and return the PDF it produced.
@@ -198,6 +204,13 @@ fn parse_first_show(stream: &str) -> Option<[f64; 6]> {
                     && !matches!(bytes[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
                 {
                     i += 1;
+                }
+                if i == start {
+                    // An isolated delimiter in binary/QDF data is not a token;
+                    // always advance or the first-show probe spins forever.
+                    i += 1;
+                    numbers.clear();
+                    continue;
                 }
                 let token = &stream[start..i];
                 if let Ok(value) = token.parse::<f64>() {
