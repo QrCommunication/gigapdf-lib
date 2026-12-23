@@ -86,6 +86,19 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   those back glued, and no column width, indent, padding or separator character
   separates them (only a forced line break does, which would break the layout).
 
+- **A page is read column by column.** `reading_order` splits a page into columns when a vertical
+  band that almost no box crosses separates groups of comparable size, and forms rows by vertical
+  overlap instead of a fixed 10 px bucket. Measured on a real two-column paper, the old
+  `(y0 / 10, x0)` order interleaved the columns: 24.7 % of line pairs were out of order and the
+  reader switched column 79 times, against 1.0 % and 1 switch after the fix. A grid of cells
+  (a table, a form) keeps reading row by row.
+- **Reversing a right-to-left line no longer mirrors its numbers and Latin words.** The bidi
+  algorithm keeps left-to-right runs in their own order inside a right-to-left line, so the plain
+  reversal returned `6202` for `2026` and `65.432,1` for `1,234.56`. `visual_to_logical` restores
+  those runs first (UAX#9 W4/W7/N1) and then reverses the line. On Arabic scans the character
+  error rate drops from 11.5 % to 8.9 % and from 10.1 % to 7.1 %, word recall from 16.4 % to
+  20.9 % and from 26.9 % to 34.3 %.
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.

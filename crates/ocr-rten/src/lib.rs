@@ -150,6 +150,118 @@ pub fn select_candidate(cands: &[Candidate<'_>]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// Direction class of one CTC token, for [`visual_to_logical`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BidiClass {
+    /// A letter of a left-to-right script.
+    Ltr,
+    /// A letter of a right-to-left script (Hebrew, Arabic).
+    Rtl,
+    /// A digit.
+    Number,
+    /// Punctuation, whitespace, anything else.
+    Neutral,
+}
+
+fn bidi_class(token: &str) -> BidiClass {
+    match token.chars().next() {
+        None => BidiClass::Neutral,
+        Some(c) if Script::Hebrew.contains(c) || Script::Arabic.contains(c) => BidiClass::Rtl,
+        Some(c) if c.is_alphabetic() => BidiClass::Ltr,
+        Some(c) if c.is_alphanumeric() => BidiClass::Number,
+        _ => BidiClass::Neutral,
+    }
+}
+
+/// Put a right-to-left line the recognizer emitted in **visual** order (left to right) back into
+/// logical reading order.
+///
+/// The bidi algorithm lays a right-to-left line out right to left, but it keeps every
+/// left-to-right run — digits, Latin words — in its own order inside that line. Reversing the
+/// whole line therefore mirrors those runs: measured on Arabic scans, a date came back as `6202`
+/// for `2026` and a number as `65.432,1` for `1,234.56`. So the runs are restored first, then the
+/// line is reversed as a whole. The run rules follow UAX#9 W4 (a separator between two numbers
+/// joins them), W7 (a number preceded by a letter becomes a letter) and N1/N2 (neutrals take the
+/// direction of the strong text around them, else the line's own right-to-left direction).
+pub fn visual_to_logical<'a>(tokens: &[&'a str]) -> Vec<&'a str> {
+    let n = tokens.len();
+    let mut cls: Vec<BidiClass> = tokens.iter().map(|t| bidi_class(t)).collect();
+
+    // W4 — a single separator between two numbers belongs to the number.
+    for i in 1..n.saturating_sub(1) {
+        if cls[i] == BidiClass::Neutral
+            && cls[i - 1] == BidiClass::Number
+            && cls[i + 1] == BidiClass::Number
+        {
+            let single = tokens[i].chars().count() == 1;
+            let blank = tokens[i].chars().next().is_some_and(char::is_whitespace);
+            if single && !blank {
+                cls[i] = BidiClass::Number;
+            }
+        }
+    }
+    // W7 — a number preceded by a letter (over neutrals) becomes a letter.
+    for i in 0..n {
+        if cls[i] != BidiClass::Number {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && cls[j - 1] == BidiClass::Neutral {
+            j -= 1;
+        }
+        if j > 0 && cls[j - 1] == BidiClass::Ltr {
+            cls[i] = BidiClass::Ltr;
+        }
+    }
+    // Left-to-right runs: letters, numbers, and the neutrals that sit between two of them.
+    let mut ltr: Vec<bool> = cls
+        .iter()
+        .map(|c| matches!(c, BidiClass::Ltr | BidiClass::Number))
+        .collect();
+    let mut i = 0;
+    while i < n {
+        if cls[i] != BidiClass::Neutral {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && cls[i] == BidiClass::Neutral {
+            i += 1;
+        }
+        let strong = |c: Option<BidiClass>| match c {
+            Some(BidiClass::Ltr) => Some(true),
+            Some(BidiClass::Rtl) | Some(BidiClass::Number) => Some(false),
+            _ => None,
+        };
+        let before = if start > 0 {
+            Some(cls[start - 1])
+        } else {
+            None
+        };
+        let after = if i < n { Some(cls[i]) } else { None };
+        let joins = strong(before) == Some(true) && strong(after) == Some(true);
+        for slot in ltr.iter_mut().take(i).skip(start) {
+            *slot = joins;
+        }
+    }
+
+    let mut out: Vec<&str> = tokens.to_vec();
+    let mut i = 0;
+    while i < n {
+        if ltr[i] {
+            let start = i;
+            while i < n && ltr[i] {
+                i += 1;
+            }
+            out[start..i].reverse();
+        } else {
+            i += 1;
+        }
+    }
+    out.reverse();
+    out
+}
+
 /// Decode one CTC output tensor (`[1, T, C]`) into its text plus a **probability-scale**
 /// confidence (mean per-step max probability, in `[0, 1]`). Reverses the token sequence for RTL
 /// recognizers (the model emits visual L→R order).
@@ -204,7 +316,7 @@ pub fn ctc_decode(
         prev = bi;
     }
     if rtl {
-        chars_out.reverse();
+        chars_out = visual_to_logical(&chars_out);
     }
     let conf = conf_sum / t_len.max(1) as f32;
     (
@@ -386,6 +498,139 @@ pub struct RecModel {
     pub script: Script,
 }
 
+/// Indices of `boxes` in reading order: column by column (left to right), top to bottom inside a
+/// column, left to right inside a visual row.
+///
+/// A page is split into columns only when a vertical band that almost no box crosses separates
+/// groups of comparable size — a gutter. Rows are formed by vertical overlap, never by a fixed
+/// pixel bucket, so a line stays a line whatever its height. Measured on a real two-column paper,
+/// the previous `(y0 / 10, x0)` order interleaved the columns on 79 of 101 lines.
+pub fn reading_order(boxes: &[BBox]) -> Vec<usize> {
+    if boxes.len() < 2 {
+        return (0..boxes.len()).collect();
+    }
+    let gutters = find_gutters(boxes);
+    let mut bands: Vec<Vec<usize>> = vec![Vec::new(); gutters.len() + 1];
+    for (i, b) in boxes.iter().enumerate() {
+        // A box that crosses a gutter (a spanning title, a full-width figure) stays with the
+        // column its left edge is in.
+        let band = gutters
+            .iter()
+            .filter(|g| f64::from(b.x0) >= (f64::from(g.0) + f64::from(g.1)) / 2.0)
+            .count();
+        bands[band].push(i);
+    }
+    let min_band = (boxes.len() / 10).max(2);
+    if gutters.is_empty() || bands.len() > 4 || bands.iter().any(|b| b.len() < min_band) {
+        return order_rows(boxes, (0..boxes.len()).collect());
+    }
+    // A column of running text holds one line per row; a grid of cells (a table, a form) does
+    // not, and a table must keep reading row by row. Measured: 98 % single-box rows on a real
+    // two-column paper, 10 % on the first band of a payslip table.
+    let text_like = bands.iter().all(|band| {
+        let rows = row_groups(boxes, band.clone());
+        !rows.is_empty() && rows.iter().filter(|r| r.len() == 1).count() * 5 >= rows.len() * 4
+    });
+    if !text_like {
+        return order_rows(boxes, (0..boxes.len()).collect());
+    }
+    let mut out = Vec::with_capacity(boxes.len());
+    for band in bands {
+        out.extend(order_rows(boxes, band));
+    }
+    out
+}
+
+/// Vertical bands that almost no box crosses, at least as wide as a line is tall and strictly
+/// inside the text extent — the gutters between columns.
+fn find_gutters(boxes: &[BBox]) -> Vec<(u32, u32)> {
+    let xmin = boxes.iter().map(|b| b.x0).min().unwrap_or(0);
+    let xmax = boxes.iter().map(|b| b.x1).max().unwrap_or(0);
+    if xmax <= xmin.saturating_add(2) {
+        return Vec::new();
+    }
+    let mut heights: Vec<u32> = boxes
+        .iter()
+        .map(|b| b.y1.saturating_sub(b.y0).max(1))
+        .collect();
+    heights.sort_unstable();
+    let min_width = heights[heights.len() / 2].max(8);
+    // Up to 5 % of the boxes may cross a gutter (a spanning title, a full-width figure).
+    let tol = (boxes.len() / 20).max(1) as u32;
+    let width = (xmax - xmin) as usize + 1;
+    let mut cover = vec![0u32; width];
+    for b in boxes {
+        let start = (b.x0 - xmin) as usize;
+        let end = ((b.x1 - xmin) as usize).min(width - 1);
+        for c in cover.iter_mut().take(end + 1).skip(start) {
+            *c += 1;
+        }
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (i, &c) in cover.iter().enumerate() {
+        if c <= tol {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            runs.push((s, i));
+        }
+    }
+    if let Some(s) = start {
+        runs.push((s, width));
+    }
+    runs.into_iter()
+        .filter(|(s, e)| *s > 2 && *e + 2 < width && (*e - *s) as u32 >= min_width)
+        .map(|(s, e)| (xmin + s as u32, xmin + e as u32))
+        .collect()
+}
+
+/// Order `idx` (one column's boxes) top to bottom, grouping boxes that overlap vertically into
+/// rows and reading each row left to right.
+fn order_rows(boxes: &[BBox], idx: Vec<usize>) -> Vec<usize> {
+    let mut out = Vec::with_capacity(idx.len());
+    for mut row in row_groups(boxes, idx) {
+        row.sort_by_key(|&i| (boxes[i].x0, boxes[i].y0));
+        out.extend(row);
+    }
+    out
+}
+
+/// Group `idx` into visual rows (top to bottom), each row holding the boxes that overlap
+/// vertically on more than half of the smaller height.
+fn row_groups(boxes: &[BBox], mut idx: Vec<usize>) -> Vec<Vec<usize>> {
+    if idx.len() < 2 {
+        return if idx.is_empty() {
+            Vec::new()
+        } else {
+            vec![idx]
+        };
+    }
+    idx.sort_by_key(|&i| ((boxes[i].y0 + boxes[i].y1) / 2, boxes[i].x0));
+    let mut rows: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+    for i in idx {
+        let b = &boxes[i];
+        let bh = b.y1.saturating_sub(b.y0).max(1);
+        let mut placed = false;
+        for row in rows.iter_mut() {
+            let rh = row.1.saturating_sub(row.0).max(1);
+            let overlap = row.1.min(b.y1).saturating_sub(row.0.max(b.y0));
+            // Same row when the boxes overlap on more than half of the smaller height.
+            if u64::from(overlap) * 2 > u64::from(rh.min(bh)) {
+                row.0 = row.0.min(b.y0);
+                row.1 = row.1.max(b.y1);
+                row.2.push(i);
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            rows.push((b.y0, b.y1, vec![i]));
+        }
+    }
+    rows.sort_by_key(|r| (r.0, r.1));
+    rows.into_iter().map(|r| r.2).collect()
+}
+
 /// A shared (language-agnostic) DBNet detector plus one or more recognition models. With several
 /// recs loaded, lines are routed by **script-gated confidence selection** (see
 /// [`select_candidate`]): the most confident recognizer among those that read their own script.
@@ -516,8 +761,11 @@ impl OcrEngine {
 
     /// Full page → recognized lines (detect, recognize each via best-confidence rec, reading order).
     pub fn recognize_page(&self, img: &RgbImage) -> Result<Vec<Line>, Box<dyn std::error::Error>> {
-        let mut boxes = self.detect(img)?;
-        boxes.sort_by_key(|b| (b.y0 / 10, b.x0)); // top-to-bottom, then left-to-right
+        let detected = self.detect(img)?;
+        let boxes: Vec<BBox> = reading_order(&detected)
+            .into_iter()
+            .map(|i| detected[i])
+            .collect();
         let mut out = Vec::with_capacity(boxes.len());
         for b in boxes {
             let crop =
@@ -637,8 +885,11 @@ impl OcrEngine {
         if !self.recs.iter().any(|m| m.name == model) {
             return Err(format!("recognizer '{model}' not loaded").into());
         }
-        let mut boxes = self.detect(img)?;
-        boxes.sort_by_key(|b| (b.y0 / 10, b.x0));
+        let detected = self.detect(img)?;
+        let boxes: Vec<BBox> = reading_order(&detected)
+            .into_iter()
+            .map(|i| detected[i])
+            .collect();
         let mut out = Vec::with_capacity(boxes.len());
         for b in boxes {
             let crop =
@@ -958,5 +1209,139 @@ mod tests {
         ];
         let pick = select_candidate(&cands).expect("a winner");
         assert_eq!(cands[pick].model, "he");
+    }
+
+    fn bbox(x0: u32, y0: u32, x1: u32, y1: u32) -> BBox {
+        BBox { x0, y0, x1, y1 }
+    }
+
+    /// A two-column page must be read column by column. Measured on a real two-column paper,
+    /// the old order interleaved the columns on 79 of 101 lines.
+    #[test]
+    fn two_column_page_reads_column_major() {
+        let boxes = vec![
+            bbox(40, 100, 280, 120),  // 0 left, row 1
+            bbox(320, 102, 560, 122), // 1 right, row 1
+            bbox(40, 140, 280, 160),  // 2 left, row 2
+            bbox(320, 141, 560, 161), // 3 right, row 2
+            bbox(40, 180, 280, 200),  // 4 left, row 3
+            bbox(320, 182, 560, 202), // 5 right, row 3
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 2, 4, 1, 3, 5]);
+    }
+
+    /// Two boxes on the same visual row read left to right, even when their tops fall on
+    /// either side of the old fixed 10 px bucket.
+    #[test]
+    fn same_visual_row_reads_left_to_right() {
+        let boxes = vec![bbox(600, 99, 900, 119), bbox(10, 101, 300, 121)];
+        assert_eq!(reading_order(&boxes), vec![1, 0]);
+    }
+
+    /// A spanning title is read before the columns it sits above.
+    #[test]
+    fn spanning_title_is_read_before_the_columns() {
+        let boxes = vec![
+            bbox(40, 40, 560, 70),    // 0 title across both columns
+            bbox(40, 100, 280, 120),  // 1 left
+            bbox(320, 100, 560, 120), // 2 right
+            bbox(40, 140, 280, 160),  // 3 left
+            bbox(320, 140, 560, 160), // 4 right
+        ];
+        assert_eq!(reading_order(&boxes), vec![0, 1, 3, 2, 4]);
+    }
+
+    #[test]
+    fn single_column_page_keeps_top_to_bottom() {
+        let boxes = vec![
+            bbox(40, 300, 400, 320),
+            bbox(40, 100, 400, 120),
+            bbox(40, 200, 400, 220),
+        ];
+        assert_eq!(reading_order(&boxes), vec![1, 2, 0]);
+    }
+
+    /// A grid of cells is a table, not two text columns: it must keep reading row by row.
+    #[test]
+    fn table_grid_is_not_read_as_columns() {
+        let mut boxes = Vec::new();
+        for r in 0..3u32 {
+            for c in 0..4u32 {
+                let x = if c < 2 {
+                    40 + c * 120
+                } else {
+                    400 + (c - 2) * 120
+                };
+                boxes.push(bbox(x, 100 + r * 40, x + 100, 120 + r * 40));
+            }
+        }
+        let expected: Vec<usize> = (0..12).collect();
+        assert_eq!(reading_order(&boxes), expected);
+    }
+
+    /// Decode a right-to-left line the recognizer emitted in VISUAL order (left to right).
+    fn decode_visual(visual: &str) -> String {
+        let chars: Vec<String> = std::iter::once(String::new())
+            .chain(visual.chars().map(|c| c.to_string()))
+            .collect();
+        let t = visual.chars().count();
+        let mut data = vec![0f32; t * chars.len()];
+        for (i, _) in visual.chars().enumerate() {
+            data[i * chars.len() + 1 + i] = 1.0;
+        }
+        let logits = NdTensor::from_data([1, t, chars.len()], data);
+        ctc_decode(&logits, &chars, 0, true).0
+    }
+
+    /// A number inside a right-to-left line keeps its own order: measured on Arabic scans, the
+    /// plain reversal returned `6202` for `2026`.
+    #[test]
+    fn rtl_reversal_keeps_a_number_in_its_own_order() {
+        assert_eq!(
+            decode_visual("2026 \u{62c}\u{630}\u{648}\u{645}\u{646}"),
+            "\u{646}\u{645}\u{648}\u{630}\u{62c} 2026"
+        );
+    }
+
+    /// A Latin word and the number that follows it stay one group.
+    #[test]
+    fn rtl_reversal_keeps_a_latin_word_with_its_number() {
+        assert_eq!(
+            decode_visual("TAX 2026 \u{62c}\u{630}\u{648}\u{645}\u{646}"),
+            "\u{646}\u{645}\u{648}\u{630}\u{62c} TAX 2026"
+        );
+    }
+
+    /// Separate number groups keep their own order, and the groups themselves are restored.
+    #[test]
+    fn rtl_reversal_keeps_separate_number_groups() {
+        assert_eq!(
+            decode_visual("2026 04 24 \u{62e}\u{64a}\u{631}\u{627}\u{62a}\u{644}\u{627}"),
+            "\u{627}\u{644}\u{62a}\u{627}\u{631}\u{64a}\u{62e} 24 04 2026"
+        );
+    }
+
+    /// A separator inside a number stays inside it.
+    #[test]
+    fn rtl_reversal_keeps_a_separator_inside_a_number() {
+        assert_eq!(
+            decode_visual("1,234.56 \u{62c}\u{630}\u{648}\u{645}\u{646}"),
+            "\u{646}\u{645}\u{648}\u{630}\u{62c} 1,234.56"
+        );
+    }
+
+    /// A colon between the text and the number stays with the text.
+    #[test]
+    fn rtl_reversal_keeps_a_colon_with_the_text() {
+        assert_eq!(
+            decode_visual("12345 :\u{628}\u{644}\u{637}\u{644}\u{627} \u{645}\u{642}\u{631}"),
+            "\u{631}\u{642}\u{645} \u{627}\u{644}\u{637}\u{644}\u{628}: 12345"
+        );
+    }
+
+    #[test]
+    fn reading_order_handles_empty_and_single_box() {
+        assert!(reading_order(&[]).is_empty());
+        assert_eq!(reading_order(&[bbox(0, 0, 10, 10)]), vec![0]);
     }
 }

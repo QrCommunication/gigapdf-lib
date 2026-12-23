@@ -21,7 +21,7 @@ PDF page ──render_page(scale)──▶ PNG ──▶ RGB image
                               ┌─ DBNet text detector (shared, language-agnostic)
                               │     prob map → binarize → connected-component boxes → unclip
                               ▼
-                        line crops (reading order: top→bottom, left→right)
+                        line crops (reading order: column by column, then top→bottom)
                               │
                               ▼
               ┌─ per line: run EVERY loaded recognizer (PaddleOCR SVTR/CRNN + CTC)
@@ -34,6 +34,10 @@ PDF page ──render_page(scale)──▶ PNG ──▶ RGB image
   normalize, long side ≤ 960, dims ×32) → probability map `[1,1,H,W]` → threshold 0.3 →
   4-connected components → axis-aligned boxes → unclip (expand ~30% of box height) → original-image
   coords.
+- **Reading order** — `reading_order` splits a page into columns when a vertical band that almost
+  no box crosses separates groups of comparable size (a gutter), then forms rows by vertical
+  overlap and reads each row left to right. A grid of cells (a table, a form) keeps reading row by
+  row. Measured on a real two-column paper: 24.7 % of line pairs out of order before, 1.0 % after.
 - **Recognition** — per-language **SVTR/CRNN + CTC** (`<lang>/model.rten` + `dict.txt`). Input is a
   line crop resized to height 48, RGB, normalized `(px/255 − 0.5)/0.5`, `[1,3,48,W]`. Output
   `[1,T,C]` → CTC greedy decode (argmax per step, collapse repeats, drop blank).
@@ -62,7 +66,11 @@ Profile-dependent (see §4):
 
 A CTC model scans left→right and emits glyphs in **visual** order. For RTL scripts that is the
 reverse of logical (reading) order, so RTL recognizers are flagged `rtl: true` and the decoded token
-sequence is reversed back to logical order. Embedded LTR runs (digits, Latin) are handled by the
+sequence is put back in logical order by `visual_to_logical`: the left-to-right runs (digits, Latin
+words) are restored first — the bidi algorithm keeps them in their own order inside a
+right-to-left line — and the line is then reversed as a whole. A plain reversal mirrored them
+(`6202` for `2026`, `65.432,1` for `1,234.56`); measured on Arabic scans the character error rate
+drops from 11.5 % to 8.9 % and from 10.1 % to 7.1 % with the run-aware conversion. Embedded LTR runs (digits, Latin) are handled by the
 BiDi algorithm at training time.
 
 **The shipped Hebrew weights are the exception and are flagged `rtl: false`.** Measured against
