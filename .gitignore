@@ -14,3 +14,6 @@
 # Python bytecode caches (OCR training tooling)
 __pycache__/
 *.pyc
+
+# Accidental nested clone left by a local measurement run
+/gwork/
