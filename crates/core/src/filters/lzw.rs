@@ -196,6 +196,90 @@ mod tests {
         assert!(lzw_decode(&bytes, true).is_err());
     }
 
+    /// Encode `codes` MSB-first with the code-width schedule `lzw_decode`
+    /// follows (table growth + early-change bump), so a test can drive the
+    /// decoder into any dictionary state — including the states a malformed
+    /// stream reaches.
+    fn encode_codes(codes: &[u16], early_change: bool) -> Vec<u8> {
+        let bump = u32::from(early_change);
+        let mut out: Vec<u8> = Vec::new();
+        let mut acc: u32 = 0;
+        let mut acc_bits: u32 = 0;
+        let mut len = 258usize; // the decoder's initial table size
+        let mut width = MIN_CODE_WIDTH;
+        let mut previous: Option<u16> = None;
+        for &code in codes {
+            acc = (acc << width) | u32::from(code);
+            acc_bits += width;
+            while acc_bits >= 8 {
+                acc_bits -= 8;
+                out.push((acc >> acc_bits) as u8);
+                acc &= (1 << acc_bits) - 1;
+            }
+            if previous.is_some() && len < 4096 {
+                len += 1;
+            }
+            previous = Some(code);
+            let next = len as u32 + bump;
+            if next > (1 << width) && width < MAX_CODE_WIDTH {
+                width += 1;
+            }
+        }
+        if acc_bits > 0 {
+            out.push((acc << (8 - acc_bits)) as u8);
+        }
+        out
+    }
+
+    /// A malformed stream must come back as an error (or a decode), never as a
+    /// panic: the release profile turns a panic into an abort, which kills a
+    /// WASM host instead of answering the request.
+    #[test]
+    fn malformed_streams_never_panic() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // The dictionary filled to the 4095/4096 boundary, then the
+        // "code == the slot the decoder is about to insert" case over and over:
+        // the branch that indexes the table with the previous code.
+        let mut boundary = vec![0u16; 3900];
+        boundary.extend(std::iter::repeat_n(4095u16, 16));
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("full-table boundary", encode_codes(&boundary, true)),
+            ("always the next code", encode_codes(&(258..700).collect::<Vec<_>>(), true)),
+            ("always the next code, no early change", encode_codes(&(258..700).collect::<Vec<_>>(), false)),
+            ("out-of-range code", encode_codes(&[0, 4000, 4001], true)),
+            ("empty", Vec::new()),
+            ("garbage", vec![0xFF; 64]),
+            ("truncated", vec![0x80, 0x0B]),
+        ];
+        for (label, data) in &cases {
+            let res = catch_unwind(AssertUnwindSafe(|| lzw_decode(data, true)));
+            assert!(res.is_ok(), "{label} panicked");
+        }
+        // The first code of an "always the next code" stream is not in the table
+        // and has no predecessor to rebuild from: a clean error, not a trap.
+        let next_code_stream = encode_codes(&(258..700).collect::<Vec<_>>(), true);
+        assert!(
+            lzw_decode(&next_code_stream, true).is_err(),
+            "an unusable first code is reported as an error"
+        );
+
+        // A deterministic sweep over pseudo-random streams.
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        for round in 0..4000 {
+            let mut data = Vec::with_capacity(96);
+            for _ in 0..96 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                data.push((seed >> 33) as u8);
+            }
+            let early = round % 2 == 0;
+            let res = catch_unwind(AssertUnwindSafe(|| lzw_decode(&data, early)));
+            assert!(res.is_ok(), "random stream {round} panicked");
+        }
+    }
+
     #[test]
     fn strict_tiff_early_change_zero_decodes() {
         // early_change = false (strict TIFF) exercises the no-bump width path.

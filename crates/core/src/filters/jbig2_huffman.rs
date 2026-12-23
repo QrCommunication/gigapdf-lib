@@ -84,6 +84,12 @@ impl HuffTable {
     /// Build a table from its lines, assigning canonical prefix codes (B.3).
     pub(crate) fn new(lines: Vec<Line>) -> Self {
         let codes = assign_prefix_codes(&lines);
+        if codes.len() != lines.len() {
+            return Self {
+                lines: Vec::new(),
+                codes: Vec::new(),
+            };
+        }
         Self { lines, codes }
     }
 
@@ -138,20 +144,30 @@ impl HuffTable {
 /// `PREFLEN == 0` get no code (left at 0, never matched since `preflen != len`).
 pub(crate) fn assign_prefix_codes(lines: &[Line]) -> Vec<u32> {
     let max_len = lines.iter().map(|l| l.preflen).max().unwrap_or(0) as usize;
+    // Prefixes and values are read into 32-bit words. Longer attacker-supplied
+    // prefixes cannot be represented and would overflow the decoder's length.
+    if max_len > 32 {
+        return Vec::new();
+    }
     // Histogram of prefix lengths.
-    let mut len_count = vec![0u32; max_len + 1];
+    let mut len_count = vec![0u64; max_len + 1];
     for l in lines {
         if l.preflen > 0 {
             len_count[l.preflen as usize] += 1;
         }
     }
-    // First code for each length (B.3 procedure).
-    let mut first_code = vec![0u32; max_len + 2];
-    let mut cur: u32 = 0;
+    // First code for each length (B.3 procedure), checked against the number of
+    // codes available at that length so an oversubscribed tree is rejected.
+    let mut first_code = vec![0u64; max_len + 2];
+    let mut cur = 0u64;
     len_count[0] = 0;
     for len in 1..=max_len {
         first_code[len] = cur;
-        cur = (cur + len_count[len]) << 1;
+        let next = cur + len_count[len];
+        if next > (1u64 << len) {
+            return Vec::new();
+        }
+        cur = next << 1;
     }
     // Assign each line the next code for its length, in table order.
     let mut next_code = first_code.clone();
@@ -159,7 +175,7 @@ pub(crate) fn assign_prefix_codes(lines: &[Line]) -> Vec<u32> {
     for (i, l) in lines.iter().enumerate() {
         if l.preflen > 0 {
             let len = l.preflen as usize;
-            codes[i] = next_code[len];
+            codes[i] = next_code[len] as u32;
             next_code[len] += 1;
         }
     }
@@ -472,6 +488,9 @@ pub(crate) fn build_custom_table(data: &[u8]) -> Option<HuffTable> {
     while cur < hthigh as i64 {
         let preflen = r.bits(htps)? as u8;
         let rangelen = r.bits(htrs)? as u8;
+        if rangelen > 32 {
+            return None;
+        }
         lines.push(Line::normal(preflen, rangelen, cur as i32));
         cur += 1i64 << rangelen;
     }
@@ -841,5 +860,37 @@ mod tests {
                 HuffResult::Oob => panic!("unexpected OOB"),
             }
         }
+    }
+
+    #[test]
+    fn custom_table_rejects_oversized_range_length() {
+        // HTPS=1, HTRS=7, HTLOW=0, HTHIGH=1; the only explicit line declares
+        // RANGELEN=64, which cannot be read into the decoder's 32-bit value.
+        let data = [0x60, 0, 0, 0, 0, 0, 0, 0, 1, 0x40];
+        assert!(build_custom_table(&data).is_none());
+    }
+
+    #[test]
+    fn malformed_prefix_tree_is_rejected() {
+        // Three one-bit codes already oversubscribe the tree. Growing it to 32
+        // bits loses the high bits of the canonical first-code calculation.
+        let lines = vec![
+            Line::normal(1, 0, 0),
+            Line::normal(1, 0, 1),
+            Line::normal(1, 0, 2),
+            Line::normal(32, 0, 3),
+        ];
+        let table = HuffTable::new(lines);
+        assert!(table.lines.is_empty());
+        assert!(table.decode(&mut BitReader::new(&[0; 8])).is_none());
+    }
+
+    #[test]
+    fn overlong_prefix_is_rejected() {
+        let table = HuffTable::new(vec![Line::normal(255, 0, 0)]);
+        let mut data = vec![0; 33];
+        data[31] = 2;
+        assert!(table.decode(&mut BitReader::new(&data)).is_none());
+        assert!(table.lines.is_empty());
     }
 }

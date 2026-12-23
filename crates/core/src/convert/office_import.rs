@@ -40453,3 +40453,168 @@ mod tests {
         assert!(html.contains("fill=\"#20C997\""), "shape fill: {html}");
     }
 }
+
+/// Malformed Office input must degrade — a partial model or an error — never
+/// panic: the release profile turns a panic into an abort, which kills a WASM
+/// host instead of answering the request. Each test names the guarded
+/// `expect`/`unwrap` it drives.
+#[cfg(test)]
+mod malformed_input_never_panics {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn parts(entries: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.as_bytes().to_vec()))
+            .collect()
+    }
+
+    fn no_panic<T>(label: &str, f: impl FnOnce() -> T) -> T {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(value) => value,
+            Err(_) => panic!("{label} panicked on malformed input"),
+        }
+    }
+
+    /// `collect_ref_cells` — the row/column clamp branch (`r0.unwrap()` /
+    /// `c0.unwrap()`), driven with half-bounded, inverted and huge selections
+    /// and with an empty sheet.
+    #[test]
+    fn xlsx_ref_cells_with_half_bounded_ranges() {
+        let mut cells: SheetCellMap = BTreeMap::new();
+        cells.insert((0, 0), model::CellValue::Text("a".into()));
+        cells.insert((9, 4), model::CellValue::Text("b".into()));
+        let empty: SheetCellMap = BTreeMap::new();
+        let cases = [
+            ("rows only", &cells, Some(0), None, Some(5), None),
+            ("cols only", &cells, None, Some(0), None, Some(3)),
+            ("both bounded", &cells, Some(0), Some(0), Some(5), Some(3)),
+            ("unbounded", &cells, None, None, None, None),
+            ("inverted", &cells, Some(9), Some(4), Some(0), Some(0)),
+            ("huge", &cells, Some(usize::MAX), Some(0), Some(0), Some(0)),
+            ("huge ordered", &cells, Some(0), Some(0), Some(usize::MAX), Some(usize::MAX)),
+            ("empty sheet", &empty, Some(0), None, Some(5), None),
+        ];
+        for (label, map, r0, c0, r1, c1) in cases {
+            no_panic(label, || {
+                let _ = collect_ref_cells(map, r0, c0, r1, c1, 1000);
+            });
+        }
+    }
+
+    /// `DocxPages::cur` — `pages.last_mut().expect("at least one open page")`,
+    /// driven by a body whose only content is page breaks (leading, stacked and
+    /// trailing).
+    #[test]
+    fn docx_body_of_nothing_but_page_breaks() {
+        let body = r#"<w:document xmlns:w="w"><w:body>
+  <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+  <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+  <w:p><w:r><w:t>after</w:t><w:br w:type="page"/></w:r></w:p>
+</w:body></w:document>"#;
+        let zip = parts(&[("word/document.xml", body)]);
+        let _ = no_panic("docx page breaks", || docx_to_model(&zip));
+    }
+
+    /// The PPTX list-level state machines — `self.level.take().expect("level just
+    /// matched")` and `cur.as_mut().expect("open list just matched")` — fed a
+    /// slide whose list levels open and close out of order.
+    #[test]
+    fn pptx_slide_with_unbalanced_list_levels() {
+        let slide = r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree>
+  <p:sp><p:txBody><a:bodyPr/>
+    <a:p><a:pPr lvl="0"><a:buChar char="&#x2022;"/></a:pPr><a:r><a:t>one</a:t></a:r></a:p>
+    <a:p><a:pPr lvl="3"><a:buAutoNum/></a:pPr><a:r><a:t>deep</a:t></a:r></a:p>
+    <a:p><a:pPr lvl="1"/><a:r><a:t>back</a:t></a:r></a:p>
+    <a:p><a:r><a:t>out of any list</a:t></a:r></a:p>
+  </p:txBody></p:sp>
+</p:spTree></p:cSld></p:sld>"#;
+        let zip = parts(&[
+            ("ppt/presentation.xml", "<p:presentation xmlns:p=\"p\"/>"),
+            ("ppt/slides/slide1.xml", slide),
+        ]);
+        let _ = no_panic("pptx lists", || pptx_to_model(&zip));
+    }
+
+    /// The ODP frame branches — `odp_frame_box_xf(&attrs).unwrap()` after a match
+    /// guard — fed frames with a transform-only box, a bogus transform, a
+    /// zero-size box and no box at all.
+    #[test]
+    fn odp_frames_with_bogus_geometry() {
+        let content = r#"<office:document-content xmlns:office="office" xmlns:draw="draw"
+   xmlns:svg="svg" xmlns:text="text">
+  <office:body><office:presentation><draw:page draw:name="p1">
+    <draw:frame svg:width="10cm" svg:height="2cm" draw:transform="rotate(30) translate(1cm 2cm)">
+      <draw:text-box><text:p>transform only</text:p></draw:text-box>
+    </draw:frame>
+    <draw:frame svg:width="10cm" svg:height="2cm" draw:transform="rotate(bogus)">
+      <draw:text-box><text:p>bogus transform</text:p></draw:text-box>
+    </draw:frame>
+    <draw:frame svg:width="0cm" svg:height="0cm">
+      <draw:text-box><text:p>zero size</text:p></draw:text-box>
+    </draw:frame>
+    <draw:frame>
+      <draw:text-box><text:p>no box</text:p></draw:text-box>
+    </draw:frame>
+  </draw:page></office:presentation></office:body>
+</office:document-content>"#;
+        let zip = parts(&[("content.xml", content), ("styles.xml", "<styles/>")]);
+        let _ = no_panic("odp frames (model)", || odp_to_model(&zip));
+        let _ = no_panic("odp frames (pdf)", || odp_to_pdf(&zip));
+    }
+
+    /// `xlsx_sheet_table_with_images` — `match computed.unwrap()` on formula
+    /// cells whose cached value is missing, empty or not a number.
+    #[test]
+    fn xlsx_sheet_with_broken_cached_values() {
+        let sheet = r#"<worksheet><sheetData>
+  <row r="1">
+    <c r="A1"><f>1+1</f><v>2</v></c>
+    <c r="B1"><f>SUM(A1:A9)</f></c>
+    <c r="C1"><f>IF(A1&gt;0,"x","y")</f><v>not-a-number</v></c>
+    <c r="D1"><f/><v/></c>
+  </row>
+</sheetData></worksheet>"#;
+        let styles = XlsxStyles::default();
+        let out = no_panic("xlsx sheet table", || {
+            xlsx_sheet_table_with_images(sheet, &[], &styles, &[], &BTreeMap::new())
+        });
+        assert!(out.starts_with("<table>"));
+    }
+
+    /// Every Office entry point, fed bytes that are not an Office container at
+    /// all (plus a deterministic pseudo-random sweep).
+    #[test]
+    fn garbage_bytes_never_panic() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut blobs: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"PK\x03\x04".to_vec(),
+            b"PK\x05\x06".to_vec(),
+            vec![0xFF; 512],
+            b"<office:document-content/>".to_vec(),
+        ];
+        for _ in 0..64 {
+            let mut blob = Vec::with_capacity(256);
+            for _ in 0..256 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                blob.push((seed >> 33) as u8);
+            }
+            blobs.push(blob);
+        }
+        for (i, blob) in blobs.iter().enumerate() {
+            no_panic(&format!("office_to_model blob {i}"), || {
+                let _ = office_to_model(blob);
+            });
+            no_panic(&format!("office_to_pdf blob {i}"), || {
+                let _ = office_to_pdf(blob);
+            });
+            no_panic(&format!("office_needed_fonts blob {i}"), || {
+                let _ = office_needed_fonts(blob);
+            });
+        }
+    }
+}

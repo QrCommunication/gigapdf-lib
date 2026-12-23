@@ -1128,6 +1128,11 @@ pub fn to_linearized_with_header(
         .and_then(Object::as_reference)
         .filter(|id| objects.contains_key(id))?;
 
+    // A page of the first-page section must not depend on an attribute that only
+    // lives on a page-tree node (part 9): push the inheritable ones down first.
+    let materialized = with_inherited_page_attributes(objects, pages_root_id);
+    let objects = materialized.as_ref().unwrap_or(objects);
+
     // ── 2. Partition objects (qpdf-faithful parts 4/6/7/8/9). ──
     let part = partition_by_page(objects, catalog_id, pages_root_id, trailer)?;
     let n_pages = part.npages as u32;
@@ -2226,6 +2231,107 @@ fn without_orphan_lengths(
     Some(out)
 }
 
+/// The page attributes a page inherits from its ancestors in the page tree
+/// (ISO 32000-1 §7.7.3.4, Table 30).
+const INHERITABLE_PAGE_KEYS: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+
+/// A copy of `objects` with the page tree's inheritable attributes pushed down
+/// onto the page leaves (and removed from the interior nodes) — or `None` when
+/// no page-tree node declares one (the common case), so the caller keeps
+/// borrowing the original map.
+///
+/// A linearized file must let a viewer render page 1 from the first-page section
+/// alone. An attribute left on a `/Pages` node lives in part 9, so the page would
+/// depend on an object that has not been downloaded yet — which is exactly what
+/// qpdf's linearization check rejects ("optimize detected an inheritable
+/// attribute when called in no-change mode").
+fn with_inherited_page_attributes(
+    objects: &BTreeMap<ObjectId, Object>,
+    pages_root: ObjectId,
+) -> Option<BTreeMap<ObjectId, Object>> {
+    fn is_tree_node(dict: &Dictionary) -> bool {
+        dict.get(b"Type").and_then(Object::as_name) == Some(b"Pages".as_slice())
+            || dict.contains(b"Kids")
+    }
+
+    /// Whether some page-tree node declares an inheritable attribute.
+    fn declares(objects: &BTreeMap<ObjectId, Object>, id: ObjectId, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let Some(dict) = objects.get(&id).and_then(Object::as_dict) else {
+            return false;
+        };
+        if !is_tree_node(dict) {
+            return false;
+        }
+        if INHERITABLE_PAGE_KEYS.iter().any(|key| dict.contains(key)) {
+            return true;
+        }
+        dict.get(b"Kids")
+            .and_then(Object::as_array)
+            .is_some_and(|kids| {
+                kids.iter()
+                    .filter_map(Object::as_reference)
+                    .any(|kid| declares(objects, kid, depth + 1))
+            })
+    }
+
+    if !declares(objects, pages_root, 0) {
+        return None;
+    }
+
+    fn push_down(
+        out: &mut BTreeMap<ObjectId, Object>,
+        id: ObjectId,
+        inherited: &BTreeMap<Vec<u8>, Object>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        let Some(Object::Dictionary(dict)) = out.get(&id) else {
+            return;
+        };
+        let dict = dict.clone();
+        if !is_tree_node(&dict) {
+            // A page leaf: take what it does not declare itself.
+            let mut page = dict;
+            for (key, value) in inherited {
+                if !page.contains(key) {
+                    page.set(key.clone(), value.clone());
+                }
+            }
+            out.insert(id, Object::Dictionary(page));
+            return;
+        }
+        let mut merged = inherited.clone();
+        for key in INHERITABLE_PAGE_KEYS {
+            if let Some(value) = dict.get(key) {
+                merged.insert(key.to_vec(), value.clone());
+            }
+        }
+        let kids: Vec<ObjectId> = dict
+            .get(b"Kids")
+            .and_then(Object::as_array)
+            .map(|kids| kids.iter().filter_map(Object::as_reference).collect())
+            .unwrap_or_default();
+        // The node no longer declares them — the pages carry them now.
+        let mut node = dict;
+        for key in INHERITABLE_PAGE_KEYS {
+            node.remove(key);
+        }
+        out.insert(id, Object::Dictionary(node));
+        for kid in kids {
+            push_down(out, kid, &merged, depth + 1);
+        }
+    }
+
+    let mut out = objects.clone();
+    push_down(&mut out, pages_root, &BTreeMap::new(), 0);
+    Some(out)
+}
+
 /// Rewrite every indirect reference inside an object to the new numbering.
 /// Dangling references become `null`.
 fn remap_refs(object: &Object, map: &BTreeMap<ObjectId, u32>) -> Object {
@@ -3118,6 +3224,29 @@ mod tests {
     // pages share nothing has no such section and writes `0 0`; one that does
     // anchors the table on part 8, which physically sits *after* the other
     // pages' private objects (part 7).
+
+    /// A page tree that carries an **inheritable** attribute (word-processor
+    /// exports put `/MediaBox` on the `/Pages` root): a page in the first-page
+    /// section must not depend on an object that only lives in part 9, so the
+    /// attribute is pushed down onto the pages before the layout.
+    #[test]
+    fn linearizes_document_with_inherited_page_attributes() {
+        let (mut objects, trailer) = lin_objects(false, false);
+        for id in [(3, 0), (5, 0)] {
+            let Some(Object::Dictionary(page)) = objects.get_mut(&id) else {
+                panic!("{id:?} is a page dictionary");
+            };
+            page.remove(b"MediaBox");
+        }
+        let Some(Object::Dictionary(pages)) = objects.get_mut(&(2, 0)) else {
+            panic!("object 2 is the page tree root");
+        };
+        pages.set(b"MediaBox".to_vec(), mediabox());
+
+        let lin = to_linearized(&objects, &trailer).expect("linearize");
+        assert_eq!(Document::open(&lin).unwrap().page_count(), 2);
+        qpdf_check_linearized(&lin, "inherited_attrs");
+    }
 
     /// Three pages: page 1 has its own font, pages 2 and 3 share another one
     /// (the part-8 shape of every real document with a common typeface).

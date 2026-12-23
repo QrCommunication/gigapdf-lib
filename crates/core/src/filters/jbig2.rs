@@ -32,6 +32,16 @@ use crate::object::Dictionary;
 use super::jbig2_mq as mq;
 use mq::{ArithContext, IaidContext, IntContext, IntResult, MqDecoder};
 
+const MAX_BITMAP_PIXELS: usize = 1 << 26;
+
+fn valid_bitmap_size(width: usize, height: usize) -> bool {
+    width > 0
+        && height > 0
+        && width
+            .checked_mul(height)
+            .is_some_and(|pixels| pixels <= MAX_BITMAP_PIXELS)
+}
+
 /// A bilevel bitmap, one `bool` per pixel (`true` = black / 1), row-major.
 #[derive(Clone)]
 struct Bitmap {
@@ -410,6 +420,9 @@ fn decode_page_info(data: &[u8]) -> Option<(Bitmap, bool)> {
     } else {
         height
     };
+    if h > 0 && !valid_bitmap_size(width, h) {
+        return None;
+    }
     let default_black = (flags & 0x04) != 0;
     let mut page = Bitmap::new(width, h);
     if default_black {
@@ -425,6 +438,9 @@ fn decode_page_info(data: &[u8]) -> Option<(Bitmap, bool)> {
 fn ensure_page_height(state: &mut Jbig2State, min_height: usize) {
     if let Some(page) = state.page.as_mut() {
         if page.height < min_height {
+            if !valid_bitmap_size(page.width, min_height) {
+                return;
+            }
             let extra = (min_height - page.height) * page.width;
             page.data
                 .extend(std::iter::repeat_n(state.page_default_black, extra));
@@ -436,17 +452,21 @@ fn ensure_page_height(state: &mut Jbig2State, min_height: usize) {
 /// Composite `region` onto the page at `(x, y)` with combination operator `op`
 /// (0 OR, 1 AND, 2 XOR, 3 XNOR, 4 REPLACE) — T.88 §8.2.
 fn composite(state: &mut Jbig2State, region: &Bitmap, x: usize, y: usize, op: u8) {
-    ensure_page_height(state, y + region.height);
+    ensure_page_height(state, y.saturating_add(region.height));
     let Some(page) = state.page.as_mut() else {
         return;
     };
     for ry in 0..region.height {
-        let py = y + ry;
+        let Some(py) = y.checked_add(ry) else {
+            break;
+        };
         if py >= page.height {
             break;
         }
         for rx in 0..region.width {
-            let px = x + rx;
+            let Some(px) = x.checked_add(rx) else {
+                break;
+            };
             if px >= page.width {
                 break;
             }
@@ -491,7 +511,7 @@ fn decode_generic_region_segment(data: &[u8], state: &mut Jbig2State) {
         }
     }
 
-    if info.width == 0 || info.height == 0 || info.width > (1 << 20) {
+    if info.width > (1 << 20) || !valid_bitmap_size(info.width, info.height) {
         return;
     }
     let bitmap = if mmr {
@@ -774,11 +794,11 @@ fn decode_refinement_region_segment(data: &[u8], state: &mut Jbig2State) {
             *slot = (ax, ay);
         }
     }
-    if info.width == 0 || info.height == 0 || info.width > (1 << 20) {
+    if info.width > (1 << 20) || !valid_bitmap_size(info.width, info.height) {
         return;
     }
     // Extract the reference bitmap from the page under the region rectangle.
-    ensure_page_height(state, info.y + info.height);
+    ensure_page_height(state, info.y.saturating_add(info.height));
     let reference = extract_region(state, info.x, info.y, info.width, info.height);
     let mut mqd = MqDecoder::new(&r.data[r.pos..]);
     let refined = decode_refinement_bitmap(
@@ -804,7 +824,7 @@ fn extract_region(state: &Jbig2State, x: usize, y: usize, width: usize, height: 
     if let Some(page) = state.page.as_ref() {
         for ry in 0..height {
             for rx in 0..width {
-                let v = page.get((x + rx) as i64, (y + ry) as i64);
+                let v = page.get(x as i64 + rx as i64, y as i64 + ry as i64);
                 bm.set(rx, ry, v);
             }
         }
@@ -905,10 +925,10 @@ fn decode_halftone_region_segment(header: &SegmentHeader, data: &[u8], state: &m
     let Some(hry) = r.u16().map(|v| v as i64) else {
         return;
     };
-    if info.width == 0 || info.height == 0 || info.width > (1 << 20) {
+    if info.width > (1 << 20) || !valid_bitmap_size(info.width, info.height) {
         return;
     }
-    if hgw == 0 || hgh == 0 || hgw > (1 << 16) || hgh > (1 << 16) {
+    if hgw > (1 << 16) || hgh > (1 << 16) || !valid_bitmap_size(hgw, hgh) {
         return;
     }
 
@@ -1331,7 +1351,10 @@ fn decode_symbol_dictionary_arith(
                 IntResult::Oob => break, // end of this height class
                 IntResult::Value(dw) => {
                     sym_width += dw as i64;
-                    if sym_width <= 0 || sym_width > (1 << 20) {
+                    if sym_width <= 0
+                        || sym_width > (1 << 20)
+                        || !valid_bitmap_size(sym_width as usize, hc_height as usize)
+                    {
                         return None;
                     }
                     if (new_symbols.len() as u32) >= num_new {
@@ -1686,6 +1709,9 @@ fn decode_aggregate_text_region_huffman(
                     r.byte_align();
                     let nw = (sym.width as i64 + rdw).max(1) as usize;
                     let nh = (sym.height as i64 + rdh).max(1) as usize;
+                    if !valid_bitmap_size(nw, nh) {
+                        break;
+                    }
                     let gdx = (rdw >> 1) + rdx;
                     let gdy = (rdh >> 1) + rdy;
                     let start = r.byte_pos();
@@ -1861,7 +1887,10 @@ fn decode_symbol_dictionary_huffman(
                     HuffResult::Oob => break,
                     HuffResult::Value(dw) => {
                         sym_width += dw as i64;
-                        if sym_width <= 0 || sym_width > (1 << 20) {
+                        if sym_width <= 0
+                            || sym_width > (1 << 20)
+                            || !valid_bitmap_size(sym_width as usize, hc_height as usize)
+                        {
                             return None;
                         }
                         if (new_symbols.len() as u32) >= num_new {
@@ -1897,7 +1926,10 @@ fn decode_symbol_dictionary_huffman(
                 HuffResult::Oob => break,
                 HuffResult::Value(dw) => {
                     sym_width += dw as i64;
-                    if sym_width <= 0 || sym_width > (1 << 20) {
+                    if sym_width <= 0
+                        || sym_width > (1 << 20)
+                        || !valid_bitmap_size(sym_width as usize, hc_height as usize)
+                    {
                         return None;
                     }
                     if (new_symbols.len() + widths.len()) as u32 >= num_new {
@@ -1922,6 +1954,9 @@ fn decode_symbol_dictionary_huffman(
         r.byte_align();
         let coll_w = totwidth as usize;
         let coll_h = hc_height as usize;
+        if !valid_bitmap_size(coll_w, coll_h) {
+            return None;
+        }
         let collective = if bmsize == 0 {
             // Uncompressed: packed MSB-first rows directly in the bitstream.
             read_uncompressed_bitmap(&mut r, coll_w, coll_h)?
@@ -2047,7 +2082,7 @@ fn decode_text_region_segment(header: &SegmentHeader, data: &[u8], state: &mut J
     if num_instances > (1 << 22) {
         return;
     }
-    if info.width == 0 || info.height == 0 || info.width > (1 << 20) {
+    if info.width > (1 << 20) || !valid_bitmap_size(info.width, info.height) {
         return;
     }
 
@@ -2208,6 +2243,9 @@ fn decode_text_region_arith(
                     let rdy = int_or_zero(iardy.decode(mq));
                     let nw = (sym.width as i64 + rdw).max(1) as usize;
                     let nh = (sym.height as i64 + rdh).max(1) as usize;
+                    if !valid_bitmap_size(nw, nh) {
+                        break;
+                    }
                     // Reference offset per §6.4.11: floor(RDW/2)+RDX, floor(RDH/2)+RDY.
                     let gdx = (rdw >> 1) + rdx;
                     let gdy = (rdh >> 1) + rdy;
@@ -2421,6 +2459,9 @@ fn decode_text_region_huffman(
                     r.byte_align();
                     let nw = (sym.width as i64 + rdw).max(1) as usize;
                     let nh = (sym.height as i64 + rdh).max(1) as usize;
+                    if !valid_bitmap_size(nw, nh) {
+                        break;
+                    }
                     let gdx = (rdw >> 1) + rdx;
                     let gdy = (rdh >> 1) + rdy;
                     // The refinement bitmap is MQ-coded (byte-aligned) within the
@@ -2567,6 +2608,99 @@ fn pack_bitmap(bm: &Bitmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_page_is_an_error() {
+        let mut stream = Vec::new();
+        push_segment(
+            &mut stream,
+            0,
+            48,
+            &[],
+            page_info_bytes(1 << 20, 1 << 20),
+        );
+        assert!(jbig2_decode(&stream, None, None).is_err());
+    }
+
+    #[test]
+    fn oversized_regions_are_rejected() {
+        let region_data = || {
+            let mut data = Vec::new();
+            for value in [1u32 << 20, 1 << 20, 0, 0] {
+                data.extend_from_slice(&value.to_be_bytes());
+            }
+            data.push(0);
+            data
+        };
+        for seg_type in [38, 42] {
+            let mut stream = Vec::new();
+            let mut data = region_data();
+            data.push(if seg_type == 38 { 1 } else { 0 });
+            push_segment(&mut stream, 0, seg_type, &[], data);
+            assert!(jbig2_decode(&stream, None, None).is_err());
+        }
+
+        let symbol = Bitmap::new(1, 1);
+        let mut text_state = Jbig2State::new();
+        text_state.symbol_dicts.insert(1, vec![symbol.clone()]);
+        let mut text = region_data();
+        text.extend_from_slice(&0u16.to_be_bytes());
+        text.extend_from_slice(&0u32.to_be_bytes());
+        decode_segment(
+            &SegmentHeader {
+                number: 2,
+                seg_type: 6,
+                referred_to: vec![1],
+                data_length: text.len() as u32,
+            },
+            &text,
+            &mut text_state,
+        );
+        assert!(text_state.page.is_none());
+
+        let mut halftone_state = Jbig2State::new();
+        halftone_state.pattern_dicts.insert(1, vec![symbol]);
+        let mut halftone = region_data();
+        halftone.push(1);
+        for value in [1u32, 1, 0, 0] {
+            halftone.extend_from_slice(&value.to_be_bytes());
+        }
+        halftone.extend_from_slice(&256u16.to_be_bytes());
+        halftone.extend_from_slice(&256u16.to_be_bytes());
+        decode_segment(
+            &SegmentHeader {
+                number: 2,
+                seg_type: 22,
+                referred_to: vec![1],
+                data_length: halftone.len() as u32,
+            },
+            &halftone,
+            &mut halftone_state,
+        );
+        assert!(halftone_state.page.is_none());
+    }
+
+    #[test]
+    fn malformed_streams_never_panic() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut blobs = vec![Vec::new(), vec![0xFF; 96], vec![0; 96]];
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        for _ in 0..4000 {
+            let mut blob = Vec::with_capacity(96);
+            for _ in 0..96 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                blob.push((seed >> 33) as u8);
+            }
+            blobs.push(blob);
+        }
+        for (i, blob) in blobs.iter().enumerate() {
+            let result = catch_unwind(AssertUnwindSafe(|| jbig2_decode(blob, None, None)));
+            assert!(result.is_ok(), "malformed stream {i} panicked");
+        }
+    }
 
     /// A hand-built JBIG2 stream: page-info segment (48) declaring a 8×2 page,
     /// then a single MMR generic-region segment that paints a known pattern. The

@@ -94,6 +94,50 @@ the OCR, linearization, RTF and export work sit in the section that follows.
   recomputing from the output rejects. They are resolved before the partition and
   dropped.
 
+- **The shared-object hint table is anchored on the shared object section
+  (part 8), not on the first page.** Header items 1/2 named `part6[0]` and an
+  offset computed as if part 8 followed part 6 — but the other pages' private
+  objects (part 7) sit between them — so a strict reader recomputing the table
+  rejected it. Measured against `qpdf --linearize` on the same document
+  (`qpdf --check` is the oracle): every other field already matched
+  (`nobjects`, `page_len`, `nshared`, the per-page identifiers and the group
+  lengths); only these two differed. `pitch-deck.pdf` now passes `qpdf --check`
+  with **zero warnings** (it used to report four shared-table mismatches), and the
+  shared-object regression test is no longer ignored.
+
+- **A page no longer inherits its `/MediaBox` (or `/Resources`, `/CropBox`,
+  `/Rotate`) from a page-tree node that lives in part 9.** A linearized file must
+  let a viewer render page 1 from the first-page section alone; an attribute left
+  on a `/Pages` node only arrives with the rest of the file, which qpdf's
+  linearization check rejects (*"optimize detected an inheritable attribute when
+  called in no-change mode"*). The inheritable attributes are now pushed down onto
+  the page leaves before the partition. The 21-page registration file — whose
+  `/Pages` root carries the `/MediaBox` — now passes `qpdf --check` with **zero
+  warnings**; pitch-deck, teum-mass and the pay slip were already clean.
+
+- **A malformed workbook range no longer underflows the cell collector.**
+  `collect_ref_cells` computed `r1 - r0 + 1` on the caller-supplied bounds, so an
+  inverted range (`A9:A1`) or a hostile `usize::MAX` bound panicked with
+  *attempt to subtract with overflow* — an abort in a release WASM build. An
+  inverted range now selects nothing and an unbounded span is refused (`None`),
+  exactly as the function's contract already promised.
+
+- **LZW decoding can no longer index out of bounds**, whatever the stream: the
+  two table look-ups that used the previous code now resolve through checked
+  accesses and report `invalid LZW code`. The invariant that made them safe is
+  now enforced locally instead of globally (a boundary + 4 000-stream sweep
+  proves it: `filters::lzw::tests::malformed_streams_never_panic`).
+
+- **Malformed JBIG2 input can no longer panic or force an unbounded bitmap
+  allocation.** Custom Huffman range/prefix lengths above 32 bits and
+  oversubscribed prefix trees are rejected (`RANGELEN=64` previously overflowed a
+  shift; a 255-bit prefix overflowed the decoder's length counter). Bitmap
+  geometry is now limited to 67 108 864 pixels with checked multiplication,
+  including striped-page growth and refinement dimensions. A declared
+  1 048 576-square page previously tried to allocate 1 099 511 627 776 bytes and
+  aborted the process; it now returns an error. A deterministic 4 003-stream
+  sweep completes without a panic.
+
 ### Added
 
 - **`Document::to_linearized_strict()` / `to_linearized_strict_with_version()` and
