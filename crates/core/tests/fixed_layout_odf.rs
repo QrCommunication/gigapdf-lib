@@ -476,13 +476,14 @@ fn empty_and_whitespace_runs_are_not_emitted() {
 }
 
 #[test]
-fn form_field_values_are_not_duplicated_over_the_background() {
+fn form_field_values_are_emitted_once_as_editable_text() {
     let doc = Document::open(&fixture("with-forms.pdf")).unwrap();
     let content = part(&doc.to_odt_fixed(), "content.xml");
     let texts: Vec<String> = text_boxes(&content).into_iter().map(|f| f.text).collect();
-    assert!(
-        !texts.iter().any(|t| t.contains("John Doe")),
-        "a widget value already painted in the page picture must not be emitted again: {texts:?}"
+    assert_eq!(
+        texts.iter().filter(|t| t.contains("John Doe")).count(),
+        1,
+        "a widget value must be emitted exactly once as editable text: {texts:?}"
     );
 }
 

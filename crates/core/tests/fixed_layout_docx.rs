@@ -336,14 +336,15 @@ fn empty_and_whitespace_runs_are_not_emitted() {
 }
 
 #[test]
-fn form_field_values_are_not_duplicated_over_the_background() {
-    // `with-forms.pdf` fills its widgets; their appearance streams are painted in
-    // the page picture, so emitting them as text would double every value.
+fn form_field_values_are_emitted_once_as_editable_text() {
+    // The appearance's borders stay in the picture, but its value must be real
+    // text — baking it into the picture makes it disappear from text extraction.
     let doc = Document::open(&fixture("with-forms.pdf")).unwrap();
     let xml = doc_xml(&doc.to_docx_fixed());
-    assert!(
-        !xml.contains("John Doe"),
-        "a widget value already painted in the page picture must not be emitted again"
+    assert_eq!(
+        count(&xml, "John Doe"),
+        1,
+        "a widget value must be emitted exactly once as editable text: {xml}"
     );
 }
 
