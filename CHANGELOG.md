@@ -156,6 +156,12 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `emission_order.txt` next to its weights, which `load_models_dir` reads; the shipped weights keep
   `rtl: false`.
 
+- **A line of pure figures now goes to a Latin-script recognizer.** When no candidate read its own
+  script the line carries no letter at all, and the Latin-script recognizers are the ones trained
+  on digits: measured on a Hebrew payslip, `en` reads 86 % of the figures where the Hebrew model
+  reads 31 %. On the two Hebrew pages measured this lifts word recall from 14.2 % to 14.6 % and
+  from 31.9 % to 32.5 %; every other page measured is unchanged.
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.

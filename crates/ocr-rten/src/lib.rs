@@ -133,9 +133,12 @@ pub struct Candidate<'a> {
 /// A recognizer only competes when at least [`NATIVE_SCRIPT_MIN_RATIO`] of the letters it read
 /// belong to its OWN script: measured on a French scan, our Hebrew CRNN — confidently reading
 /// Latin gibberish at a logit-scale score — won every line and took the page's word recall from
-/// 86 % down to 1.5 %. A recognizer declared [`Script::Any`] is never gated. When no candidate
-/// passes (a line of pure figures, say) the most confident reading stands, so the line is never
-/// dropped.
+/// 86 % down to 1.5 %. A recognizer declared [`Script::Any`] is never gated.
+///
+/// When nothing read its own script the line carries no letter at all — a row of figures. The
+/// Latin-script recognizers are the ones trained on digits (measured on a Hebrew payslip: `en`
+/// reads 86 % of the figures where the Hebrew model reads 31 %), so they take such a line; with
+/// no Latin-script candidate the most confident reading stands, so a line is never dropped.
 pub fn select_candidate(cands: &[Candidate<'_>]) -> Option<usize> {
     let rank = |c: &Candidate<'_>| {
         if c.confidence.is_finite() {
@@ -144,21 +147,19 @@ pub fn select_candidate(cands: &[Candidate<'_>]) -> Option<usize> {
             f32::NEG_INFINITY
         }
     };
-    let in_domain = |c: &Candidate<'_>| {
-        c.script == Script::Any || native_script_ratio(c.text, c.script) >= NATIVE_SCRIPT_MIN_RATIO
+    let best_where = |accept: &dyn Fn(&Candidate<'_>) -> bool| {
+        cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| accept(c))
+            .max_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
+            .map(|(i, _)| i)
     };
-    cands
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| in_domain(c))
-        .max_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
-        .or_else(|| {
-            cands
-                .iter()
-                .enumerate()
-                .max_by(|a, b| rank(a.1).total_cmp(&rank(b.1)))
-        })
-        .map(|(i, _)| i)
+    best_where(&|c| {
+        c.script == Script::Any || native_script_ratio(c.text, c.script) >= NATIVE_SCRIPT_MIN_RATIO
+    })
+    .or_else(|| best_where(&|c| c.script == Script::Latin && !c.text.trim().is_empty()))
+    .or_else(|| best_where(&|_| true))
 }
 
 /// Direction class of one CTC token, for [`visual_to_logical`].
@@ -1280,10 +1281,33 @@ mod tests {
         assert!(native_script_ratio("ERETSIMlM", Script::Hebrew) < NATIVE_SCRIPT_MIN_RATIO);
     }
 
-    /// A line of pure figures carries no script, so no candidate passes the gate and the most
-    /// confident reading stands rather than the line being dropped.
+    /// A line of pure figures carries no script, so no candidate passes the gate — and the
+    /// Latin-script recognizers are the ones trained on digits. Measured on a Hebrew payslip,
+    /// `en` reads 86 % of the figures where the Hebrew model reads 31 %.
     #[test]
-    fn digits_only_line_still_gets_a_reading() {
+    fn letters_free_line_prefers_a_latin_script_recognizer() {
+        let cands = vec![
+            Candidate {
+                model: "he",
+                text: "12345",
+                confidence: 0.97,
+                script: Script::Hebrew,
+            },
+            Candidate {
+                model: "en",
+                text: "12345",
+                confidence: 0.91,
+                script: Script::Latin,
+            },
+        ];
+        let pick = select_candidate(&cands).expect("a winner");
+        assert_eq!(cands[pick].model, "en");
+    }
+
+    /// …and without a Latin-script candidate the most confident reading stands, so a line of
+    /// figures is never dropped.
+    #[test]
+    fn letters_free_line_still_gets_a_reading_without_a_latin_candidate() {
         let cands = vec![
             Candidate {
                 model: "he",
@@ -1292,10 +1316,10 @@ mod tests {
                 script: Script::Hebrew,
             },
             Candidate {
-                model: "latin",
+                model: "ar",
                 text: "2 2270702 8",
                 confidence: 0.91,
-                script: Script::Latin,
+                script: Script::Arabic,
             },
         ];
         let pick = select_candidate(&cands).expect("a winner");
