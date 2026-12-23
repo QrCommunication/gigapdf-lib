@@ -570,6 +570,43 @@ fn the_flowing_export_is_untouched() {
 }
 
 #[test]
+fn flowing_pdf_blocks_do_not_reflow_through_detected_columns() {
+    let block = gigapdf_core::model::Block {
+        kind: gigapdf_core::model::BlockKind::Paragraph(gigapdf_core::model::Paragraph {
+            style: gigapdf_core::model::ParagraphStyle {
+                indent_left_pt: 630.0,
+                ..Default::default()
+            },
+            runs: vec![gigapdf_core::model::Inline::Run(gigapdf_core::model::InlineRun {
+                text: "Branded content factory".to_string(),
+                ..Default::default()
+            })],
+            ..Default::default()
+        }),
+        paint_order: Some(0),
+        ..Default::default()
+    };
+    let mut section = gigapdf_core::model::Section {
+        pages: vec![gigapdf_core::model::Page {
+            blocks: vec![block],
+            absolute: false,
+        }],
+        ..Default::default()
+    };
+    section.geometry.column_count = 2;
+    let model = gigapdf_core::model::Document {
+        sections: vec![section],
+        ..Default::default()
+    };
+
+    let xml = doc_xml(&gigapdf_core::convert::export_model::docx_from_model(&model));
+    assert!(
+        !xml.contains("<w:cols"),
+        "PDF blocks already carry their horizontal position; a column flow moves and clips them: {xml}"
+    );
+}
+
+#[test]
 fn rotated_pages_are_exported_in_the_displayed_frame() {
     let doc = Document::open(&fixture("rotated-pages.pdf")).unwrap();
     let xml = doc_xml(&doc.to_docx_fixed());
