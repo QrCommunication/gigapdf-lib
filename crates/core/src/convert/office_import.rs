@@ -3717,6 +3717,7 @@ struct XlsxDrawingImage {
     col: usize,
     x: f64,
     y: f64,
+    absolute: bool,
     image: model::ImageRef,
 }
 
@@ -3732,6 +3733,7 @@ struct XlsxDrawingChart {
     y: f64,
     width: f64,
     height: f64,
+    absolute: bool,
     blocks: Vec<Block>,
 }
 
@@ -3753,6 +3755,14 @@ impl XlsxDrawing {
         match self {
             XlsxDrawing::Image(i) => i.col,
             XlsxDrawing::Chart(c) => c.col,
+        }
+    }
+
+    fn absolute_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        match self {
+            XlsxDrawing::Image(i) if i.absolute => i.image.size_pt.map(|(w, h)| (i.x, i.y, w, h)),
+            XlsxDrawing::Chart(c) if c.absolute => Some((c.x, c.y, c.width, c.height)),
+            _ => None,
         }
     }
 }
@@ -4523,6 +4533,7 @@ fn xlsx_drawing_anchor(
             y: start_y,
             width,
             height,
+            absolute: anchor == "absoluteAnchor",
             blocks,
         }));
     }
@@ -4533,6 +4544,7 @@ fn xlsx_drawing_anchor(
         col: from.col,
         x: start_x,
         y: start_y,
+        absolute: anchor == "absoluteAnchor",
         image: model::ImageRef {
             resource: intern_media(zip, &key, resources)?,
             alt,
@@ -16794,7 +16806,7 @@ fn xlsx_sheet_table_with_images(
 ) -> String {
     use model::CellValue;
 
-    let calculated = xlsx_sheet_model(
+    let sheet = xlsx_sheet_model(
         String::new(),
         xml,
         shared,
@@ -16803,15 +16815,19 @@ fn xlsx_sheet_table_with_images(
         None,
         false,
     );
-    let calculated: BTreeMap<(usize, usize), CellValue> = calculated
+    let calculated: BTreeMap<(usize, usize), CellValue> = sheet
         .rows
-        .into_iter()
+        .iter()
         .enumerate()
         .flat_map(|(r, row)| {
             row.cells
-                .into_iter()
+                .iter()
                 .enumerate()
-                .filter_map(move |(c, cell)| cell.formula.is_some().then_some(((r, c), cell.value)))
+                .filter_map(move |(c, cell)| {
+                    cell.formula
+                        .as_ref()
+                        .map(|_| ((r, c), cell.value.clone()))
+                })
         })
         .collect();
 
@@ -16865,7 +16881,9 @@ fn xlsx_sheet_table_with_images(
                      out: &mut String| {
         for drawing in drawings
             .iter()
-            .filter(|d| d.row() == row && d.col() >= c0 && d.col() < c1)
+            .filter(|d| {
+                d.absolute_rect().is_none() && d.row() == row && d.col() >= c0 && d.col() < c1
+            })
         {
             if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col()) {
                 row_cells.push((
@@ -17038,7 +17056,20 @@ fn xlsx_sheet_table_with_images(
         flush_row(row, &default_row_style, &mut row_cells, &mut out);
     }
     out.push_str("</table>");
-    sheet_wrap(total_w, content_w, &out)
+    let absolute = xlsx_absolute_drawings_html(drawings, resources);
+    let repeated = xlsx_merge_overlay_html(&sheet, &merges, &widths, c0, default_font);
+    let table = sheet_wrap(total_w, content_w, &out);
+    if absolute.is_empty() && repeated.is_empty() {
+        table
+    } else {
+        format!(
+            "<div style=\"position:relative;width:{}pt\">{}{}{}</div>",
+            fmt_pt(content_w),
+            table,
+            absolute,
+            repeated
+        )
+    }
 }
 
 /// HTML for every drawing (image or chart) anchored at (`row`, `col`):
@@ -17091,6 +17122,121 @@ fn xlsx_drawing_html(
                 }
             }
         }
+    }
+    out
+}
+
+/// Paint absolute drawings at their sheet coordinates. They are out of flow:
+/// an image's dimensions must not inflate its anchor cell or its row height.
+fn xlsx_absolute_drawings_html(
+    drawings: &[XlsxDrawing],
+    resources: &BTreeMap<u64, model::ImageResource>,
+) -> String {
+    let mut out = String::new();
+    for drawing in drawings {
+        let Some((x, y, w, h)) = drawing.absolute_rect() else {
+            continue;
+        };
+        let inner = xlsx_drawing_html(
+            drawing.row(),
+            drawing.col(),
+            std::slice::from_ref(drawing),
+            resources,
+        );
+        if inner.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
+            fmt_pt(x),
+            fmt_pt(y),
+            fmt_pt(w),
+            fmt_pt(h),
+            inner
+        ));
+    }
+    out
+}
+
+/// Repeat merge anchors crossing the left edge of a horizontal print block.
+/// The negative offset keeps the repeated text at its original sheet position;
+/// the table itself is neither widened nor renormalised.
+fn xlsx_merge_overlay_html(
+    sheet: &model::Sheet,
+    merges: &MergeMap,
+    widths: &[f64],
+    block_start: usize,
+    default_font: &str,
+) -> String {
+    let mut out = String::new();
+    if block_start == 0 {
+        return out;
+    }
+    let block_x = widths[..block_start.min(widths.len())].iter().sum::<f64>();
+    for (&(row, col), &(col_span, _)) in &merges.anchors {
+        if col >= block_start || col + col_span <= block_start {
+            continue;
+        }
+        let Some(cell) = sheet
+            .rows
+            .get(row)
+            .and_then(|cells| cells.cells.get(col))
+        else {
+            continue;
+        };
+        let text = match &cell.value {
+            model::CellValue::Text(text) => text.clone(),
+            model::CellValue::Bool(value) => {
+                if *value { "TRUE" } else { "FALSE" }.to_string()
+            }
+            model::CellValue::Number(number) => cell
+                .number_format
+                .as_deref()
+                .and_then(|code| format_cell_number(&number.to_string(), code))
+                .unwrap_or_else(|| number.to_string()),
+            model::CellValue::Empty => continue,
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let anchor_x = widths[..col.min(widths.len())].iter().sum::<f64>();
+        let width = widths[col.min(widths.len())..(col + col_span).min(widths.len())]
+            .iter()
+            .sum::<f64>();
+        let row_top = sheet
+            .rows
+            .iter()
+            .take(row)
+            .map(|line| line.height.unwrap_or(SHEET_DEFAULT_ROW_H))
+            .sum::<f64>();
+        let row_h = sheet
+            .rows
+            .get(row)
+            .and_then(|line| line.height)
+            .unwrap_or(SHEET_DEFAULT_ROW_H);
+        let mut css = format!(
+            "position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;padding:{}pt;white-space:{};line-height:1;overflow:visible;{}",
+            fmt_pt(anchor_x - block_x),
+            fmt_pt(row_top),
+            fmt_pt(width),
+            fmt_pt(row_h),
+            fmt_pt(SHEET_CELL_PADDING),
+            if cell.wrap { "normal" } else { "nowrap" },
+            default_font,
+        );
+        if cell.style.bold {
+            css.push_str("font-weight:bold;");
+        }
+        if cell.style.italic {
+            css.push_str("font-style:italic;");
+        }
+        if cell.style.size_pt > 0.0 {
+            css.push_str(&format!("font-size:{}pt;", fmt_pt(cell.style.size_pt)));
+        }
+        if cell.direction == Some(model::Direction::Rtl) {
+            css.push_str("direction:rtl;");
+        }
+        out.push_str(&format!("<div style=\"{css}\">{}</div>", escaped(&text)));
     }
     out
 }
@@ -22801,7 +22947,7 @@ fn odf_walk(
     list_level: Option<u32>,
     mut list_state: Option<&mut OdfHtmlListState>,
     content_h: f64,
-    page_open: bool,
+    mut page_open: bool,
 ) {
     while let Some(tok) = x.next() {
         match tok {
@@ -22836,6 +22982,10 @@ fn odf_walk(
                             out.push_str(&slide_page_open(content_h, page_open));
                             out.push_str(&inner.html);
                             out.push_str("</div>");
+                            // Every later page container carries the hard break:
+                            // the 0.05 pt undershoot alone leaves it on the
+                            // previous page, painting its absolute images off-page.
+                            page_open = true;
                             continue;
                         }
                         let inner = inner.html;
@@ -38871,6 +39021,24 @@ mod tests {
         assert_eq!(image.alt.as_deref(), Some("Résumé"));
         assert_eq!(image.size_pt, Some((127.0, 28.0)));
         assert!(doc.resources.images.contains_key(&image.resource));
+    }
+
+    #[test]
+    fn xlsx_absolute_anchor_keeps_page_coordinates() {
+        let mut parts = xlsx_drawing_fixture();
+        parts.insert(
+            "xl/drawings/drawing1.xml".into(),
+            br#"<xdr:wsDr xmlns:xdr="xdr" xmlns:a="a" xmlns:r="r"><xdr:absoluteAnchor>
+              <xdr:pos x="0" y="0"/><xdr:ext cx="812800" cy="406400"/>
+              <xdr:pic><xdr:nvPicPr><xdr:cNvPr name="Picture" descr="Resume"/></xdr:nvPicPr>
+                <xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic>
+            </xdr:absoluteAnchor></xdr:wsDr>"#.to_vec(),
+        );
+        let html = xlsx_body_html(&parts);
+        assert!(
+            html.contains("position:absolute;left:0pt;top:0pt;width:64pt;height:32pt"),
+            "the absolute anchor must bypass table-cell alignment: {html}"
+        );
     }
 
     #[test]

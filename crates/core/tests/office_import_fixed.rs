@@ -102,6 +102,15 @@ fn odt_frame(id: usize, x: f64, y: f64, w: f64, h: f64, page: usize, text: &str)
 
 /// A fixed-layout ODT: `pages[i]` is the list of anchored frames on page `i + 1`.
 fn odt(pages: &[Vec<String>], page_w: f64, page_h: f64) -> Vec<u8> {
+    odt_with_images(pages, page_w, page_h, &[])
+}
+
+fn odt_with_images(
+    pages: &[Vec<String>],
+    page_w: f64,
+    page_h: f64,
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
     let mut body = String::new();
     for page in pages {
         body.push_str(&format!(
@@ -120,7 +129,16 @@ fn odt(pages: &[Vec<String>], page_w: f64, page_h: f64) -> Vec<u8> {
     z.add_stored("mimetype", ODT_MIMETYPE.as_bytes());
     z.add_deflated("content.xml", content.as_bytes());
     z.add_deflated("styles.xml", styles.as_bytes());
+    for (name, bytes) in images {
+        z.add_deflated(name, bytes);
+    }
     z.finish()
+}
+
+fn odt_image_frame(id: usize, page: usize, page_w: f64, page_h: f64, href: &str) -> String {
+    format!(
+        r#"<draw:frame draw:style-name="frTx" draw:name="bg{id}" text:anchor-type="page" text:anchor-page-number="{page}" svg:x="0pt" svg:y="0pt" svg:width="{page_w}pt" svg:height="{page_h}pt"><draw:image xlink:href="{href}"/></draw:frame>"#
+    )
 }
 
 // ── assertions ──────────────────────────────────────────────────────────────
@@ -157,6 +175,13 @@ fn left_of(pdf: &[u8], needle: &str) -> Option<f64> {
     text_elements(pdf)
         .into_iter()
         .find(|(_, t, _, _)| t.contains(needle))
+        .map(|(_, _, x, _)| x)
+}
+
+fn left_of_on_page(pdf: &[u8], page: usize, needle: &str) -> Option<f64> {
+    text_elements(pdf)
+        .into_iter()
+        .find(|(p, t, _, _)| *p == page && t.contains(needle))
         .map(|(_, _, x, _)| x)
 }
 
@@ -743,5 +768,65 @@ fn ods_spanned_cell_spans_its_columns() {
     assert!(
         (third - wide - 2.0 * ODS_COL_W).abs() < 2.0,
         "the covered cell must not add a column of its own: anchor at {wide}, third cell at {third}"
+    );
+}
+
+/// A page-anchored image keeps its own page's coordinates. In pitch.odt every
+/// background after page 1 was painted around PDF y=-540 and clipped away.
+#[test]
+fn odt_page_anchored_background_survives_on_the_second_page() {
+    let rgba = [255u8, 0, 0, 255].repeat(16);
+    let png = gigapdf_core::raster::png::encode_png(4, 4, &rgba);
+    let bytes = odt_with_images(
+        &[
+            vec![odt_image_frame(1, 1, 100.0, 100.0, "Pictures/bg.png")],
+            vec![odt_image_frame(2, 2, 100.0, 100.0, "Pictures/bg.png")],
+        ],
+        100.0,
+        100.0,
+        &[("Pictures/bg.png", png.as_slice())],
+    );
+    let pdf = office_to_pdf_opts(&bytes, &[], false).expect("odt converts");
+    let doc = Document::open(&pdf).expect("open");
+    assert_eq!(doc.page_count(), 2);
+    let (_, _, pixels) = doc
+        .render_page_no_text_rgba(2, 0.25)
+        .expect("rasterise page 2");
+    let red = pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] > 200 && p[1] < 50 && p[2] < 50)
+        .count();
+    assert!(
+        red * 10 >= pixels.len() / 4 * 9,
+        "page 2 must carry its red background, red pixels={red}/{}",
+        pixels.len() / 4
+    );
+}
+
+/// LibreOffice repeats a merge anchor on the next horizontal print page, one
+/// column before that page's first cell. The overlay carries only the repeated
+/// text and does not widen or renormalise the table.
+#[test]
+fn xlsx_merge_anchor_repeats_at_the_negative_page_offset() {
+    let mut cells = String::new();
+    for c in 0..30 {
+        cells.push_str(&format!(
+            "<c r=\"{}1\" t=\"inlineStr\"><is><t>R{c:02}</t></is></c>",
+            col_letter(c)
+        ));
+    }
+    let sheet = format!(
+        r#"<sheetData><row r="1">{cells}</row></sheetData><mergeCells count="5"><mergeCell ref="J1:M1"/><mergeCell ref="N1:S1"/><mergeCell ref="T1:V1"/><mergeCell ref="W1:AA1"/><mergeCell ref="AB1:AD1"/></mergeCells>"#
+    );
+    let pdf = office_to_pdf_opts(&xlsx_sheet(&sheet), &[], false).expect("xlsx converts");
+    let repeated = left_of_on_page(&pdf, 2, "R09").expect("J1 repeats on page 2");
+    assert!(
+        (repeated - (XLSX_MARGIN_X - XLSX_COL_W + CELL_PAD)).abs() < 2.0,
+        "J1 repeats one column before K, at {repeated}"
+    );
+    let next = left_of_on_page(&pdf, 3, "R19").expect("T1 repeats on page 3");
+    assert!(
+        (next - (XLSX_MARGIN_X - XLSX_COL_W + CELL_PAD)).abs() < 2.0,
+        "T1 repeats one column before U, at {next}"
     );
 }

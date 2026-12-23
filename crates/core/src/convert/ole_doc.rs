@@ -28,7 +28,8 @@
 //!   char) or UTF-16LE (at `fc`).
 //! - **Structure**: split on paragraph marks (`\r`); cell marks (`\u{07}`) close
 //!   cells and PAPX row-end flags close rows, with column widths and cell shading
-//!   recovered from table sprms. Only the main story (`FibRgLw97.ccpText`) is read.
+//!   recovered from table sprms. Main and textbox stories are read; for a
+//!   fixed-layout document, FSPA rectangles position the textbox paragraphs.
 //! - **Formatting**: `CHPX` → [`CharStyle`] per run (bold `sprmCFBold 0x0835`,
 //!   italic `0x0836`, underline `sprmCKul 0x2A3E`, size `sprmCHps 0x4A43`
 //!   half-points, colour `sprmCCv 0x6870` / `sprmCIco 0x2A42`); `PAPX` →
@@ -102,6 +103,8 @@ const CH_LINE: char = '\u{0B}';
 const CH_PAGE: char = '\u{0C}';
 /// Section mark (treated like a paragraph mark for splitting).
 const CH_SECTION: char = '\u{1E}'; // not used as a boundary; kept for clarity
+/// Drawn-object anchor: its visible content lives in the textbox story.
+const CH_DRAWN: char = '\u{08}';
 /// Deepest field nesting the split automaton tracks (real documents nest a
 /// handful of levels; anything deeper is corrupt and ignored).
 const MAX_FIELD_DEPTH: usize = 32;
@@ -158,6 +161,17 @@ pub fn doc_to_model(bytes: &[u8]) -> Option<Document> {
     let list_tables = ListTables::parse(&table, &fib);
 
     let (images, resources) = legacy_doc_images(&cfb);
+    if let Some(mut document) = fixed_textbox_document(
+        &doc_text,
+        &fib,
+        &table,
+        &chp_runs,
+        &pap_runs,
+        &base_style,
+    ) {
+        document.resources.images = resources;
+        return Some(document);
+    }
     let blocks = build_blocks(
         &doc_text,
         &chp_runs,
@@ -222,6 +236,13 @@ struct Fib {
     which_table_stream: bool,
     /// `ccpText` — count of characters in the main document text.
     ccp_text: u32,
+    /// `ccpTxbx` — characters in the textbox story following the main story.
+    ccp_txbx: u32,
+    /// Main-document FSPA PLC (`fcPlcspaMom`, pair 40).
+    fc_plcspa_mom: u32,
+    lcb_plcspa_mom: u32,
+    /// Textbox-story CP boundaries (`fcPlcftxbxTxt`, pair 56).
+    fc_plcftxbx_txt: u32,
     /// `(fcClx, lcbClx)` — the piece table / complex-file structure.
     fc_clx: u32,
     lcb_clx: u32,
@@ -270,6 +291,11 @@ impl Fib {
         let cslw = read_u16(w, off)? as usize;
         let fib_rg_lw_start = off.checked_add(2)?;
         let ccp_text = read_u32(w, fib_rg_lw_start.checked_add(12)?)?;
+        let ccp_txbx = if cslw > 9 {
+            read_u32(w, fib_rg_lw_start.checked_add(36)?).unwrap_or(0)
+        } else {
+            0
+        };
         off = fib_rg_lw_start.checked_add(cslw.checked_mul(4)?)?; // past fibRgLw
 
         // `cbRgFcLcb` (count of 8-byte fc/lcb pairs) then the blob itself.
@@ -300,6 +326,8 @@ impl Fib {
         let (fc_plcf_bte_chpx, lcb_plcf_bte_chpx) = pair(12).unwrap_or((0, 0));
         let (fc_plcf_bte_papx, lcb_plcf_bte_papx) = pair(13).unwrap_or((0, 0));
         let (fc_clx, lcb_clx) = pair(33).unwrap_or((0, 0));
+        let (fc_plcspa_mom, lcb_plcspa_mom) = pair(40).unwrap_or((0, 0));
+        let (fc_plcftxbx_txt, _) = pair(56).unwrap_or((0, 0));
         // List tables are optional (Word 97+): absent ⇒ zeros ⇒ "no lists".
         let (fc_plf_lst, lcb_plf_lst) = pair(73).unwrap_or((0, 0));
         let (fc_plf_lfo, lcb_plf_lfo) = pair(74).unwrap_or((0, 0));
@@ -308,6 +336,10 @@ impl Fib {
             n_fib,
             which_table_stream,
             ccp_text,
+            ccp_txbx,
+            fc_plcspa_mom,
+            lcb_plcspa_mom,
+            fc_plcftxbx_txt,
             fc_clx,
             lcb_clx,
             fc_plcf_bte_chpx,
@@ -358,12 +390,15 @@ struct DocText {
 /// header end, offset `0x200`) when the CLX is absent/empty/malformed — the
 /// simplest valid layout for a tiny Word file with no complex-file part.
 fn build_text(word: &[u8], table: &[u8], fib: &Fib) -> DocText {
+    // Textbox CPs follow the main story. Reading both is necessary for a DOC
+    // whose main story carries only drawn-object anchors.
+    let bound = fib.ccp_text.saturating_add(fib.ccp_txbx);
     let pieces = parse_piece_table(table, fib).unwrap_or_default();
     let pieces = if pieces.is_empty() {
         // Single UTF-16 piece across the whole text, starting just past the FIB.
         vec![Piece {
             cp_start: 0,
-            cp_end: fib.ccp_text,
+            cp_end: bound,
             fc: 0x200,
             cp1252: false,
         }]
@@ -374,7 +409,7 @@ fn build_text(word: &[u8], table: &[u8], fib: &Fib) -> DocText {
     let mut out = DocText::default();
     for p in &pieces {
         let count = (p.cp_end.saturating_sub(p.cp_start) as usize)
-            .min(fib.ccp_text.saturating_sub(p.cp_start) as usize);
+            .min(bound.saturating_sub(p.cp_start) as usize);
         if count == 0 {
             continue;
         }
@@ -1437,6 +1472,8 @@ fn split_paragraphs(doc: &DocText) -> Vec<RawPara> {
                 }
             }
             CH_SECTION => {}
+            // The anchor is not visible text; its content is in the textbox story.
+            CH_DRAWN => {}
             // Keep a hard line break as a real newline inside the paragraph text.
             CH_LINE => {
                 if instruction_fields == 0 {
@@ -1836,6 +1873,124 @@ fn align_at(pap: &[PapRun], fc: u32) -> model::Align {
 // Document assembly
 // ===========================================================================
 
+/// Restore a fixed-layout DOC whose main story contains only drawn-object
+/// anchors. FSPA supplies each shape's rectangle in twips and `PlcftxbxTxt`
+/// supplies the matching textbox-story CP range, in shape order.
+fn fixed_textbox_document(
+    doc: &DocText,
+    fib: &Fib,
+    table: &[u8],
+    chp: &[ChpRun],
+    pap: &[PapRun],
+    base: &CharStyle,
+) -> Option<Document> {
+    if fib.ccp_txbx == 0 || fib.lcb_plcspa_mom < 4 {
+        return None;
+    }
+    let main_len = (fib.ccp_text as usize).min(doc.chars.len());
+    if doc.chars[..main_len].iter().any(|ch| {
+        !matches!(*ch, CH_DRAWN | CH_PARA | CH_PAGE | CH_SECTION | CH_LINE | CH_CELL)
+    }) {
+        return None;
+    }
+
+    // A PLC of n FSPA records holds n+1 CPs, then n*26 bytes of rectangles.
+    let shape_count = ((fib.lcb_plcspa_mom as usize) - 4) / 30;
+    if shape_count == 0 || shape_count > 100_000 {
+        return None;
+    }
+    let spa = fib.fc_plcspa_mom as usize;
+    let records = spa.checked_add((shape_count + 1).checked_mul(4)?)?;
+    let mut shapes = Vec::with_capacity(shape_count);
+    for i in 0..shape_count {
+        let at = records.checked_add(i.checked_mul(26)?)?;
+        let x0 = read_u32(table, at.checked_add(4)?)? as i32 as f64 / 20.0;
+        let y0 = read_u32(table, at.checked_add(8)?)? as i32 as f64 / 20.0;
+        let x1 = read_u32(table, at.checked_add(12)?)? as i32 as f64 / 20.0;
+        let y1 = read_u32(table, at.checked_add(16)?)? as i32 as f64 / 20.0;
+        let start = read_u32(
+            table,
+            (fib.fc_plcftxbx_txt as usize).checked_add(i.checked_mul(4)?)?,
+        )? as usize;
+        let end = read_u32(
+            table,
+            (fib.fc_plcftxbx_txt as usize).checked_add((i + 1).checked_mul(4)?)?,
+        )? as usize;
+        shapes.push((start, end, x0, y0, x1, y1));
+    }
+    let page_area = |s: &(usize, usize, f64, f64, f64, f64)| {
+        let (_, _, x0, y0, x1, y1) = *s;
+        (y1 - y0).abs() * (x1 - x0).abs()
+    };
+    let largest = shapes.iter().max_by(|a, b| page_area(a).total_cmp(&page_area(b)))?;
+    let (_, _, x0, y0, x1, y1) = *largest;
+    let page_w = (x1 - x0).abs();
+    let page_h = (y1 - y0).abs();
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+
+    let mut blocks = Vec::new();
+    for (i, (start, end, x0, y0, x1, y1)) in shapes.into_iter().enumerate() {
+        if start >= end || end > fib.ccp_txbx as usize {
+            continue;
+        }
+        let from = main_len.checked_add(start)?;
+        let to = main_len.checked_add(end)?;
+        if to > doc.chars.len() {
+            continue;
+        }
+        let story = DocText {
+            chars: doc.chars[from..to].to_vec(),
+            fc: doc.fc[from..to].to_vec(),
+        };
+        for para in split_paragraphs(&story) {
+            if para.chars.iter().all(|c| c.is_whitespace()) {
+                continue;
+            }
+            let mut block = build_paragraph_block(&para, chp, pap, base);
+            block.frame = Some(model::Rect {
+                x: x0.min(x1),
+                y: y0.min(y1),
+                w: (x1 - x0).abs(),
+                h: (y1 - y0).abs(),
+            });
+            block.paint_order = Some(i as u32);
+            blocks.push(block);
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let geometry = PageGeometry {
+        width: page_w,
+        height: page_h,
+        margins: model::Margins {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        },
+        column_count: 1,
+        ..PageGeometry::default()
+    };
+    Some(Document {
+        meta: model::DocMeta {
+            application: word_version_name(fib.n_fib).to_string(),
+            ..model::DocMeta::default()
+        },
+        sections: vec![Section {
+            geometry,
+            pages: vec![model::Page {
+                blocks,
+                absolute: true,
+            }],
+            ..Section::default()
+        }],
+        ..Document::default()
+    })
+}
+
 /// Wrap the built blocks into a single-section, single-page [`Document`], using
 /// the `..Default::default()` pattern so the model stays robust to fields added
 /// concurrently. `n_fib` (the FIB format version) is recorded as the generating
@@ -2037,6 +2192,41 @@ mod tests {
             pair(12, fc_chpx, lcb_chpx); // fcPlcfBteChpx
             pair(13, fc_papx, lcb_papx); // fcPlcfBtePapx
             pair(33, fc_clx, lcb_clx); // fcClx
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn fib_textboxes(
+            &mut self,
+            ccp_text: u32,
+            ccp_txbx: u32,
+            fc_clx: u32,
+            lcb_clx: u32,
+            fc_spa: u32,
+            lcb_spa: u32,
+            fc_txbx: u32,
+            lcb_txbx: u32,
+        ) {
+            let w = &mut self.word;
+            DocBuilder::put_u16(w, 0, WIDENT);
+            DocBuilder::put_u16(w, 2, 0x0101);
+            DocBuilder::put_u16(w, 10, 0x0200);
+            DocBuilder::put_u16(w, 32, 0);
+            DocBuilder::put_u16(w, 34, 10);
+            DocBuilder::put_u32(w, 48, ccp_text);
+            DocBuilder::put_u32(w, 72, ccp_txbx);
+            DocBuilder::put_u16(w, 76, 0x5D);
+            let blob = 78usize;
+            let mut pair = |idx: usize, fc: u32, lcb: u32| {
+                let base = blob + idx * 8;
+                DocBuilder::put_u32(w, base, fc);
+                DocBuilder::put_u32(w, base + 4, lcb);
+            };
+            pair(1, 0, 0);
+            pair(12, 0, 0);
+            pair(13, 0, 0);
+            pair(33, fc_clx, lcb_clx);
+            pair(40, fc_spa, lcb_spa);
+            pair(56, fc_txbx, lcb_txbx);
         }
 
         /// Place raw bytes into the `WordDocument` stream at `off`, growing the
@@ -3417,5 +3607,56 @@ mod tests {
         assert_eq!(list.items.len(), 2, "same ilfo ⇒ one list");
         assert_eq!(item_text(&list.items[0]), "Shown", "cached field result survives");
         assert_eq!(item_text(&list.items[1]), "Plain");
+    }
+
+    /// A fixed-layout DOC carries anchors in the main story and visible text in
+    /// `ccpTxbx`; FSPA and the textbox CP table restore its position as well.
+    #[test]
+    fn fixed_textbox_story_restores_text_and_fspa_frame() {
+        let main = "\u{08}\r";
+        let txbx = "In a box\r";
+        let text = format!("{main}{txbx}");
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let fc = 0x400u32;
+        let mut b = DocBuilder::new();
+        b.word_bytes(fc as usize, &utf16);
+        let cp_end = text.chars().count() as u32;
+        let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
+
+        // One FSPA after the two main-story CPs: (100, 200)..(300, 400) twips.
+        let mut spa = vec![0u8; 34];
+        DocBuilder::put_u32(&mut spa, 4, 1);
+        DocBuilder::put_u32(&mut spa, 8, 1);
+        for (off, value) in [(12, 100u32), (16, 200), (20, 300), (24, 400)] {
+            DocBuilder::put_u32(&mut spa, off, value);
+        }
+        DocBuilder::put_u16(&mut spa, 8 + 20, 0x2000); // fRcaSimple: page-relative
+        b.table_bytes(64, &spa);
+        let mut cps = vec![0u8; 8];
+        DocBuilder::put_u32(&mut cps, 4, txbx.chars().count() as u32);
+        b.table_bytes(128, &cps);
+        b.fib_textboxes(
+            main.chars().count() as u32,
+            txbx.chars().count() as u32,
+            0,
+            lcb_clx,
+            64,
+            spa.len() as u32,
+            128,
+            cps.len() as u32,
+        );
+        let doc = doc_to_model(&b.build()).expect("valid fixed-layout .doc");
+        let page = &doc.sections[0].pages[0];
+        assert!(page.absolute, "a page made of text boxes is absolute");
+        let block = page
+            .blocks
+            .iter()
+            .find(|block| match &block.kind {
+                BlockKind::Paragraph(p) => p.runs.iter().any(|r| matches!(r, model::Inline::Run(run) if run.text.contains("In a box"))),
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("textbox content missing: {:?}", page_paragraphs(&doc)));
+        let frame = block.frame.expect("FSPA frame");
+        assert_eq!((frame.x, frame.y, frame.w, frame.h), (5.0, 10.0, 10.0, 10.0));
     }
 }
