@@ -194,6 +194,38 @@ paragraph in [`SDK.md`](SDK.md).
 
 ## 8. Quality
 
+### Mixing two readings of a mixed right-to-left line (measured, not implemented)
+
+On a line that carries both Hebrew and figures, no second recognizer can be merged into the
+Hebrew reading without losing accuracy. Measured on the 22 mixed lines of a real Israeli tax
+form (242 expected words: 194 Hebrew, 48 figures/Latin):
+
+| recognizer | Hebrew words | figures / Latin |
+|---|---|---|
+| `he` | **8.8 %** | 20.8 % |
+| `en` | 0 % | **35.4 %** |
+| `latin` | 0 % | 29.2 % |
+| all others | 0 % | 2.1 – 25.0 % |
+
+`en` does read figures better, but only on lines that contain *no* Hebrew at all (86–97 % there,
+which the letters-free rule already routes to it). On a mixed line it reads the Hebrew glyphs as
+Latin letters, so its reading is a full-length Latin string whose figures are not reliably
+aligned with the Hebrew reading. Measured, on both Hebrew pages:
+
+- merging the two readings by character alignment (edit distance, glyph-advance positions,
+  UAX#9-style run rules), replacing only digits, replacing only digit runs, requiring a
+  digit-dominant or a short secondary reading, or gating on a confidence margin: **neutral at
+  best, −0.4 to −1.2 points of word recall otherwise**; no Hebrew word is ever lost, because the
+  merge keeps every right-to-left character;
+- cropping the numeric region from the CTC timestep positions and reading that crop with `en`:
+  **neutral** — the position estimate does not isolate the figures (a 9 px crop reads as `DA`,
+  `PPAP`, `RePe`).
+
+Getting the figures of a mixed line right needs either per-character boxes (the engine only has
+per-line boxes and per-timestep peaks) or a recognizer trained to read figures inside
+right-to-left text. Neither exists in the current model set.
+
+
 PaddleOCR is state of the art and beats Tesseract on most scripts. Validated so far: a Chinese line
 decoded 100% (confidence 0.999); multilingual auto-routing correct on a mixed page (Korean→`ko`,
 Japanese→`ja`, Russian→`cyrillic`), Korean & Latin perfect, Cyrillic ~90%. Detection + recognition
