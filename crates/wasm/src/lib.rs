@@ -4132,6 +4132,26 @@ pub extern "C" fn gp_to_linearized(
     }
 }
 
+/// Like [`gp_to_linearized`], but returns a **null pointer** when the document
+/// cannot be linearized instead of falling back to the plain writer — the signal
+/// a host turns into a business error ("Fast Web View is unavailable for this
+/// document") rather than a file that merely looks linearized. Never traps: the
+/// writer reports the refusal, it does not panic.
+#[no_mangle]
+pub extern "C" fn gp_to_linearized_strict(
+    handle: *const Document,
+    pdf_version: i32,
+    out_len: *mut usize,
+) -> *mut u8 {
+    match unsafe { handle.as_ref() } {
+        Some(doc) => match doc.to_linearized_strict_with_version(pdf_version_from(pdf_version)) {
+            Ok(bytes) => unsafe { bytes_into_host(bytes, out_len) },
+            Err(_) => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Extract the document's text (UTF-8, form-feed between pages).
 #[no_mangle]
 pub extern "C" fn gp_to_text(handle: *const Document, out_len: *mut usize) -> *mut u8 {

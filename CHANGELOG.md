@@ -11,6 +11,50 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
 ### Fixed
 
+- **Linearization no longer traps the WASM host on a document that references an
+  object it does not contain.** `map_users` recorded a *user* for every indirect
+  reference it met, including a dangling one, so the partition renumbered an
+  object that was not there and the writer indexed it
+  (`crates/core/src/serialize.rs`, `objects[id]` → `no entry found for key`). With
+  the release profile's `panic = "abort"` that panic became a WASM
+  `RuntimeError: unreachable` — a host request killed by an engine fault instead
+  of a business error. Google Slides exports ship exactly this shape (a catalog
+  `/Outlines 2 0 R` with object 2 gone), which is what made
+  `/api/pdf/compress?linearize=true` answer **500** on `pitch-deck.pdf`. A
+  reference to an undefined object is now treated as the null it is (ISO 32000-1
+  §7.3.10): it is never placed, it is written as `null`, and a dead `/Kids` entry
+  is dropped rather than emitted as a `null` kid (qpdf rejects the latter). The
+  writer also refuses cleanly — `None`, never a panic — when a layout invariant
+  cannot hold.
+
+- **The linearized layout no longer drifts on a document whose trailer carries
+  `/Info`.** The first-page trailer was measured with a placeholder `/Root` and no
+  `/Info`, while the file wrote the real ones, so every offset derived from that
+  measurement was short by the `/Info` entry — a `debug_assert` panic in debug
+  builds, and **silently corrupt offsets in release** (the assertion is compiled
+  out). `teum-mass.pdf`, `Bulletin_de_paie_mars_2026.pdf` and the 21-page
+  registration file all panicked on it. The trailer is now measured with the
+  values the file carries, and `/Root` names the catalog the writer resolved.
+
+- **An object that only held a stream's `/Length` is no longer laid out.** Slides
+  and word-processor exports write `/Length 41 0 R` (90 such objects in
+  `pitch-deck.pdf`); the writer emits a direct `/Length`, so those objects end up
+  referenced by nobody in the written file — yet they were still counted in their
+  page's section, in the hint tables and in `/E`, which a strict reader
+  recomputing from the output rejects. They are resolved before the partition and
+  dropped.
+
+### Added
+
+- **`Document::to_linearized_strict()` / `to_linearized_strict_with_version()` and
+  the `gp_to_linearized_strict` ABI entry** — linearize or report
+  `EngineError::Unsupported` (a null pointer across the ABI) instead of silently
+  falling back to the plain writer. The SDK's `toLinearized()` / `saveLinearized()`
+  now use it and throw a `PDFLinearizeError` (`code:
+  "PDF_LINEARIZE_UNSUPPORTED"`) a host can map to a 4xx; `{ fallback: true }`
+  restores the previous silent-fallback behaviour.
+
+
 - **Auto script selection no longer lets an out-of-domain recognizer hijack a page.** Each
   recognizer now reports a probability-scale confidence (a model whose output is not a
   distribution is softmaxed) and only competes when at least half the letters it read belong to

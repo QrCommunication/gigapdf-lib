@@ -12924,6 +12924,8 @@ impl Document {
     ///
     /// Falls back to the plain (non-linearized) [`save`](Self::save) output if the
     /// document cannot be linearized (no catalog, no page tree, or zero pages).
+    /// Use [`to_linearized_strict`](Self::to_linearized_strict) when the caller
+    /// asked for Fast Web View and must be told when it cannot be delivered.
     pub fn to_linearized(&self) -> Vec<u8> {
         self.to_linearized_with_version(crate::serialize::PdfVersion::V1_7)
     }
@@ -12936,6 +12938,36 @@ impl Document {
         let header = version.header();
         crate::serialize::to_linearized_with_header(&objects, &self.trailer, header).unwrap_or_else(
             || crate::serialize::to_pdf_with_header(&objects, &self.trailer, header),
+        )
+    }
+
+    /// Serialize as a **linearized** ("Fast Web View") PDF, or say why not.
+    ///
+    /// Same output as [`to_linearized`](Self::to_linearized) when the document can
+    /// be linearized; instead of silently falling back to the plain writer it
+    /// returns [`EngineError::Unsupported`] when it cannot (no catalog, no page
+    /// tree, zero pages, or an object layout Annex F cannot express). A host can
+    /// map that to a 4xx: the document is fine, only Fast Web View is unavailable.
+    ///
+    /// Never panics, whatever the input.
+    pub fn to_linearized_strict(&self) -> Result<Vec<u8>> {
+        self.to_linearized_strict_with_version(crate::serialize::PdfVersion::V1_7)
+    }
+
+    /// [`to_linearized_strict`](Self::to_linearized_strict) with a caller-chosen
+    /// file-version banner (`%PDF-1.7` or `%PDF-2.0`).
+    pub fn to_linearized_strict_with_version(
+        &self,
+        version: crate::serialize::PdfVersion,
+    ) -> Result<Vec<u8>> {
+        let objects = self.flate_streams();
+        let header = version.header();
+        crate::serialize::to_linearized_with_header(&objects, &self.trailer, header).ok_or_else(
+            || {
+                EngineError::Unsupported(
+                    "linearization: this document cannot be linearized (no catalog, no page tree, zero pages, or an unsupported object layout)".to_string(),
+                )
+            },
         )
     }
 
@@ -44542,6 +44574,48 @@ mod tests {
         let lin = doc.to_linearized();
         assert!(!lin.is_empty());
         assert!(lin.starts_with(b"%PDF-"));
+    }
+
+    /// The strict entry point reports *why* Fast Web View is unavailable instead
+    /// of handing back a file that merely looks linearized — the error a host can
+    /// turn into a 4xx.
+    #[test]
+    fn strict_linearization_reports_unsupported_instead_of_falling_back() {
+        let mut doc = linearization_doc(2);
+        let root = doc
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .expect("trailer /Root");
+        let Some(Object::Dictionary(catalog)) = doc.objects.get_mut(&root) else {
+            panic!("the catalog is a dictionary");
+        };
+        catalog.remove(b"Pages"); // no page tree → Annex F has nothing to lay out
+
+        // The permissive entry point keeps its documented fallback…
+        assert!(
+            doc.to_linearized().starts_with(b"%PDF-"),
+            "the fallback stays available"
+        );
+        // …while the strict one says why it cannot linearize.
+        match doc.to_linearized_strict() {
+            Err(EngineError::Unsupported(why)) => {
+                assert!(why.contains("cannot be linearized"), "{why}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strict_linearization_succeeds_on_a_linearizable_document() {
+        let doc = linearization_doc(3);
+        let lin = doc.to_linearized_strict().expect("linearizable");
+        assert!(
+            lin.windows(b"/Linearized 1".len())
+                .any(|w| w == b"/Linearized 1"),
+            "the linearization dictionary is present"
+        );
+        assert_eq!(Document::open(&lin).unwrap().page_count(), 3);
     }
 
     /// Shell `qpdf --check` if the binary is available, asserting the file is

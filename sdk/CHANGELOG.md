@@ -4,6 +4,23 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `toLinearized()` / `saveLinearized()` now **throw a `PDFLinearizeError`** (exported,
+  `code: "PDF_LINEARIZE_UNSUPPORTED"`) when the engine cannot linearize the document,
+  instead of silently returning a non-linearized `save()` output. Pass
+  `{ fallback: true }` to keep the previous behaviour.
+
+### Fixed
+
+- Linearizing a document that references an object it does not contain (Google Slides
+  writes a catalog `/Outlines 2 0 R` with object 2 gone) no longer crashes the WASM
+  instance with `RuntimeError: unreachable`; the dead reference is written as `null`.
+  `saveLinearized()` also no longer returns a file whose linearization layout drifted
+  on a trailer carrying `/Info`.
+
 ## [0.127.26] - 2026-12-22
 
 ### Added

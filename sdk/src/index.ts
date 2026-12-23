@@ -38,6 +38,25 @@ export type Exports = {
  */
 export type PdfVersion = "1.7" | "2.0";
 
+/**
+ * Thrown by {@link GigaPdfDoc.toLinearized} / {@link GigaPdfDoc.saveLinearized}
+ * when the engine cannot linearize the document (no catalog, no page tree, zero
+ * pages, or an object layout ISO 32000-1 Annex F cannot express).
+ *
+ * It is a **business** error, not an engine failure: the document itself is fine,
+ * only Fast Web View is unavailable. `code` is stable, so a host can map it to a
+ * 4xx without matching on the message.
+ */
+export class PDFLinearizeError extends Error {
+  readonly code = "PDF_LINEARIZE_UNSUPPORTED";
+  constructor(
+    message = "gigapdf: this document cannot be linearized (no catalog, no page tree, zero pages, or an unsupported object layout)"
+  ) {
+    super(message);
+    this.name = "PDFLinearizeError";
+  }
+}
+
 /** Map a {@link PdfVersion} to the wasm selector (`0` = 1.7, `1` = 2.0). */
 function pdfVersionCode(v: PdfVersion | undefined): number {
   return v === "2.0" ? 1 : 0;
@@ -176,11 +195,18 @@ export class GigaPdfEngine {
   }
   /** Call a buffer-returning export `(…, outLenPtr) -> dataPtr`; copies + frees. */
   _buffer(call: (outLenPtr: number) => number): Uint8Array {
+    return this._bufferOrNull(call) ?? new Uint8Array(0);
+  }
+  /**
+   * Like {@link _buffer} but keeps a **null** result (the export returned a null
+   * pointer — the engine refused the operation) distinct from an empty buffer.
+   */
+  _bufferOrNull(call: (outLenPtr: number) => number): Uint8Array | null {
     const lenPtr = this.ex.gp_alloc(4);
     const dataPtr = call(lenPtr);
     if (dataPtr === 0) {
       this.ex.gp_free(lenPtr, 4);
-      return new Uint8Array(0);
+      return null;
     }
     const len = this.dv().getUint32(lenPtr, true);
     const out = this.u8().slice(dataPtr, dataPtr + len);
@@ -3285,19 +3311,32 @@ export class GigaPdfDoc {
    * cross-reference section chains to it via `/Prev`. Streams are Flate-compressed
    * first (like {@link saveCompressed}) and embedded fonts are subset.
    *
-   * Falls back to the plain {@link save} output if the document cannot be
-   * linearized (no catalog / page tree / zero pages). `version` selects the
-   * `%PDF-x.y` header banner (default `"1.7"`).
+   * Throws a {@link PDFLinearizeError} when the document cannot be linearized (no
+   * catalog, no page tree, zero pages, or an object layout Annex F cannot
+   * express) — the engine never traps and never hands back a file that merely
+   * looks linearized. Pass `{ fallback: true }` to keep the historical behaviour
+   * of silently returning the plain {@link save} output instead.
+   *
+   * `version` selects the `%PDF-x.y` header banner (default `"1.7"`).
    */
-  toLinearized(version: PdfVersion = "1.7"): Uint8Array {
-    return this.g._buffer((o) =>
-      this.ex().gp_to_linearized(this.h, pdfVersionCode(version), o)
+  toLinearized(version: PdfVersion = "1.7", opts: { fallback?: boolean } = {}): Uint8Array {
+    if (opts.fallback) {
+      return this.g._buffer((o) =>
+        this.ex().gp_to_linearized(this.h, pdfVersionCode(version), o)
+      );
+    }
+    const bytes = this.g._bufferOrNull((o) =>
+      this.ex().gp_to_linearized_strict(this.h, pdfVersionCode(version), o)
     );
+    if (bytes === null) {
+      throw new PDFLinearizeError();
+    }
+    return bytes;
   }
 
   /** Alias of {@link toLinearized} — serialize as a linearized (Fast Web View) PDF. */
-  saveLinearized(version: PdfVersion = "1.7"): Uint8Array {
-    return this.toLinearized(version);
+  saveLinearized(version: PdfVersion = "1.7", opts: { fallback?: boolean } = {}): Uint8Array {
+    return this.toLinearized(version, opts);
   }
 
   // text intelligence
