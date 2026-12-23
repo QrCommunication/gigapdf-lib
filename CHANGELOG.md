@@ -15,6 +15,36 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.27] - 2026-12-23
+
+### Added
+
+- **`toPptxFixed()` / `to_pptx_fixed()` — a PowerPoint export that renders the
+  page 1:1.** One slide per page at the page's own size; the page's non-text
+  layer as a background picture; every visible text run as an editable text box
+  on the run's own box; the source fonts embedded. Measured on pitch-deck (14
+  pages, LibreOffice render): matched words **81,6 % → 99,6 %**, median position
+  error **11,8 pt → 0,10 pt**, p95 **180 pt → 1,7 pt**; teum-mass (Hebrew)
+  **69,1 % → 97,2 %** and 27,5 pt → 0,61 pt. 14 tests (`pptx_fidelity`).
+- **`toOdtFixed()` / `toOdpFixed()` — the same exact layout for OpenDocument.**
+  Measured after: teum-mass → ODT **100 %** of the words in place, median
+  **0,5 pt**, pixel MAE 8,48 → **0,87**; the 21-page registration file → ODT
+  **96,7 %**; pitch-deck → ODP **99,6 %** and **0,48 pt** (from 89,3 % and
+  10,1 pt). 26 tests (`fixed_layout_odf`).
+
+### Fixed
+
+- **A right-to-left page exported to ODT no longer mirrors its text layer.** The
+  page rendered correctly but the text was stored in drawn order without the
+  left-to-right override, so extracting or copying it gave reversed Hebrew
+  (`לארשי` for `ישראל`) and only 27 % of the words could be matched. The ODF
+  writer now sets the complex-script face and splits mixed-direction fragments
+  the way the Word writer does: **27 % → 100 %** of the words matched on
+  teum-mass, with the geometry unchanged.
+- **A standard-14 font that omits `/Widths` is measured with its real AFM
+  advances** instead of a 0.5-em estimate, so a base-14 page reports each run's
+  true box.
+
 ## [0.127.26] - 2026-12-22
 
 ### Added

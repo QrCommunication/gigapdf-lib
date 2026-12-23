@@ -98,7 +98,8 @@ fn attr_f64(block: &str, name: &str) -> Option<f64> {
 /// One `draw:frame` of the emitted document.
 #[derive(Debug, Default)]
 struct Frame {
-    /// `draw:style-name` (the graphic style).
+    /// `draw:style-name` (the graphic style) — parsed, kept for diagnostics.
+    #[allow(dead_code)]
     style: String,
     x: f64,
     y: f64,
@@ -301,10 +302,12 @@ fn odp_declares_the_styles_element_libreoffice_needs_for_the_page_size() {
 
 #[test]
 fn page_margins_are_zero() {
-    for package in [Document::open(&fixture("simple-text.pdf")).unwrap().to_odt_fixed()] {
-        let styles = part(&package, "styles.xml");
-        assert!(styles.contains("fo:margin=\"0pt\""), "the page layout must have zero margins: {styles}");
-    }
+    let package = Document::open(&fixture("simple-text.pdf")).unwrap().to_odt_fixed();
+    let styles = part(&package, "styles.xml");
+    assert!(
+        styles.contains("fo:margin=\"0pt\""),
+        "the page layout must have zero margins: {styles}"
+    );
 }
 
 #[test]
@@ -630,7 +633,10 @@ fn a_mixed_direction_fragment_is_split_into_chunks_that_keep_the_drawn_order() {
         }
     }
     // The chunks together still carry the fragment's text, in drawn order.
-    let joined: String = boxes.iter().map(|f| f.text.replace('\u{202D}', "").replace('\u{202C}', "")).collect();
+    let joined: String = boxes
+        .iter()
+        .map(|f| f.text.replace(['\u{202D}', '\u{202C}'], ""))
+        .collect();
     let drawn: String = run.text.chars().collect();
     assert!(
         drawn.chars().all(|c| joined.contains(c)),

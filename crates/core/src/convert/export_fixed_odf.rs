@@ -142,7 +142,7 @@ fn num(v: f64) -> String {
 }
 
 fn hex_color(color: [f64; 3]) -> String {
-    let channel = |v: f64| ((v.clamp(0.0, 1.0) * 255.0).round() as u8).min(255);
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("#{:02X}{:02X}{:02X}", channel(color[0]), channel(color[1]), channel(color[2]))
 }
 
@@ -291,7 +291,7 @@ fn glyph_for(cmap: &[u8], cp: u32) -> Option<u16> {
                     let delta = be16(sub, deltas_at + k * 2);
                     let range = be16(sub, ranges_at + k * 2) as usize;
                     if range == 0 {
-                        return Some(((cp as u16).wrapping_add(delta)) & 0xFFFF);
+                        return Some((cp as u16).wrapping_add(delta));
                     }
                     let at = ranges_at + k * 2 + range + (cp - start) as usize * 2;
                     if at + 2 > sub.len() {

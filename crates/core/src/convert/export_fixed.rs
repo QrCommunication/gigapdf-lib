@@ -924,10 +924,7 @@ pub(crate) fn build_face_programs(doc: &Document, pages: &[Page]) -> (Vec<FacePr
 
 /// The DOCX flavour of [`build_face_programs`]: every program obfuscated the way
 /// Word expects it (`word/fonts/fontN.odttf` + the `w:fontKey` GUID).
-fn build_faces(
-    doc: &Document,
-    pages: &[Page],
-) -> (Vec<Face>, BTreeMap<(String, String), Option<usize>>) {
+fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
     let (programs, by_key) = build_face_programs(doc, pages);
     let faces = programs
         .into_iter()
