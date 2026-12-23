@@ -761,6 +761,12 @@ pub fn build_table(
     if n_cols == 0 || n_rows == 0 {
         return None;
     }
+    let direction = crate::text::document_language(
+        table_lines(table, lines)
+            .flat_map(|line| line.runs.iter())
+            .map(|run| run.text.as_str()),
+    )
+    .direction;
 
     // Cell content accumulators. Each cell keeps its physical **text lines** (gap
     // #75, sub-item 1): the legacy single-`String` per cell flattened a multi-line
@@ -785,7 +791,15 @@ pub fn build_table(
         // flag — drives the gap-aware space synthesis within this source line.
         let mut prev: std::collections::BTreeMap<(usize, usize), (f64, f64, bool)> =
             std::collections::BTreeMap::new();
-        for run in &line.runs {
+        // The line builder stores runs visually (left→right). An RTL table reads
+        // them in the opposite order, including numeric/punctuation-only cells
+        // that carry no strong character from which to infer that direction.
+        let ordered_runs: Vec<&ReconRun> = if direction == crate::text::Direction::Rtl {
+            line.runs.iter().rev().collect()
+        } else {
+            line.runs.iter().collect()
+        };
+        for run in ordered_runs {
             let cx = run.x + run.w / 2.0;
             let cy = run.y + run.h / 2.0;
             let (Some(c), Some(r)) = (col_of(&table.cols, cx), row_of(&table.rows, cy)) else {
@@ -3375,6 +3389,26 @@ mod tests {
             BlockKind::Paragraph(p) => para_text(p),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn rtl_table_keeps_neutral_cell_runs_in_reading_order() {
+        let runs = vec![
+            run("2026", 135.0, 755.07, 24.0),
+            run("/", 130.0, 755.07, 6.0),
+            run("001", 111.0, 755.07, 18.0),
+            run("אישור מס'", 212.0, 755.07, 54.0),
+        ];
+        let paths = vec![
+            hrule(750.0, 100.0, 280.0),
+            hrule(770.0, 100.0, 280.0),
+            vrule(100.0, 750.0, 770.0),
+            vrule(170.0, 750.0, 770.0),
+            vrule(280.0, 750.0, 770.0),
+        ];
+        let rows = build_rows(&paths, &runs);
+        assert_eq!(cell_text(&rows[0].cells[0]), "2026 / 001");
+        assert_eq!(cell_text(&rows[0].cells[1]), "אישור מס'");
     }
 
     /// The text of the `n`th paragraph block of a cell (for multi-paragraph cells).

@@ -340,6 +340,29 @@ pub(crate) fn lines_rotation(lines: &[&ReconLine]) -> crate::model::geom::Rotati
     super::runs_rotation(&runs)
 }
 
+fn normalize_letterspaced_rtl(text: &str) -> String {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < 3
+        || !tokens.iter().all(|token| {
+            token.chars().count() == 1
+                && crate::text::run_direction(token) == crate::text::Direction::Rtl
+        })
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut previous_end = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        let start = text[previous_end..].find(token).unwrap_or(0) + previous_end;
+        if index > 0 && text[previous_end..start].chars().count() > 1 {
+            out.push(' ');
+        }
+        out.push_str(token);
+        previous_end = start + token.len();
+    }
+    out
+}
+
 /// Group runs into [`ReconLine`]s. Runs are first ordered top→bottom then
 /// left→right; a new line begins when a run's vertical centre departs the line's
 /// running **width-weighted centroid** by more than the baseline tolerance
@@ -348,7 +371,15 @@ pub(crate) fn lines_rotation(lines: &[&ReconLine]) -> crate::model::geom::Rotati
 /// vertical extent is engulfed by an adjacent line back into that line, without
 /// fusing two genuinely separate body lines (see [`merge_overlapping_fragments`]).
 pub fn group_into_lines(runs: &[ReconRun]) -> Vec<ReconLine> {
-    let mut items: Vec<&ReconRun> = runs.iter().filter(|r| !r.text.trim().is_empty()).collect();
+    let normalized: Vec<ReconRun> = runs
+        .iter()
+        .filter(|r| !r.text.trim().is_empty())
+        .map(|run| ReconRun {
+            text: normalize_letterspaced_rtl(&run.text),
+            ..run.clone()
+        })
+        .collect();
+    let mut items: Vec<&ReconRun> = normalized.iter().collect();
     if items.is_empty() {
         return Vec::new();
     }
@@ -643,6 +674,18 @@ mod tests {
     #[test]
     fn empty_input_yields_no_lines() {
         assert!(group_into_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn letterspaced_rtl_runs_recover_whole_words() {
+        let lines = group_into_lines(&[
+            run("ש ח ז ו ר", 72.0, 700.0, 12.0),
+            run("ח ו ד ש י     ע ב ו ד ה", 72.0, 680.0, 12.0),
+            run("מדינת ישראל", 72.0, 660.0, 12.0),
+        ]);
+        assert_eq!(lines[0].text(), "שחזור");
+        assert_eq!(lines[1].text(), "חודשי עבודה");
+        assert_eq!(lines[2].text(), "מדינת ישראל");
     }
 
     // ── gap-aware spacing: multi-font words must not gain spurious spaces ──────

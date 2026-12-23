@@ -125,11 +125,11 @@ impl ReconRun {
 /// the baseline to `+1.0·fs` above — see `crate::content`). A real space glyph
 /// advances ~`0.25–0.28 em` (Times 0.25, Helvetica 0.278), while intra-word
 /// kerning / split-word butts sit at `~0.02–0.05 em`. The join cut-off is set at
-/// **`0.18 em` = `0.15 × height`**: comfortably above every kerning gap, and
-/// below the narrowest common space. The previous cut-off (`0.25 × height` =
-/// `0.30 em`) sat *above* a real space, so word-positioned PDFs (each word its
-/// own `Td`/`TJ` placement — including this engine's own Office→PDF output)
-/// fused into `"GaucheTabMilieuTabDroite"`.
+/// **`0.12 em` = `0.10 × height`**: above those kerning gaps, but below the
+/// `0.138 em` boundaries between independently positioned double-digit months.
+/// The original cut-off (`0.25 × height` = `0.30 em`) sat *above* a real space,
+/// so word-positioned PDFs (each word its own `Td`/`TJ` placement — including
+/// this engine's own Office→PDF output) fused into `"GaucheTabMilieuTabDroite"`.
 ///
 /// `prev_right`/`cur_x` are PDF user-space X (points); `height` is a positive
 /// representative font extent (the larger of the two runs' box heights). The
@@ -138,8 +138,8 @@ impl ReconRun {
 pub(crate) fn runs_join(prev_right: f64, cur_x: f64, height: f64) -> bool {
     let h = height.max(1.0);
     let gap = cur_x - prev_right;
-    // 0.15 × box height (= 0.18 em at the engine's fixed 1.2 box/em ratio).
-    gap <= h * 0.15 && gap >= -h * 0.5
+    // 0.10 × box height (= 0.12 em at the engine's fixed 1.2 box/em ratio).
+    gap <= h * 0.10 && gap >= -h * 0.5
 }
 
 /// Median of a slice, robust to a few outliers in a way the mean is not. Empty
@@ -176,7 +176,8 @@ pub(crate) fn body_font_size(runs: &[ReconRun], fallback: f64) -> f64 {
 }
 
 /// Build the [`ReconRun`] list for a page from its **text** content elements and
-/// the per-font styles. Non-text elements and blank runs are dropped; bounds are
+/// the per-font styles. Non-text elements are dropped; whitespace-only runs are
+/// folded into the adjacent run so they still separate words. Bounds are
 /// required (a run with no computable box can't be placed).
 ///
 /// Works for both the top-level element list and the **deep** one (text reached
@@ -202,7 +203,7 @@ pub fn runs_from_elements(
     // Ordinal of the next top-level text run — counted exactly like
     // `page_text_elements` (nested runs never advance it).
     let mut top_run = 0usize;
-    let mut out = Vec::new();
+    let mut out: Vec<ReconRun> = Vec::new();
     for e in elements.iter().filter(|e| e.kind == ElementKind::Text) {
         // Form-XObject (nested) text is display-only — not editable by a
         // top-level run index, so it carries no source index.
@@ -222,6 +223,17 @@ pub fn runs_from_elements(
             continue;
         }
         if e.label.trim().is_empty() {
+            if !e.label.is_empty() {
+                if let Some(previous) = out.last_mut() {
+                    let height = b.height.max(previous.h).max(1.0);
+                    let same_band =
+                        (b.y + b.height / 2.0 - previous.center_y()).abs() <= height * 0.6;
+                    let adjacent = b.x >= previous.x && b.x - previous.right() <= height * 0.5;
+                    if same_band && adjacent {
+                        previous.text.push_str(&e.label);
+                    }
+                }
+            }
             continue;
         }
         let style = element_text_style(e, font_styles);
@@ -1709,6 +1721,60 @@ mod tests {
         // A large negative gap = the run wrapped back to the left margin (a new
         // visual line inside one baseline-row cluster) → boundary, not a join.
         assert!(!runs_join(300.0, 100.0, 12.0), "wrap-around never joins");
+    }
+
+    #[test]
+    fn explicit_whitespace_element_separates_adjacent_words() {
+        let element = |index, text: &str, x, width| ContentElement {
+            index,
+            kind: ElementKind::Text,
+            label: text.to_string(),
+            op_start: index,
+            op_end: index,
+            bounds: Some(crate::content::Bounds {
+                x,
+                y: 752.30042,
+                width,
+                height: 12.71808,
+            }),
+            font: None,
+            font_style: None,
+            color: None,
+            font_size: Some(10.5984),
+            rotation_deg: None,
+            fill_alpha: None,
+            nested: false,
+            from_annotation: false,
+            blend_mode: None,
+            stroke_color: None,
+            rendering_mode: 0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            skew_x: 0.0,
+            skew_y: 0.0,
+            segments: Vec::new(),
+            clip_bounds: None,
+        };
+        let elements = vec![
+            element(4, "COLE OR AVIV", 240.00528, 76.27456512),
+            element(5, " ", 316.03728, 2.6496),
+            element(6, "ATORAH", 318.11088, 44.58958848),
+        ];
+        let runs = runs_from_elements(&elements, &Default::default());
+        let lines = lines::group_into_lines(&runs);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "COLE OR AVIV ATORAH");
+    }
+
+    #[test]
+    fn positioned_double_digit_months_keep_their_word_boundaries() {
+        // Bulletin de paie: at 6 pt, the independently positioned runs 10, 11
+        // and 12 are separated by 0.828 pt = 0.138 em. That visible boundary is
+        // wider than split-word kerning and must not collapse to `101112`.
+        let h = 7.2;
+        assert!(!runs_join(457.422, 458.25, h));
+        assert!(!runs_join(464.922, 465.75, h));
+        assert!(runs_join(100.0, 100.3, 12.0));
     }
 
     /// `run` carrying a baseline rotation (degrees CCW), for the #28 helpers.
