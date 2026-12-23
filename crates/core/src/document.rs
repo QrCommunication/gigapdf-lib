@@ -19805,14 +19805,9 @@ impl Document {
     /// - the annotation's `/CA` opacity is honoured;
     /// - hidden (`/F` bit 2) and no-view (bit 6) annotations are dropped
     ///   unpainted, exactly as a viewer skips them;
-    /// - an annotation with **no** `/AP` stays as live markup: its appearance
-    ///   is synthesised by the reader, from its own icon set, border rules and
-    ///   blend modes, so baking a guess paints something no reader ever drew.
-    ///   Measured on `fixtures/with-annotations.pdf`, a synthesising bake
-    ///   differed from the annotated page by 2 809 pixels — an opaque highlight
-    ///   over the text it highlights, a black box instead of the sticky-note
-    ///   icon, a link border one pixel off. Keeping the markup renders exactly
-    ///   like the annotated page and loses nothing;
+    /// - without `/AP`, deterministic geometry and text-markup appearances are
+    ///   synthesised through [`annot::reader_appearance`] and baked; icons,
+    ///   generated text and other reader-specific appearances stay live;
     /// - the baked ones are removed from `/Annots` so no appearance is painted
     ///   twice.
     pub fn flatten_annotations(&mut self, page_no: u32) -> Result<usize> {
@@ -19869,7 +19864,18 @@ impl Document {
                     let bbox = self.read_bbox(&stream.dict);
                     let matrix = self.form_matrix(&stream.dict);
                     let Some(placement) = appearance_matrix(bbox, matrix, rect) else {
-                        kept.push(item.clone());
+                        let empty = decode_stream(stream).ok().is_some_and(|bytes| {
+                            content::parse_content(&bytes).is_ok_and(|operations| {
+                                operations.iter().all(|op| {
+                                    matches!(op.operator.as_slice(), b"q" | b"Q")
+                                })
+                            })
+                        });
+                        if empty {
+                            baked += 1;
+                        } else {
+                            kept.push(item.clone());
+                        }
                         continue;
                     };
                     let name = format!("GpFlat{baked}");
@@ -20982,6 +20988,7 @@ impl Document {
             .filter(|id| *id != page_id)
             .collect();
         let dropped: BTreeSet<ObjectId> = [page_id].into_iter().collect();
+        self.prune_structure_to_pages(&kept);
         self.prune_cross_page_references(&kept, &dropped);
 
         let index = page_no.saturating_sub(1) as usize;
@@ -21091,6 +21098,656 @@ impl Document {
         Ok(())
     }
 
+    fn struct_tree_root_id(&self) -> Option<ObjectId> {
+        self.catalog()
+            .ok()?
+            .get(b"StructTreeRoot")
+            .and_then(Object::as_reference)
+    }
+
+    fn structure_parent_key(dict: &Dictionary) -> Option<i64> {
+        dict.get(b"StructParents")
+            .or_else(|| dict.get(b"StructParent"))
+            .and_then(Object::as_i64)
+    }
+
+    fn parent_tree_entries_for(&self, root_id: ObjectId) -> Vec<(i64, Object)> {
+        fn walk(
+            doc: &Document,
+            object: &Object,
+            out: &mut Vec<(i64, Object)>,
+            seen: &mut BTreeSet<ObjectId>,
+        ) {
+            if let Object::Reference(id) = object {
+                if !seen.insert(*id) {
+                    return;
+                }
+            }
+            let Some(dict) = doc.resolve(object).as_dict() else {
+                return;
+            };
+            if let Some(nums) = dict.get(b"Nums").map(|o| doc.resolve(o)).and_then(Object::as_array)
+            {
+                for pair in nums.chunks_exact(2) {
+                    if let Some(key) = pair[0].as_i64() {
+                        out.push((key, pair[1].clone()));
+                    }
+                }
+            }
+            if let Some(kids) = dict.get(b"Kids").map(|o| doc.resolve(o)).and_then(Object::as_array)
+            {
+                for kid in kids {
+                    walk(doc, kid, out, seen);
+                }
+            }
+        }
+
+        let Some(root) = self.objects.get(&root_id).and_then(Object::as_dict) else {
+            return Vec::new();
+        };
+        let Some(tree) = root.get(b"ParentTree") else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        walk(self, tree, &mut entries, &mut BTreeSet::new());
+        entries.sort_by_key(|(key, _)| *key);
+        entries
+    }
+
+    fn write_parent_tree_entries_for(&mut self, root_id: ObjectId, entries: Vec<(i64, Object)>) {
+        let nums = entries.into_iter().flat_map(|(key, value)| {
+            [Object::Integer(key), value]
+        });
+        let mut tree = Dictionary::new();
+        tree.set(b"Nums".to_vec(), Object::Array(nums.collect()));
+        let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() else {
+            return;
+        };
+        if let Some(tree_id) = root.get(b"ParentTree").and_then(Object::as_reference) {
+            self.objects.insert(tree_id, Object::Dictionary(tree));
+        } else {
+            root.set(b"ParentTree".to_vec(), Object::Dictionary(tree));
+            self.objects.insert(root_id, Object::Dictionary(root));
+        }
+    }
+
+    fn next_structure_key(&self) -> i64 {
+        let mut next = self
+            .struct_tree_root_id()
+            .and_then(|id| {
+                self.objects
+                    .get(&id)
+                    .and_then(Object::as_dict)
+                    .and_then(|root| root.get(b"ParentTreeNextKey"))
+                    .and_then(Object::as_i64)
+            })
+            .unwrap_or(0)
+            .max(0);
+        for object in self.objects.values() {
+            if let Some(key) = object
+                .as_dict()
+                .and_then(Self::structure_parent_key)
+            {
+                next = next.max(key.saturating_add(1));
+            }
+        }
+        if let Some(root) = self.struct_tree_root_id() {
+            for (key, _) in self.parent_tree_entries_for(root) {
+                next = next.max(key.saturating_add(1));
+            }
+        }
+        next
+    }
+
+    fn remap_structure_keys(&mut self, start: i64) -> i64 {
+        let mut old_keys = BTreeSet::new();
+        for object in self.objects.values() {
+            if let Some(key) = object
+                .as_dict()
+                .and_then(Self::structure_parent_key)
+            {
+                old_keys.insert(key);
+            }
+        }
+        if let Some(root) = self.struct_tree_root_id() {
+            old_keys.extend(self.parent_tree_entries_for(root).into_iter().map(|(key, _)| key));
+        }
+        let key_map: BTreeMap<i64, i64> = old_keys
+            .into_iter()
+            .enumerate()
+            .map(|(index, old)| (old, start.saturating_add(index as i64)))
+            .collect();
+        for object in self.objects.values_mut() {
+            let dict = match object {
+                Object::Dictionary(dict) => Some(dict),
+                Object::Stream(stream) => Some(&mut stream.dict),
+                _ => None,
+            };
+            if let Some(dict) = dict {
+                for name in [b"StructParents".as_slice(), b"StructParent".as_slice()] {
+                    if let Some(key) = dict
+                        .get(name)
+                        .and_then(Object::as_i64)
+                        .and_then(|old| key_map.get(&old).copied())
+                    {
+                        dict.set(name.to_vec(), Object::Integer(key));
+                    }
+                }
+            }
+        }
+        if let Some(root_id) = self.struct_tree_root_id() {
+            let entries = self
+                .parent_tree_entries_for(root_id)
+                .into_iter()
+                .map(|(key, value)| (key_map.get(&key).copied().unwrap_or(key), value))
+                .collect();
+            self.write_parent_tree_entries_for(root_id, entries);
+            if let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() {
+                root.set(
+                    b"ParentTreeNextKey".to_vec(),
+                    Object::Integer(start.saturating_add(key_map.len() as i64)),
+                );
+                self.objects.insert(root_id, Object::Dictionary(root));
+            }
+        }
+        start.saturating_add(key_map.len() as i64)
+    }
+
+    fn prune_structure_to_pages(&mut self, kept: &BTreeSet<ObjectId>) {
+        let Some(root_id) = self.struct_tree_root_id() else {
+            return;
+        };
+        let root_k = self
+            .objects
+            .get(&root_id)
+            .and_then(Object::as_dict)
+            .and_then(|root| root.get(b"K"))
+            .cloned();
+        if let Some(k) = root_k {
+            let pruned = self.prune_structure_item(
+                &k,
+                kept,
+                None,
+                &mut BTreeSet::new(),
+            );
+            if let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() {
+                match pruned {
+                    Some(k) => root.set(b"K".to_vec(), k),
+                    None => {
+                        root.remove(b"K");
+                    }
+                }
+                self.objects.insert(root_id, Object::Dictionary(root));
+            }
+        }
+
+        let mut kept_keys = BTreeSet::new();
+        for page_id in kept {
+            let Some(page) = self.objects.get(page_id).and_then(Object::as_dict) else {
+                continue;
+            };
+            if let Some(key) = Self::structure_parent_key(page) {
+                kept_keys.insert(key);
+            }
+            let annots = page
+                .get(b"Annots")
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_array)
+                .map(<[Object]>::to_vec)
+                .unwrap_or_default();
+            for annot in annots {
+                if let Some(key) = self
+                    .resolve(&annot)
+                    .as_dict()
+                    .and_then(Self::structure_parent_key)
+                {
+                    kept_keys.insert(key);
+                }
+            }
+        }
+        let entries = self
+            .parent_tree_entries_for(root_id)
+            .into_iter()
+            .filter(|(key, _)| kept_keys.contains(key))
+            .filter_map(|(key, value)| {
+                self.prune_parent_tree_value(&value, kept)
+                    .map(|value| (key, value))
+            })
+            .collect();
+        self.write_parent_tree_entries_for(root_id, entries);
+    }
+
+    fn prune_structure_item(
+        &mut self,
+        item: &Object,
+        kept: &BTreeSet<ObjectId>,
+        inherited_page: Option<ObjectId>,
+        visiting: &mut BTreeSet<ObjectId>,
+    ) -> Option<Object> {
+        match item {
+            Object::Reference(id) => {
+                let Some(dict) = self.objects.get(id).and_then(Object::as_dict).cloned() else {
+                    return Some(item.clone());
+                };
+                let kind = dict.get(b"Type").and_then(Object::as_name);
+                if matches!(kind, Some(b"MCR" | b"OBJR")) {
+                    let page = dict
+                        .get(b"Pg")
+                        .and_then(Object::as_reference)
+                        .or(inherited_page);
+                    if page.is_some_and(|page| !kept.contains(&page)) {
+                        self.objects.remove(id);
+                        return None;
+                    }
+                    return Some(item.clone());
+                }
+                if dict.get(b"S").is_none() && dict.get(b"K").is_none() && dict.get(b"Pg").is_none()
+                {
+                    return Some(item.clone());
+                }
+                if !visiting.insert(*id) {
+                    return Some(item.clone());
+                }
+                let result = self.prune_structure_element(dict, Some(*id), kept, inherited_page, visiting);
+                visiting.remove(id);
+                result
+            }
+            Object::Dictionary(dict) => {
+                let kind = dict.get(b"Type").and_then(Object::as_name);
+                if matches!(kind, Some(b"MCR" | b"OBJR")) {
+                    let page = dict
+                        .get(b"Pg")
+                        .and_then(Object::as_reference)
+                        .or(inherited_page);
+                    return page.is_none_or(|page| kept.contains(&page)).then(|| item.clone());
+                }
+                self.prune_structure_element(dict.clone(), None, kept, inherited_page, visiting)
+            }
+            Object::Array(items) => {
+                let items: Vec<Object> = items
+                    .iter()
+                    .filter_map(|item| self.prune_structure_item(item, kept, inherited_page, visiting))
+                    .collect();
+                (!items.is_empty()).then_some(Object::Array(items))
+            }
+            Object::Integer(_) => {
+                inherited_page.is_none_or(|page| kept.contains(&page)).then(|| item.clone())
+            }
+            _ => Some(item.clone()),
+        }
+    }
+
+    fn prune_structure_element(
+        &mut self,
+        mut dict: Dictionary,
+        id: Option<ObjectId>,
+        kept: &BTreeSet<ObjectId>,
+        inherited_page: Option<ObjectId>,
+        visiting: &mut BTreeSet<ObjectId>,
+    ) -> Option<Object> {
+        let own_page = dict.get(b"Pg").and_then(Object::as_reference);
+        let page = own_page.or(inherited_page);
+        let pruned_k = dict.get(b"K").and_then(|k| {
+            self.prune_structure_item(k, kept, page, visiting)
+        });
+        let has_content = pruned_k.as_ref().is_some_and(|k| match k {
+            Object::Array(items) => !items.is_empty(),
+            Object::Null => false,
+            _ => true,
+        });
+        if !own_page.is_some_and(|page| kept.contains(&page)) && !has_content {
+            if let Some(id) = id {
+                self.objects.remove(&id);
+            }
+            return None;
+        }
+        if own_page.is_some_and(|page| !kept.contains(&page)) {
+            dict.remove(b"Pg");
+        }
+        match pruned_k {
+            Some(k) => dict.set(b"K".to_vec(), k),
+            None => {
+                dict.remove(b"K");
+            }
+        }
+        if let Some(id) = id {
+            self.objects.insert(id, Object::Dictionary(dict));
+            Some(Object::Reference(id))
+        } else {
+            Some(Object::Dictionary(dict))
+        }
+    }
+
+    fn prune_parent_tree_value(
+        &self,
+        value: &Object,
+        kept: &BTreeSet<ObjectId>,
+    ) -> Option<Object> {
+        match value {
+            Object::Reference(id) => self.objects.contains_key(id).then(|| value.clone()),
+            Object::Array(items) => {
+                let items: Vec<Object> = items
+                    .iter()
+                    .filter_map(|item| self.prune_parent_tree_value(item, kept))
+                    .collect();
+                (!items.is_empty()).then_some(Object::Array(items))
+            }
+            Object::Dictionary(dict) if matches!(dict.get(b"Type").and_then(Object::as_name), Some(b"MCR" | b"OBJR")) => {
+                let page = dict.get(b"Pg").and_then(Object::as_reference);
+                page.is_none_or(|page| kept.contains(&page)).then(|| value.clone())
+            }
+            _ => Some(value.clone()),
+        }
+    }
+
+    fn duplicate_page_structure(
+        &mut self,
+        source_page: ObjectId,
+        new_page: ObjectId,
+        annotation_map: &BTreeMap<ObjectId, ObjectId>,
+    ) -> Result<()> {
+        if let Some(old_key) = self
+            .objects
+            .get(&source_page)
+            .and_then(Object::as_dict)
+            .and_then(Self::structure_parent_key)
+        {
+            self.duplicate_structure_entry(
+                old_key,
+                new_page,
+                source_page,
+                new_page,
+                annotation_map,
+            )?;
+        }
+        for (old_annot, new_annot) in annotation_map {
+            if let Some(old_key) = self
+                .objects
+                .get(old_annot)
+                .and_then(Object::as_dict)
+                .and_then(Self::structure_parent_key)
+            {
+                self.duplicate_structure_entry(
+                    old_key,
+                    *new_annot,
+                    source_page,
+                    new_page,
+                    annotation_map,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate_structure_entry(
+        &mut self,
+        old_key: i64,
+        target: ObjectId,
+        source_page: ObjectId,
+        new_page: ObjectId,
+        annotation_map: &BTreeMap<ObjectId, ObjectId>,
+    ) -> Result<()> {
+        let Some(root_id) = self.struct_tree_root_id() else {
+            return Ok(());
+        };
+        let Some(old_value) = self
+            .parent_tree_entries_for(root_id)
+            .into_iter()
+            .find(|(key, _)| *key == old_key)
+            .map(|(_, value)| value)
+        else {
+            return Ok(());
+        };
+
+        let new_key = self.next_structure_key();
+        let mut clones = BTreeMap::new();
+        let Some(new_value) = self.clone_structure_item(
+            &old_value,
+            source_page,
+            new_page,
+            annotation_map,
+            &mut clones,
+        ) else {
+            return Ok(());
+        };
+        let links: Vec<(ObjectId, ObjectId, Option<ObjectId>)> = clones
+            .iter()
+            .map(|(old, new)| {
+                let parent = self
+                    .objects
+                    .get(old)
+                    .and_then(Object::as_dict)
+                    .and_then(|dict| dict.get(b"P"))
+                    .and_then(Object::as_reference);
+                (*old, *new, parent)
+            })
+            .collect();
+        for (_, new, parent) in links {
+            if let Some(parent) = parent {
+                let mapped_parent = clones.get(&parent).copied().unwrap_or(parent);
+                if let Some(mut dict) = self.objects.get(&new).and_then(Object::as_dict).cloned() {
+                    dict.set(b"P".to_vec(), Object::Reference(mapped_parent));
+                    self.objects.insert(new, Object::Dictionary(dict));
+                }
+                self.append_structure_child(mapped_parent, new);
+            }
+        }
+        if let Some(mut dict) = self.objects.get(&target).and_then(Object::as_dict).cloned() {
+            let key = if dict.get(b"Type").and_then(Object::as_name) == Some(b"Annot".as_slice())
+                || (dict.contains(b"Subtype") && dict.contains(b"Rect"))
+            {
+                b"StructParent".as_slice()
+            } else {
+                b"StructParents".as_slice()
+            };
+            dict.set(key.to_vec(), Object::Integer(new_key));
+            self.objects.insert(target, Object::Dictionary(dict));
+        }
+        let mut entries = self.parent_tree_entries_for(root_id);
+        entries.push((new_key, new_value));
+        self.write_parent_tree_entries_for(root_id, entries);
+        if let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() {
+            root.set(
+                b"ParentTreeNextKey".to_vec(),
+                Object::Integer(new_key.saturating_add(1)),
+            );
+            self.objects.insert(root_id, Object::Dictionary(root));
+        }
+        Ok(())
+    }
+
+    fn clone_structure_item(
+        &mut self,
+        item: &Object,
+        source_page: ObjectId,
+        new_page: ObjectId,
+        annotation_map: &BTreeMap<ObjectId, ObjectId>,
+        clones: &mut BTreeMap<ObjectId, ObjectId>,
+    ) -> Option<Object> {
+        match item {
+            Object::Reference(old_id) => {
+                if let Some(new_id) = clones.get(old_id) {
+                    return Some(Object::Reference(*new_id));
+                }
+                let dict = self.objects.get(old_id).and_then(Object::as_dict)?.clone();
+                if dict.get(b"S").is_none()
+                    && !matches!(dict.get(b"Type").and_then(Object::as_name), Some(b"MCR" | b"OBJR"))
+                {
+                    return Some(item.clone());
+                }
+                let new_id = (self.next_object_number(), 0u16);
+                clones.insert(*old_id, new_id);
+                let dict = self.clone_structure_dict(
+                    dict,
+                    source_page,
+                    new_page,
+                    annotation_map,
+                    clones,
+                )?;
+                self.objects.insert(new_id, Object::Dictionary(dict));
+                Some(Object::Reference(new_id))
+            }
+            Object::Dictionary(dict) => self
+                .clone_structure_dict(
+                    dict.clone(),
+                    source_page,
+                    new_page,
+                    annotation_map,
+                    clones,
+                )
+                .map(Object::Dictionary),
+            Object::Array(items) => {
+                let items: Vec<Object> = items
+                    .iter()
+                    .filter_map(|item| {
+                        self.clone_structure_item(
+                            item,
+                            source_page,
+                            new_page,
+                            annotation_map,
+                            clones,
+                        )
+                    })
+                    .collect();
+                (!items.is_empty()).then_some(Object::Array(items))
+            }
+            _ => Some(item.clone()),
+        }
+    }
+
+    fn clone_structure_dict(
+        &mut self,
+        mut dict: Dictionary,
+        source_page: ObjectId,
+        new_page: ObjectId,
+        annotation_map: &BTreeMap<ObjectId, ObjectId>,
+        clones: &mut BTreeMap<ObjectId, ObjectId>,
+    ) -> Option<Dictionary> {
+        if dict.get(b"Pg").and_then(Object::as_reference) == Some(source_page) {
+            dict.set(b"Pg".to_vec(), Object::Reference(new_page));
+        }
+        if let Some(obj) = dict.get(b"Obj").and_then(Object::as_reference) {
+            if let Some(new_obj) = annotation_map.get(&obj) {
+                dict.set(b"Obj".to_vec(), Object::Reference(*new_obj));
+            }
+        }
+        if let Some(k) = dict.get(b"K").cloned() {
+            let k = self.clone_structure_item(
+                &k,
+                source_page,
+                new_page,
+                annotation_map,
+                clones,
+            )?;
+            dict.set(b"K".to_vec(), k);
+        }
+        Some(dict)
+    }
+
+    fn append_structure_child(&mut self, parent: ObjectId, child: ObjectId) {
+        let Some(mut dict) = self.objects.get(&parent).and_then(Object::as_dict).cloned() else {
+            return;
+        };
+        let child = Object::Reference(child);
+        match dict.get(b"K").cloned() {
+            Some(Object::Array(mut items)) => {
+                if !items.contains(&child) {
+                    items.push(child);
+                    dict.set(b"K".to_vec(), Object::Array(items));
+                }
+            }
+            Some(existing) if existing != child => {
+                dict.set(b"K".to_vec(), Object::Array(vec![existing, child]));
+            }
+            Some(_) => {}
+            None => dict.set(b"K".to_vec(), Object::Array(vec![child])),
+        }
+        self.objects.insert(parent, Object::Dictionary(dict));
+    }
+
+    fn merge_structure_from(&mut self, other: &Document, map: &BTreeMap<ObjectId, ObjectId>) {
+        let Some(source_root) = other
+            .struct_tree_root_id()
+            .and_then(|id| map.get(&id).copied())
+        else {
+            return;
+        };
+        let Some(source) = self.objects.get(&source_root).and_then(Object::as_dict).cloned() else {
+            return;
+        };
+        let destination_root = self.struct_tree_root_id();
+        if let Some(destination_root) = destination_root {
+            if let Some(mut destination) = self
+                .objects
+                .get(&destination_root)
+                .and_then(Object::as_dict)
+                .cloned()
+            {
+                match (destination.get(b"K").cloned(), source.get(b"K").cloned()) {
+                    (Some(Object::Array(mut left)), Some(Object::Array(right))) => {
+                        left.extend(right);
+                        destination.set(b"K".to_vec(), Object::Array(left));
+                    }
+                    (Some(Object::Array(mut left)), Some(right)) => {
+                        left.push(right);
+                        destination.set(b"K".to_vec(), Object::Array(left));
+                    }
+                    (Some(left), Some(Object::Array(mut right))) => {
+                        right.insert(0, left);
+                        destination.set(b"K".to_vec(), Object::Array(right));
+                    }
+                    (Some(left), Some(right)) => {
+                        destination.set(b"K".to_vec(), Object::Array(vec![left, right]));
+                    }
+                    (None, Some(right)) => destination.set(b"K".to_vec(), right),
+                    _ => {}
+                }
+                for key in [b"RoleMap".as_slice(), b"ClassMap".as_slice()] {
+                    match (destination.get(key).cloned(), source.get(key).cloned()) {
+                        (Some(Object::Dictionary(mut left)), Some(Object::Dictionary(right))) => {
+                            for (name, value) in right.0 {
+                                left.0.entry(name).or_insert(value);
+                            }
+                            destination.set(key.to_vec(), Object::Dictionary(left));
+                        }
+                        (None, Some(right)) => destination.set(key.to_vec(), right),
+                        _ => {}
+                    }
+                }
+                let next = destination
+                    .get(b"ParentTreeNextKey")
+                    .and_then(Object::as_i64)
+                    .unwrap_or(0)
+                    .max(source.get(b"ParentTreeNextKey").and_then(Object::as_i64).unwrap_or(0));
+                destination.set(b"ParentTreeNextKey".to_vec(), Object::Integer(next));
+                self.objects
+                    .insert(destination_root, Object::Dictionary(destination));
+                let mut entries = self.parent_tree_entries_for(destination_root);
+                entries.extend(self.parent_tree_entries_for(source_root));
+                self.write_parent_tree_entries_for(destination_root, entries);
+                self.objects.remove(&source_root);
+            }
+        } else if let Ok(catalog_id) = self.catalog_id() {
+            if let Some(mut catalog) = self.objects.get(&catalog_id).and_then(Object::as_dict).cloned() {
+                catalog.set(b"StructTreeRoot".to_vec(), Object::Reference(source_root));
+                self.objects.insert(catalog_id, Object::Dictionary(catalog));
+            }
+        }
+        if let Ok(catalog_id) = self.catalog_id() {
+            if let Some(mut catalog) = self.objects.get(&catalog_id).and_then(Object::as_dict).cloned() {
+                let mut marked = catalog
+                    .get(b"MarkInfo")
+                    .map(|o| self.resolve(o))
+                    .and_then(Object::as_dict)
+                    .cloned()
+                    .unwrap_or_default();
+                marked.set(b"Marked".to_vec(), Object::Boolean(true));
+                catalog.set(b"MarkInfo".to_vec(), Object::Dictionary(marked));
+                self.objects.insert(catalog_id, Object::Dictionary(catalog));
+            }
+        }
+    }
+
     /// Move a page from 1-based position `from` to 1-based position `to`. Every
     /// page keeps the label it had before the move.
     pub fn move_page(&mut self, from: u32, to: u32) -> Result<()> {
@@ -21198,6 +21855,7 @@ impl Document {
             .collect();
         clone.rebuild_page_tree(&ordered)?;
         clone.restore_page_labels(&labels);
+        clone.prune_structure_to_pages(&kept);
         if !dropped.is_empty() {
             clone.prune_cross_page_references(&kept, &dropped);
         }
@@ -21591,6 +22249,16 @@ impl Document {
     /// [`Self::append_pages_from`] (all pages) and
     /// [`Self::append_pages_from_subset`] (a page-range selection).
     fn append_pages_deep(&mut self, other: &Document, pages: &[ObjectId]) -> Result<()> {
+        let page_set: BTreeSet<ObjectId> = pages.iter().copied().collect();
+        let tagged_source = other.struct_tree_root_id().map(|_| {
+            let mut source = other.clone();
+            source.prune_structure_to_pages(&page_set);
+            let next = self.next_structure_key();
+            source.remap_structure_keys(next);
+            source
+        });
+        let other = tagged_source.as_ref().unwrap_or(other);
+
         // The appended pages are re-parented onto this document's root, so every
         // inheritable attribute they got from their own tree has to travel with
         // them — otherwise they silently adopt the destination's geometry and
@@ -21606,7 +22274,6 @@ impl Document {
         // sibling page and its resources) into this one as garbage — plus the
         // materialised inherited attributes and the source form's default
         // resources, so the copied fields keep their `/DA` fonts.
-        let page_set: BTreeSet<ObjectId> = pages.iter().copied().collect();
         let mut reachable: Vec<ObjectId> = Vec::new();
         let mut seen: BTreeSet<ObjectId> = BTreeSet::new();
         let mut stack = pages.to_vec();
@@ -21619,6 +22286,9 @@ impl Document {
             if let Some(dr) = acro.get(b"DR") {
                 collect_refs(dr, &mut stack);
             }
+        }
+        if let Some(root) = other.struct_tree_root_id() {
+            stack.push(root);
         }
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
@@ -21708,6 +22378,7 @@ impl Document {
         let appended: Vec<ObjectId> = pages.iter().map(|page| map[page]).collect();
         self.neutralise_links_to_unattached_pages(&appended);
         self.merge_acroform_from(other, &map);
+        self.merge_structure_from(other, &map);
         Ok(())
     }
 
@@ -25326,8 +25997,9 @@ impl Document {
     /// Duplicate the 1-based `page_no`, inserting the copy right after it. The
     /// content streams are cloned (independent edits) and the copy gets its own
     /// annotation objects, so editing or flattening one page never touches the
-    /// other; resources and appearance streams are shared, which is safe because
-    /// they are immutable. Returns the new page's object number.
+    /// other; tagged structure is duplicated under fresh parent-tree keys;
+    /// resources and appearance streams are shared, which is safe because they
+    /// are immutable. Returns the new page's object number.
     pub fn copy_page(&mut self, page_no: u32) -> Result<u32> {
         let labels = self.snapshot_page_labels();
         let src_id = self.page_object_id(page_no)?;
@@ -25368,13 +26040,16 @@ impl Document {
             .and_then(Object::as_dict)
             .cloned()
             .ok_or(EngineError::PageNotFound(0))?;
-        // The copy must not claim the source's tagged content: two pages
-        // sharing one `/StructParents` index make a reader map both onto the
-        // same structure elements. The copy is simply untagged.
+        // Fresh parent-tree keys and copied structure elements are assigned once
+        // the copied annotations have their own object ids.
         page.remove(b"StructParents");
+        page.remove(b"StructParent");
         let new_contents = self.clone_page_contents(&page);
         page.set(b"Contents".to_vec(), new_contents);
         let new_page_id = (self.next_object_number(), 0u16);
+        self.objects
+            .insert(new_page_id, Object::Dictionary(page.clone()));
+        let mut annotation_map = BTreeMap::new();
 
         let annots: Vec<Object> = page
             .get(b"Annots")
@@ -25397,9 +26072,11 @@ impl Document {
                 let new_annot_id = (self.next_object_number(), 0u16);
                 let mut copy = dict.clone();
                 copy.remove(b"StructParents");
+                copy.remove(b"StructParent");
                 copy.set(b"P".to_vec(), Object::Reference(new_page_id));
                 self.objects
                     .insert(new_annot_id, Object::Dictionary(copy));
+                annotation_map.insert(annot_id, new_annot_id);
                 self.register_duplicate_widget(new_annot_id, &dict);
                 copied.push(Object::Reference(new_annot_id));
             }
@@ -25407,6 +26084,7 @@ impl Document {
         }
 
         self.objects.insert(new_page_id, Object::Dictionary(page));
+        self.duplicate_page_structure(page_id, new_page_id, &annotation_map)?;
         Ok(new_page_id)
     }
 
@@ -26573,23 +27251,23 @@ impl Document {
 
     /// Whether the page's current content stream(s) are stored compressed.
     fn page_content_is_compressed(&self, page_no: u32) -> bool {
+        fn compressed(object: &Object) -> bool {
+            object
+                .as_stream()
+                .is_some_and(|stream| stream.dict.contains(b"Filter"))
+        }
         let Ok(page) = self.page_dict(page_no) else {
             return false;
         };
         let Some(contents) = page.get(b"Contents") else {
             return false;
         };
-        let ids: Vec<ObjectId> = match self.resolve(contents) {
-            Object::Reference(id) => vec![*id],
-            Object::Array(items) => items.iter().filter_map(Object::as_reference).collect(),
-            _ => Vec::new(),
-        };
-        ids.into_iter().any(|id| {
-            self.objects
-                .get(&id)
-                .and_then(Object::as_stream)
-                .is_some_and(|stream| stream.dict.contains(b"Filter"))
-        })
+        // `resolve` dereferences, so a single `/Contents` arrives as a stream
+        // and an array arrives as an array of (resolved) streams.
+        match self.resolve(contents) {
+            Object::Array(items) => items.iter().any(|item| compressed(self.resolve(item))),
+            other => compressed(other),
+        }
     }
 
     /// The stream dictionary and bytes for a rewritten page content. A page
@@ -36662,20 +37340,23 @@ mod tests {
         );
 
         let saved = doc.save();
-        let body = String::from_utf8_lossy(&saved);
+        let reopened = Document::open(&saved).unwrap();
+        let content = reopened.page_content(1).unwrap();
+        let body = String::from_utf8_lossy(&content);
         assert!(body.contains("3 Tr"), "invisible text render mode present");
         assert!(body.contains(" Tj"), "text-show operator present");
         assert!(body.contains("caf"), "the café run's glyphs were written");
+        let objects = String::from_utf8_lossy(&saved);
         assert!(
-            body.contains("Type0"),
+            objects.contains("Type0"),
             "a Type0 font was embedded for the CJK run"
         );
         assert!(
-            body.contains("Identity-H"),
+            objects.contains("Identity-H"),
             "the Type0 font uses Identity-H"
         );
         // The result re-opens as a valid single-page document.
-        assert_eq!(Document::open(&saved).unwrap().page_ids().unwrap().len(), 1);
+        assert_eq!(reopened.page_ids().unwrap().len(), 1);
     }
 
     #[test]

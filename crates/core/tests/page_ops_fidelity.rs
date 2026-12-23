@@ -411,6 +411,26 @@ fn flatten_form_bakes_widgets_that_have_no_appearance() {
     );
 }
 
+#[test]
+fn flatten_form_bakes_an_empty_zero_area_widget_appearance() {
+    let pdf = pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Annots [5 0 R] >>"
+            .to_string(),
+        stream_object("", ""),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (empty) /V () /F 4 \
+          /Rect [20 100 100 120] /AP << /N 6 0 R >> >>"
+            .to_string(),
+        stream_object("/Type /XObject /Subtype /Form /BBox [0 0 0 0]", "q Q"),
+    ]);
+    let mut doc = Document::open(&pdf).expect("open");
+    assert_eq!(doc.flatten_form().expect("flatten"), 1);
+    assert!(doc.form_fields().expect("fields").is_empty());
+    assert!(doc.page_annotations(1).expect("annots").is_empty());
+}
+
 // ── watermark ───────────────────────────────────────────────────────────────
 
 /// A page without a `/Contents` entry is a legal blank page — watermarking it
@@ -695,6 +715,10 @@ fn rotate_page_refuses_an_angle_that_is_not_a_multiple_of_90() {
 /// A one-page tagged document: the page carries `/StructParents 0`, which
 /// indexes the structure tree's `/ParentTree`.
 fn tagged_page_pdf() -> Vec<u8> {
+    single_tagged_page_pdf("Tagged", "Tagged paragraph")
+}
+
+fn single_tagged_page_pdf(text: &str, title: &str) -> Vec<u8> {
     pdf_from_objects(&[
         "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 6 0 R /MarkInfo << /Marked true >> >>"
             .to_string(),
@@ -702,33 +726,209 @@ fn tagged_page_pdf() -> Vec<u8> {
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
           /Resources << /Font << /F1 5 0 R >> >> /StructParents 0 >>"
             .to_string(),
-        stream_object("", "/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 100 Td (Tagged) Tj ET\nEMC"),
+        stream_object(
+            "",
+            &format!("/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 100 Td ({text}) Tj ET\nEMC"),
+        ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-        "<< /Type /StructTreeRoot /K [7 0 R] /ParentTree 8 0 R >>".to_string(),
-        "<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K [0] >>".to_string(),
+        "<< /Type /StructTreeRoot /K [7 0 R] /ParentTree 8 0 R /ParentTreeNextKey 1 >>"
+            .to_string(),
+        format!("<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K [0] /T ({title}) >>"),
         "<< /Nums [0 [7 0 R]] >>".to_string(),
     ])
 }
 
-/// A duplicated page must not claim the source's tagged content: two pages
-/// sharing one `/StructParents` index make a reader map both onto the same
-/// structure elements.
+/// Two independently tagged pages, with deliberately sparse parent-tree keys.
+fn two_tagged_pages_pdf() -> Vec<u8> {
+    pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R /MarkInfo << /Marked true >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R \
+          /Resources << /Font << /F1 7 0 R >> >> /StructParents 10 >>"
+            .to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 6 0 R \
+          /Resources << /Font << /F1 7 0 R >> >> /StructParents 20 >>"
+            .to_string(),
+        stream_object("", "/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 100 Td (First) Tj ET\nEMC"),
+        stream_object("", "/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 100 Td (Second) Tj ET\nEMC"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /StructTreeRoot /K [9 0 R 10 0 R] /ParentTree 11 0 R \
+          /ParentTreeNextKey 21 >>"
+            .to_string(),
+        "<< /Type /StructElem /S /P /P 8 0 R /Pg 3 0 R /K [0] /T (First tag) >>".to_string(),
+        "<< /Type /StructElem /S /P /P 8 0 R /Pg 4 0 R /K [0] /T (Second tag) >>".to_string(),
+        "<< /Nums [10 [9 0 R] 20 [10 0 R]] >>".to_string(),
+    ])
+}
+
+fn tagged_annotation_pdf() -> Vec<u8> {
+    pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 8 0 R /MarkInfo << /Marked true >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+          /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] /StructParents 0 >>"
+            .to_string(),
+        stream_object("", "/P << /MCID 0 >> BDC\nBT /F1 12 Tf 20 100 Td (Tagged) Tj ET\nEMC"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Annot /Subtype /Square /Rect [20 20 60 60] /StructParent 1 >>".to_string(),
+        "<< /Type /StructElem /S /P /P 8 0 R /Pg 3 0 R /K [0] /T (Page tag) >>".to_string(),
+        "<< /Type /StructTreeRoot /K [7 0 R 9 0 R] /ParentTree 10 0 R \
+          /ParentTreeNextKey 2 >>"
+            .to_string(),
+        "<< /Type /StructElem /S /Figure /P 8 0 R /Pg 3 0 R /K [11 0 R] \
+          /T (Annotation tag) >>"
+            .to_string(),
+        "<< /Nums [0 [7 0 R] 1 [9 0 R]] >>".to_string(),
+        "<< /Type /OBJR /Obj 6 0 R /Pg 3 0 R >>".to_string(),
+    ])
+}
+
+fn pdf_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.match_indices(needle).count()
+}
+
+/// A duplicated page gets its own structure elements and `/StructParents` key:
+/// sharing the source key aliases its content, while dropping the key loses the
+/// copied page's accessibility structure.
 #[test]
-fn copy_page_does_not_alias_the_source_page_structure_parents() {
+fn copy_page_duplicates_its_tagged_structure_without_aliasing() {
     let mut doc = Document::open(&tagged_page_pdf()).expect("open");
     doc.copy_page(1).expect("copy");
     let source = doc.page_dict(1).expect("page 1").get(b"StructParents").cloned();
     let copy = doc.page_dict(2).expect("page 2").get(b"StructParents").cloned();
     assert!(source.is_some(), "the source page must keep its tagged structure");
-    assert!(
-        copy.is_none(),
-        "the copy aliases the source's /StructParents and claims its tagged content"
+    assert!(copy.is_some(), "the copy lost its tagged structure");
+    assert_ne!(source, copy, "the copy aliases the source /StructParents");
+    let saved = pdf_text(&doc.save());
+    assert!(saved.contains("/StructTreeRoot"), "the structure tree must survive");
+    assert_eq!(
+        occurrences(&saved, "/T (Tagged paragraph)"),
+        2,
+        "the copied page must own a copied structure element"
     );
-    // The structure tree itself must survive the copy.
-    let saved = doc.save();
+}
+
+#[test]
+fn copy_page_duplicates_annotation_structure_parents_too() {
+    let mut doc = Document::open(&tagged_annotation_pdf()).expect("open");
+    doc.copy_page(1).expect("copy");
+    let saved = pdf_text(&doc.save());
+    assert_eq!(occurrences(&saved, "/Subtype /Square"), 2);
+    assert_eq!(
+        occurrences(&saved, "/T (Annotation tag)"),
+        2,
+        "the copied annotation lost its structure element"
+    );
+    assert_eq!(
+        occurrences(&saved, "/StructParents "),
+        2,
+        "both pages need distinct parent-tree keys"
+    );
+    assert_eq!(
+        occurrences(&saved, "/StructParent "),
+        2,
+        "both annotations need their own parent-tree key"
+    );
+    assert_eq!(
+        occurrences(&saved, "/StructParent 1 "),
+        1,
+        "the copied annotation aliases the source parent-tree key"
+    );
+}
+
+#[test]
+fn extract_pages_drops_structure_elements_of_pages_left_behind() {
+    let doc = Document::open(&two_tagged_pages_pdf()).expect("open");
+    let bytes = doc.extract_pages(&[2]).expect("extract");
+    let saved = pdf_text(&bytes);
+    assert!(saved.contains("/StructTreeRoot"), "the tag tree was dropped");
+    assert!(saved.contains("/T (Second tag)"), "the kept page lost its structure element");
     assert!(
-        saved.windows(15).any(|w| w == b"/StructTreeRoot"),
-        "the structure tree must survive"
+        !saved.contains("/T (First tag)"),
+        "the extracted document still describes the dropped first page"
+    );
+    let chunk = Document::open(&bytes).expect("reopen");
+    let text = chunk.to_text();
+    assert!(text.contains("Second") && !text.contains("First"), "wrong tagged text: {text:?}");
+}
+
+#[test]
+fn extract_pages_duplicates_the_structure_of_a_repeated_page() {
+    let doc = Document::open(&two_tagged_pages_pdf()).expect("open");
+    let bytes = doc.extract_pages(&[2, 2]).expect("extract");
+    let chunk = Document::open(&bytes).expect("reopen");
+    let first = chunk.page_dict(1).expect("page 1").get(b"StructParents").cloned();
+    let second = chunk.page_dict(2).expect("page 2").get(b"StructParents").cloned();
+    assert!(first.is_some() && second.is_some(), "a repeated page lost its tags");
+    assert_ne!(first, second, "the two copies share one parent-tree key");
+    assert_eq!(occurrences(&pdf_text(&bytes), "/T (Second tag)"), 2);
+}
+
+#[test]
+fn delete_page_drops_the_deleted_pages_structure_elements() {
+    let mut doc = Document::open(&two_tagged_pages_pdf()).expect("open");
+    doc.delete_page(1).expect("delete");
+    let saved = pdf_text(&doc.save());
+    assert!(saved.contains("/StructTreeRoot"), "the tag tree was dropped");
+    assert!(saved.contains("/Pg 4 0 R"), "the survivor lost its structure element");
+    assert!(
+        !saved.contains("/Pg 3 0 R") && !saved.contains("/T (First tag)"),
+        "the deleted page is still described by the structure tree"
+    );
+}
+
+#[test]
+fn move_page_keeps_both_pages_tagged() {
+    let mut doc = Document::open(&two_tagged_pages_pdf()).expect("open");
+    doc.move_page(1, 2).expect("move");
+    assert_eq!(doc.page_dict(1).expect("page 1").get(b"StructParents").and_then(|o| o.as_i64()), Some(20));
+    assert_eq!(doc.page_dict(2).expect("page 2").get(b"StructParents").and_then(|o| o.as_i64()), Some(10));
+    let saved = pdf_text(&doc.save());
+    assert!(saved.contains("/T (First tag)") && saved.contains("/T (Second tag)"));
+    let text = doc.to_text();
+    assert!(text.contains("First") && text.contains("Second"), "tagged text lost: {text:?}");
+}
+
+#[test]
+fn append_pages_merges_both_tag_trees() {
+    let mut base = Document::open(&single_tagged_page_pdf("Base", "Base tag")).expect("open base");
+    base.append_pages_from(&single_tagged_page_pdf("Added", "Added tag"))
+        .expect("append tagged");
+    let bytes = base.save();
+    let saved = pdf_text(&bytes);
+    assert!(saved.contains("/StructTreeRoot"));
+    assert!(saved.contains("/T (Base tag)"), "the base tag tree was replaced");
+    assert!(saved.contains("/T (Added tag)"), "the appended tag tree was dropped");
+    let merged = Document::open(&bytes).expect("reopen");
+    let text = merged.to_text();
+    assert!(text.contains("Base") && text.contains("Added"), "merged tagged text: {text:?}");
+}
+
+#[test]
+fn append_pages_adopts_the_tag_tree_of_an_untagged_base() {
+    let mut base = Document::open(&plain_page_pdf()).expect("open base");
+    base.append_pages_from(&tagged_page_pdf()).expect("append tagged");
+    let saved = pdf_text(&base.save());
+    assert!(saved.contains("/StructTreeRoot"), "the appended tag tree was dropped");
+    assert!(saved.contains("/T (Tagged paragraph)"));
+}
+
+#[test]
+fn append_subset_imports_only_the_selected_pages_structure() {
+    let mut base = Document::open(&plain_page_pdf()).expect("open base");
+    base.append_pages_from_subset(&two_tagged_pages_pdf(), &[2])
+        .expect("append second page");
+    let saved = pdf_text(&base.save());
+    assert!(saved.contains("/StructTreeRoot") && saved.contains("/T (Second tag)"));
+    assert!(
+        !saved.contains("/T (First tag)"),
+        "the unselected page's structure was imported"
     );
 }
 
@@ -758,6 +958,28 @@ fn rewriting_a_page_content_keeps_the_stream_compressed() {
     assert!(
         content.windows(7).any(|w| w == b"WMARKER"),
         "the rewritten content was lost"
+    );
+}
+
+#[test]
+fn rewriting_a_direct_compressed_content_stream_keeps_it_compressed() {
+    let mut original = Document::open(&plain_page_pdf()).expect("open");
+    original
+        .set_page_content(1, "BT /F1 12 Tf 10 10 Td (SEED) Tj ET\n".repeat(200).into_bytes())
+        .expect("seed content");
+    let compressed = original.save_compressed();
+    assert!(compressed.windows(12).any(|w| w == b"/FlateDecode"));
+    let mut doc = Document::open(&compressed).expect("reopen compressed");
+    assert!(doc.page_dict(1).expect("page").get(b"Contents").and_then(|o| o.as_reference()).is_some());
+    let before = doc.save().len();
+    let filler = "BT /F1 12 Tf 10 10 Td (DIRECT) Tj ET\n".repeat(2000);
+    doc.set_page_content(1, filler.clone().into_bytes())
+        .expect("rewrite direct content");
+    let saved = doc.save();
+    assert!(
+        saved.len() < before + filler.len() / 2,
+        "the direct content stream is stored uncompressed ({before} → {} bytes)",
+        saved.len()
     );
 }
 
