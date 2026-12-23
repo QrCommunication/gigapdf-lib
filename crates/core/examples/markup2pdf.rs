@@ -105,6 +105,11 @@ fn main() {
             let mut opts = RenderOptions::for_size("A4");
             opts.margins = Margins::uniform(DEFAULT_MARGIN_PT);
             opts.fit_to_page = fit;
+            if let Ok(min) = std::env::var("MARKUP_FIT_MIN") {
+                if let Ok(v) = min.parse::<f64>() {
+                    opts.fit_min_scale = v;
+                }
+            }
             render_with(&text, &fonts, &opts)
         }
         "md" => {

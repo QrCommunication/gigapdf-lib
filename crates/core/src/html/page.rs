@@ -141,6 +141,10 @@ pub struct RenderOptions {
     /// extractor can see it. Defaults to `false`: a caller that lays its
     /// documents out to fit a page keeps byte-identical output.
     pub fit_to_page: bool,
+    /// Floor of the fit-to-page scale. A browser's print never shrinks below
+    /// 2/3 (measured against Chrome 159); a caller that would rather lose
+    /// nothing than stay readable can lower it.
+    pub fit_min_scale: f64,
 }
 
 impl RenderOptions {
@@ -159,6 +163,7 @@ impl RenderOptions {
             resources: BTreeMap::new(),
             honor_page_rule: true,
             fit_to_page: false,
+            fit_min_scale: 2.0 / 3.0,
         }
     }
 

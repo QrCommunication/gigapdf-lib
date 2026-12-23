@@ -1089,7 +1089,7 @@ pub fn render_with(html: &str, fonts: &[ProvidedFont], opts: &RenderOptions) -> 
             .fold(frame.left, f64::max);
         let needed = right - frame.left;
         if needed > avail + 0.01 {
-            let scale = (avail / needed).clamp(2.0 / 3.0, 1.0);
+            let scale = (avail / needed).clamp(opts.fit_min_scale, 1.0);
             geom.page_w = opts.page_w / scale;
             geom.page_h = opts.page_h / scale;
             geom.margins = Margins {
