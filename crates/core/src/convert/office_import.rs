@@ -24,9 +24,16 @@ use std::collections::{BTreeMap, BTreeSet};
 // (DOCX `w:sectPr`, PPTX `p:sldSz`, ODF `style:page-layout-properties`). These
 // constants are only the *fallback* used when the source declares no geometry.
 //
-// Documents (DOCX/ODT) fall back to A4 portrait; spreadsheets/slides
-// (XLSX/PPTX/ODS/ODP) get more horizontal room (A4 landscape / 16:9). Margins
-// default to a comfortable 72pt for prose and 36pt for tabular/slide layouts.
+// Documents (DOCX/ODT) fall back to A4 portrait; slides (PPTX/ODP) to 16:9.
+// Margins default to a comfortable 72pt for prose and 36pt for slide layouts.
+//
+// **Spreadsheets do not fall back to a "tabular" page**: a spreadsheet prints
+// the way a spreadsheet application prints it — A4 **portrait**, on the paper
+// its `<pageSetup>`/page-layout declares, with that application's own default
+// margins, column widths and row heights when the sheet declares none. Those
+// defaults are measured, not invented (see [`XLSX_DEFAULT_COL_W`] and friends):
+// a sheet that rendered landscape came out with every word ~140 pt off and a
+// page count off by a factor of four.
 
 /// A4 portrait, points (`210mm × 297mm`). Prose fallback.
 const A4_W: f64 = 595.276;
@@ -37,6 +44,33 @@ const SLIDE_H: f64 = 540.0;
 /// Default prose margin (1 inch) and tabular/slide margin (0.5 inch), points.
 const PROSE_MARGIN: f64 = 72.0;
 const TABULAR_MARGIN: f64 = 36.0;
+
+/// Print margins of a spreadsheet that declares none, in points — measured on
+/// LibreOffice: an XLSX with no `<pageMargins>` prints 1.9 cm left/right and
+/// 2.5 cm top/bottom; an ODS with no `style:page-layout` prints 2 cm all round.
+const XLSX_DEFAULT_MARGIN_X: f64 = 53.858;
+const XLSX_DEFAULT_MARGIN_Y: f64 = 70.866;
+const ODS_DEFAULT_MARGIN: f64 = 56.693;
+/// Height of the running header/footer band a spreadsheet application puts in
+/// the top/bottom margin, and the spacing between that band and the sheet
+/// (LibreOffice: 0.5 cm band, 0.25 cm spacing).
+const ODS_RUNNING_BAND: f64 = 14.173;
+const ODS_RUNNING_GAP: f64 = 7.087;
+
+/// Width of a spreadsheet column that declares none, in points — measured on
+/// LibreOffice: 48.189 pt for an XLSX column (8.5 characters of the default
+/// 11 pt face), 63.978 pt for an ODS column (2.26 cm).
+const XLSX_DEFAULT_COL_W: f64 = 48.189;
+const ODS_DEFAULT_COL_W: f64 = 63.978;
+/// Height of a spreadsheet row that declares none, in points (LibreOffice:
+/// 12.785 pt for both formats).
+const SHEET_DEFAULT_ROW_H: f64 = 12.785;
+/// Points per character of an XLSX `<col width>` — LibreOffice lays a declared
+/// width out at 5.6693 pt per character (an 8.5-character column is 48.189 pt).
+const XLSX_PT_PER_CHAR: f64 = 5.6693;
+/// Padding a spreadsheet application gives a cell that declares none, in points
+/// (LibreOffice: 0.99 pt — the cell's text starts 0.99 pt inside its border).
+const SHEET_CELL_PADDING: f64 = 0.99;
 
 /// DOCX/ODF length unit conversions to PDF points.
 /// DOCX measurements are twentieths-of-a-point (twips): `pt = twips / 20`.
@@ -1208,6 +1242,7 @@ pub fn docx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
         numbering: &numbering,
         footnotes: &footnotes,
         page_h: geom.h,
+        content_h: 0.0,
         margin_left: geom.margins.left,
         margin_top: geom.margins.top,
         hf_tokens: false,
@@ -12572,6 +12607,7 @@ fn docx_html_parts(zip: &BTreeMap<String, Vec<u8>>) -> DocxHtmlParts {
         numbering: &numbering,
         footnotes: &footnotes,
         page_h: geom.h,
+        content_h: (geom.h - geom.margins.top - geom.margins.bottom).max(1.0),
         margin_left: geom.margins.left,
         margin_top: geom.margins.top,
         hf_tokens: false,
@@ -12587,6 +12623,7 @@ fn docx_html_parts(zip: &BTreeMap<String, Vec<u8>>) -> DocxHtmlParts {
     // PAGE/NUMPAGES fields into `{{page}}`/`{{pages}}`, substituted per page.
     let hf_ctx = DocxCtx {
         hf_tokens: true,
+        content_h: 0.0,
         ..ctx
     };
     let running = |kind: &str| -> Option<String> {
@@ -12630,6 +12667,12 @@ struct DocxCtx<'a> {
     /// Page height (points). Used to flip a floating drawing's top-left
     /// `wp:posOffset` into the model's lower-left [`model::Block::frame`].
     page_h: f64,
+    /// Height of the page content box (page height minus top/bottom margins).
+    /// A fixed-layout section — one whose paragraphs carry nothing but anchored
+    /// drawings — is wrapped in an in-flow page container of this height so its
+    /// absolute boxes land on its own page (see [`flush_docx_section`]). `0.0`
+    /// disables the container (header/footer fragments).
+    content_h: f64,
     /// Page margins (points) — a `relativeFrom="page"` anchor is measured from the
     /// page edge, and the engine positions absolute boxes against the content box.
     margin_left: f64,
@@ -13523,32 +13566,75 @@ fn open_section_columns(out: &mut String, cols: Option<&SectCols>) -> bool {
 fn docx_body(xml: &str, ctx: &DocxCtx, out: &mut String) {
     let sections = docx_section_cols(xml);
     let mut sect = 0usize;
-    let mut wrapped = open_section_columns(out, sections.first());
     let mut x = Xml::new(xml);
     let mut counters = ListCounters::default();
+    // The current section's markup is buffered so a section that carries nothing
+    // but anchored drawings — a fixed-layout page — can be wrapped in its own
+    // in-flow page container (see [`flush_docx_section`]).
+    let mut section = String::new();
+    let mut section_in_flow = false;
+    let mut wrapped = open_section_columns(&mut section, sections.first());
     // Walk only the top level of this region; tables and paragraphs recurse via
     // slices so a `w:tbl` is never double-emitted as loose paragraphs.
     while let Some(tok) = x.next() {
         if let Tok::Open(name, _, sc) = tok {
             let ln = local(&name);
             if ln == "p" && !sc {
-                if docx_paragraph(&mut x, ctx, out, &mut counters) {
+                let outcome = docx_paragraph(&mut x, ctx, &mut section, &mut counters);
+                section_in_flow |= outcome.in_flow;
+                if outcome.sect_end {
                     // A `w:pPr/w:sectPr` closed the current section: close its
                     // column wrapper and open the next section's.
                     if wrapped {
-                        out.push_str("</div>");
+                        section.push_str("</div>");
                     }
+                    flush_docx_section(out, &section, ctx.content_h, sect > 0, section_in_flow);
+                    section.clear();
+                    section_in_flow = false;
                     sect += 1;
-                    wrapped = open_section_columns(out, sections.get(sect));
+                    wrapped = open_section_columns(&mut section, sections.get(sect));
                 }
             } else if ln == "tbl" && !sc {
-                docx_table(&mut x, ctx, out);
+                docx_table(&mut x, ctx, &mut section);
+                section_in_flow = true;
             }
         }
     }
     if wrapped {
-        out.push_str("</div>");
+        section.push_str("</div>");
     }
+    flush_docx_section(out, &section, ctx.content_h, sect > 0, section_in_flow);
+}
+
+/// Emit one DOCX section's buffered markup.
+///
+/// A **fixed-layout** section — the shape `to_docx_fixed` writes, where every
+/// fragment is an anchored (`wp:anchor`) box and the paragraphs carry no in-flow
+/// text — is wrapped in an in-flow, positioned page container of exactly one
+/// page-content height, the same device the PPTX/ODP paths use. Without it every
+/// absolute box resolves against the initial containing block (page 1) and the
+/// flow cursor never advances, so `break_to_next_page` treats each section's
+/// `page-break-before: always` as a no-op: a 14-page deck collapsed onto one page.
+///
+/// A section that carries any in-flow block (`<p>`, `<h1>`…`<h6>`, `<table>`) is
+/// emitted as-is — it is a flowing Word section and must paginate by content.
+fn flush_docx_section(
+    out: &mut String,
+    section: &str,
+    content_h: f64,
+    not_first: bool,
+    in_flow: bool,
+) {
+    if section.trim().is_empty() {
+        return;
+    }
+    if in_flow || content_h <= 0.0 {
+        out.push_str(section);
+        return;
+    }
+    out.push_str(&slide_page_open(content_h, not_first));
+    out.push_str(section);
+    out.push_str("</div>");
 }
 
 /// Recursive DOCX walker. `stop` is the local tag name that ends the current
@@ -13562,7 +13648,7 @@ fn docx_walk(x: &mut Xml, ctx: &DocxCtx, out: &mut String, stop: Option<&str>) {
             Tok::Open(name, _, sc) => {
                 let ln = local(&name);
                 if ln == "p" && !sc {
-                    docx_paragraph(x, ctx, out, &mut counters);
+                    let _ = docx_paragraph(x, ctx, out, &mut counters);
                 } else if ln == "tbl" && !sc {
                     docx_table(x, ctx, out);
                 }
@@ -13706,6 +13792,15 @@ fn docx_drawing(x: &mut Xml, ctx: &DocxCtx) -> DrawingResult {
     // Which axis a `wp:posOffset`/`wp:align` we are reading belongs to.
     let mut cur_axis: Option<bool> = None; // Some(true)=H, Some(false)=V
     let mut body = String::new();
+    // A `w:txbxContent` body is buffered, not emitted on sight: the `wps:bodyPr`
+    // that declares its insets / wrap mode comes AFTER `wps:txbx` in the XML, so
+    // the box can only be styled once the whole drawing has been walked.
+    let mut textbox: Option<String> = None;
+    let mut textbox_props = TextBoxProps::default();
+    // Depth of `wps:spPr` / `a:ln` nesting, so `a:noFill` inside `a:ln` is read as
+    // the LINE's fill and one directly under `spPr` as the SHAPE's fill.
+    let mut in_sp_pr = false;
+    let mut in_ln = false;
     // True while inside `wp:extent` so a stray `a:ext` (image scale) cannot
     // override the drawing's declared footprint.
     while let Some(tok) = x.next() {
@@ -13733,19 +13828,56 @@ fn docx_drawing(x: &mut Xml, ctx: &DocxCtx) -> DrawingResult {
                         body.push_str(&tag);
                     }
                 }
-                // A Word/VML text box: render its paragraphs as a styled box.
+                // A Word/VML text box: buffer its paragraphs — the box is styled
+                // from the `wps:bodyPr` / `wps:spPr` that follow it in the XML.
                 "txbxContent" if !sc => {
                     let mut inner = String::new();
                     docx_walk(x, ctx, &mut inner, Some("txbxContent"));
                     if !inner.trim().is_empty() {
-                        body.push_str(&format!(
-                            "<div style=\"border:1px solid #000;padding:2pt\">{inner}</div>"
-                        ));
+                        textbox = Some(inner);
                     }
                 }
+                // `wps:spPr` — the shape's own fill/line. `a:noFill` directly
+                // under it means no background; one under `a:ln` means no border.
+                "spPr" if !sc => in_sp_pr = true,
+                "ln" if !sc && in_sp_pr => {
+                    in_ln = true;
+                    textbox_props.line_width = attr(&attrs, "w").and_then(emu_to_pt);
+                }
+                "noFill" if in_sp_pr => {
+                    if in_ln {
+                        textbox_props.line = None;
+                    } else {
+                        textbox_props.fill = None;
+                    }
+                }
+                "solidFill" if in_sp_pr => {
+                    let rgb = attrs
+                        .iter()
+                        .find(|(k, _)| k == "val" || local(k) == "val")
+                        .and_then(|(_, v)| {
+                            if v.len() == 6 && v.chars().all(|c| c.is_ascii_hexdigit()) {
+                                Some(v.to_string())
+                            } else {
+                                None
+                            }
+                        });
+                    if in_ln {
+                        textbox_props.line = rgb;
+                    } else {
+                        textbox_props.fill = rgb;
+                    }
+                }
+                // `wps:bodyPr` — the text box's insets and wrap mode.
+                "bodyPr" if !sc => textbox_props.read_body_pr(&attrs),
                 _ => {}
             },
             Tok::Close(name) => {
+                match local(&name) {
+                    "spPr" => in_sp_pr = false,
+                    "ln" => in_ln = false,
+                    _ => {}
+                }
                 if local(&name) == "drawing" {
                     break;
                 }
@@ -13792,6 +13924,11 @@ fn docx_drawing(x: &mut Xml, ctx: &DocxCtx) -> DrawingResult {
         }
     }
 
+    // The buffered text box, now that its `wps:bodyPr` / `wps:spPr` are known.
+    if let Some(inner) = textbox {
+        body.push_str(&textbox_props.wrap_html(&inner));
+    }
+
     if body.trim().is_empty() {
         return DrawingResult::Empty { anchored };
     }
@@ -13802,6 +13939,75 @@ fn docx_drawing(x: &mut Xml, ctx: &DocxCtx) -> DrawingResult {
         ))
     } else {
         DrawingResult::Inline(body)
+    }
+}
+
+/// The styling a `wps:wsp` text box declares for itself: `wps:bodyPr` insets and
+/// wrap mode, plus the `wps:spPr` fill and line.
+///
+/// Word's defaults are the OOXML ones — `lIns`/`rIns` 0.1 in (91440 EMU),
+/// `tIns`/`bIns` 0.05 in (45720 EMU), `wrap="square"` — and a shape with no
+/// `a:solidFill`/`a:ln` child has neither a background nor a border.
+#[derive(Default)]
+struct TextBoxProps {
+    /// Insets in points (`lIns`/`tIns`/`rIns`/`bIns`); `None` = the OOXML default.
+    insets: [Option<f64>; 4],
+    /// `wps:bodyPr@wrap` — `true` when `"none"` (the fragment must not re-wrap).
+    no_wrap: bool,
+    /// `wps:bodyPr@horzOverflow` / `@vertOverflow` — `true` when `"overflow"`
+    /// (content may spill past the box instead of being clipped).
+    overflow: bool,
+    /// Resolved shape background (`a:solidFill`), `None` for `a:noFill`/absent.
+    fill: Option<String>,
+    /// Resolved border colour (`a:ln/a:solidFill`), `None` for `a:noFill`/absent.
+    line: Option<String>,
+    /// Border width in points (`a:ln@w`); `None` when the line declares none.
+    line_width: Option<f64>,
+    /// Whether the drawing declared a `wps:bodyPr` at all.
+    have_body_pr: bool,
+}
+
+impl TextBoxProps {
+    fn read_body_pr(&mut self, attrs: &[(String, String)]) {
+        self.have_body_pr = true;
+        self.no_wrap = attr(attrs, "wrap") == Some("none");
+        self.overflow = attr(attrs, "horzOverflow") == Some("overflow")
+            || attr(attrs, "vertOverflow") == Some("overflow");
+        for (i, key) in ["lIns", "tIns", "rIns", "bIns"].into_iter().enumerate() {
+            if let Some(v) = attr(attrs, key).and_then(emu_to_pt) {
+                self.insets[i] = Some(v);
+            }
+        }
+    }
+
+    /// The `<div>` wrapping the box's paragraphs, styled from the declarations
+    /// above. Insets become padding; `wrap="none"` becomes `white-space: nowrap`;
+    /// an undeclared fill/line contributes no background and no border.
+    fn wrap_html(&self, inner: &str) -> String {
+        /// OOXML default text-box insets, in points.
+        const DEFAULT_INSETS_PT: [f64; 4] = [7.2, 3.6, 7.2, 3.6];
+        let inset = |i: usize| self.insets[i].unwrap_or(DEFAULT_INSETS_PT[i]);
+        let mut css = format!(
+            "padding:{}pt {}pt {}pt {}pt",
+            fmt_pt(inset(1)),
+            fmt_pt(inset(2)),
+            fmt_pt(inset(3)),
+            fmt_pt(inset(0)),
+        );
+        if self.no_wrap {
+            css.push_str(";white-space:nowrap");
+        }
+        if self.overflow {
+            css.push_str(";overflow:visible");
+        }
+        if let Some(rgb) = &self.fill {
+            css.push_str(&format!(";background:#{rgb}"));
+        }
+        if let Some(rgb) = &self.line {
+            let w = self.line_width.unwrap_or(1.0);
+            css.push_str(&format!(";border:{}pt solid #{}", fmt_pt(w), rgb));
+        }
+        format!("<div style=\"{css}\">{inner}</div>")
     }
 }
 
@@ -13867,7 +14073,7 @@ fn docx_paragraph(
     ctx: &DocxCtx,
     out: &mut String,
     counters: &mut ListCounters,
-) -> bool {
+) -> DocxParaOutcome {
     let mut heading: Option<u8> = None;
     let mut style_id: Option<String> = None;
     let mut inner = String::new();
@@ -14273,16 +14479,18 @@ fn docx_paragraph(
     // would reserve a whole line for nothing — on `DDD.pdf` the exported DOCX
     // carries 15 665 such paragraphs and the round trip went from 359 pages to 701.
     let anchor_only = trimmed.is_empty() && (saw_anchor || !floats.is_empty());
-    match heading {
+    let in_flow = match heading {
         Some(n) if !trimmed.is_empty() => {
             out.push_str(&format!("<h{n}{para_attr}>{inner}</h{n}>"));
+            true
         }
-        _ if anchor_only => {}
+        _ if anchor_only => false,
         _ => {
             // Always emit a <p> (even empty) to preserve blank-line spacing.
             out.push_str(&format!("<p{para_attr}>{inner}</p>"));
+            true
         }
-    }
+    };
 
     // A run-level `<w:br w:type="page"/>` forces the next page *after* this
     // paragraph's content.
@@ -14295,7 +14503,16 @@ fn docx_paragraph(
     // their own coordinates regardless of where they sit in the body stream.
     out.push_str(&floats);
 
-    sect_end
+    DocxParaOutcome { sect_end, in_flow }
+}
+
+/// What one `w:p` contributed: whether it closed a section
+/// (`w:pPr/w:sectPr`) and whether it emitted any **in-flow** block — a
+/// paragraph whose only payload is an anchored drawing emits none, which is
+/// what makes its section a fixed-layout page ([`flush_docx_section`]).
+struct DocxParaOutcome {
+    sect_end: bool,
+    in_flow: bool,
 }
 
 /// A block element the HTML engine treats as a hard page break
@@ -14742,7 +14959,7 @@ fn docx_cell(x: &mut Xml, ctx: &DocxCtx) -> DocxHtmlCell {
                         cell.borders_set[3] = true;
                     }
                     "p" if !sc => {
-                        docx_paragraph(x, ctx, &mut cell.body, &mut counters);
+                        let _ = docx_paragraph(x, ctx, &mut cell.body, &mut counters);
                     }
                     "tbl" if !sc => docx_table(x, ctx, &mut cell.body),
                     _ => {}
@@ -16208,23 +16425,234 @@ fn parse_docx_notes(
 
 // ════════════════════════════════════ XLSX ════════════════════════════════════
 
-/// XLSX → one HTML `<table>` per sheet (page break between), sheet name as
-/// `<h2>`. Resolves `t="s"` shared strings and the exporter's own
-/// `t="inlineStr"` cells, positioning each cell by its column letter so columns
-/// align, and colours cells from their style's solid fill. Rendered landscape
-/// for width.
+/// XLSX → one HTML `<table>` per sheet (page break between), without a
+/// sheet-name heading in the printed body. Resolves `t="s"` shared strings and
+/// the exporter's own `t="inlineStr"` cells, positioning each cell by its column
+/// letter so columns align, and colours cells from their style's solid fill.
 pub fn xlsx_to_pdf(zip: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     xlsx_to_pdf_with(zip, &[])
 }
 
 /// Like [`xlsx_to_pdf`] but also feeds `host` faces (phase 2 of
 /// [`office_needed_fonts`]); embedded faces still win on conflict.
-/// Spreadsheets have no single declared page size — rendered landscape for width.
+/// The page is the one a spreadsheet application prints on — the workbook's
+/// declared `<pageSetup>`, else A4 portrait (see [`xlsx_geom`]).
 fn xlsx_to_pdf_with(zip: &BTreeMap<String, Vec<u8>>, host: &[ProvidedFont]) -> Vec<u8> {
     render_geom_with_fonts(
         &xlsx_body_html(zip),
-        PageGeom::tabular_default(),
+        xlsx_geom(zip),
         &merge_fonts(extract_embedded_fonts(zip), host),
+    )
+}
+
+/// Paper sizes an XLSX `<pageSetup paperSize>` names, in points (portrait).
+/// The codes are the ECMA-376 `ST_PaperSize` values; anything else falls back
+/// to A4, the paper a spreadsheet application prints on by default.
+fn xlsx_paper_size(code: &str) -> Option<(f64, f64)> {
+    Some(match code.trim() {
+        "1" => (612.0, 792.0),      // Letter
+        "3" => (792.0, 1224.0),     // Tabloid
+        "5" => (612.0, 1008.0),     // Legal
+        "8" => (841.890, 1190.551), // A3
+        "9" => (A4_W, A4_H),        // A4
+        "11" => (419.528, 595.276), // A5
+        "12" => (595.276, 935.433), // B4 (ISO)
+        "13" => (720.0, 1032.0),    // B5 (JIS)
+        _ => return None,
+    })
+}
+
+/// The page a spreadsheet application prints this workbook on.
+///
+/// The first sheet that declares a `<pageSetup>` or `<pageMargins>` wins — a
+/// workbook's sheets normally share one page style — and a workbook that
+/// declares neither prints the way a spreadsheet application prints by default:
+/// A4 **portrait** with its own 1.9 cm / 2.5 cm margins. The engine used to fall
+/// back to a landscape "tabular" page, which is not what any spreadsheet
+/// application does: the same sheet came out 44 pages instead of 188 with every
+/// word ~140 pt off.
+fn xlsx_geom(zip: &BTreeMap<String, Vec<u8>>) -> PageGeom {
+    let mut geom = PageGeom {
+        w: A4_W,
+        h: A4_H,
+        margins: Margins::symmetric(XLSX_DEFAULT_MARGIN_Y, XLSX_DEFAULT_MARGIN_X),
+        ..PageGeom::prose_default()
+    };
+    let mut sheets: Vec<(usize, &Vec<u8>)> = zip
+        .iter()
+        .filter(|(k, _)| k.starts_with("xl/worksheets/sheet") && k.ends_with(".xml"))
+        .filter_map(|(k, v)| {
+            let n: usize = k["xl/worksheets/sheet".len()..k.len() - 4].parse().ok()?;
+            Some((n, v))
+        })
+        .collect();
+    sheets.sort_by_key(|(n, _)| *n);
+    for (_, raw) in sheets {
+        let xml = String::from_utf8_lossy(raw);
+        let mut declared = false;
+        let mut x = Xml::new(&xml);
+        while let Some(tok) = x.next() {
+            let Tok::Open(name, attrs, _) = tok else {
+                continue;
+            };
+            match local(&name) {
+                "pageSetup" => {
+                    if let Some((w, h)) = attr(&attrs, "paperSize").and_then(xlsx_paper_size) {
+                        geom.w = w;
+                        geom.h = h;
+                        declared = true;
+                    }
+                    match attr(&attrs, "orientation") {
+                        Some("landscape") => {
+                            if geom.w < geom.h {
+                                std::mem::swap(&mut geom.w, &mut geom.h);
+                            }
+                            declared = true;
+                        }
+                        Some("portrait") => {
+                            if geom.w > geom.h {
+                                std::mem::swap(&mut geom.w, &mut geom.h);
+                            }
+                            declared = true;
+                        }
+                        _ => {}
+                    }
+                }
+                "pageMargins" => {
+                    // Inches, as every spreadsheet application writes them.
+                    let inch = |k: &str| {
+                        attr(&attrs, k)
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .filter(|v| *v >= 0.0)
+                            .map(|v| v * 72.0)
+                    };
+                    if let Some(v) = inch("left") {
+                        geom.margins.left = v;
+                        declared = true;
+                    }
+                    if let Some(v) = inch("right") {
+                        geom.margins.right = v;
+                        declared = true;
+                    }
+                    if let Some(v) = inch("top") {
+                        geom.margins.top = v;
+                        declared = true;
+                    }
+                    if let Some(v) = inch("bottom") {
+                        geom.margins.bottom = v;
+                        declared = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if declared {
+            break;
+        }
+    }
+    geom
+}
+
+/// Per-column widths, in points, that a spreadsheet application gives a sheet:
+/// `<cols>/<col width>` converted from characters at [`XLSX_PT_PER_CHAR`], else
+/// [`XLSX_DEFAULT_COL_W`]. The vector covers every column the sheet uses (cells
+/// and merge ranges), so the table's `<colgroup>` pins the whole grid.
+fn xlsx_column_widths(xml: &str) -> Vec<f64> {
+    let mut declared: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut max_col = 0usize;
+    let mut in_cols = false;
+    let mut next_col = 0usize;
+    let mut x = Xml::new(xml);
+    while let Some(tok) = x.next() {
+        match tok {
+            Tok::Open(name, attrs, _) => match local(&name) {
+                "cols" => in_cols = true,
+                "col" if in_cols => {
+                    let min = attr(&attrs, "min").and_then(|v| v.trim().parse::<usize>().ok());
+                    let max = attr(&attrs, "max").and_then(|v| v.trim().parse::<usize>().ok());
+                    let width = attr(&attrs, "width").and_then(|v| v.trim().parse::<f64>().ok());
+                    if let (Some(min), Some(max), Some(width)) = (min, max, width) {
+                        if min >= 1 && max >= min && width > 0.0 {
+                            let last = max.min(min + 16_383);
+                            for c in min..=last {
+                                declared.insert(c - 1, width * XLSX_PT_PER_CHAR);
+                            }
+                            max_col = max_col.max(last - 1);
+                        }
+                    }
+                }
+                "c" => {
+                    let col = attr(&attrs, "r").map(col_of_ref).unwrap_or(next_col);
+                    next_col = col + 1;
+                    max_col = max_col.max(col);
+                }
+                "mergeCell" => {
+                    if let Some(reference) = attr(&attrs, "ref") {
+                        for part in reference.split(':') {
+                            max_col = max_col.max(col_of_ref(part));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Tok::Close(name) if local(&name) == "cols" => in_cols = false,
+            _ => {}
+        }
+    }
+    (0..=max_col)
+        .map(|c| declared.get(&c).copied().unwrap_or(XLSX_DEFAULT_COL_W))
+        .collect()
+}
+
+/// Include drawing anchors in the sheet's used column range. A drawing can be
+/// the only content beyond the last cell; excluding it would filter the image
+/// or chart out when the sheet is split into print blocks.
+fn xlsx_column_widths_with_drawings(xml: &str, drawings: &[XlsxDrawing]) -> Vec<f64> {
+    let mut widths = xlsx_column_widths(xml);
+    if let Some(last) = drawings.iter().map(XlsxDrawing::col).max() {
+        widths.resize((last + 1).max(widths.len()), XLSX_DEFAULT_COL_W);
+    }
+    widths
+}
+
+/// Split a sheet's columns into the blocks a spreadsheet application prints:
+/// each block holds as many columns as fit the content width, in order; a
+/// column wider than the content width gets a block of its own.
+fn xlsx_column_blocks(widths: &[f64], content_w: f64) -> Vec<(usize, usize)> {
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut acc = 0.0f64;
+    for (i, w) in widths.iter().enumerate() {
+        if i > start && acc + w > content_w + 0.01 {
+            blocks.push((start, i));
+            start = i;
+            acc = 0.0;
+        }
+        acc += w;
+    }
+    if start < widths.len() || blocks.is_empty() {
+        blocks.push((start, widths.len()));
+    }
+    blocks
+}
+
+/// Wrap a sheet's `<table>` in a block of exactly its columns' summed width.
+///
+/// The engine's table layout normalises *declared* column widths to the
+/// available width, so a sheet whose columns are narrower than the page would
+/// be stretched across it. Pinning the table to its own width keeps the declared
+/// grid; a sheet wider than the page keeps the page width (the layout then
+/// scales the grid down, as before — horizontal pagination is not modelled).
+fn sheet_wrap(total_w: f64, content_w: f64, table_html: &str) -> String {
+    let width = if total_w > 0.0 && total_w <= content_w {
+        total_w
+    } else {
+        content_w
+    };
+    format!(
+        "<div style=\"width:{}pt\">{}</div>",
+        fmt_pt(width),
+        table_html
     )
 }
 
@@ -16247,11 +16675,6 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         .unwrap_or_default();
 
     // Sheet name order from the workbook; fall back to file order.
-    let names = zip
-        .get("xl/workbook.xml")
-        .map(|b| parse_sheet_names(&String::from_utf8_lossy(b)))
-        .unwrap_or_default();
-
     let mut sheets: Vec<(usize, String)> = zip
         .iter()
         .filter(|(k, _)| k.starts_with("xl/worksheets/sheet") && k.ends_with(".xml"))
@@ -16262,26 +16685,86 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         .collect();
     sheets.sort_by_key(|(n, _)| *n);
 
+    let geom = xlsx_geom(zip);
+    let content_w = (geom.w - geom.margins.left - geom.margins.right).max(1.0);
+    // The workbook's default cell font (`<fonts>` entry 0): a cell that carries
+    // no style still prints in the workbook's face, not in the engine's 12 pt
+    // default, and the row heights above are sized for it.
+    let default_font = zip
+        .get("xl/styles.xml")
+        .map(|b| xlsx_default_font_css(&String::from_utf8_lossy(b)))
+        .unwrap_or_else(|| "font-size:11pt;".to_string());
+
     let mut body = String::new();
     let mut resources = BTreeMap::new();
     for (idx, (n, xml)) in sheets.iter().enumerate() {
-        if idx > 0 {
-            body.push_str("<div style=\"page-break-before:always\"></div>");
-        }
-        let title = names
-            .get(idx)
-            .cloned()
-            .unwrap_or_else(|| format!("Sheet {n}"));
-        body.push_str(&format!("<h2>{}</h2>", escaped(&title)));
+        // No sheet-name heading: a spreadsheet application never prints the
+        // sheet name in the body (an ODS prints it in the running header).
         let drawings = xlsx_drawing_parts(zip, *n, xml, &shared, &styles, &mut resources);
-        body.push_str(&xlsx_sheet_table_with_images(
-            xml, &shared, &styles, &drawings, &resources,
-        ));
+        // A sheet wider than the page prints as **column blocks**: as many
+        // columns as fit the content width, then the next block on a fresh page
+        // (top to bottom, then right — the order a spreadsheet application
+        // prints). Without it the layout squeezed every column into the page.
+        let blocks = xlsx_column_blocks(
+            &xlsx_column_widths_with_drawings(xml, &drawings),
+            content_w,
+        );
+        for (bi, (c0, c1)) in blocks.iter().enumerate() {
+            if idx > 0 || bi > 0 {
+                body.push_str("<div style=\"page-break-before:always\"></div>");
+            }
+            body.push_str(&xlsx_sheet_table_with_images(
+                xml,
+                &shared,
+                &styles,
+                &drawings,
+                &resources,
+                content_w,
+                &default_font,
+                Some((*c0, *c1)),
+            ));
+        }
     }
     if sheets.is_empty() {
         body.push_str("<p></p>");
     }
     body
+}
+
+/// The workbook's default cell font (`xl/styles.xml`'s first `<fonts>` entry) as
+/// CSS — the face and size a cell that carries no style prints in. Without it
+/// such a cell falls back to the engine's own 12 pt default, which is both the
+/// wrong face and a size the sheet's row heights were never measured for.
+fn xlsx_default_font_css(xml: &str) -> String {
+    let mut css = String::new();
+    let mut x = Xml::new(xml);
+    let mut in_fonts = false;
+    let mut font_index = 0usize;
+    while let Some(tok) = x.next() {
+        match tok {
+            Tok::Open(name, attrs, _) => match local(&name) {
+                "fonts" => in_fonts = true,
+                "font" if in_fonts => font_index += 1,
+                "name" if in_fonts && font_index == 1 => {
+                    if let Some(v) = attr(&attrs, "val").filter(|v| !v.trim().is_empty()) {
+                        css.push_str(&format!("font-family:{v};"));
+                    }
+                }
+                "sz" if in_fonts && font_index == 1 => {
+                    if let Some(v) = attr(&attrs, "val")
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|v| *v > 0.0)
+                    {
+                        css.push_str(&format!("font-size:{}pt;", fmt_pt(v)));
+                    }
+                }
+                _ => {}
+            },
+            Tok::Close(name) if local(&name) == "fonts" => break,
+            _ => {}
+        }
+    }
+    css
 }
 
 /// Render one worksheet XML to an HTML `<table>`, gap-filling so cells land in
@@ -16290,18 +16773,24 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
 /// resolution), formatting numeric/date cells via their `numFmt`
 /// ([`XlsxStyles::num_fmt`] → [`format_cell_number`]), and honouring
 /// `<mergeCells>` by emitting `colspan`/`rowspan` on anchor cells and skipping
-/// the covered ones.
+/// the covered ones. The grid is pinned by a `<colgroup>` at the widths a
+/// spreadsheet application gives the columns ([`xlsx_column_widths`]) and the
+/// table is wrapped at exactly that width ([`sheet_wrap`]).
 #[cfg(test)]
 fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String {
-    xlsx_sheet_table_with_images(xml, shared, styles, &[], &BTreeMap::new())
+    xlsx_sheet_table_with_images(xml, shared, styles, &[], &BTreeMap::new(), A4_W, "", None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn xlsx_sheet_table_with_images(
     xml: &str,
     shared: &[String],
     styles: &XlsxStyles,
     drawings: &[XlsxDrawing],
     resources: &BTreeMap<u64, model::ImageResource>,
+    content_w: f64,
+    default_font: &str,
+    block: Option<(usize, usize)>,
 ) -> String {
     use model::CellValue;
 
@@ -16329,7 +16818,22 @@ fn xlsx_sheet_table_with_images(
     // Merge regions: anchors carry spans, covered cells are suppressed.
     let merges = MergeMap::build(&parse_merges(xml));
 
-    let mut out = String::from("<table>");
+    // The grid a spreadsheet application prints: every column at its own width,
+    // pinned by a `<colgroup>` so the engine's fixed-layout table cannot
+    // renormalise them across the page. `block` restricts this table to one
+    // column block of a sheet too wide for the page.
+    let widths = xlsx_column_widths_with_drawings(xml, drawings);
+    let (c0, c1) = block.unwrap_or((0, widths.len()));
+    let c1 = c1.min(widths.len()).max(c0 + 1);
+    let total_w: f64 = widths[c0..c1].iter().sum();
+
+    let table_style = format!("{default_font}white-space:nowrap;line-height:1;");
+    let mut out = format!("<table{}>", style_attr(&table_style));
+    out.push_str("<colgroup>");
+    for w in &widths[c0..c1] {
+        out.push_str(&format!("<col style=\"width:{}pt\">", fmt_pt(*w)));
+    }
+    out.push_str("</colgroup>");
     let mut x = Xml::new(xml);
     let mut in_sheet_data = false;
     // (col_index, escaped html, optional `#RRGGBB` background, non-fill CSS).
@@ -16359,7 +16863,10 @@ fn xlsx_sheet_table_with_images(
                      row_style: &str,
                      row_cells: &mut Vec<(usize, String, Option<String>, String)>,
                      out: &mut String| {
-        for drawing in drawings.iter().filter(|d| d.row() == row) {
+        for drawing in drawings
+            .iter()
+            .filter(|d| d.row() == row && d.col() >= c0 && d.col() < c1)
+        {
             if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col()) {
                 row_cells.push((
                     drawing.col(),
@@ -16374,26 +16881,38 @@ fn xlsx_sheet_table_with_images(
             return;
         }
         out.push_str(&format!("<tr{}>", style_attr(row_style)));
-        let max_col = row_cells.iter().map(|(c, _, _, _)| *c).max().unwrap_or(0);
+        let max_col = row_cells
+            .iter()
+            .map(|(c, _, _, _)| *c)
+            .max()
+            .unwrap_or(0)
+            .min(c1 - 1);
         let mut by_col: BTreeMap<usize, (String, Option<String>, String)> = BTreeMap::new();
         for (c, h, bg, css) in row_cells.drain(..) {
             by_col.insert(c, (h, bg, css));
         }
-        for c in 0..=max_col {
-            // A cell covered by a merge (not its anchor) is dropped entirely.
-            if merges.is_covered(row, c) {
+        for c in c0..=max_col {
+            // A cell covered by a merge whose anchor is IN this block is dropped
+            // (the anchor already carries the colspan); one covered by a merge
+            // anchored in another block keeps the grid aligned with a placeholder.
+            if merges.is_covered(row, c)
+                && merges.anchor_col(row, c).is_some_and(|a| a >= c0 && a < c1)
+            {
                 continue;
             }
             let span = merges
                 .anchor(row, c)
-                .map(|(cs, rs)| span_attrs(cs, rs))
+                .map(|(cs, rs)| span_attrs(cs.min(c1 - c).max(1), rs))
                 .unwrap_or_default();
             match by_col.get(&c) {
                 Some((h, bg, css)) => {
                     let style = td_style_attr(bg.as_deref(), css);
                     out.push_str(&format!("<td{span}{style}>{h}</td>"));
                 }
-                None => out.push_str(&format!("<td{span}></td>")),
+                None => {
+                    let style = td_style_attr(None, "");
+                    out.push_str(&format!("<td{span}{style}></td>"));
+                }
             }
         }
         out.push_str("</tr>");
@@ -16412,14 +16931,15 @@ fn xlsx_sheet_table_with_images(
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(next_auto_row);
                     next_auto_row = row_idx + 1;
-                    // `@ht` is a custom row height in points (only when `customHeight`).
+                    // `@ht` is the row height in points; a row that declares
+                    // none prints at the spreadsheet default (12.785 pt), which
+                    // the engine's content-sized rows never matched.
                     row_style = match attr(&attrs, "ht")
-                        .filter(|_| attr(&attrs, "customHeight").is_some())
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .filter(|h| *h > 0.0)
                     {
                         Some(h) => format!("height:{}pt", fmt_pt(h)),
-                        None => String::new(),
+                        None => format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H)),
                     };
                 }
                 "c" if in_sheet_data => {
@@ -16513,11 +17033,12 @@ fn xlsx_sheet_table_with_images(
         .map(|d| d.row())
         .filter(|row| !rendered_rows.contains(row))
         .collect();
+    let default_row_style = format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H));
     for row in image_rows {
-        flush_row(row, "", &mut row_cells, &mut out);
+        flush_row(row, &default_row_style, &mut row_cells, &mut out);
     }
     out.push_str("</table>");
-    out
+    sheet_wrap(total_w, content_w, &out)
 }
 
 /// HTML for every drawing (image or chart) anchored at (`row`, `col`):
@@ -16587,14 +17108,21 @@ fn span_attrs(colspan: usize, rowspan: usize) -> String {
     s
 }
 
-/// ` style="…"` attribute for a table cell, combining the solid-fill
-/// `background-color` (if any) with the non-fill CSS (font/border/alignment).
-/// Empty string when neither contributes anything.
+/// ` style="…"` attribute for a spreadsheet cell: the solid-fill
+/// `background-color` (if any) and the resolved non-fill CSS (font/border/
+/// alignment) on top of the defaults a spreadsheet application prints — no
+/// gridline border, the 0.99 pt cell padding and bottom vertical alignment.
+/// The engine's HTML table defaults (a 1 pt grey border, 2 pt padding, top
+/// alignment) are a visible regression on every cell of a sheet.
 fn td_style_attr(bg: Option<&str>, css: &str) -> String {
     let mut style = String::new();
     if let Some(bg) = bg {
         style.push_str(&format!("background-color:{bg};"));
     }
+    style.push_str(&format!(
+        "padding:{}pt;border:none;vertical-align:bottom;",
+        fmt_pt(SHEET_CELL_PADDING)
+    ));
     style.push_str(css);
     style_attr(&style)
 }
@@ -17277,8 +17805,9 @@ fn border_style_width(style: Option<&str>) -> Option<f64> {
 }
 
 /// CSS for an `xf`'s `<alignment>`: `@horizontal` → `text-align`, `@vertical` →
-/// `vertical-align`. Excel's `center`/`centerContinuous` map to `center`;
-/// `justify`/`distributed` to `justify`. Unknown values are skipped.
+/// `vertical-align`, and `@wrapText` overrides the spreadsheet's default nowrap.
+/// Excel's `center`/`centerContinuous` map to `center`; `justify`/`distributed`
+/// to `justify`. Unknown values are skipped.
 fn xlsx_alignment_css(attrs: &[(String, String)]) -> String {
     let mut css = String::new();
     if let Some(h) = attr(attrs, "horizontal") {
@@ -17303,6 +17832,9 @@ fn xlsx_alignment_css(attrs: &[(String, String)]) -> String {
         if !v.is_empty() {
             css.push_str(&format!("vertical-align:{v};"));
         }
+    }
+    if matches!(attr(attrs, "wrapText"), Some("1") | Some("true")) {
+        css.push_str("white-space:normal;");
     }
     css
 }
@@ -17825,6 +18357,15 @@ impl MergeMap {
     /// must be omitted from the rendered row.
     fn is_covered(&self, row: usize, col: usize) -> bool {
         self.covered.contains(&(row, col))
+    }
+
+    /// The anchor column of the merge covering `(row, col)`, if any — the column
+    /// a column block must own to render that merge's span itself.
+    fn anchor_col(&self, row: usize, col: usize) -> Option<usize> {
+        self.anchors
+            .iter()
+            .find(|(&(r, c), &(cs, rs))| r <= row && row < r + rs && c <= col && col < c + cs)
+            .map(|(&(_, c), _)| c)
     }
 }
 
@@ -21411,7 +21952,8 @@ fn odf_text_props_css(attrs: &[(String, String)]) -> String {
 /// CSS for a `style:table-cell-properties` element. ODF borders are per-edge,
 /// but the HTML engine honours one uniform `border`, so we collapse: `fo:border`
 /// (uniform) when present, else the first styled edge among top/right/bottom/
-/// left. Also `fo:background-color` and `style:vertical-align`.
+/// left. Also `fo:background-color`, `style:vertical-align`, and the explicit
+/// `fo:wrap-option="wrap"` override of the spreadsheet's default nowrap.
 fn odf_cell_props_css(attrs: &[(String, String)]) -> String {
     let mut css = String::new();
     if let Some(bg) = attr(attrs, "background-color") {
@@ -21446,6 +21988,9 @@ fn odf_cell_props_css(attrs: &[(String, String)]) -> String {
         if !v.is_empty() {
             css.push_str(&format!("vertical-align:{v};"));
         }
+    }
+    if attr(attrs, "wrap-option") == Some("wrap") {
+        css.push_str("white-space:normal;");
     }
     css
 }
@@ -21870,19 +22415,33 @@ fn odf_data_styles(xml: &str) -> BTreeMap<String, String> {
 
 /// Handle a `table:table-column` token inside an ODF table: append `<col>`
 /// entries (honouring `table:number-columns-repeated`, cap 64) carrying the
-/// resolved width (when the column style declares one) into `pending`.
-fn odf_push_column(attrs: &[(String, String)], cols: &BTreeMap<String, f64>, pending: &mut String) {
+/// resolved width — the column style's, else `default_w` — into `pending`, and
+/// return their summed width. A spreadsheet prints an undeclared column at the
+/// application default (2.26 cm), not at a content-derived width.
+fn odf_push_column(
+    attrs: &[(String, String)],
+    cols: &BTreeMap<String, f64>,
+    default_w: Option<f64>,
+    pending: &mut String,
+) -> f64 {
     let repeat = attr(attrs, "number-columns-repeated")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(1)
         .min(64);
-    let width = attr(attrs, "style-name").and_then(|s| cols.get(s).copied());
+    let width = attr(attrs, "style-name")
+        .and_then(|s| cols.get(s).copied())
+        .or(default_w);
+    let mut total = 0.0;
     for _ in 0..repeat {
         match width {
-            Some(w) => pending.push_str(&format!("<col style=\"width:{}pt\">", fmt_pt(w))),
+            Some(w) => {
+                pending.push_str(&format!("<col style=\"width:{}pt\">", fmt_pt(w)));
+                total += w;
+            }
             None => pending.push_str("<col>"),
         }
     }
+    total
 }
 
 /// Wrap accumulated `<col>` entries in a `<colgroup>` (once, before the first
@@ -21933,19 +22492,236 @@ fn odt_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
     lists.extend(odf_list_styles(&content));
 
     let geom = odf_geom(&styles_xml, &content, PageGeom::prose_default());
+    // Frame text properties (`style:wrap`, `fo:padding`) and the page-paragraph
+    // properties that declare a page break (`fo:break-before`,
+    // `style:master-page-name`) — automatic styles in content.xml win.
+    let mut frames = odf_frame_styles(&styles_xml);
+    frames.extend(odf_frame_styles(&content));
+    let mut breaks = odf_paragraph_breaks(&styles_xml);
+    breaks.extend(odf_paragraph_breaks(&content));
+    let content_h = (geom.h - geom.margins.top - geom.margins.bottom).max(1.0);
     let mut body = String::new();
     odf_walk(
         &mut Xml::new(&content),
         zip,
         &styles,
+        &frames,
+        &breaks,
         &cols,
         &lists,
         &mut body,
         None,
         None,
         None,
+        content_h,
+        false,
     );
     (body, geom)
+}
+
+/// The text-flow properties an ODF `draw:frame` style declares for its
+/// `draw:text-box`: `style:wrap` and the `fo:padding` family.
+#[derive(Default, Clone)]
+struct OdfFrameStyle {
+    /// `style:wrap="none"` — the frame's text must not re-wrap inside the box.
+    no_wrap: bool,
+    /// `fo:padding` / `fo:padding-*` in points; `None` = the ODF default (0).
+    padding: [Option<f64>; 4],
+    /// `draw:fill="solid"` + `draw:fill-color` — the frame's background.
+    fill: Option<String>,
+    /// `draw:stroke="solid"` + `svg:stroke-color` — the frame's border.
+    stroke: Option<String>,
+    /// `svg:stroke-width` in points.
+    stroke_width: Option<f64>,
+}
+
+/// Build a `graphic-style-name → [`OdfFrameStyle`]` map from an ODF part.
+fn odf_frame_styles(xml: &str) -> BTreeMap<String, OdfFrameStyle> {
+    let mut map = BTreeMap::new();
+    let mut x = Xml::new(xml);
+    let mut cur_name: Option<String> = None;
+    let mut is_graphic = false;
+    while let Some(tok) = x.next() {
+        match tok {
+            Tok::Open(name, attrs, _) => match local(&name) {
+                "style" => {
+                    cur_name = attr(&attrs, "name").map(str::to_string);
+                    is_graphic = attr(&attrs, "family") == Some("graphic");
+                }
+                "graphic-properties" if is_graphic => {
+                    if let Some(nm) = &cur_name {
+                        let side = |k: &str| attr(&attrs, k).and_then(parse_odf_pt);
+                        let all = side("padding");
+                        let fill = if attr(&attrs, "fill") == Some("solid") {
+                            attr(&attrs, "fill-color").map(str::to_string)
+                        } else {
+                            None
+                        };
+                        let (stroke, stroke_width) =
+                            if matches!(attr(&attrs, "stroke"), Some("solid") | Some("dash")) {
+                                (
+                                    attr(&attrs, "stroke-color").map(str::to_string),
+                                    attr(&attrs, "stroke-width").and_then(parse_odf_pt),
+                                )
+                            } else {
+                                (None, None)
+                            };
+                        let st = OdfFrameStyle {
+                            no_wrap: attr(&attrs, "wrap") == Some("none"),
+                            padding: [
+                                side("padding-left").or(all),
+                                side("padding-top").or(all),
+                                side("padding-right").or(all),
+                                side("padding-bottom").or(all),
+                            ],
+                            fill,
+                            stroke,
+                            stroke_width,
+                        };
+                        map.insert(nm.clone(), st);
+                    }
+                }
+                _ => {}
+            },
+            Tok::Close(name) if local(&name) == "style" => {
+                cur_name = None;
+                is_graphic = false;
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Build a `paragraph-style-name → starts a new page` map from an ODF part: a
+/// paragraph style that names a master page (`style:master-page-name`) or asks
+/// for `fo:break-before="page"` begins a page — the ODF page delimiter a
+/// fixed-layout document uses instead of a section break.
+fn odf_paragraph_breaks(xml: &str) -> BTreeMap<String, bool> {
+    let mut map = BTreeMap::new();
+    let mut x = Xml::new(xml);
+    let mut cur_name: Option<String> = None;
+    let mut is_para = false;
+    while let Some(tok) = x.next() {
+        match tok {
+            Tok::Open(name, attrs, _) => match local(&name) {
+                "style" => {
+                    cur_name = attr(&attrs, "name").map(str::to_string);
+                    is_para = attr(&attrs, "family") == Some("paragraph");
+                }
+                "paragraph-properties" if is_para => {
+                    if let Some(nm) = &cur_name {
+                        let breaks = attr(&attrs, "break-before") == Some("page")
+                            || attr(&attrs, "master-page-name").is_some();
+                        if breaks {
+                            map.insert(nm.clone(), true);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Tok::Close(name) if local(&name) == "style" => {
+                cur_name = None;
+                is_para = false;
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+/// Render a positioned `draw:frame` (open consumed) as an absolutely-positioned
+/// `<div>` at its `svg:x`/`svg:y`/`svg:width`/`svg:height` box. Consumes the
+/// subtree up to `</draw:frame>`.
+///
+/// The frame's text box keeps the declared `style:wrap` (`none` ⇒ the fragment
+/// must not re-wrap) and `fo:padding`; an undeclared fill/stroke paints neither
+/// a background nor a border — the fixed-layout exporter writes
+/// `draw:fill="none" draw:stroke="none" fo:padding="0pt"`, so a substitute box
+/// would be a visible regression.
+fn odt_frame(
+    x: &mut Xml,
+    zip: &BTreeMap<String, Vec<u8>>,
+    styles: &BTreeMap<String, String>,
+    frames: &BTreeMap<String, OdfFrameStyle>,
+    style_name: Option<&str>,
+    bx: (f64, f64, f64, f64),
+    out: &mut String,
+) {
+    let mut body = String::new();
+    while let Some(tok) = x.next() {
+        match tok {
+            Tok::Open(name, attrs, sc) => {
+                let ln = local(&name);
+                match ln {
+                    "p" if !sc => {
+                        let inner = odf_inline(x, zip, styles, frames, "p");
+                        if !inner.html.trim().is_empty() {
+                            body.push_str(&format!("<p>{}</p>", inner.html.trim()));
+                        }
+                    }
+                    "image" => {
+                        if let Some(href) = attr(&attrs, "href") {
+                            let key = href.trim_start_matches('/').to_string();
+                            if let Some(tag) = img_tag_sized(zip, &key, Some((bx.2, bx.3))) {
+                                body.push_str(&tag);
+                            }
+                        }
+                    }
+                    "table" if !sc => {
+                        odf_table(x, zip, styles, &BTreeMap::new(), &BTreeMap::new(), &mut body);
+                    }
+                    _ => {}
+                }
+            }
+            Tok::Close(name) if local(&name) == "frame" => break,
+            _ => {}
+        }
+    }
+    let (fx, fy, fw, fh) = bx;
+    let mut css = format!(
+        "position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt",
+        fmt_pt(fx),
+        fmt_pt(fy),
+        fmt_pt(fw),
+        fmt_pt(fh),
+    );
+    if let Some(fs) = style_name.and_then(|n| frames.get(n)) {
+        let pad = |i: usize| fs.padding[i].unwrap_or(0.0);
+        if pad(0) != 0.0 || pad(1) != 0.0 || pad(2) != 0.0 || pad(3) != 0.0 {
+            css.push_str(&format!(
+                ";padding:{}pt {}pt {}pt {}pt",
+                fmt_pt(pad(1)),
+                fmt_pt(pad(2)),
+                fmt_pt(pad(3)),
+                fmt_pt(pad(0)),
+            ));
+        }
+        if fs.no_wrap {
+            css.push_str(";white-space:nowrap;overflow:visible");
+        }
+        if let Some(rgb) = &fs.fill {
+            css.push_str(&format!(";background:{}", odf_colour_css(rgb)));
+        }
+        if let Some(rgb) = &fs.stroke {
+            css.push_str(&format!(
+                ";border:{}pt solid {}",
+                fmt_pt(fs.stroke_width.unwrap_or(1.0)),
+                odf_colour_css(rgb),
+            ));
+        }
+    }
+    out.push_str(&format!("<div style=\"{css}\">{body}</div>"));
+}
+
+/// An ODF colour literal (`#rrggbb` / `#rrggbbaa` / `rrggbb`) as CSS.
+fn odf_colour_css(value: &str) -> String {
+    let v = value.trim().trim_start_matches('#');
+    if v.len() >= 6 && v.chars().take(6).all(|c| c.is_ascii_hexdigit()) {
+        format!("#{}", &v[..6])
+    } else {
+        value.to_string()
+    }
 }
 
 /// The ODT HTML `<body>` only — used by the font-need scan.
@@ -22016,12 +22792,16 @@ fn odf_walk(
     x: &mut Xml,
     zip: &BTreeMap<String, Vec<u8>>,
     styles: &BTreeMap<String, String>,
+    frames: &BTreeMap<String, OdfFrameStyle>,
+    breaks: &BTreeMap<String, bool>,
     cols: &BTreeMap<String, f64>,
     lists: &BTreeMap<String, Vec<Option<OdfListLevel>>>,
     out: &mut String,
     stop: Option<&str>,
     list_level: Option<u32>,
     mut list_state: Option<&mut OdfHtmlListState>,
+    content_h: f64,
+    page_open: bool,
 ) {
     while let Some(tok) = x.next() {
         match tok {
@@ -22033,13 +22813,32 @@ fn odf_walk(
                             .and_then(|v| v.parse::<u8>().ok())
                             .unwrap_or(1)
                             .clamp(1, 6);
-                        let inner = odf_inline(x, zip, styles, "h");
-                        if !inner.trim().is_empty() {
-                            out.push_str(&format!("<h{lvl}>{inner}</h{lvl}>"));
+                        let inner = odf_inline(x, zip, styles, frames, "h");
+                        if !inner.html.trim().is_empty() {
+                            out.push_str(&format!("<h{lvl}>{inner}</h{lvl}>", inner = inner.html));
                         }
                     }
                     "p" if !sc => {
-                        let inner = odf_inline(x, zip, styles, "p");
+                        let inner = odf_inline(x, zip, styles, frames, "p");
+                        // A paragraph whose style names a master page / asks for
+                        // `fo:break-before="page"` starts a page. When its whole
+                        // payload is positioned frames — the fixed-layout shape —
+                        // it becomes an in-flow page container so those absolute
+                        // boxes resolve against THEIR page instead of page 1, the
+                        // same device the PPTX/ODP paths use.
+                        if !inner.in_flow
+                            && content_h > 0.0
+                            && attr(&attrs, "style-name")
+                                .and_then(|n| breaks.get(n))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            out.push_str(&slide_page_open(content_h, page_open));
+                            out.push_str(&inner.html);
+                            out.push_str("</div>");
+                            continue;
+                        }
+                        let inner = inner.html;
                         match list_level {
                             // A paragraph inside a list item → marker + indent.
                             // Only the item's first paragraph consumes the
@@ -22085,12 +22884,16 @@ fn odf_walk(
                                 x,
                                 zip,
                                 styles,
+                                frames,
+                                breaks,
                                 cols,
                                 lists,
                                 out,
                                 Some("list"),
                                 next,
                                 Some(state),
+                                content_h,
+                                page_open,
                             );
                         }
                         None => {
@@ -22105,16 +22908,27 @@ fn odf_walk(
                                 x,
                                 zip,
                                 styles,
+                                frames,
+                                breaks,
                                 cols,
                                 lists,
                                 out,
                                 Some("list"),
                                 Some(0),
                                 Some(&mut state),
+                                content_h,
+                                page_open,
                             );
                         }
                     },
                     "table" if !sc => odf_table(x, zip, styles, cols, lists, out),
+                    // A body-level positioned frame → absolute box at its page
+                    // coordinates (its subtree is consumed here).
+                    "frame" if !sc && odp_frame_box(&attrs).is_some() => {
+                        let bx = odp_frame_box(&attrs).unwrap();
+                        let name = attr(&attrs, "style-name").map(str::to_string);
+                        odt_frame(x, zip, styles, frames, name.as_deref(), bx, out);
+                    }
                     _ => {}
                 }
             }
@@ -22135,9 +22949,13 @@ fn odf_inline(
     x: &mut Xml,
     zip: &BTreeMap<String, Vec<u8>>,
     styles: &BTreeMap<String, String>,
+    frames: &BTreeMap<String, OdfFrameStyle>,
     block: &str,
-) -> String {
+) -> OdfInline {
     let mut out = String::new();
+    // Whether anything in-flow (text, a span, an inline image) was emitted — a
+    // paragraph whose whole payload is positioned frames contributes no line.
+    let mut in_flow = false;
     // Stack of currently-open span styles (to close them in order).
     let mut span_depth = 0i32;
     while let Some(tok) = x.next() {
@@ -22156,9 +22974,16 @@ fn odf_inline(
                             out.push_str(&format!("<span style=\"{css}\">"));
                         }
                         span_depth += 1;
+                        in_flow = true;
                     }
-                    "tab" => out.push(' '),
-                    "line-break" => out.push_str("<br>"),
+                    "tab" => {
+                        out.push(' ');
+                        in_flow = true;
+                    }
+                    "line-break" => {
+                        out.push_str("<br>");
+                        in_flow = true;
+                    }
                     "s" => {
                         // text:s = run of spaces (count via text:c).
                         let n = attr(&attrs, "c")
@@ -22173,13 +22998,29 @@ fn odf_inline(
                             let key = href.trim_start_matches('/').to_string();
                             if let Some(tag) = img_tag(zip, &key) {
                                 out.push_str(&tag);
+                                in_flow = true;
                             }
+                        }
+                    }
+                    // A frame anchored IN this paragraph (`text:anchor-type="page"`
+                    // / `"paragraph"` / `"char"`): a positioned one becomes an
+                    // absolute box at its declared page coordinates and consumes
+                    // its own subtree, so its text never leaks into the flow.
+                    "frame" if !sc => {
+                        if let Some(bx) = odp_frame_box(&attrs) {
+                            let name = attr(&attrs, "style-name").map(str::to_string);
+                            odt_frame(x, zip, styles, frames, name.as_deref(), bx, &mut out);
                         }
                     }
                     _ => {}
                 }
             }
-            Tok::Text(t) => esc(&t, &mut out),
+            Tok::Text(t) => {
+                if !t.trim().is_empty() {
+                    in_flow = true;
+                }
+                esc(&t, &mut out);
+            }
             Tok::Close(name) => {
                 let ln = local(&name);
                 if ln == "span" && span_depth > 0 {
@@ -22195,7 +23036,15 @@ fn odf_inline(
     for _ in 0..span_depth {
         out.push_str("</span>");
     }
-    out
+    OdfInline { html: out, in_flow }
+}
+
+/// The result of [`odf_inline`]: the lowered markup plus whether any of it is
+/// in-flow content (a paragraph whose whole payload is positioned frames
+/// contributes no line and can be wrapped in its own page container).
+struct OdfInline {
+    html: String,
+    in_flow: bool,
 }
 
 /// Emit one `table:table` (open already consumed) as an HTML `<table>`. Reads
@@ -22217,7 +23066,9 @@ fn odf_table(
             Tok::Open(name, attrs, sc) => {
                 let ln = local(&name);
                 if ln == "table-column" {
-                    odf_push_column(&attrs, cols, &mut pending_cols);
+                    // A Writer table sizes an undeclared column to its content;
+                    // only a spreadsheet pins it to an application default.
+                    odf_push_column(&attrs, cols, None, &mut pending_cols);
                 } else if ln == "table-row" && !sc {
                     flush_odf_colgroup(&mut pending_cols, &mut colgroup_done, out);
                     out.push_str("<tr>");
@@ -22231,12 +23082,16 @@ fn odf_table(
                         x,
                         zip,
                         styles,
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
                         cols,
                         lists,
                         &mut cell,
                         Some("table-cell"),
                         None,
                         None,
+                        0.0,
+                        false,
                     );
                     let cell = cell.trim().to_string();
                     for _ in 0..repeat {
@@ -22263,7 +23118,8 @@ fn odf_table(
 }
 
 /// ODS → one HTML `<table>` per `table:table`, honoring
-/// `table:number-columns-repeated` (capped ~64). Rendered landscape.
+/// `table:number-columns-repeated` (capped ~64), on the declared or default
+/// spreadsheet page geometry.
 pub fn ods_to_pdf(zip: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     ods_to_pdf_with(zip, &[])
 }
@@ -22271,16 +23127,101 @@ pub fn ods_to_pdf(zip: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
 /// Like [`ods_to_pdf`] but also feeds `host` faces (phase 2 of
 /// [`office_needed_fonts`]); ODF embedded faces (`Fonts/*`) still win on conflict.
 fn ods_to_pdf_with(zip: &BTreeMap<String, Vec<u8>>, host: &[ProvidedFont]) -> Vec<u8> {
-    let (body, geom) = ods_body_geom(zip);
-    render_geom_with_fonts(&body, geom, &merge_fonts(extract_embedded_fonts(zip), host))
+    let (body, geom, (header, footer)) = ods_body_geom(zip);
+    let mut opts = geom.render_options();
+    opts.header = header;
+    opts.footer = footer;
+    crate::html::render_with(
+        &html_doc(&body),
+        &merge_fonts(extract_embedded_fonts(zip), host),
+        &opts,
+    )
 }
 
-/// Build the ODS HTML `<body>` (one `<table>` per sheet) and resolve geometry,
-/// without rendering. Shared by [`ods_to_pdf`] and the font-need scan.
-fn ods_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
+/// Whether an ODF part declares a `style:page-layout` at all. A document that
+/// declares none prints on the application's built-in default page style, which
+/// is not the same thing as "a page layout with default values".
+fn odf_declares_page_layout(xml: &str) -> bool {
+    let mut x = Xml::new(xml);
+    while let Some(tok) = x.next() {
+        if let Tok::Open(name, _, _) = tok {
+            if local(&name) == "page-layout" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The cell font an ODS prints in when the document declares none: the
+/// `style:default-style` cell font size when it declares one, else the
+/// application's own default (10 pt). Without it a cell that carries no style
+/// falls back to the engine's 12 pt, which is both the wrong size and a size
+/// the sheet's row heights were never measured for.
+fn odf_default_cell_font_css(styles_xml: &str, content_xml: &str) -> String {
+    for xml in [styles_xml, content_xml] {
+        let mut x = Xml::new(xml);
+        let mut in_default_cell = false;
+        while let Some(tok) = x.next() {
+            match tok {
+                Tok::Open(name, attrs, _) => match local(&name) {
+                    "default-style" => {
+                        in_default_cell = attr(&attrs, "family") == Some("table-cell");
+                    }
+                    "text-properties" if in_default_cell => {
+                        if let Some(size) = attr(&attrs, "font-size")
+                            .and_then(parse_odf_pt)
+                            .filter(|v| *v > 0.0)
+                        {
+                            return format!("font-size:{}pt;", fmt_pt(size));
+                        }
+                    }
+                    _ => {}
+                },
+                Tok::Close(name) if local(&name) == "default-style" => in_default_cell = false,
+                _ => {}
+            }
+        }
+    }
+    "font-size:10pt;".to_string()
+}
+
+/// Build the ODS HTML `<body>` (one `<table>` per sheet), resolve geometry and
+/// the running header/footer bands, without rendering. Shared by [`ods_to_pdf`]
+/// and the font-need scan.
+fn ods_body_geom(
+    zip: &BTreeMap<String, Vec<u8>>,
+) -> (String, PageGeom, (Option<String>, Option<String>)) {
     let content = part(zip, "content.xml");
     let styles_xml = part(zip, "styles.xml");
-    let geom = odf_geom(&styles_xml, &content, PageGeom::tabular_default());
+    // A document that declares no page layout prints on the application's
+    // built-in default page style: A4 **portrait**, 2 cm margins, and a running
+    // header (the sheet name) / footer (the page number) band inside the
+    // margins. The engine used to fall back to a landscape "tabular" page with
+    // no bands at all.
+    let declared_layout =
+        odf_declares_page_layout(&styles_xml) || odf_declares_page_layout(&content);
+    let geom = if declared_layout {
+        odf_geom(&styles_xml, &content, PageGeom::tabular_default())
+    } else {
+        PageGeom {
+            w: A4_W,
+            h: A4_H,
+            // 2 cm left/right; the top/bottom margin carries the running band
+            // plus its spacing, which is where the sheet's content box starts.
+            margins: Margins {
+                top: ODS_DEFAULT_MARGIN + ODS_RUNNING_BAND + ODS_RUNNING_GAP,
+                bottom: ODS_DEFAULT_MARGIN + ODS_RUNNING_BAND + ODS_RUNNING_GAP,
+                left: ODS_DEFAULT_MARGIN,
+                right: ODS_DEFAULT_MARGIN,
+            },
+            header_off: Some(ODS_DEFAULT_MARGIN),
+            footer_off: Some(ODS_DEFAULT_MARGIN),
+            ..PageGeom::prose_default()
+        }
+    };
+    let content_w = (geom.w - geom.margins.left - geom.margins.right).max(1.0);
+    let default_font = odf_default_cell_font_css(&styles_xml, &content);
     let mut cols = odf_column_widths(&styles_xml);
     cols.extend(odf_column_widths(&content));
     // Cell-style → CSS and row-style → height, from both the named styles
@@ -22292,6 +23233,7 @@ fn ods_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
     let mut body = String::new();
     let mut x = Xml::new(&content);
     let mut first = true;
+    let mut first_name: Option<String> = None;
     while let Some(tok) = x.next() {
         if let Tok::Open(name, attrs, sc) = &tok {
             if local(name) == "table" && !sc {
@@ -22299,17 +23241,43 @@ fn ods_body_geom(zip: &BTreeMap<String, Vec<u8>>) -> (String, PageGeom) {
                     body.push_str("<div style=\"page-break-before:always\"></div>");
                 }
                 first = false;
-                if let Some(nm) = attr(attrs, "name") {
-                    body.push_str(&format!("<h2>{}</h2>", escaped(nm)));
+                if first_name.is_none() {
+                    first_name = attr(attrs, "name").map(str::to_string);
                 }
-                ods_table(&mut x, &cols, &cell_styles, &row_heights, zip, &mut body);
+                // No sheet-name heading: the sheet name prints in the running
+                // header, never in the body.
+                ods_table(
+                    &mut x,
+                    &cols,
+                    &cell_styles,
+                    &row_heights,
+                    zip,
+                    Some(ODS_DEFAULT_COL_W),
+                    content_w,
+                    &default_font,
+                    &mut body,
+                );
             }
         }
     }
     if first {
         body.push_str("<p></p>");
     }
-    (body, geom)
+    let running = if declared_layout {
+        (None, None)
+    } else {
+        let name = first_name.unwrap_or_else(|| "Sheet1".to_string());
+        (
+            Some(format!(
+                "<div style=\"text-align:center;{default_font}\">{}</div>",
+                escaped(&name)
+            )),
+            Some(format!(
+                "<div style=\"text-align:center;{default_font}\">Page {{{{page}}}}</div>"
+            )),
+        )
+    };
+    (body, geom, running)
 }
 
 /// The ODS HTML `<body>` only — used by the font-need scan.
@@ -22320,20 +23288,29 @@ fn ods_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
 /// Emit one ODS `table:table` (open consumed) as an HTML `<table>`, expanding
 /// repeated rows/columns (cap 64) and reading cell text from `text:p` runs.
 /// `table:table-column` declarations seed a leading `<colgroup>` and record each
-/// column's `@table:default-cell-style-name`. Each row applies its style's
-/// height and resolves cell formatting (cell own style → row default → column
-/// default) from `cell_styles` for a WYSIWYG render.
+/// column's `@table:default-cell-style-name`; a column that declares no width
+/// takes `default_col_w` (a spreadsheet prints it at the application default).
+/// Each row applies its style's height — or the spreadsheet default when it
+/// declares none — and resolves cell formatting (cell own style → row default →
+/// column default) from `cell_styles` for a WYSIWYG render. The table is wrapped
+/// at exactly its columns' summed width ([`sheet_wrap`]).
+#[allow(clippy::too_many_arguments)]
 fn ods_table(
     x: &mut Xml,
     cols: &BTreeMap<String, f64>,
     cell_styles: &BTreeMap<String, String>,
     row_heights: &BTreeMap<String, f64>,
     zip: &BTreeMap<String, Vec<u8>>,
+    default_col_w: Option<f64>,
+    content_w: f64,
+    default_font: &str,
     out: &mut String,
 ) {
-    out.push_str("<table>");
+    let table_style = format!("{default_font}white-space:nowrap;line-height:1;");
+    let mut table = format!("<table{}>", style_attr(&table_style));
     let mut pending_cols = String::new();
     let mut colgroup_done = false;
+    let mut total_w = 0.0f64;
     // Per-column default cell-style name, expanded over repeats; index = column.
     let mut col_defaults: Vec<Option<String>> = Vec::new();
     while let Some(tok) = x.next() {
@@ -22349,18 +23326,21 @@ fn ods_table(
                     for _ in 0..rep {
                         col_defaults.push(def.clone());
                     }
-                    odf_push_column(&attrs, cols, &mut pending_cols);
+                    total_w += odf_push_column(&attrs, cols, default_col_w, &mut pending_cols);
                 } else if ln == "table-row" && !sc {
-                    flush_odf_colgroup(&mut pending_cols, &mut colgroup_done, out);
+                    flush_odf_colgroup(&mut pending_cols, &mut colgroup_done, &mut table);
                     let rep = attr(&attrs, "number-rows-repeated")
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(1)
                         .min(64);
-                    // Row height from the row style; row default cell style.
+                    // Row height from the row style, else the spreadsheet default;
+                    // row default cell style.
                     let row_css = attr(&attrs, "style-name")
                         .and_then(|s| row_heights.get(s))
                         .map(|h| format!("height:{}pt", fmt_pt(*h)))
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| {
+                            format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H))
+                        });
                     let row_default = attr(&attrs, "default-cell-style-name");
                     let row = ods_row(x, cell_styles, &col_defaults, row_default, zip);
                     // Skip emitting many identical *empty* trailing rows.
@@ -22370,7 +23350,7 @@ fn ods_table(
                         rep
                     };
                     for _ in 0..emit {
-                        out.push_str(&format!("<tr{}>{row}</tr>", style_attr(&row_css)));
+                        table.push_str(&format!("<tr{}>{row}</tr>", style_attr(&row_css)));
                     }
                 } else if ln == "table" && sc {
                     // nested? ignore
@@ -22384,7 +23364,8 @@ fn ods_table(
             Tok::Text(_) => {}
         }
     }
-    out.push_str("</table>");
+    table.push_str("</table>");
+    out.push_str(&sheet_wrap(total_w, content_w, &table));
 }
 
 /// Collect the `<td>` cells of one `table:table-row` (open already consumed)
@@ -22410,6 +23391,19 @@ fn ods_row(
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(1)
                         .min(64);
+                    // `table:number-columns-spanned` merges cells horizontally:
+                    // the anchor carries the span and the `table:covered-table-cell`
+                    // elements that follow it occupy the covered columns, so they
+                    // must not add columns of their own (they used to, which
+                    // shifted every later cell one column right).
+                    let span = attr(&attrs, "number-columns-spanned")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+                    if ln == "covered-table-cell" {
+                        col += rep;
+                        continue;
+                    }
                     // Resolve style: cell own → row default → column default.
                     let css = attr(&attrs, "style-name")
                         .or(row_default)
@@ -22423,7 +23417,15 @@ fn ods_row(
                                 .map(String::as_str)
                         })
                         .unwrap_or("");
-                    let style = style_attr(css);
+                    // On top of the resolved CSS, the defaults a spreadsheet
+                    // application prints: no gridline border, the 0.99 pt cell
+                    // padding and bottom alignment (the engine's HTML table
+                    // defaults — a 1 pt grey border, 2 pt padding, top alignment
+                    // — are a visible regression on every cell).
+                    let style = style_attr(&format!(
+                        "padding:{}pt;border:none;vertical-align:bottom;{css}",
+                        fmt_pt(SHEET_CELL_PADDING)
+                    ));
                     let text = if sc {
                         String::new()
                     } else {
@@ -22432,10 +23434,15 @@ fn ods_row(
                     let trimmed = text.trim();
                     // Many identical *empty* trailing cells collapse to one.
                     let emit = if trimmed.is_empty() { rep.min(1) } else { rep };
+                    let span_attr = if span > 1 {
+                        format!(" colspan=\"{span}\"")
+                    } else {
+                        String::new()
+                    };
                     for _ in 0..emit {
-                        out.push_str(&format!("<td{style}>{trimmed}</td>"));
+                        out.push_str(&format!("<td{span_attr}{style}>{trimmed}</td>"));
                     }
-                    col += rep;
+                    col += rep * span;
                 }
             }
             Tok::Close(name) => {
@@ -22643,9 +23650,9 @@ fn odp_page(
                         odp_shape(x, zip, styles, gstyles, &attrs, ln, sc, out);
                     }
                     "p" if !sc => {
-                        let inner = odf_inline(x, zip, styles, "p");
-                        if !inner.trim().is_empty() {
-                            out.push_str(&format!("<p>{}</p>", inner.trim()));
+                        let inner = odf_inline(x, zip, styles, &BTreeMap::new(), "p");
+                        if !inner.html.trim().is_empty() {
+                            out.push_str(&format!("<p>{}</p>", inner.html.trim()));
                         }
                     }
                     "image" if sc => {
@@ -22834,9 +23841,9 @@ fn odp_frame(
                 let ln = local(&name);
                 match ln {
                     "p" if !sc => {
-                        let inner = odf_inline(x, zip, styles, "p");
-                        if !inner.trim().is_empty() {
-                            body.push_str(&format!("<p>{}</p>", inner.trim()));
+                        let inner = odf_inline(x, zip, styles, &BTreeMap::new(), "p");
+                        if !inner.html.trim().is_empty() {
+                            body.push_str(&format!("<p>{}</p>", inner.html.trim()));
                         }
                     }
                     "image" => {
@@ -22907,9 +23914,9 @@ fn odp_shape(
                     if local(&name) == "enhanced-geometry" {
                         enhanced_type = attr(&child_attrs, "type").map(str::to_string);
                     } else if local(&name) == "p" && !sc {
-                        let inner = odf_inline(x, zip, styles, "p");
-                        if !inner.trim().is_empty() {
-                            body.push_str(&format!("<p>{}</p>", inner.trim()));
+                        let inner = odf_inline(x, zip, styles, &BTreeMap::new(), "p");
+                        if !inner.html.trim().is_empty() {
+                            body.push_str(&format!("<p>{}</p>", inner.html.trim()));
                         }
                     }
                 }
@@ -24331,9 +25338,13 @@ mod tests {
         let document = opens(&pdf);
         assert!(document.page_count() >= 1);
         let text = norm(&document.to_text());
-        for needle in ["People", "Name", "Score", "Alice", "42", "Bob"] {
+        for needle in ["Name", "Score", "Alice", "42", "Bob"] {
             assert!(text.contains(needle), "missing {needle:?} in: {text}");
         }
+        assert!(
+            !text.contains("People"),
+            "a spreadsheet application does not print the sheet name as a body heading: {text}"
+        );
     }
 
     #[test]
@@ -24359,9 +25370,13 @@ mod tests {
         let xlsx = z.finish();
         let pdf = office_to_pdf(&xlsx).expect("xlsx converts");
         let text = norm(&opens(&pdf).to_text());
-        for needle in ["Data", "Hello", "World", "99"] {
+        for needle in ["Hello", "World", "99"] {
             assert!(text.contains(needle), "missing {needle:?} in: {text}");
         }
+        assert!(
+            !text.contains("Data"),
+            "the sheet name is not a printed body heading: {text}"
+        );
     }
 
     // ── PPTX ──
@@ -24464,6 +25479,9 @@ mod tests {
                         &cell_styles,
                         &row_heights,
                         &BTreeMap::new(),
+                        None,
+                        A4_W,
+                        "",
                         &mut out,
                     );
                     break;
@@ -24505,7 +25523,8 @@ mod tests {
         assert!(css.contains("background-color:#FFFF00;"), "bg: {css}");
         assert!(css.contains("vertical-align:middle;"), "v-align: {css}");
 
-        // Render-level: the styled <td> carries them; the plain one is styleless.
+        // Render-level: the styled <td> carries them; the plain one carries only
+        // the spreadsheet defaults (padding / no gridline / bottom alignment).
         let table = ods_table_html(content);
         assert!(table.contains("font-weight:bold"), "td bold: {table}");
         assert!(table.contains("color:#FF0000"), "td red: {table}");
@@ -24514,7 +25533,11 @@ mod tests {
             "td border: {table}"
         );
         assert!(table.contains("background-color:#FFFF00"), "td bg: {table}");
-        assert!(table.contains("<td>Plain</td>"), "plain unstyled: {table}");
+        let plain = format!(
+            "<td style=\"padding:{}pt;border:none;vertical-align:bottom\">Plain</td>",
+            fmt_pt(SHEET_CELL_PADDING)
+        );
+        assert!(table.contains(&plain), "plain cell: {table}");
 
         // End-to-end PDF still carries the text.
         let mut z = ZipWriter::new();
@@ -24554,13 +25577,19 @@ mod tests {
 </office:document-content>"#;
 
         let table = ods_table_html(content);
-        // First column's default style (bold) reaches the first cell.
-        assert!(
-            table.contains("<td style=\"font-weight:bold\">InheritBold</td>"),
-            "column default applied: {table}"
+        // First column's default style (bold) reaches the first cell, on top of
+        // the spreadsheet defaults every cell carries.
+        let bold = format!(
+            "<td style=\"padding:{}pt;border:none;vertical-align:bottom;font-weight:bold\">InheritBold</td>",
+            fmt_pt(SHEET_CELL_PADDING)
         );
-        // Second column has no default → its cell is styleless.
-        assert!(table.contains("<td>Normal</td>"), "no default: {table}");
+        assert!(table.contains(&bold), "column default applied: {table}");
+        // Second column has no default → its cell carries only the defaults.
+        let plain = format!(
+            "<td style=\"padding:{}pt;border:none;vertical-align:bottom\">Normal</td>",
+            fmt_pt(SHEET_CELL_PADDING)
+        );
+        assert!(table.contains(&plain), "no default: {table}");
         // The row style's height lands on the <tr>.
         assert!(
             table.contains("<tr style=\"height:24pt\">"),
@@ -25061,6 +26090,7 @@ mod tests {
             numbering: &numbering,
             footnotes: &footnotes,
             page_h: A4_H,
+            content_h: 0.0,
             margin_left: 0.0,
             margin_top: 0.0,
             hf_tokens: false,
@@ -26538,9 +27568,10 @@ mod tests {
         // Full pipeline still produces a valid PDF with the text.
         let pdf = office_to_pdf(&xlsx).expect("xlsx converts");
         let text = norm(&opens(&pdf).to_text());
+        assert!(text.contains("Yellow"), "{text}");
         assert!(
-            text.contains("Painted") && text.contains("Yellow"),
-            "{text}"
+            !text.contains("Painted"),
+            "the sheet name is not a printed body heading: {text}"
         );
     }
 
@@ -26795,10 +27826,43 @@ mod tests {
             table.contains("color:#4472C4"),
             "themed font on td: {table}"
         );
-        // The second row carries no height style.
+        // The second row declares no height → it prints at the spreadsheet
+        // default, and its cell carries the spreadsheet cell defaults.
+        let plain_row = format!(
+            "<tr style=\"height:{}pt\"><td style=\"padding:{}pt;border:none;vertical-align:bottom\">Normal</td></tr>",
+            fmt_pt(SHEET_DEFAULT_ROW_H),
+            fmt_pt(SHEET_CELL_PADDING)
+        );
+        assert!(table.contains(&plain_row), "plain row: {table}");
+        // The grid is pinned by a <colgroup> at the application default width.
         assert!(
-            table.contains("<tr><td>Normal</td></tr>"),
-            "plain row: {table}"
+            table.contains(&format!(
+                "<colgroup><col style=\"width:{}pt\"></colgroup>",
+                fmt_pt(XLSX_DEFAULT_COL_W)
+            )),
+            "colgroup at the default width: {table}"
+        );
+    }
+
+    #[test]
+    fn spreadsheet_explicit_wrap_overrides_default_nowrap() {
+        let styles = parse_xlsx_styles(
+            r#"<styleSheet><cellXfs count="1"><xf><alignment wrapText="1"/></xf></cellXfs></styleSheet>"#,
+            &XlsxTheme::default(),
+        );
+        assert!(
+            styles.css(0).contains("white-space:normal;"),
+            "XLSX wrapText=1 restores wrapping: {}",
+            styles.css(0)
+        );
+
+        let ods = odf_cell_styles(
+            r#"<office:document-content xmlns:office="o" xmlns:style="s" xmlns:fo="f"><office:automatic-styles><style:style style:name="Wrapped" style:family="table-cell"><style:table-cell-properties fo:wrap-option="wrap"/></style:style></office:automatic-styles></office:document-content>"#,
+        );
+        let css = ods.get("Wrapped").map(String::as_str).unwrap_or("");
+        assert!(
+            css.contains("white-space:normal;"),
+            "ODF fo:wrap-option=wrap restores wrapping: {css}"
         );
     }
 
@@ -26829,14 +27893,20 @@ mod tests {
 
         // Anchor A1 carries colspan=2; the covered B1 ("Hidden") is dropped.
         assert!(
-            table.contains("<td colspan=\"2\">Wide</td>"),
+            table.contains(&format!(
+                "<td colspan=\"2\" style=\"padding:{}pt;border:none;vertical-align:bottom\">Wide</td>",
+                fmt_pt(SHEET_CELL_PADDING)
+            )),
             "A1 spans 2 cols: {table}"
         );
         assert!(!table.contains("Hidden"), "B1 covered & skipped: {table}");
 
         // Anchor A2 carries rowspan=2; the covered A3 ("Covered") is dropped.
         assert!(
-            table.contains("<td rowspan=\"2\">Tall</td>"),
+            table.contains(&format!(
+                "<td rowspan=\"2\" style=\"padding:{}pt;border:none;vertical-align:bottom\">Tall</td>",
+                fmt_pt(SHEET_CELL_PADDING)
+            )),
             "A2 spans 2 rows: {table}"
         );
         assert!(!table.contains("Covered"), "A3 covered & skipped: {table}");
@@ -26886,6 +27956,7 @@ mod tests {
             numbering: &numbering,
             footnotes: &footnotes,
             page_h: A4_H,
+            content_h: 0.0,
             margin_left: 0.0,
             margin_top: 0.0,
             hf_tokens: false,
@@ -26926,6 +27997,7 @@ mod tests {
             numbering: &numbering,
             footnotes: &footnotes,
             page_h: A4_H,
+            content_h: 0.0,
             margin_left: 0.0,
             margin_top: 0.0,
             hf_tokens: false,
@@ -27029,8 +28101,8 @@ mod tests {
         assert!(html.contains("width:200pt"), "extent w=200pt: {html}");
         assert!(html.contains("Boxed note"), "text box content kept: {html}");
         assert!(
-            html.contains("border:1px solid"),
-            "rendered as a framed box: {html}"
+            !html.contains("border:1px solid"),
+            "no substitute border when the shape declares no line: {html}"
         );
     }
 
@@ -27188,12 +28260,16 @@ mod tests {
             &mut Xml::new(&String::from_utf8_lossy(&zip["content.xml"])),
             &zip,
             &styles,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
             &cols,
             &lists,
             &mut body,
             None,
             None,
             None,
+            0.0,
+            false,
         );
         assert!(
             body.contains("\u{2022} Alpha"),
@@ -37747,8 +38823,8 @@ mod tests {
             &[],
             &XlsxStyles::default(),
         );
-        assert!(html.contains("<td>42</td>"), "arithmetic result: {html}");
-        assert!(html.contains("<td>55</td>"), "range result: {html}");
+        assert!(html.contains(">42</td>"), "arithmetic result: {html}");
+        assert!(html.contains(">55</td>"), "range result: {html}");
     }
 
     fn xlsx_drawing_fixture() -> BTreeMap<String, Vec<u8>> {
@@ -40590,9 +41666,18 @@ mod malformed_input_never_panics {
 </sheetData></worksheet>"#;
         let styles = XlsxStyles::default();
         let out = no_panic("xlsx sheet table", || {
-            xlsx_sheet_table_with_images(sheet, &[], &styles, &[], &BTreeMap::new())
+            xlsx_sheet_table_with_images(
+                sheet,
+                &[],
+                &styles,
+                &[],
+                &BTreeMap::new(),
+                A4_W,
+                "",
+                None,
+            )
         });
-        assert!(out.starts_with("<table>"));
+        assert!(out.contains("<table"));
     }
 
     /// Every Office entry point, fed bytes that are not an Office container at
