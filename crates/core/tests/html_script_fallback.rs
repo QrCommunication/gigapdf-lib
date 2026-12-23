@@ -8,15 +8,18 @@
 //! 3. never lose a glyph **silently**: a character no available face carries
 //!    must be signalled in the produced PDF instead of quietly becoming `?`.
 //!
-//! The faces below are tiny OFL subsets of Noto Sans JP / Noto Sans Arabic
-//! (`src/font/fixtures/`), standing in for what the host downloads through the
-//! two-phase contract.
+//! The faces below are tiny OFL subsets of Noto Sans JP / SC / TC / KR and
+//! Noto Sans Arabic (`src/font/fixtures/`), standing in for what the host
+//! downloads through the two-phase contract.
 
 use gigapdf_core::html::{needed_fonts, render, ProvidedFont};
 use gigapdf_core::Document;
 
 const JP_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosansjp-subset.ttf");
 const AR_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosansarabic-subset.ttf");
+const SC_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanssc-subset.ttf");
+const TC_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanstc-subset.ttf");
+const KR_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanskr-subset.ttf");
 
 fn face(family: &str, ttf: &[u8]) -> ProvidedFont {
     ProvidedFont {
@@ -42,6 +45,72 @@ fn needed_fonts_asks_for_a_japanese_face_when_only_a_generic_family_is_declared(
     assert!(
         reqs.iter().any(|r| r.family == "Noto Sans JP"),
         "a Japanese face must be requested for Japanese text: {reqs:?}"
+    );
+}
+
+fn assert_cjk_render(lang: &str, family: &str, subset: &[u8], text: &str, words: &[&str]) {
+    let html = format!(
+        r#"<p lang="{lang}" style="font-family:sans-serif;font-size:14pt">{text}</p>"#
+    );
+    let reqs = needed_fonts(&html);
+    assert!(
+        reqs.iter().any(|r| r.family == family),
+        "phase 1 must request {family} for lang={lang}: {reqs:?}"
+    );
+    let pdf = render(&html, &[face(family, subset)], 612.0, 792.0, 36.0);
+    let doc = Document::open(&pdf).expect("rendered PDF opens");
+    let extracted = doc.to_text();
+    assert!(
+        !extracted.contains('?'),
+        "no {family} character may fall back to `?`: {extracted:?}"
+    );
+    for word in words {
+        assert!(
+            extracted
+                .split_whitespace()
+                .any(|candidate| candidate == *word),
+            "the complete word {word:?} must survive {family} rendering: {extracted:?}"
+        );
+    }
+    let postscript = family.replace(' ', "");
+    assert!(
+        doc.page_text_elements(1)
+            .iter()
+            .any(|element| element.font_family == postscript),
+        "the PDF runs must use the supplied {family} face"
+    );
+}
+
+#[test]
+fn simplified_chinese_uses_the_sc_face_and_keeps_every_word() {
+    assert_cjk_render(
+        "zh-CN",
+        "Noto Sans SC",
+        SC_SUBSET,
+        "简体中文 测试 文档",
+        &["简体中文", "测试", "文档"],
+    );
+}
+
+#[test]
+fn traditional_chinese_uses_the_tc_face_and_keeps_every_word() {
+    assert_cjk_render(
+        "zh-Hant",
+        "Noto Sans TC",
+        TC_SUBSET,
+        "繁體中文 測試 文件",
+        &["繁體中文", "測試", "文件"],
+    );
+}
+
+#[test]
+fn korean_uses_the_kr_face_and_keeps_every_word() {
+    assert_cjk_render(
+        "ko",
+        "Noto Sans KR",
+        KR_SUBSET,
+        "한국어 테스트 문서",
+        &["한국어", "테스트", "문서"],
     );
 }
 
