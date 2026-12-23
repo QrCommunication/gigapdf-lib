@@ -865,13 +865,22 @@ fn apply_occlusion(
                 }
             }
             fragment.hidden = true;
-            painted.push(Painted {
-                quad: quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg),
-                prefix_ops: Some(cover.op_end),
-            });
+            if !contains(&cover.bounds, &fragment.bounds) {
+                painted.push(Painted {
+                    quad: quad_of(&fragment.bounds, fragment.size, fragment.rotation_deg),
+                    prefix_ops: Some(cover.op_end),
+                });
+            }
             break;
         }
     }
+}
+
+fn contains(outer: &Bounds, inner: &Bounds) -> bool {
+    inner.x >= outer.x - 1e-6
+        && inner.y >= outer.y - 1e-6
+        && inner.x + inner.width <= outer.x + outer.width + 1e-6
+        && inner.y + inner.height <= outer.y + outer.height + 1e-6
 }
 
 fn overlaps(a: &Bounds, b: &Bounds) -> bool {
