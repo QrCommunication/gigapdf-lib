@@ -42,8 +42,20 @@ so a compact CRNN+CTC trains well on synthetic data. Trainer: **`crates/ocr-rten
   trained only on a ~60-word list and failed on unseen words (e.g. `בדיקה`); the current model reads
   unseen words correctly.
 - **RTL:** labels are in **visual** order via `python-bidi` `get_display` (logical → visual), so the
-  CTC model learns the left-to-right glyph order; the engine reverses the output back to logical at
-  inference (`rtl: true`). Digits/Latin embedded in RTL are ordered by the BiDi algorithm.
+  CTC model learns the left-to-right glyph order; the engine turns that back into logical order at
+  inference (`visual_to_logical`, which restores the digit/Latin runs the bidi algorithm keeps in
+  their own order inside a right-to-left line). Digits/Latin embedded in RTL are ordered by the BiDi
+  algorithm.
+- **The image must be the line as a scan shows it.** The renderer (`tools/hebrew_render.py`) draws
+  the *logical* string with a bidi-capable rasteriser (`direction="rtl"`). Handing the rasteriser
+  the already-visual string made it run the bidi algorithm a second time, so the image showed the
+  glyphs in logical order while the label stayed visual: image and label disagreed and the model had
+  to learn a whole-line reversal instead of reading. `tools/check_hebrew_labels.py` fails on that
+  misalignment (it did, 5/5 samples, before the renderer was fixed).
+- **Shipped weights are the exception.** `ronylicha/gigapdf-ocr-hebrew` was trained before that fix:
+  it learned the reversal, so it already emits logical order and the manifest keeps `rtl: false` for
+  it. A retrained model emits visual order and ships an `emission_order.txt` (`visual`) next to its
+  weights, which `OcrEngine::load_models_dir` reads.
 - **Charlist:** aligned exactly with `OcrEngine` (`[blank] + chars + [space]`, 107 chars → 109 classes);
   emitted as `ocr_hebrew.dict.txt`.
 - **Output:** CRNN (conv → BiLSTM 384 → CTC) exported to ONNX (legacy exporter, `dynamo=False`) →

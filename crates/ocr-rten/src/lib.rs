@@ -16,6 +16,17 @@ const REC_H: usize = 48; // PP-OCRv4 recognition input height
 const DET_MAX_SIDE: u32 = 960; // cap the detection input's long side
 const DET_BIN_THRESH: f32 = 0.3; // DBNet probability-map binarization threshold
 
+/// Read an `emission_order.txt` sitting next to a recognizer: `visual` when the recognizer emits
+/// the glyphs left to right (the engine must convert to logical order), `logical` when it already
+/// emits reading order. `None` when the text says neither.
+pub fn parse_emission_order(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "visual" => Some(true),
+        "logical" => Some(false),
+        _ => None,
+    }
+}
+
 /// The writing system a recognizer was trained for. Auto script selection uses it to discard a
 /// recognizer that is confidently reading a script it does not know (see [`select_candidate`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -343,9 +354,12 @@ pub const REC_MODELS: &[(&str, &str, bool, Profile, Script)] = &[
     ),
     // Hebrew — our model. NOT reversed: measured against the shipped weights
     // (`ronylicha/gigapdf-ocr-hebrew`), the recognizer already emits LOGICAL order, so the
-    // visual→logical reversal turned every Hebrew line into visual order (19 of 51 lines of a
-    // real Israeli tax form read better reversed). A model retrained with the visual-order
-    // labels of `tools/train_hebrew.py` needs `true` here.
+    // visual→logical conversion turned every Hebrew line into visual order (19 of 51 lines of a
+    // real Israeli tax form read better reversed). Those weights were trained on images whose
+    // glyph order was already logical, so the model had to learn a whole-line reversal. A model
+    // retrained with `tools/train_hebrew.py` now sees the line as a scan shows it and emits
+    // VISUAL order: it ships an `emission_order.txt` saying so, which `load_models_dir` reads —
+    // otherwise set `true` here.
     ("he", "hebrew", false, Profile::PaddleStd, Script::Hebrew),
     (
         "zh",
@@ -728,7 +742,19 @@ impl OcrEngine {
             let rec = dir.join(subdir).join("model.rten");
             let dict = dir.join(subdir).join("dict.txt");
             if rec.exists() && dict.exists() {
-                e.add_rec_scripted(*name, rec, dict, *rtl, *profile, *script)?;
+                // A recognizer may declare the order it emits next to its weights; the manifest
+                // default only applies when it does not.
+                let declared = std::fs::read_to_string(dir.join(subdir).join("emission_order.txt"))
+                    .ok()
+                    .and_then(|text| parse_emission_order(&text));
+                e.add_rec_scripted(
+                    *name,
+                    rec,
+                    dict,
+                    declared.unwrap_or(*rtl),
+                    *profile,
+                    *script,
+                )?;
             }
         }
         if e.recs.is_empty() {
@@ -1337,6 +1363,14 @@ mod tests {
             decode_visual("12345 :\u{628}\u{644}\u{637}\u{644}\u{627} \u{645}\u{642}\u{631}"),
             "\u{631}\u{642}\u{645} \u{627}\u{644}\u{637}\u{644}\u{628}: 12345"
         );
+    }
+
+    #[test]
+    fn emission_order_marker_selects_the_conversion() {
+        assert_eq!(parse_emission_order("visual\n"), Some(true));
+        assert_eq!(parse_emission_order("  LOGICAL "), Some(false));
+        assert_eq!(parse_emission_order("sideways"), None);
+        assert_eq!(parse_emission_order(""), None);
     }
 
     #[test]

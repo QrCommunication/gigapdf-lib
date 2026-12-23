@@ -73,6 +73,10 @@ right-to-left line — and the line is then reversed as a whole. A plain reversa
 drops from 11.5 % to 8.9 % and from 10.1 % to 7.1 % with the run-aware conversion. Embedded LTR runs (digits, Latin) are handled by the
 BiDi algorithm at training time.
 
+A recognizer may declare the order it emits in an `emission_order.txt` sitting next to its weights
+(`visual` or `logical`); `load_models_dir` reads it and it wins over the manifest default, so a
+retrained model never depends on someone remembering to flip the flag.
+
 **The shipped Hebrew weights are the exception and are flagged `rtl: false`.** Measured against
 `ronylicha/gigapdf-ocr-hebrew` on real Israeli scans, the recognizer already emits **logical**
 order, so the reversal returned visual-order text (19 of 51 lines of a tax form matched the source

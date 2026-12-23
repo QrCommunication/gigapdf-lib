@@ -10,27 +10,26 @@ Charlist convention is aligned EXACTLY with `OcrEngine::load` (crates/ocr-rten/s
     class K+1    = space (the trailing ' ' OcrEngine appends)
 So the model's output dim = len(CHARS) + 2 and the emitted dict = "\n".join(CHARS).
 
-RTL: a CTC model emits glyphs in VISUAL left-to-right order. We train on visual-order labels
-(logical text -> python-bidi get_display -> visual), so at inference the engine reverses the
-Hebrew output back to logical order. Embedded digit/Latin runs are handled by the BiDi algorithm.
+RTL: a CTC model emits glyphs in VISUAL left-to-right order, so we label a line with its visual
+order (logical text -> python-bidi get_display -> visual) and the engine turns that back into
+logical order at inference (`visual_to_logical`, `rtl: true`). The line itself is rendered the
+way a scan shows it — the logical string shaped by a bidi-capable rasteriser — so the recognizer
+only has to learn to read what it sees. Handing the rasteriser the already-visual string made it
+run the bidi algorithm twice and misaligned image and label; `check_hebrew_labels.py` guards
+against that. Embedded digit/Latin runs are handled by the BiDi algorithm.
 
 Usage: python train_hebrew.py --fonts ~/hebrew_fonts --out models/ocr_hebrew \
                               --nlines 60000 --epochs 30 --batch 256
 """
 import argparse, os, random, math
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 
-try:
-    from bidi.algorithm import get_display
-except Exception:
-    raise SystemExit("pip install python-bidi  (required for Hebrew RTL visual ordering)")
+from hebrew_render import REC_H, render_line  # raises if python-bidi is missing
 
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 
-REC_H = 48          # must match OcrEngine REC_H
 TRAIN_W = 320       # fixed training width (right-padded); inference width is dynamic
 DOWNSCALE = 4       # conv width downsampling -> T = W / 4
 
@@ -59,27 +58,6 @@ WORDS = ("של את על לא כל זה הוא היא אני אתה הם אנח�
          "צפון דרום מזרח מערב ימין שמאל מעלה מטה פנים חוץ קרוב רחוק מהר לאט "
          "אדום כחול ירוק צהוב שחור לבן אפור כתום סגול ורוד חום כסף זהב").split()
 ALPHA_SEQ = HEBREW + DIGITS  # pool for random sequences (letter-level coverage)
-
-
-def render_line(text, fonts):
-    """Render a logical Hebrew string to a height-REC_H RGB image in VISUAL order; return (img, visual_text)."""
-    visual = get_display(text)
-    font = ImageFont.truetype(random.choice(fonts), random.randint(28, 40))
-    bb = ImageDraw.Draw(Image.new("RGB", (8, 8))).textbbox((0, 0), visual, font=font)
-    w, h = max(bb[2] - bb[0] + 12, 8), max(bb[3] - bb[1] + 12, 8)
-    img = Image.new("RGB", (w, h), (255, 255, 255))
-    ImageDraw.Draw(img).text((6 - bb[0], 6 - bb[1]), visual, font=font, fill=(0, 0, 0))
-    # scale to height REC_H
-    nw = max(1, round(REC_H * w / h))
-    img = img.resize((nw, REC_H), Image.BILINEAR)
-    # light scan-like augmentation (kept gentle — heavy noise made the small model underfit)
-    if random.random() < 0.35:
-        img = img.rotate(random.uniform(-1.5, 1.5), expand=False, fillcolor=(255, 255, 255))
-    arr = np.asarray(img, dtype=np.float32)
-    if random.random() < 0.35:
-        arr += np.random.normal(0, random.uniform(2, 7), arr.shape)
-    arr = np.clip(arr, 0, 255)
-    return arr, visual
 
 
 def sample_text():
@@ -203,7 +181,17 @@ def main():
     )
     with open(a.out + ".dict.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(CHARS))
-    print(f"exported {onnx_path}  +  {a.out}.dict.txt  ({len(CHARS)} chars)", flush=True)
+    # The recognizer is trained to emit VISUAL order (the glyphs left to right); the engine
+    # converts it back to logical order at inference. Drop this file next to `model.rten` as
+    # `emission_order.txt` so `OcrEngine::load_models_dir` picks the conversion up instead of
+    # relying on the manifest default.
+    with open(a.out + ".emission_order.txt", "w", encoding="utf-8") as f:
+        f.write("visual\n")
+    print(
+        f"exported {onnx_path}  +  {a.out}.dict.txt  ({len(CHARS)} chars)"
+        f"  +  {a.out}.emission_order.txt",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

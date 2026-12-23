@@ -99,6 +99,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   error rate drops from 11.5 % to 8.9 % and from 10.1 % to 7.1 %, word recall from 16.4 % to
   20.9 % and from 26.9 % to 34.3 %.
 
+- **Hebrew training lines are now rendered the way a scan shows them.** The trainer handed the
+  rasteriser the already-visual string, so PIL re-ran the bidi algorithm and the image ended up
+  showing the glyphs in logical order while the label stayed visual — image and label disagreed,
+  and the recognizer had to learn a whole-line reversal instead of reading. The renderer
+  (`crates/ocr-rten/tools/hebrew_render.py`) now draws the logical string with `direction="rtl"`,
+  and `crates/ocr-rten/tools/check_hebrew_labels.py` fails when image and label disagree (it failed
+  5/5 samples before the fix). A retrained model emits visual order and ships an
+  `emission_order.txt` next to its weights, which `load_models_dir` reads; the shipped weights keep
+  `rtl: false`.
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.
