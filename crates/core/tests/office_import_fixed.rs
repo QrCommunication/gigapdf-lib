@@ -178,6 +178,13 @@ fn left_of(pdf: &[u8], needle: &str) -> Option<f64> {
         .map(|(_, _, x, _)| x)
 }
 
+fn left_of_on_page(pdf: &[u8], page: usize, needle: &str) -> Option<f64> {
+    text_elements(pdf)
+        .into_iter()
+        .find(|(p, t, _, _)| *p == page && t.contains(needle))
+        .map(|(_, _, x, _)| x)
+}
+
 // ── the contract ────────────────────────────────────────────────────────────
 
 /// A fixed-layout DOCX has one page per section: every anchored box must land on
@@ -793,5 +800,33 @@ fn odt_page_anchored_background_survives_on_the_second_page() {
         red * 10 >= pixels.len() / 4 * 9,
         "page 2 must carry its red background, red pixels={red}/{}",
         pixels.len() / 4
+    );
+}
+
+/// LibreOffice repeats a merge anchor on the next horizontal print page, one
+/// column before that page's first cell. The overlay carries only the repeated
+/// text and does not widen or renormalise the table.
+#[test]
+fn xlsx_merge_anchor_repeats_at_the_negative_page_offset() {
+    let mut cells = String::new();
+    for c in 0..30 {
+        cells.push_str(&format!(
+            "<c r=\"{}1\" t=\"inlineStr\"><is><t>R{c:02}</t></is></c>",
+            col_letter(c)
+        ));
+    }
+    let sheet = format!(
+        r#"<sheetData><row r="1">{cells}</row></sheetData><mergeCells count="5"><mergeCell ref="J1:M1"/><mergeCell ref="N1:S1"/><mergeCell ref="T1:V1"/><mergeCell ref="W1:AA1"/><mergeCell ref="AB1:AD1"/></mergeCells>"#
+    );
+    let pdf = office_to_pdf_opts(&xlsx_sheet(&sheet), &[], false).expect("xlsx converts");
+    let repeated = left_of_on_page(&pdf, 2, "R09").expect("J1 repeats on page 2");
+    assert!(
+        (repeated - (XLSX_MARGIN_X - XLSX_COL_W + CELL_PAD)).abs() < 2.0,
+        "J1 repeats one column before K, at {repeated}"
+    );
+    let next = left_of_on_page(&pdf, 3, "R19").expect("T1 repeats on page 3");
+    assert!(
+        (next - (XLSX_MARGIN_X - XLSX_COL_W + CELL_PAD)).abs() < 2.0,
+        "T1 repeats one column before U, at {next}"
     );
 }

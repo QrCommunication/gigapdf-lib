@@ -16806,7 +16806,7 @@ fn xlsx_sheet_table_with_images(
 ) -> String {
     use model::CellValue;
 
-    let calculated = xlsx_sheet_model(
+    let sheet = xlsx_sheet_model(
         String::new(),
         xml,
         shared,
@@ -16815,15 +16815,19 @@ fn xlsx_sheet_table_with_images(
         None,
         false,
     );
-    let calculated: BTreeMap<(usize, usize), CellValue> = calculated
+    let calculated: BTreeMap<(usize, usize), CellValue> = sheet
         .rows
-        .into_iter()
+        .iter()
         .enumerate()
         .flat_map(|(r, row)| {
             row.cells
-                .into_iter()
+                .iter()
                 .enumerate()
-                .filter_map(move |(c, cell)| cell.formula.is_some().then_some(((r, c), cell.value)))
+                .filter_map(move |(c, cell)| {
+                    cell.formula
+                        .as_ref()
+                        .map(|_| ((r, c), cell.value.clone()))
+                })
         })
         .collect();
 
@@ -17053,15 +17057,17 @@ fn xlsx_sheet_table_with_images(
     }
     out.push_str("</table>");
     let absolute = xlsx_absolute_drawings_html(drawings, resources);
+    let repeated = xlsx_merge_overlay_html(&sheet, &merges, &widths, c0, default_font);
     let table = sheet_wrap(total_w, content_w, &out);
-    if absolute.is_empty() {
+    if absolute.is_empty() && repeated.is_empty() {
         table
     } else {
         format!(
-            "<div style=\"position:relative;width:{}pt\">{}{}</div>",
+            "<div style=\"position:relative;width:{}pt\">{}{}{}</div>",
             fmt_pt(content_w),
             table,
-            absolute
+            absolute,
+            repeated
         )
     }
 }
@@ -17148,6 +17154,89 @@ fn xlsx_absolute_drawings_html(
             fmt_pt(h),
             inner
         ));
+    }
+    out
+}
+
+/// Repeat merge anchors crossing the left edge of a horizontal print block.
+/// The negative offset keeps the repeated text at its original sheet position;
+/// the table itself is neither widened nor renormalised.
+fn xlsx_merge_overlay_html(
+    sheet: &model::Sheet,
+    merges: &MergeMap,
+    widths: &[f64],
+    block_start: usize,
+    default_font: &str,
+) -> String {
+    let mut out = String::new();
+    if block_start == 0 {
+        return out;
+    }
+    let block_x = widths[..block_start.min(widths.len())].iter().sum::<f64>();
+    for (&(row, col), &(col_span, _)) in &merges.anchors {
+        if col >= block_start || col + col_span <= block_start {
+            continue;
+        }
+        let Some(cell) = sheet
+            .rows
+            .get(row)
+            .and_then(|cells| cells.cells.get(col))
+        else {
+            continue;
+        };
+        let text = match &cell.value {
+            model::CellValue::Text(text) => text.clone(),
+            model::CellValue::Bool(value) => {
+                if *value { "TRUE" } else { "FALSE" }.to_string()
+            }
+            model::CellValue::Number(number) => cell
+                .number_format
+                .as_deref()
+                .and_then(|code| format_cell_number(&number.to_string(), code))
+                .unwrap_or_else(|| number.to_string()),
+            model::CellValue::Empty => continue,
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let anchor_x = widths[..col.min(widths.len())].iter().sum::<f64>();
+        let width = widths[col.min(widths.len())..(col + col_span).min(widths.len())]
+            .iter()
+            .sum::<f64>();
+        let row_top = sheet
+            .rows
+            .iter()
+            .take(row)
+            .map(|line| line.height.unwrap_or(SHEET_DEFAULT_ROW_H))
+            .sum::<f64>();
+        let row_h = sheet
+            .rows
+            .get(row)
+            .and_then(|line| line.height)
+            .unwrap_or(SHEET_DEFAULT_ROW_H);
+        let mut css = format!(
+            "position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;padding:{}pt;white-space:{};line-height:1;overflow:visible;{}",
+            fmt_pt(anchor_x - block_x),
+            fmt_pt(row_top),
+            fmt_pt(width),
+            fmt_pt(row_h),
+            fmt_pt(SHEET_CELL_PADDING),
+            if cell.wrap { "normal" } else { "nowrap" },
+            default_font,
+        );
+        if cell.style.bold {
+            css.push_str("font-weight:bold;");
+        }
+        if cell.style.italic {
+            css.push_str("font-style:italic;");
+        }
+        if cell.style.size_pt > 0.0 {
+            css.push_str(&format!("font-size:{}pt;", fmt_pt(cell.style.size_pt)));
+        }
+        if cell.direction == Some(model::Direction::Rtl) {
+            css.push_str("direction:rtl;");
+        }
+        out.push_str(&format!("<div style=\"{css}\">{}</div>", escaped(&text)));
     }
     out
 }

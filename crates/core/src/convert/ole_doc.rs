@@ -2194,6 +2194,7 @@ mod tests {
             pair(33, fc_clx, lcb_clx); // fcClx
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn fib_textboxes(
             &mut self,
             ccp_text: u32,
