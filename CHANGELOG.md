@@ -27,6 +27,36 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   source better reversed. The entry is now `rtl: false` (a model retrained with the visual-order
   labels of `tools/train_hebrew.py` needs `true` again).
 
+- **`toXlsx()` / `toOds()` no longer lose text when the workbook is rendered.**
+  The synthesized sheets kept the engine's text but laid it out in a way a suite
+  clips: a cell that does not wrap spills past its column and is cut at the
+  sheet edge (on the *left* for right-to-left text), a row that pins its height
+  cuts the lines its text needs, and a sheet wider than the page is sliced so
+  that a merged cell straddling a slice boundary is dropped entirely. Every
+  synthesized cell now wraps, no row pins a height, a flowing row spans the
+  sheet width, the columns get widths that fit the page and never break a word,
+  and a sheet wider than the page asks the suite to scale its print range to
+  one page wide. Measured after a LibreOffice render, against the engine's own
+  text extraction — words / characters, before → after:
+
+  | document | XLSX | ODS |
+  |---|---|---|
+  | teum-mass (Hebrew form) | 41,1 % / 49,5 % → **84,1 % / 99,4 %** | 53,7 % / 63,8 % → **84,6 % / 99,8 %** |
+  | bulletin de paie | 41,7 % / 61,8 % → **73,0 % / 100,0 %** | 54,2 % / 84,8 % → **72,2 % / 99,5 %** |
+  | dossier d'inscription | 52,3 % / 53,7 % → **99,7 % / 100,0 %** | 52,6 % / 58,4 % → **99,5 % / 100,0 %** |
+  | pitch-deck | 97,2 % / 97,0 % → **100,0 % / 100,0 %** | 96,6 % / 97,5 % → **100,0 % / 100,0 %** |
+
+  The words the bench still counts as lost are re-tokenised, not missing: two
+  adjacent cells are drawn with no gap, so the text read back from the render
+  holds `513637595תחילת` where the source had two words. Searched for as
+  substrings of the rendered sheet, every word of the source is present except
+  the few the source extraction itself glues across runs (`זיכוי4000000`,
+  `121110`, `ltablissement`…), which the sheet keeps as separate words, and the
+  5 characters spelling `image` on teum-mass — the placeholder the text
+  extraction prints for a picture, which every other export format omits too
+  (the picture itself ships in the workbook as a drawing). Native
+  `Block::Sheet` content (an imported workbook) keeps its own layout.
+
 ### Performance
 
 - Publish `ocr-rten-v2`, built with speed optimization and RTen model-file support.

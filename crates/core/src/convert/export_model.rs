@@ -3258,7 +3258,13 @@ fn xlsx_drawing_anchor_xml(image: &XlsxImage, relationship: usize, id: usize) ->
 pub fn xlsx_from_model(doc: &Document) -> Vec<u8> {
     let mut sheets = collect_sheets(doc);
     if sheets.is_empty() {
-        sheets = sheets_from_pages(doc);
+        sheets = synthesize_sheets(doc)
+            .into_iter()
+            .map(|(mut sheet, prose_rows)| {
+                lay_out_sheet_for_render(&mut sheet, &prose_rows);
+                sheet
+            })
+            .collect();
     }
     let mut zip = ZipWriter::new();
 
@@ -4158,10 +4164,22 @@ fn xlsx_sheet_from_model(sheet: &Sheet, styler: &mut XlsxStyler) -> (String, Vec
     };
 
     let cols = xlsx_cols_xml(&sheet.col_widths);
+    // Print setup for a sheet wider than the page: `<sheetPr>` opens the
+    // worksheet (CT_Worksheet child order) and carries the `fitToPage` switch;
+    // `<pageSetup>` closes it, after `<hyperlinks>`. Both are emitted only for
+    // such a sheet, so a narrow one stays byte-identical to before.
+    let (sheet_pr, page_setup) = if sheet_is_wider_than_a_page(sheet) {
+        (
+            "<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>",
+            "<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>",
+        )
+    } else {
+        ("", "")
+    };
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"{r_ns}>\
-{sheet_views}{cols}<sheetData>{data}</sheetData>{merges}{hyperlinks}</worksheet>"
+{sheet_pr}{sheet_views}{cols}<sheetData>{data}</sheetData>{merges}{hyperlinks}{page_setup}</worksheet>"
     );
     (xml, ext_targets)
 }
@@ -6257,7 +6275,13 @@ pub fn ods_from_model(doc: &Document) -> Vec<u8> {
     // spreadsheet targets carry the full document text for any source format.
     let mut sheets = collect_sheets(doc);
     if sheets.is_empty() {
-        sheets = sheets_from_pages(doc);
+        sheets = synthesize_sheets(doc)
+            .into_iter()
+            .map(|(mut sheet, prose_rows)| {
+                lay_out_sheet_for_render(&mut sheet, &prose_rows);
+                sheet
+            })
+            .collect();
     }
     let images_by_sheet = xlsx_images_by_sheet(doc, sheets.len().max(1));
     let mut zip = ZipWriter::new();
@@ -6272,6 +6296,13 @@ pub fn ods_from_model(doc: &Document) -> Vec<u8> {
         body.push_str(
             "<table:table table:name=\"Sheet1\"><table:table-row><table:table-cell/></table:table-row></table:table>",
         );
+    }
+    // A sheet wider than the page needs the print range scaled to one page
+    // width (see [`sheet_is_wider_than_a_page`]); the table style that carries
+    // the master page is declared once, for the whole workbook.
+    let fit_wide_sheets = sheets.iter().any(sheet_is_wider_than_a_page);
+    if fit_wide_sheets {
+        styler.cell_styles.push_str(ODS_FIT_TABLE_STYLE);
     }
     for (index, sheet) in sheets.iter().enumerate() {
         body.push_str(&ods_sheet_from_model(
@@ -6288,7 +6319,7 @@ pub fn ods_from_model(doc: &Document) -> Vec<u8> {
     );
     zip.add_deflated(
         "styles.xml",
-        ods_styles_xml(&odf_default_lang_styles(&doc.meta)).as_bytes(),
+        ods_styles_xml(&odf_default_lang_styles(&doc.meta), fit_wide_sheets).as_bytes(),
     );
     zip.add_deflated("meta.xml", odf_meta_xml(&doc.meta).as_bytes());
     // Frozen panes live in settings.xml (ODF stores split/freeze view state
@@ -6372,20 +6403,47 @@ xmlns:config=\"urn:oasis:names:tc:opendocument:xmlns:config:1.0\" office:version
 
 /// ODS `styles.xml`: an otherwise-empty `office:document-styles`, optionally
 /// carrying the document default-language `style:default-style` (ISO 26300
-/// §16.2). The `style:` namespace is declared only when the block is present.
-fn ods_styles_xml(default_styles: &str) -> String {
-    let style_ns = if default_styles.is_empty() {
+/// §16.2) and, when `print_fit` is set, the page layout that scales a wide
+/// sheet's print range to one page width. The `style:` namespace is declared
+/// only when one of the two is present.
+fn ods_styles_xml(default_styles: &str, print_fit: bool) -> String {
+    let style_ns = if default_styles.is_empty() && !print_fit {
         ""
     } else {
         " xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" \
 xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\""
     };
+    // `office:automatic-styles` then `office:master-styles` (ISO 26300 §3.3
+    // child order), declared only when a sheet needs the one-page-wide print
+    // range; a workbook that fits the page keeps the styles part it had.
+    let print = if print_fit {
+        format!(
+            "<office:automatic-styles>{ODS_FIT_PAGE_LAYOUT}</office:automatic-styles>\
+<office:master-styles>{ODS_FIT_MASTER_PAGE}</office:master-styles>"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
 <office:document-styles xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\"{style_ns} \
-office:version=\"1.3\">{default_styles}</office:document-styles>"
+office:version=\"1.3\">{default_styles}{print}</office:document-styles>"
     )
 }
+
+/// The ODF page layout that scales a print range to **one page wide**
+/// (`style:scale-to-X`, ISO 26300 §20.329), and the master page that uses it.
+/// Referenced by [`ODS_FIT_TABLE_STYLE`] from `content.xml`.
+const ODS_FIT_PAGE_LAYOUT: &str = "<style:page-layout style:name=\"pmFit\">\
+<style:page-layout-properties style:scale-to-X=\"1\" style:print-orientation=\"landscape\"/>\
+</style:page-layout>";
+
+const ODS_FIT_MASTER_PAGE: &str =
+    "<style:master-page style:name=\"mpFit\" style:page-layout-name=\"pmFit\"/>";
+
+/// The `table:table` style binding a wide sheet to [`ODS_FIT_MASTER_PAGE`].
+const ODS_FIT_TABLE_STYLE: &str = "<style:style style:name=\"taFit\" style:family=\"table\" \
+style:master-page-name=\"mpFit\"/>";
 
 /// Serialize a [`Document`]'s slides to an OpenDocument Presentation (`.odp`):
 /// one `<draw:page>` per slide, each placeholder/shape a positioned frame.
@@ -7904,6 +7962,11 @@ fn ods_sheet_from_model(
 ) -> String {
     let mut nm = String::new();
     esc(&sheet.name, &mut nm);
+    let style_attr = if sheet_is_wider_than_a_page(sheet) {
+        " table:style-name=\"taFit\""
+    } else {
+        ""
+    };
     let slots = ods_merge_slots(sheet);
     let mut rows = String::new();
     for (r, row) in sheet.rows.iter().enumerate() {
@@ -7964,7 +8027,7 @@ fn ods_sheet_from_model(
         col_defs.push_str("<table:table-column/>");
     }
 
-    format!("<table:table table:name=\"{nm}\">{col_defs}{rows}</table:table>")
+    format!("<table:table table:name=\"{nm}\"{style_attr}>{col_defs}{rows}</table:table>")
 }
 
 /// One ODS data cell. `span` is `Some((rows, cols))` when this cell anchors a
@@ -8560,6 +8623,10 @@ fn collect_sheets_block(block: &Block, out: &mut Vec<Sheet>) {
 /// the model carries no native `Block::Sheet` content (a reconstructed PDF, a
 /// Word/HTML import…).
 ///
+/// The sheets carry the document's text and structure; the writers lay them out
+/// for rendering with [`lay_out_sheet_for_render`] (CSV, which has no rendering,
+/// takes them as they are).
+///
 /// Typed [`Table`]s become real rows and cells (column spans preserved as
 /// merges, header rows bold, cell shading kept as fills), and prose — headings,
 /// paragraphs, list items, block quotes, code lines — becomes single-cell rows
@@ -8571,6 +8638,17 @@ fn collect_sheets_block(block: &Block, out: &mut Vec<Sheet>) {
 /// drawings anchored to the corresponding worksheet; vector shapes have no cell
 /// representation and are skipped on the spreadsheet path.
 fn sheets_from_pages(doc: &Document) -> Vec<Sheet> {
+    synthesize_sheets(doc)
+        .into_iter()
+        .map(|(sheet, _)| sheet)
+        .collect()
+}
+
+/// [`sheets_from_pages`] with, for each sheet, the indices of the rows that
+/// carry one flowing block (heading, paragraph, list item, code line) instead
+/// of table cells — the spreadsheet writers need them to lay those rows out as
+/// full-width lines (see [`lay_out_sheet_for_render`]).
+fn synthesize_sheets(doc: &Document) -> Vec<(Sheet, Vec<usize>)> {
     let mut out = Vec::new();
     let mut page_no = 0usize;
     for section in &doc.sections {
@@ -8580,28 +8658,201 @@ fn sheets_from_pages(doc: &Document) -> Vec<Sheet> {
                 name: format!("Page {page_no}"),
                 ..Sheet::default()
             };
+            let mut prose_rows = Vec::new();
             if let Some(header) = &section.header {
                 for block in header {
-                    sheet_rows_from_block(block, &mut sheet);
+                    sheet_rows_from_block(block, &mut sheet, &mut prose_rows);
                 }
             }
             for block in &page.blocks {
-                sheet_rows_from_block(block, &mut sheet);
+                sheet_rows_from_block(block, &mut sheet, &mut prose_rows);
             }
             if let Some(footer) = &section.footer {
                 for block in footer {
-                    sheet_rows_from_block(block, &mut sheet);
+                    sheet_rows_from_block(block, &mut sheet, &mut prose_rows);
                 }
             }
-            out.push(sheet);
+            out.push((sheet, prose_rows));
         }
     }
     out
 }
 
+/// The printable width of an A4 portrait sheet with 2 cm margins, in points —
+/// the budget [`lay_out_sheet_for_render`] shares between the columns.
+const SHEET_RENDER_WIDTH_PT: f64 = 480.0;
+
+/// The narrowest a column may become, in points.
+const SHEET_MIN_COL_PT: f64 = 42.0;
+
+/// The widest a column is asked to become, in points: text wraps, so a column
+/// never needs more than half a page to stay readable, and the cap keeps one
+/// very long cell from starving its neighbours.
+const SHEET_MAX_COL_PT: f64 = 240.0;
+
+/// The average advance of one 11 pt glyph, in points — the unit the column
+/// widths are estimated in (a 12 pt bold run needs proportionally more).
+const SHEET_CHAR_PT: f64 = 6.2;
+
+/// The widest a column is stretched to keep a single token unbroken, in
+/// points — past it a very long token (a URL, a hash) may still be broken
+/// across two lines rather than own the whole page.
+const SHEET_TOKEN_MAX_PT: f64 = 180.0;
+
+/// Whether a sheet is wider than one printed page — the signal that the
+/// writers must ask the suite to scale the print range to a single page width.
+///
+/// A sheet wider than the page is cut into page-wide slices, and a merged cell
+/// (a wide table header, a full-width flowing row) that straddles a slice
+/// boundary is **dropped** by the suite: the reader never sees its text. Fitting
+/// the print range to one page wide removes the slices altogether, so nothing
+/// can be cut — the sheet simply prints smaller. The on-screen layout is
+/// untouched: this is a print setting, not a layout change.
+fn sheet_is_wider_than_a_page(sheet: &Sheet) -> bool {
+    sheet.col_widths.iter().sum::<f64>() > SHEET_RENDER_WIDTH_PT
+}
+
+/// Lay a **synthesized** sheet out so that no suite can lose a character when
+/// it renders the workbook.
+///
+/// A spreadsheet cell that does not wrap spills past its column: the reader
+/// only sees what fits between the cell and the sheet edge (a right-to-left
+/// cell is cut on the *left*), and a row that pins its height cuts the lines
+/// its text would have wrapped onto. Both are silent losses — the file holds
+/// the text, the rendered document does not. So:
+///
+/// * every non-empty cell wraps and no row pins a height, which lets the suite
+///   grow the row to whatever the wrapped text needs;
+/// * a flowing row (heading, paragraph, list item, code line — `prose_rows`)
+///   is merged across the whole sheet width, so a paragraph reads as a line
+///   instead of a narrow column;
+/// * the columns get explicit widths that fit the printable page, shared in
+///   proportion to their content, each one at least wide enough for the widest
+///   number it holds (a number that does not fit is drawn as `###`).
+///
+/// Native [`BlockKind::Sheet`] content keeps its own layout: this runs only on
+/// the per-page synthesis of a document that carries no spreadsheet of its own.
+fn lay_out_sheet_for_render(sheet: &mut Sheet, prose_rows: &[usize]) {
+    let ncols = sheet
+        .rows
+        .iter()
+        .map(|row| row.cells.len())
+        .max()
+        .unwrap_or(0);
+    if ncols == 0 {
+        return;
+    }
+    if ncols > 1 {
+        for &r in prose_rows {
+            let Some(row) = sheet.rows.get_mut(r) else {
+                continue;
+            };
+            if row.cells.len() != 1 {
+                continue;
+            }
+            row.cells.resize(ncols, SheetCell::default());
+            sheet.merges.push(MergeRange {
+                r0: r,
+                c0: 0,
+                r1: r,
+                c1: ncols - 1,
+            });
+        }
+    }
+    for row in &mut sheet.rows {
+        row.height = None;
+        for cell in &mut row.cells {
+            if cell.value != CellValue::Empty {
+                cell.wrap = true;
+            }
+        }
+    }
+    sheet.col_widths = render_column_widths(sheet, prose_rows);
+}
+
+/// The per-column widths [`lay_out_sheet_for_render`] assigns: a floor wide
+/// enough for the widest number each column holds, then the rest of the
+/// printable width shared in proportion to the text the columns carry.
+///
+/// A grid whose floors already exceed the page keeps them — the sheet then
+/// paginates sideways, which is a layout cost, never a loss.
+fn render_column_widths(sheet: &Sheet, prose_rows: &[usize]) -> Vec<f64> {
+    let ncols = sheet
+        .rows
+        .iter()
+        .map(|row| row.cells.len())
+        .max()
+        .unwrap_or(0);
+    let mut floor = vec![SHEET_MIN_COL_PT; ncols];
+    let mut want = vec![0.0f64; ncols];
+    let mut token = vec![0.0f64; ncols];
+    let mut flowing = vec![false; sheet.rows.len()];
+    for &r in prose_rows {
+        if let Some(slot) = flowing.get_mut(r) {
+            *slot = true;
+        }
+    }
+    for (index, row) in sheet.rows.iter().enumerate() {
+        // A flowing row spans every column, so it says nothing about any one.
+        if flowing[index] {
+            continue;
+        }
+        for (c, cell) in row.cells.iter().enumerate() {
+            let scale = run_size(&cell.style) / DEFAULT_SIZE_PT;
+            match &cell.value {
+                CellValue::Text(text) => {
+                    // The widest unbreakable token: a column narrower than it
+                    // forces the suite to break the word across two lines, and
+                    // a word split in two is a word lost for anything that reads
+                    // the rendered sheet back (a search, an index, a diff).
+                    for word in text.split_whitespace() {
+                        let width = word.chars().count() as f64 * SHEET_CHAR_PT * scale;
+                        token[c] = token[c].max(width);
+                    }
+                    let width = text.chars().count() as f64 * SHEET_CHAR_PT * scale;
+                    want[c] = want[c].max(width.min(SHEET_MAX_COL_PT));
+                }
+                CellValue::Number(_) | CellValue::Bool(_) => {
+                    // A number never wraps: too narrow a column shows `###`. Its
+                    // formatted rendering (a date, a currency) is wider than the
+                    // stored digits, hence the floor above the measured length.
+                    let width = (cell_display_len(&cell.value) as f64).max(10.0)
+                        * SHEET_CHAR_PT
+                        * scale;
+                    floor[c] = floor[c].max(width);
+                    token[c] = token[c].max(width);
+                }
+                CellValue::Empty => {}
+            }
+        }
+    }
+    // Never break a word: the floor is the widest token the column holds,
+    // within a cap that keeps one very long token (a URL) from owning the page.
+    for c in 0..ncols {
+        floor[c] = floor[c].max(token[c].min(SHEET_TOKEN_MAX_PT));
+    }
+    let floors: f64 = floor.iter().sum();
+    if floors >= SHEET_RENDER_WIDTH_PT {
+        return floor;
+    }
+    let budget = SHEET_RENDER_WIDTH_PT - floors;
+    let extra: Vec<f64> = (0..ncols).map(|c| (want[c] - floor[c]).max(0.0)).collect();
+    let total: f64 = extra.iter().sum();
+    if total <= 0.0 {
+        let share = budget / ncols as f64;
+        return floor.iter().map(|f| f + share).collect();
+    }
+    floor
+        .iter()
+        .zip(extra)
+        .map(|(f, e)| f + budget * e / total)
+        .collect()
+}
+
 /// Append `block`'s spreadsheet representation to `sheet` (see
-/// [`sheets_from_pages`] for the mapping rules).
-fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet) {
+/// [`sheets_from_pages`] for the mapping rules); the index of every row that
+/// carries one flowing block is pushed to `prose_rows`.
+fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet, prose_rows: &mut Vec<usize>) {
     match &block.kind {
         BlockKind::Table(t) => {
             for row in &t.rows {
@@ -8655,8 +8906,12 @@ fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet) {
                 });
             }
         }
-        BlockKind::Paragraph(p) => push_sheet_text_row(sheet, para_plain_text(p), false),
-        BlockKind::Heading(h) => push_sheet_text_row(sheet, para_plain_text(&h.para), true),
+        BlockKind::Paragraph(p) => {
+            push_sheet_text_row(sheet, para_plain_text(p), false, prose_rows)
+        }
+        BlockKind::Heading(h) => {
+            push_sheet_text_row(sheet, para_plain_text(&h.para), true, prose_rows)
+        }
         BlockKind::List(list) => {
             let mut n = list.start.max(1);
             for item in &list.items {
@@ -8674,7 +8929,7 @@ fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet) {
                     .collect::<Vec<_>>()
                     .join(" ");
                 if !text.is_empty() {
-                    push_sheet_text_row(sheet, format!("{marker}{text}"), false);
+                    push_sheet_text_row(sheet, format!("{marker}{text}"), false, prose_rows);
                 }
                 n += 1;
             }
@@ -8682,18 +8937,18 @@ fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet) {
         BlockKind::CodeBlock(code) => {
             for line in code.code.lines() {
                 if !line.trim().is_empty() {
-                    push_sheet_text_row(sheet, line.to_string(), false);
+                    push_sheet_text_row(sheet, line.to_string(), false, prose_rows);
                 }
             }
         }
         BlockKind::TextBox(tb) => {
             for b in &tb.blocks {
-                sheet_rows_from_block(b, sheet);
+                sheet_rows_from_block(b, sheet, prose_rows);
             }
         }
         BlockKind::Blockquote(bq) => {
             for b in &bq.blocks {
-                sheet_rows_from_block(b, sheet);
+                sheet_rows_from_block(b, sheet, prose_rows);
             }
         }
         // Native sheets are handled by `collect_sheets` (this fallback only
@@ -8708,10 +8963,10 @@ fn sheet_rows_from_block(block: &Block, sheet: &mut Sheet) {
         BlockKind::Slide(sb) => {
             for slide in &sb.slides {
                 for ph in &slide.placeholders {
-                    sheet_rows_from_block(&ph.block, sheet);
+                    sheet_rows_from_block(&ph.block, sheet, prose_rows);
                 }
                 for shape in &slide.shapes {
-                    sheet_rows_from_block(shape, sheet);
+                    sheet_rows_from_block(shape, sheet, prose_rows);
                 }
             }
         }
@@ -8922,7 +9177,7 @@ fn normalize_grouped_number(s: &str) -> Option<(String, bool, usize)> {
 }
 
 /// Append a single-cell text row (skipping empty text); `bold` marks headings.
-fn push_sheet_text_row(sheet: &mut Sheet, text: String, bold: bool) {
+fn push_sheet_text_row(sheet: &mut Sheet, text: String, bold: bool, prose_rows: &mut Vec<usize>) {
     if text.trim().is_empty() {
         return;
     }
@@ -8931,6 +9186,7 @@ fn push_sheet_text_row(sheet: &mut Sheet, text: String, bold: bool) {
         ..SheetCell::default()
     };
     cell.style.bold = bold;
+    prose_rows.push(sheet.rows.len());
     sheet.rows.push(SheetRow {
         cells: vec![cell],
         height: None,
@@ -9276,6 +9532,17 @@ impl TableCols for Table {
     fn with_cols(mut self, cols: usize) -> Self {
         self.col_widths.resize(cols, 0.0);
         self
+    }
+}
+
+/// The rendered length of a cell value, in characters — [`cell_display`]'
+/// measure without building the string.
+fn cell_display_len(v: &CellValue) -> usize {
+    match v {
+        CellValue::Empty => 0,
+        CellValue::Text(t) => t.chars().count(),
+        CellValue::Number(n) => num(*n).chars().count(),
+        CellValue::Bool(b) => if *b { 4 } else { 5 },
     }
 }
 
@@ -10318,7 +10585,7 @@ fn has_prose_outside_tables(doc: &Document) -> bool {
                 }),
                 _ => {
                     let mut sheet = Sheet::default();
-                    sheet_rows_from_block(block, &mut sheet);
+                    sheet_rows_from_block(block, &mut sheet, &mut Vec::new());
                     sheet.rows.iter().any(|row| {
                         row.cells
                             .iter()
@@ -10337,7 +10604,7 @@ fn block_has_prose(block: &Block) -> bool {
         BlockKind::Blockquote(bq) => bq.blocks.iter().any(block_has_prose),
         _ => {
             let mut sheet = Sheet::default();
-            sheet_rows_from_block(block, &mut sheet);
+            sheet_rows_from_block(block, &mut sheet, &mut Vec::new());
             sheet.rows.iter().any(|row| {
                 row.cells
                     .iter()
@@ -12862,6 +13129,310 @@ mod tests {
             assert!(content.contains(probe), "ods carries {probe:?}");
         }
         assert!(content.contains("Page 1"), "per-page table name");
+    }
+
+    /// A one-page PDF whose lines are far wider than a spreadsheet's default
+    /// column: a long heading, a long paragraph, and a two-column table whose
+    /// cells carry long labels. Nothing in it may be lost by the workbook.
+    fn wide_text_pdf() -> Vec<u8> {
+        use crate::convert::build::{PdfBuilder, StdFont};
+        let mut b = PdfBuilder::new();
+        let page = b.add_page(612.0, 792.0);
+        b.text(
+            page,
+            72.0,
+            72.0,
+            18.0,
+            "A heading long enough to overflow a default spreadsheet column",
+            StdFont::HelveticaBold,
+            [0.0; 3],
+        );
+        b.text(
+            page,
+            72.0,
+            120.0,
+            11.0,
+            "The quick brown fox jumps over the lazy dog and keeps running far past the \
+             right edge of a default spreadsheet column so that no glyph may be clipped.",
+            StdFont::Helvetica,
+            [0.0; 3],
+        );
+        for (index, (left, right)) in [
+            ("First row label", "First row value"),
+            ("Second row label", "Second row value"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let y = 180.0 + index as f64 * 24.0;
+            b.text(page, 72.0, y, 11.0, left, StdFont::Helvetica, [0.0; 3]);
+            b.text(page, 300.0, y, 11.0, right, StdFont::Helvetica, [0.0; 3]);
+        }
+        b.finish()
+    }
+
+    /// The words of a text, normalised the way the no-loss bench does (split on
+    /// whitespace, keep alphanumerics, lower-case).
+    fn bench_words(text: &str) -> Vec<String> {
+        text.split_whitespace()
+            .map(|word| {
+                word.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect::<String>()
+            })
+            .filter(|word| !word.is_empty())
+            .collect()
+    }
+
+    /// Every text piece of an XLSX worksheet part (`<t>` of inline/shared
+    /// strings and `<v>` of value cells), XML-unescaped.
+    fn xlsx_cell_texts(sheet_xml: &str) -> String {
+        let mut out = String::new();
+        for piece in xml_text_pieces(sheet_xml, "<t", "</t>")
+            .into_iter()
+            .chain(xml_text_pieces(sheet_xml, "<v>", "</v>"))
+        {
+            out.push_str(&piece);
+            out.push(' ');
+        }
+        out
+    }
+
+    /// The character data between an opening tag starting with `open` and
+    /// `close`, unescaped.
+    fn xml_text_pieces(xml: &str, open: &str, close: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = xml;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len()..];
+            let Some(gt) = after.find('>') else { break };
+            let body = &after[gt + 1..];
+            let Some(end) = body.find(close) else { break };
+            out.push(
+                body[..end]
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&amp;", "&"),
+            );
+            rest = &body[end + close.len()..];
+        }
+        out
+    }
+
+    /// The `s="N"` style indices the worksheet's cells reference.
+    fn used_style_indices(sheet_xml: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        for piece in sheet_xml.split("<c ").skip(1) {
+            let head = &piece[..piece.find('>').unwrap_or(piece.len())];
+            if let Some(pos) = head.find(" s=\"") {
+                let digits: String = head[pos + 4..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(index) = digits.parse::<usize>() {
+                    out.push(index);
+                }
+            }
+        }
+        out
+    }
+
+    /// The `<xf>` records of `cellXfs`, in index order.
+    fn cell_xfs(styles_xml: &str) -> Vec<String> {
+        let Some(start) = styles_xml.find("<cellXfs") else {
+            return Vec::new();
+        };
+        let body = &styles_xml[start..];
+        let body = &body[body.find('>').unwrap_or(0) + 1..];
+        let end = body.find("</cellXfs>").unwrap_or(body.len());
+        body[..end]
+            .split("<xf")
+            .skip(1)
+            .map(|xf| xf[..xf.find("</xf>").unwrap_or(xf.len())].to_string())
+            .collect()
+    }
+
+    /// **No word lost.** A workbook built from a PDF must hold every word the
+    /// engine decodes from that PDF, and must lay its cells out so that no
+    /// suite can clip a character when it renders them: a cell that does not
+    /// wrap spills past its column and is cut at the sheet edge (a right-to-left
+    /// cell is cut on the left), and a row that pins its height cuts the lines
+    /// its wrapped text needs.
+    #[test]
+    fn xlsx_from_pdf_keeps_every_word_and_cannot_clip_a_cell() {
+        let pdf = wide_text_pdf();
+        let doc = crate::Document::open(&pdf).expect("valid PDF");
+        let reference = doc.to_text();
+        let bytes = doc.to_xlsx();
+        let sheet = String::from_utf8(entry(&bytes, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+        let styles = String::from_utf8(entry(&bytes, "xl/styles.xml").unwrap()).unwrap();
+
+        let cells = xlsx_cell_texts(&sheet);
+        let mut have = bench_words(&cells);
+        have.sort();
+        for word in bench_words(&reference) {
+            let at = have.binary_search(&word).unwrap_or_else(|e| e);
+            assert!(
+                at < have.len() && have[at] == word,
+                "word {word:?} of the source is missing from the workbook: {cells:?}"
+            );
+            have.remove(at);
+        }
+
+        assert!(
+            !sheet.contains("customHeight"),
+            "a pinned row height cuts wrapped text: {sheet}"
+        );
+        let xfs = cell_xfs(&styles);
+        for index in used_style_indices(&sheet) {
+            let xf = xfs
+                .get(index)
+                .unwrap_or_else(|| panic!("style {index} missing from cellXfs: {styles}"));
+            assert!(
+                xf.contains("wrapText=\"1\""),
+                "cell style {index} does not wrap, so its text is clipped at the column \
+                 edge when rendered: {xf}"
+            );
+        }
+        assert!(
+            sheet.contains("<cols>"),
+            "columns keep the suite default width, so wrapped text is unreadably narrow: {sheet}"
+        );
+    }
+
+    /// The ODS twin of
+    /// [`xlsx_from_pdf_keeps_every_word_and_cannot_clip_a_cell`].
+    #[test]
+    fn ods_from_pdf_keeps_every_word_and_cannot_clip_a_cell() {
+        let pdf = wide_text_pdf();
+        let doc = crate::Document::open(&pdf).expect("valid PDF");
+        let reference = doc.to_text();
+        let bytes = doc.to_ods();
+        let content = String::from_utf8(entry(&bytes, "content.xml").unwrap()).unwrap();
+
+        let cells = xml_text_pieces(&content, "<text:p", "</text:p>").join(" ");
+        let mut have = bench_words(&cells);
+        have.sort();
+        for word in bench_words(&reference) {
+            let at = have.binary_search(&word).unwrap_or_else(|e| e);
+            assert!(
+                at < have.len() && have[at] == word,
+                "word {word:?} of the source is missing from the workbook: {cells:?}"
+            );
+            have.remove(at);
+        }
+
+        assert!(
+            !content.contains("style:use-optimal-row-height=\"false\""),
+            "a pinned row height cuts wrapped text: {content}"
+        );
+        // Every `<table:table-cell>` that carries text must reference a cell
+        // style that wraps; the default (no style) does not.
+        for cell in content.split("<table:table-cell").skip(1) {
+            let head = &cell[..cell.find('>').unwrap_or(cell.len())];
+            let carries_text = cell
+                .find("</table:table-cell>")
+                .map(|end| cell[..end].contains("<text:p"))
+                .unwrap_or(false);
+            if !carries_text {
+                continue;
+            }
+            let name = head
+                .split("table:style-name=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or_else(|| panic!("text cell without a wrapping style: {head}"));
+            let style = content
+                .split(&format!("style:name=\"{name}\""))
+                .nth(1)
+                .and_then(|rest| rest.split("</style:style>").next())
+                .unwrap_or_else(|| panic!("style {name} not declared"));
+            assert!(
+                style.contains("fo:wrap-option=\"wrap\""),
+                "cell style {name} does not wrap, so its text is clipped at the column edge: {style}"
+            );
+        }
+    }
+
+    /// A 31-column sheet — far wider than a printed A4 page — whose single row
+    /// is one merged range across the whole width.
+    fn wide_sheet() -> Sheet {
+        Sheet {
+            name: "Wide".to_string(),
+            rows: vec![SheetRow {
+                cells: (0..31)
+                    .map(|c| SheetCell {
+                        value: CellValue::Text(format!("column {c}")),
+                        wrap: true,
+                        ..SheetCell::default()
+                    })
+                    .collect(),
+                height: None,
+            }],
+            merges: vec![MergeRange {
+                r0: 0,
+                c0: 0,
+                r1: 0,
+                c1: 30,
+            }],
+            col_widths: vec![42.0; 31],
+            ..Sheet::default()
+        }
+    }
+
+    /// **No word lost, part 2.** A sheet wider than the printed page is cut
+    /// into page-wide slices, and a merged cell that straddles a slice boundary
+    /// is *dropped* by the suite — a wide table header or a full-width flowing
+    /// row simply vanishes from the rendered document. Both writers must
+    /// therefore ask the suite to scale the print range to one page wide, and
+    /// must leave a sheet that already fits the page alone.
+    #[test]
+    fn a_sheet_wider_than_a_page_prints_on_one_page_width() {
+        let wide = wide_sheet();
+        assert!(sheet_is_wider_than_a_page(&wide), "31 × 42 pt > one page");
+        let narrow = Sheet {
+            col_widths: vec![200.0, 200.0],
+            ..Sheet::default()
+        };
+        assert!(!sheet_is_wider_than_a_page(&narrow), "400 pt fits a page");
+
+        let mut styler = XlsxStyler::new();
+        let (xml, _) = xlsx_sheet_from_model(&wide, &mut styler);
+        assert!(
+            xml.contains("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>"),
+            "the worksheet must switch fit-to-page on: {xml}"
+        );
+        assert!(
+            xml.contains("<pageSetup") && xml.contains("fitToWidth=\"1\""),
+            "the print range must be scaled to one page wide: {xml}"
+        );
+
+        let mut narrow_styler = XlsxStyler::new();
+        let (narrow_xml, _) = xlsx_sheet_from_model(&narrow, &mut narrow_styler);
+        assert!(
+            !narrow_xml.contains("fitToPage") && !narrow_xml.contains("<pageSetup"),
+            "a sheet that fits the page keeps the layout it had: {narrow_xml}"
+        );
+
+        let mut ods_styler = OdsStyler::default();
+        let table = ods_sheet_from_model(&wide, &mut ods_styler, &[], 0);
+        assert!(
+            table.contains("table:style-name=\"taFit\""),
+            "a wide table must bind the one-page-wide master page: {table}"
+        );
+        let styles = ods_styles_xml("", true);
+        assert!(
+            styles.contains("style:scale-to-X=\"1\"")
+                && styles.contains("style:master-page style:name=\"mpFit\""),
+            "the styles part must declare the scaled page layout: {styles}"
+        );
+        assert!(
+            !ods_styles_xml("", false).contains("scale-to-X"),
+            "a workbook that fits the page declares no print scaling"
+        );
     }
 
     /// A one-row spreadsheet `Document` whose cells carry the given values and
