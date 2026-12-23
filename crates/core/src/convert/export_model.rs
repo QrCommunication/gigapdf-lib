@@ -9229,7 +9229,7 @@ fn cell_border(cell: &Cell, table: &crate::model::BorderStyle) -> Option<crate::
         }
         return None;
     }
-    (table.width > 0.0).then(|| crate::model::BorderStyle {
+    (table.width > 0.0).then_some(crate::model::BorderStyle {
         width: table.width,
         color: table.color,
     })

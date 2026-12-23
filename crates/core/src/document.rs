@@ -19867,9 +19867,9 @@ impl Document {
                         .map(|o| self.resolve(o))
                         .and_then(|o| match o {
                             Object::String(bytes, _) => {
-                                Some(crate::font::decode_pdf_text(&bytes))
+                                Some(crate::font::decode_pdf_text(bytes))
                             }
-                            Object::Name(name) => Some(String::from_utf8_lossy(&name).into_owned()),
+                            Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
                             _ => None,
                         })
                         .unwrap_or_default();

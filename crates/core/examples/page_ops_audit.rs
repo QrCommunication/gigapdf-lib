@@ -127,7 +127,9 @@ fn merge(out: &str, inputs: &[String], ranges: &[Option<Vec<u32>>]) {
         let raw = read(path);
         let src = Document::open(&raw).expect("open source");
         let range = ranges.get(i).cloned().flatten();
-        let (bytes, part_pages, position_of): (Vec<u8>, u32, Box<dyn Fn(u32) -> Option<u32>>) =
+        // Bytes of the part, its page count, and where a source page landed in it.
+        type PartPosition = Box<dyn Fn(u32) -> Option<u32>>;
+        let (bytes, part_pages, position_of): (Vec<u8>, u32, PartPosition) =
             match range {
                 Some(pages) => {
                     let b = src.extract_pages(&pages).expect("extract part");
@@ -136,11 +138,11 @@ fn merge(out: &str, inputs: &[String], ranges: &[Option<Vec<u32>>]) {
                     for (idx, p) in pages.iter().enumerate() {
                         map.entry(*p).or_insert(idx as u32 + 1);
                     }
-                    (b, count, Box::new(move |p| map.get(&p).copied()))
+                    (b, count, Box::new(move |p: u32| map.get(&p).copied()))
                 }
                 None => {
                     let count = src.page_count() as u32;
-                    (raw.clone(), count, Box::new(|p| Some(p)))
+                    (raw.clone(), count, Box::new(|p: u32| Some(p)))
                 }
             };
         for item in src.outline_items() {
