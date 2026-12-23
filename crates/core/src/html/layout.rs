@@ -3304,7 +3304,20 @@ impl Flow<'_> {
                 let nca = push_ancestor(&na, gc.el);
                 let p = &cstyle.padding;
                 let bw = cstyle.border_width;
-                let content_top = y + p.top + bw.top;
+                // `border-collapse: collapse` shares a border between adjacent
+                // rows: a boundary costs ONE border, not two, so each row
+                // contributes half of it on each side (the table's outer edges
+                // keep the full width). Chrome's row pitch is content + padding
+                // + one border; counting both made every row 1pt too tall.
+                let (bt, bb) = if collapse {
+                    (
+                        if gc.row > 0 { bw.top / 2.0 } else { bw.top },
+                        if gc.row + gc.row_span < n_rows { bw.bottom / 2.0 } else { bw.bottom },
+                    )
+                } else {
+                    (bw.top, bw.bottom)
+                };
+                let content_top = y + p.top + bt;
                 let frag_lo = self.out.len();
                 let mut cy = self.block_children(
                     &gc.el.children,
@@ -3318,9 +3331,9 @@ impl Flow<'_> {
                 let frag_hi = self.out.len();
                 cy += p.bottom;
                 let content_h = (cy - content_top).max(0.0) + p.top;
-                // Total cell height (content + both borders) the rows it spans
-                // must accommodate.
-                let cell_h = content_h + bw.top + bw.bottom;
+                // Total cell height (content + its share of the borders) the
+                // rows it spans must accommodate.
+                let cell_h = content_h + bt + bb;
                 if gc.row_span <= 1 {
                     single_row_h = single_row_h.max(cell_h);
                 }
