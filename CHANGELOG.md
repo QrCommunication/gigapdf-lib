@@ -7,6 +7,24 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.37] - 2026-12-23
+
+### Fixed
+
+- **The PAdES-B-T flow now signs incrementally too.** A second signature is
+  appended as an incremental update, so the first signature's `/ByteRange` still
+  covers its original revision instead of being invalidated. Measured with
+  `gp_verify_signatures` on both signers: byte range, digest and signature all
+  valid, the prefix unchanged, and the second signature covering the whole file.
+- **An ODT page-anchored background survives past the first page.** The
+  fixed-layout page walk never marked the page as opened, so no explicit page
+  break was emitted after the first page and the following absolute images were
+  painted about 540 cm off-page and clipped. `pitch.odt` now produces 14/14 pages
+  with a pixel MAE of 8,97 instead of 182,89.
+- **A merged XLSX cell that spans a page boundary repeats its anchor**, absolute
+  drawings are positioned on their sheet, and the positioned text boxes of a
+  legacy `.doc` are restored.
+
 ## [0.127.36] - 2026-12-23
 
 ### Added

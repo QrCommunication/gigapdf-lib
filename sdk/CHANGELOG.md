@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.37] - 2026-12-23
+
+### Fixed
+
+- The PAdES-B-T flow now signs incrementally too: a second signature no longer
+  invalidates the first.
+- An ODT page-anchored background survives past the first page; merged XLSX
+  cells spanning a page boundary repeat their anchor; legacy `.doc` positioned
+  text boxes are restored.
+
 ## [0.127.36] - 2026-12-23
 
 ### Fixed
