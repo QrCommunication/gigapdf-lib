@@ -7,6 +7,30 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.36] - 2026-12-23
+
+### Added
+
+- **Annotations whose appearance is synthesised by the reader are now drawn and
+  baked**, so a flattened document renders identically to the original.
+
+### Fixed
+
+- **A tagged PDF keeps its structure through page operations.** Extraction and
+  deletion prune the `/StructElem`, `/MCR`, `/OBJR` and `/ParentTree` entries of
+  the removed pages; copying and repeated extraction duplicate the structure with
+  fresh `/StructParents` keys, including `/StructParent` on annotations; merging
+  imports a source tree into an untagged base, concatenates two tagged trees and
+  remaps references and keys, including for a subset of pages.
+- **Duplicating a page no longer lets it overwrite its first annotation** — the
+  page object is reserved before the annotations'.
+- **Empty `q Q` widget appearances with a `/BBox [0 0 0 0]` are now baked** instead
+  of keeping those widgets alive indefinitely.
+- **Compression detects the filters after dereferencing `/Contents`**, including a
+  direct stream or an array of streams. A document that used to grow from 669 to
+  74 555 bytes now compresses correctly, and watermarking 359 pages produces
+  5,56 MB instead of a documented 25,4 MB regression, with `qpdf --check` clean.
+
 ## [0.127.35] - 2026-12-23
 
 ### Fixed
