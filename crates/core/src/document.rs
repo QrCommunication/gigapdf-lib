@@ -3831,8 +3831,11 @@ impl Document {
         // 4. Serialize, then patch /ByteRange.
         let mut bytes = self.save();
         // The signature's /Contents is the only one written as a hex string
-        // (`/Contents <…>`); a page's /Contents is an indirect reference.
-        let lt = find_subsequence(&bytes, b"/Contents <")
+        // (`/Contents <…>`); a page's /Contents is an indirect reference. Search
+        // from the END: the signature just added owns the highest object number
+        // and is therefore serialized last, so on a document that already carries
+        // a signature the FIRST match would be the previous signature's window.
+        let lt = find_last_subsequence(&bytes, b"/Contents <")
             .map(|p| p + b"/Contents <".len() - 1) // index of the '<'
             .ok_or_else(|| EngineError::Missing("signature /Contents placeholder".into()))?;
         let gt = bytes[lt..]
@@ -3844,7 +3847,7 @@ impl Document {
         let total = bytes.len();
         let byte_range = [0usize, lt, gt + 1, total - (gt + 1)];
 
-        let br = find_subsequence(&bytes, b"/ByteRange [")
+        let br = find_last_subsequence(&bytes, b"/ByteRange [")
             .map(|p| p + b"/ByteRange [".len())
             .ok_or_else(|| EngineError::Missing("signature /ByteRange".into()))?;
         let mut p = br;
@@ -26476,11 +26479,14 @@ fn clip_bounds(
 }
 
 /// First index of `needle` within `haystack`.
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// The offset of the **last** occurrence of `needle` — used to locate the window
+/// of the most recently added signature, which is always serialized after any
+/// pre-existing one.
+fn find_last_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 /// `/Contents` reservation for a legacy `adbe.pkcs7.detached` CMS (self-signed
@@ -31385,6 +31391,49 @@ mod tests {
         // The signed file still parses as a structurally valid PDF.
         let reopened = Document::open(&signed).unwrap();
         assert!(reopened.page_count() >= 1, "signed PDF re-opens");
+    }
+
+    /// Signing a document that **already carries a signature** must not corrupt
+    /// it. The `/Contents` / `/ByteRange` windows are located by searching the
+    /// serialized bytes, and on a re-signed document the first match belongs to
+    /// the *previous* signature: the new CMS overwrote it and the new signature
+    /// kept its unpatched placeholder, leaving a file poppler refuses to parse.
+    #[test]
+    fn signing_an_already_signed_document_keeps_the_new_signature_valid() {
+        let mut doc = Document::open(&fixture("simple-text.pdf")).unwrap();
+        let randomness: Vec<u8> = (0..256).map(|i| (i * 53 + 7) as u8).collect();
+        let signer = crate::sign::Signer::generate(
+            "CN Twice",
+            "260614000000Z",
+            "360614000000Z",
+            1024,
+            &randomness,
+        )
+        .unwrap();
+
+        let once = doc
+            .sign(&signer, "CN Twice", "first", "D:20260614120000Z")
+            .unwrap();
+        let mut reopened = Document::open(&once).unwrap();
+        let twice = reopened
+            .sign(&signer, "CN Twice", "second", "D:20260614120001Z")
+            .unwrap();
+
+        assert!(
+            !twice.windows(10).any(|w| w == b"9999999999"),
+            "every /ByteRange placeholder must be patched — the window of the \
+             signature just added must not be confused with the previous one's"
+        );
+
+        let doc2 = Document::open(&twice).expect("the twice-signed PDF still parses");
+        let reports = doc2.verify_signatures(&twice);
+        assert!(!reports.is_empty(), "a signature is present");
+        assert!(
+            reports
+                .iter()
+                .any(|r| r.byte_range_ok && r.digest_ok && r.signature_ok),
+            "the newly added signature must verify — got {reports:?}"
+        );
     }
 
     #[test]

@@ -2227,6 +2227,13 @@ fn write_literal_string(out: &mut Vec<u8>, bytes: &[u8]) {
             b'\\' => out.extend_from_slice(b"\\\\"),
             b'(' => out.extend_from_slice(b"\\("),
             b')' => out.extend_from_slice(b"\\)"),
+            // ISO 32000-1 §7.3.4.2: an end-of-line marker inside a literal string
+            // that is not preceded by a REVERSE SOLIDUS is read as a single LINE
+            // FEED, whatever it was on disk. A raw CR would therefore come back as
+            // LF, silently corrupting binary values such as the security handler's
+            // /O, /U, /OE, /UE and /Perms.
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\n' => out.extend_from_slice(b"\\n"),
             _ => out.push(b),
         }
     }
@@ -2297,6 +2304,89 @@ mod tests {
         let mut out = Vec::new();
         write_literal_string(&mut out, b"a(b)c\\");
         assert_eq!(out, b"(a\\(b\\)c\\\\)");
+    }
+
+    /// Read a literal string the way a **conforming** reader does: an end-of-line
+    /// marker inside the string that is not preceded by a REVERSE SOLIDUS is a
+    /// single LINE FEED, whatever it was on disk (ISO 32000-1 §7.3.4.2).
+    fn read_literal_conforming(bytes: &[u8]) -> Vec<u8> {
+        assert_eq!(bytes[0], b'(');
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b')' => break,
+                b'\\' => {
+                    i += 1;
+                    match bytes[i] {
+                        b'n' => out.push(b'\n'),
+                        b'r' => out.push(b'\r'),
+                        b't' => out.push(b'\t'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0C),
+                        other => out.push(other),
+                    }
+                    i += 1;
+                }
+                b'\r' => {
+                    // CR or CRLF → one LF.
+                    out.push(b'\n');
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        i += 1;
+                    }
+                }
+                b'\n' => {
+                    out.push(b'\n');
+                    i += 1;
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// A byte string must survive a conforming reader unchanged. Binary values
+    /// such as the security handler's `/O`, `/U`, `/OE`, `/UE` and `/Perms` are
+    /// arbitrary bytes: a raw `0x0D` written inside a literal string is read back
+    /// as `0x0A`, which silently corrupts them and makes the document
+    /// unopenable by every third-party reader while still round-tripping here.
+    #[test]
+    fn literal_string_escapes_end_of_line_bytes() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        let mut out = Vec::new();
+        write_literal_string(&mut out, &all);
+        let body = &out[1..out.len() - 1];
+        assert!(
+            !body.contains(&b'\r'),
+            "a raw CR inside a literal string is normalised to LF by a conforming \
+             reader (ISO 32000-1 §7.3.4.2) — it must be written as \\r"
+        );
+        assert!(
+            !body.contains(&b'\n'),
+            "a raw LF inside a literal string must be written as \\n so it can never \
+             merge with a neighbouring CR into a single end-of-line marker"
+        );
+        assert_eq!(
+            read_literal_conforming(&out),
+            all,
+            "every byte value must round-trip through a conforming reader"
+        );
+    }
+
+    /// The regression that motivated the escape: a 48-byte `/U` carrying a `0x0D`
+    /// must reach a conforming reader byte-for-byte.
+    #[test]
+    fn security_handler_u_value_survives_a_conforming_reader() {
+        let mut u = vec![0x67, 0x36, 0xcc, 0x21, 0xf6, 0x0d, 0xca, 0xf3];
+        u.extend_from_slice(&[0x6b, 0xb9, 0x48, 0xe6, 0x9d, 0xf0, 0x6b, 0x0a]);
+        u.resize(48, 0x5a);
+        let mut out = Vec::new();
+        write_literal_string(&mut out, &u);
+        assert_eq!(read_literal_conforming(&out), u);
     }
 
     // ── issue #77: linearization (dcl + outline/thread hints), version header,
