@@ -102,6 +102,15 @@ fn odt_frame(id: usize, x: f64, y: f64, w: f64, h: f64, page: usize, text: &str)
 
 /// A fixed-layout ODT: `pages[i]` is the list of anchored frames on page `i + 1`.
 fn odt(pages: &[Vec<String>], page_w: f64, page_h: f64) -> Vec<u8> {
+    odt_with_images(pages, page_w, page_h, &[])
+}
+
+fn odt_with_images(
+    pages: &[Vec<String>],
+    page_w: f64,
+    page_h: f64,
+    images: &[(&str, &[u8])],
+) -> Vec<u8> {
     let mut body = String::new();
     for page in pages {
         body.push_str(&format!(
@@ -120,7 +129,16 @@ fn odt(pages: &[Vec<String>], page_w: f64, page_h: f64) -> Vec<u8> {
     z.add_stored("mimetype", ODT_MIMETYPE.as_bytes());
     z.add_deflated("content.xml", content.as_bytes());
     z.add_deflated("styles.xml", styles.as_bytes());
+    for (name, bytes) in images {
+        z.add_deflated(name, bytes);
+    }
     z.finish()
+}
+
+fn odt_image_frame(id: usize, page: usize, page_w: f64, page_h: f64, href: &str) -> String {
+    format!(
+        r#"<draw:frame draw:style-name="frTx" draw:name="bg{id}" text:anchor-type="page" text:anchor-page-number="{page}" svg:x="0pt" svg:y="0pt" svg:width="{page_w}pt" svg:height="{page_h}pt"><draw:image xlink:href="{href}"/></draw:frame>"#
+    )
 }
 
 // ── assertions ──────────────────────────────────────────────────────────────
@@ -743,5 +761,37 @@ fn ods_spanned_cell_spans_its_columns() {
     assert!(
         (third - wide - 2.0 * ODS_COL_W).abs() < 2.0,
         "the covered cell must not add a column of its own: anchor at {wide}, third cell at {third}"
+    );
+}
+
+/// A page-anchored image keeps its own page's coordinates. In pitch.odt every
+/// background after page 1 was painted around PDF y=-540 and clipped away.
+#[test]
+fn odt_page_anchored_background_survives_on_the_second_page() {
+    let rgba = [255u8, 0, 0, 255].repeat(16);
+    let png = gigapdf_core::raster::png::encode_png(4, 4, &rgba);
+    let bytes = odt_with_images(
+        &[
+            vec![odt_image_frame(1, 1, 100.0, 100.0, "Pictures/bg.png")],
+            vec![odt_image_frame(2, 2, 100.0, 100.0, "Pictures/bg.png")],
+        ],
+        100.0,
+        100.0,
+        &[("Pictures/bg.png", png.as_slice())],
+    );
+    let pdf = office_to_pdf_opts(&bytes, &[], false).expect("odt converts");
+    let doc = Document::open(&pdf).expect("open");
+    assert_eq!(doc.page_count(), 2);
+    let (_, _, pixels) = doc
+        .render_page_no_text_rgba(2, 0.25)
+        .expect("rasterise page 2");
+    let red = pixels
+        .chunks_exact(4)
+        .filter(|p| p[0] > 200 && p[1] < 50 && p[2] < 50)
+        .count();
+    assert!(
+        red * 10 >= pixels.len() / 4 * 9,
+        "page 2 must carry its red background, red pixels={red}/{}",
+        pixels.len() / 4
     );
 }

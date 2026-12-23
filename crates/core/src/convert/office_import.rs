@@ -22801,7 +22801,7 @@ fn odf_walk(
     list_level: Option<u32>,
     mut list_state: Option<&mut OdfHtmlListState>,
     content_h: f64,
-    page_open: bool,
+    mut page_open: bool,
 ) {
     while let Some(tok) = x.next() {
         match tok {
@@ -22836,6 +22836,10 @@ fn odf_walk(
                             out.push_str(&slide_page_open(content_h, page_open));
                             out.push_str(&inner.html);
                             out.push_str("</div>");
+                            // Every later page container carries the hard break:
+                            // the 0.05 pt undershoot alone leaves it on the
+                            // previous page, painting its absolute images off-page.
+                            page_open = true;
                             continue;
                         }
                         let inner = inner.html;
