@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.38] - 2026-12-23
+
+### Added
+
+- `HtmlRenderOptions.fitToPage` and `fitMinScale`, forwarded through
+  `htmlRenderWith()` and `htmlToPdf()`. Without them the historical ABI call is
+  used and the output is byte-identical.
+- `uncoveredGlyphs(html, fonts)` lists the characters no available face carries,
+  instead of losing them silently.
+
 ## [0.127.37] - 2026-12-23
 
 ### Fixed

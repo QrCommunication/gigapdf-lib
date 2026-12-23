@@ -7,6 +7,20 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.38] - 2026-12-23
+
+### Added
+
+- **`HtmlRenderOptions.fitToPage` and `fitMinScale`**, forwarded through
+  `htmlRenderWith()` and `htmlToPdf()` via the new `gp_html_render_opts_ex` ABI
+  entry. The engine could already scale an overflowing document the way a
+  browser's print does; the option was simply not reachable from the SDK.
+  Defaults are unchanged: without these properties the historical
+  `gp_html_render_opts` call is used and the output is byte-identical.
+- **`uncoveredGlyphs(html, fonts)` and `gp_html_uncovered_glyphs`** — list the
+  characters no available face carries, as a sorted, deduplicated JSON array,
+  instead of losing them silently.
+
 ## [0.127.37] - 2026-12-23
 
 ### Fixed
