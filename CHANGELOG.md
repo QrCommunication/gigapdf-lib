@@ -15,6 +15,23 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   On the dense 151-line DIETRICH scan, Latin OCR drops from 177.53 s to 6.66 s;
   the complete NDJSON output is identical, including boxes and confidences.
 
+## [0.127.28] - 2026-12-23
+
+### Fixed
+
+- **The page rasteriser no longer drops glyphs from simple fonts.** Three links
+  of the `code → glyph` chain ignored the font's real encoding: the base
+  encoding was hard-coded to WinAnsi instead of reading `/Encoding`, the CFF
+  charset was resolved by SID number (wrong for `quoteright` / `quoteleft`), and
+  a TrueType subset without `/Encoding` went through `/ToUnicode` instead of its
+  own codes. Measured on the reference registration file: the seal read
+  « tablissement priv / de l  ducation nationale » and now reads
+  « Établissement privé / de l'Éducation nationale »; page 20 was almost empty
+  and now shows the full charter; the dotted leader lines came out as « É » and
+  are now real dots. 20 of its 21 pages move closer to a `pdftoppm` render
+  (−65 802 differing pixels); teum-mass, the pay slip, pitch-deck and DDD are
+  byte-identical. 4 tests, 3841 core tests green.
+
 ## [0.127.27] - 2026-12-23
 
 ### Added
