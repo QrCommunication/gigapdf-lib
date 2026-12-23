@@ -10,7 +10,7 @@
 //! This is a text-faithful conversion (all content, reading order, pagination),
 //! not a pixel-perfect re-layout — the honest zero-dependency scope.
 
-use super::build::{PdfBuilder, StdFont};
+use super::build::PdfBuilder;
 
 // ─────────────────────────────── text helpers ──────────────────────────────
 
@@ -59,6 +59,10 @@ pub(crate) fn unescape(s: &str) -> String {
 }
 
 /// Greedy word-wrap to at most `max_chars` per line (rough, char-count based).
+///
+/// The flow now wraps on real font metrics through the HTML renderer; this
+/// stays as the unit under test for the old char-count model.
+#[cfg(test)]
 fn wrap(text: &str, max_chars: usize) -> Vec<String> {
     if text.chars().count() <= max_chars {
         return vec![text.to_string()];
@@ -91,6 +95,7 @@ fn wrap(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
+#[cfg(test)]
 fn chunk_chars(s: &str, n: usize) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     chars.chunks(n).map(|c| c.iter().collect()).collect()
@@ -98,49 +103,68 @@ fn chunk_chars(s: &str, n: usize) -> Vec<String> {
 
 // ─────────────────────────────── layout → PDF ──────────────────────────────
 
+/// Escape text for the HTML flow below (the renderer parses real HTML).
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Flow `sections` of paragraphs onto US-Letter pages. Each section after the
 /// first starts on a new page (slides → one per slide; sheets → one per sheet).
+///
+/// The flow goes through the native HTML+CSS renderer, not through a base-14
+/// text run: a base-14 font is WinAnsi-encoded, so every character outside
+/// Latin-1 — Hebrew, Cyrillic, Greek, CJK — was dropped without a word (a
+/// Hebrew tax form lost 190 of its 214 words). The renderer measures and draws
+/// with real faces, wraps on real metrics and applies the bidirectional
+/// algorithm. Geometry is unchanged: US-Letter, 56 pt margins, 11 pt on a 1.4
+/// line height, 0.4 line between paragraphs, over-long words hard-wrapped.
 pub fn flow_to_pdf(sections: &[Vec<String>]) -> Vec<u8> {
     const W: f64 = 612.0;
     const H: f64 = 792.0;
     const MARGIN: f64 = 56.0;
     const SIZE: f64 = 11.0;
-    let line_h = SIZE * 1.4;
-    let max_chars = ((W - 2.0 * MARGIN) / (SIZE * 0.5)).floor().max(8.0) as usize;
 
-    let mut b = PdfBuilder::new();
-    let mut page = b.add_page(W, H);
-    let mut y = MARGIN;
-    let mut page_has_content = false;
-
+    let mut html = String::with_capacity(256);
+    html.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>");
+    html.push_str(&format!(
+        "html{{font-size:{SIZE}pt}}\
+         body{{margin:0;font-family:Helvetica,Arial,sans-serif;line-height:1.4;\
+         overflow-wrap:break-word}}\
+         p{{margin:0 0 0.56em}}\
+         .pb{{page-break-before:always}}"
+    ));
+    html.push_str("</style></head><body>");
     for (si, section) in sections.iter().enumerate() {
-        if si > 0 && page_has_content {
-            page = b.add_page(W, H);
-            y = MARGIN;
-            page_has_content = false;
-        }
-        for para in section {
-            for line in wrap(para, max_chars) {
-                if y + line_h > H - MARGIN {
-                    page = b.add_page(W, H);
-                    y = MARGIN;
-                }
-                b.text(
-                    page,
-                    MARGIN,
-                    y,
-                    SIZE,
-                    &line,
-                    StdFont::Helvetica,
-                    [0.0, 0.0, 0.0],
-                );
-                y += line_h;
-                page_has_content = true;
+        for (pi, para) in section.iter().enumerate() {
+            html.push_str(if si > 0 && pi == 0 {
+                "<p class=\"pb\">"
+            } else {
+                "<p>"
+            });
+            // An empty paragraph still occupies a line box, the way a blank
+            // source line did.
+            if para.is_empty() {
+                html.push_str("&#160;");
+            } else {
+                html.push_str(&escape_html(para));
             }
-            y += line_h * 0.4; // paragraph spacing
+            html.push_str("</p>");
         }
     }
-    b.finish()
+    html.push_str("</body></html>");
+
+    let mut opts = crate::html::RenderOptions::new(W, H);
+    opts.margins = crate::html::Margins::uniform(MARGIN);
+    crate::html::render_with(&html, &[], &opts)
 }
 
 // ─────────────────────────────── sources → PDF ─────────────────────────────
@@ -1639,6 +1663,23 @@ mod tests {
             text.contains("Second line"),
             "text round-trips into the PDF"
         );
+    }
+
+    #[test]
+    fn txt_to_pdf_keeps_text_no_base14_font_can_encode() {
+        // Hebrew, Cyrillic and Greek have no WinAnsi code point: a base-14 run
+        // drops them without a word, so a Hebrew document came out as a page of
+        // holes (190 of 214 words lost on a real tax form). Every word must
+        // survive — a right-to-left one may come back in visual order.
+        let pdf = txt_to_pdf("שלום עולם\nПривет мир\nΚαλημέρα κόσμε");
+        let text = opens(&pdf).to_text();
+        for word in ["שלום", "עולם", "Привет", "мир", "Καλημέρα", "κόσμε"] {
+            let visual: String = word.chars().rev().collect();
+            assert!(
+                text.contains(word) || text.contains(&visual),
+                "{word:?} must survive txt → PDF, got {text:?}"
+            );
+        }
     }
 
     #[test]
