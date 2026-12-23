@@ -1533,9 +1533,39 @@ pub(crate) fn rtf_to_paragraphs(rtf: &str) -> Vec<String> {
 /// sequences that are not valid UTF-8 — so the document has to reach the parser
 /// as bytes and the payload must be skipped verbatim.
 pub fn rtf_to_pdf_bytes(rtf: &[u8]) -> Vec<u8> {
-    let parts = super::rtf::rtf_to_html_parts_bytes(rtf);
+    render_rtf_parts(super::rtf::rtf_to_html_parts_bytes(rtf), &[])
+}
+
+/// Phase 2 of the two-phase font flow: like [`rtf_to_pdf`] but also embeds the
+/// `host`-supplied faces — the families [`rtf_needed_fonts`] reported, fetched by
+/// the host (Google Fonts / system) and handed back. A run whose glyphs no
+/// bundled face carries is then **inked with the host face** instead of falling
+/// back to « ? » over an invisible text layer, so a CJK or emoji family the
+/// engine's script → family fallback resolves reaches the PDF.
+pub fn rtf_to_pdf_with_fonts(rtf: &str, host: &[crate::html::ProvidedFont]) -> Vec<u8> {
+    render_rtf_parts(super::rtf::rtf_to_html_parts(rtf), host)
+}
+
+/// The Google/system fonts an RTF needs and the engine cannot embed itself —
+/// the two-phase host fetch list for [`rtf_to_pdf_with_fonts`]. Mirrors
+/// [`crate::html::needed_fonts`] for the RTF path (body plus running
+/// header/footer).
+pub fn rtf_needed_fonts(rtf: &str) -> Vec<crate::html::FontRequest> {
+    let parts = super::rtf::rtf_to_html_parts(rtf);
+    crate::html::needed_fonts_with(
+        &parts.body,
+        parts.header.as_deref(),
+        parts.footer.as_deref(),
+    )
+}
+
+/// Render the HTML pieces an RTF lowers to: the body plus the running
+/// header/footer bands, with `host` faces embedded.
+fn render_rtf_parts(parts: super::rtf::RtfHtml, host: &[crate::html::ProvidedFont]) -> Vec<u8> {
     let mut opts = crate::html::RenderOptions::new(612.0, 792.0);
     opts.margins = crate::html::Margins::uniform(36.0);
+    // A running band lives in the margin: give it room so it never collides
+    // with the body.
     if parts.header.is_some() {
         opts.margins.top = 60.0;
     }
@@ -1544,7 +1574,7 @@ pub fn rtf_to_pdf_bytes(rtf: &[u8]) -> Vec<u8> {
     }
     opts.header = parts.header;
     opts.footer = parts.footer;
-    crate::html::render_with(&parts.body, &[], &opts)
+    crate::html::render_with(&parts.body, host, &opts)
 }
 
 /// RTF → PDF.
@@ -1558,20 +1588,7 @@ pub fn rtf_to_pdf_bytes(rtf: &[u8]) -> Vec<u8> {
 /// A `{\header …}` / `{\footer …}` group is painted as a **running** band in the
 /// page margins, so its text is part of the PDF instead of being dropped.
 pub fn rtf_to_pdf(rtf: &str) -> Vec<u8> {
-    let parts = super::rtf::rtf_to_html_parts(rtf);
-    let mut opts = crate::html::RenderOptions::new(612.0, 792.0);
-    opts.margins = crate::html::Margins::uniform(36.0);
-    // A running band lives in the margin: give it room so it never collides
-    // with the body.
-    if parts.header.is_some() {
-        opts.margins.top = 60.0;
-    }
-    if parts.footer.is_some() {
-        opts.margins.bottom = 60.0;
-    }
-    opts.header = parts.header;
-    opts.footer = parts.footer;
-    crate::html::render_with(&parts.body, &[], &opts)
+    rtf_to_pdf_with_fonts(rtf, &[])
 }
 
 #[cfg(test)]
@@ -2741,6 +2758,39 @@ mod tests {
         assert!(
             !text.contains("ABCDEFGHI"),
             "the payload is skipped, never decoded as text: {text:?}"
+        );
+    }
+
+    /// When the host supplies a face that carries a glyph the bundled faces lack,
+    /// the run must be **inked with that face** — not painted « ? » over an
+    /// invisible text layer. This is what lets the engine's script → family
+    /// fallback (host-downloaded through `needed_fonts`) reach the RTF path.
+    #[test]
+    fn rtf_to_pdf_with_fonts_inks_a_glyph_the_bundled_faces_lack() {
+        // U+F004 is carried by the bundled serif only — a stand-in for a script
+        // no bundled face covers (the repo ships no CJK face).
+        let rtf = r"{\rtf1\ansi\deff0{\fonttbl{\f0 Helvetica;}}\fs22 Avant \u-4092? apres\par}";
+        let host = crate::html::ProvidedFont {
+            family: "Host Fallback".to_string(),
+            weight: 400,
+            italic: false,
+            ttf: crate::font::bundled::SERIF_TTF.to_vec(),
+        };
+        let pdf = rtf_to_pdf_with_fonts(rtf, std::slice::from_ref(&host));
+        let text = opens(&pdf).to_text();
+        assert!(
+            text.contains('\u{F004}'),
+            "the glyph is still extractable: {text:?}"
+        );
+        assert!(
+            !pdf.windows(3).any(|w| w == b"GpU"),
+            "the glyph is inked with the host face — no invisible text layer"
+        );
+        // Without the host face the glyph falls back to « ? » + an invisible layer.
+        let bare = rtf_to_pdf(rtf);
+        assert!(
+            bare.windows(3).any(|w| w == b"GpU"),
+            "without a covering face the glyph goes to the invisible-layer fallback"
         );
     }
 
