@@ -4,6 +4,17 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.33] - 2026-12-23
+
+### Fixed
+
+- Office imports: XLSX paper sizes and margins are honoured (A4 portrait by
+  default instead of a landscape tabular page), workbooks keep their horizontal
+  pagination, `nowrap` default and merged cells, and drawings and charts are
+  included in the used grid.
+- `letter-spacing` paints simple scripts glyph by glyph at the measured
+  positions; complex scripts keep going through the shaper.
+
 ## [0.127.32] - 2026-12-23
 
 ### Added
