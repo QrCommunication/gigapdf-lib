@@ -441,17 +441,20 @@ Google fonts**, so the host fetches fonts in two phases.
 |------|------|------|
 | `needed_fonts(html) -> Vec<FontRequest>` | `gp_html_needed_fonts` · `htmlNeededFonts` | phase 1: fonts to download (after running `<script>`s) — declared families **and** the catalog family for every script the text contains, so a document that declares only `sans-serif` still asks for a CJK/Arabic face |
 | `needed_fonts_with(html, header, footer)` | `gp_html_needed_fonts_ex` · `htmlNeededFontsWith` | phase 1 incl. the header/footer fonts |
-| `uncovered_glyphs(html, &[ProvidedFont]) -> Vec<char>` | — | phase 2 check: the characters no available face can draw (sorted, deduplicated). The PDF also carries them in `/Info /GigaPDFUncoveredGlyphs` as `U+XXXX` code points |
+| `uncovered_glyphs(html, &[ProvidedFont]) -> Vec<char>` | `gp_html_uncovered_glyphs` · `uncoveredGlyphs` | phase 2 check: the characters no available face can draw (sorted, deduplicated). The PDF also carries them in `/Info /GigaPDFUncoveredGlyphs` as `U+XXXX` code points |
 | `needed_resources(html, header, footer) -> Vec<ResourceNeed>` | `gp_html_needed_resources` · `htmlNeededResources` | phase 1 (unified): fonts **and** external `<img src>` images to fetch |
 | `render(html, &[ProvidedFont], page_w, page_h, margin) -> Vec<u8>` | `gp_html_render` · `htmlRender` | phase 2: HTML+CSS → PDF (uniform margin) |
-| `render_with(html, &[ProvidedFont], &RenderOptions) -> Vec<u8>` | `gp_html_render_opts` · `htmlRenderWith` | phase 2 with size, per-side margins, header/footer, numbering |
+| `render_with(html, &[ProvidedFont], &RenderOptions) -> Vec<u8>` | `gp_html_render_opts` / `gp_html_render_opts_ex` · `htmlRenderWith` | phase 2 with size, per-side margins, header/footer, numbering; the `_ex` ABI adds `fit_to_page: i32` and `fit_min_scale: f64` |
 | `page_size(name) -> Option<(f64,f64)>` | `gp_page_size` · `pageSize` | resolve `"A4"`/`"a3-landscape"`/`"letter"`… → points |
 | `js::run_inline_scripts(html) -> String` | `gp_run_inline_scripts(ptr,len,outlen)` · `runInlineScripts` | run a document's inline `<script>`s on the embedded **Boa** engine and return the mutated HTML (the render paths call it automatically) |
 | `js::eval(src) -> String` | `gp_js_eval(ptr,len,outlen)` · `evalJs` | evaluate a standalone JavaScript snippet (ES2021+), returning the result stringified |
 
 - **Page setup** (`render_with` / `RenderOptions`): named or explicit size,
   per-side margins, and a **running header/footer** painted in the page margins
-  with `{{page}}` / `{{pages}}` substitution and `start_page_number`. See
+  with `{{page}}` / `{{pages}}` substitution and `start_page_number`.
+  `fit_to_page` (`fitToPage` in the SDK) shrinks horizontal overflow, with
+  `fit_min_scale` / `fitMinScale` as its lower scale bound (default `2 / 3`).
+  Content that already fits is unchanged. See
   [`HTML-CSS.md` §1](HTML-CSS.md#1-page-setup).
 - **External images** (`RenderOptions.resources` / `needed_resources`): the
   engine is **zero-network**, so list every external resource with

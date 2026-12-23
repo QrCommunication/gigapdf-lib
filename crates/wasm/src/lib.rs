@@ -4817,6 +4817,36 @@ pub extern "C" fn gp_html_needed_fonts_ex(
     unsafe { bytes_into_host(font_reqs_json(&reqs), out_len) }
 }
 
+/// HTML font-coverage check: return the sorted, deduplicated characters that no
+/// supplied or bundled face can draw as a JSON string array. `fonts` uses the
+/// same packed blob as [`gp_html_render`]. Host frees the buffer.
+#[no_mangle]
+pub extern "C" fn gp_html_uncovered_glyphs(
+    html_ptr: *const u8,
+    html_len: usize,
+    fonts_ptr: *const u8,
+    fonts_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let html = unsafe { str_arg(html_ptr, html_len) };
+    let blob: &[u8] = if fonts_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(fonts_ptr, fonts_len) }
+    };
+    let fonts = parse_font_blob(blob);
+    let uncovered = gigapdf_core::html::uncovered_glyphs(html, &fonts);
+    let mut json = String::from("[");
+    for (i, ch) in uncovered.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json_escape(&ch.to_string(), &mut json);
+    }
+    json.push(']');
+    unsafe { bytes_into_host(json.into_bytes(), out_len) }
+}
+
 /// Resolve a named paper size (`"A4"`, `"a3-landscape"`, `"letter"`, …) to
 /// points. Writes `*out_w`/`*out_h` and returns 1 on success, 0 if unknown.
 #[no_mangle]
@@ -4933,8 +4963,76 @@ pub extern "C" fn gp_html_render_opts(
     unsafe { bytes_into_host(pdf, out_len) }
 }
 
+/// Extended HTML rendering ABI with browser-print-style shrink-to-fit.
+/// `fit_to_page` is a boolean (`0` = disabled) and `fit_min_scale` is its lower
+/// scale bound (`2.0 / 3.0` preserves the engine default). All other arguments
+/// are identical to [`gp_html_render_opts`]. Buffer-returning.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn gp_html_render_opts_ex(
+    html_ptr: *const u8,
+    html_len: usize,
+    fonts_ptr: *const u8,
+    fonts_len: usize,
+    page_w: f64,
+    page_h: f64,
+    margin_top: f64,
+    margin_right: f64,
+    margin_bottom: f64,
+    margin_left: f64,
+    header_ptr: *const u8,
+    header_len: usize,
+    footer_ptr: *const u8,
+    footer_len: usize,
+    header_offset: f64,
+    footer_offset: f64,
+    start_page_number: u32,
+    resources_ptr: *const u8,
+    resources_len: usize,
+    fit_to_page: i32,
+    fit_min_scale: f64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    let html = unsafe { str_arg(html_ptr, html_len) };
+    let blob: &[u8] = if fonts_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(fonts_ptr, fonts_len) }
+    };
+    let fonts = parse_font_blob(blob);
+    let res_blob: &[u8] = if resources_ptr.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(resources_ptr, resources_len) }
+    };
+    let header = unsafe { opt_str_arg(header_ptr, header_len) };
+    let footer = unsafe { opt_str_arg(footer_ptr, footer_len) };
+    let opts = gigapdf_core::html::RenderOptions {
+        page_w,
+        page_h,
+        margins: gigapdf_core::html::Margins {
+            top: margin_top,
+            right: margin_right,
+            bottom: margin_bottom,
+            left: margin_left,
+        },
+        header: header.map(str::to_string),
+        footer: footer.map(str::to_string),
+        header_offset,
+        footer_offset,
+        start_page_number: start_page_number.max(1),
+        resources: parse_resources_blob(res_blob),
+        honor_page_rule: true,
+        fit_to_page: fit_to_page != 0,
+        fit_min_scale,
+    };
+    let pdf = gigapdf_core::html::render_with(html, &fonts, &opts);
+    unsafe { bytes_into_host(pdf, out_len) }
+}
+
 /// Decode the packed resources blob (host-fetched external URLs) passed to
-/// [`gp_html_render_opts`]: little-endian `u32 count`, then per entry
+/// [`gp_html_render_opts`] and [`gp_html_render_opts_ex`]: little-endian
+/// `u32 count`, then per entry
 /// `u32 url_len, url utf8, u32 data_len, data bytes`.
 fn parse_resources_blob(b: &[u8]) -> std::collections::BTreeMap<String, Vec<u8>> {
     fn rd_u32(b: &[u8], i: &mut usize) -> Option<u32> {
@@ -7194,6 +7292,115 @@ mod tests {
             !text.contains("XXXX"),
             "the payload is skipped, not decoded: {text:?}"
         );
+    }
+
+    #[test]
+    fn gp_html_render_opts_ex_forwards_fit_to_page_and_fit_min_scale() {
+        let html = r#"<div style="position:absolute;left:100pt;top:60pt;width:20pt">MARQ</div>
+            <div style="position:absolute;left:1900pt;top:120pt;width:100pt">FAR</div>"#;
+        let mut out_len = 0usize;
+        let ptr = gp_html_render_opts_ex(
+            html.as_ptr(),
+            html.len(),
+            std::ptr::null(),
+            0,
+            595.28,
+            841.89,
+            56.69,
+            56.69,
+            56.69,
+            56.69,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            18.0,
+            18.0,
+            1,
+            std::ptr::null(),
+            0,
+            1,
+            0.5,
+            &mut out_len,
+        );
+        assert!(!ptr.is_null(), "a PDF buffer comes back");
+        let pdf = unsafe { std::slice::from_raw_parts(ptr, out_len) }.to_vec();
+        gp_free(ptr, out_len);
+
+        let doc = gigapdf_core::Document::open(&pdf).expect("valid PDF");
+        let marker = doc
+            .page_text_elements(1)
+            .into_iter()
+            .find(|e| e.text.contains("MARQ"))
+            .expect("marker is drawn");
+        let expected = 56.69 + 100.0 * 0.5;
+        assert!(
+            (marker.x - expected).abs() < 1.0,
+            "fit_min_scale=0.5 reaches the renderer: x={} expected={expected}",
+            marker.x
+        );
+    }
+
+    #[test]
+    fn gp_html_render_opts_ex_defaults_match_the_original_abi_byte_for_byte() {
+        let html = r#"<p>Un paragraphe qui tient largement dans la page.</p>"#;
+        let render = |extended: bool| {
+            let mut out_len = 0usize;
+            let ptr = if extended {
+                gp_html_render_opts_ex(
+                    html.as_ptr(),
+                    html.len(),
+                    std::ptr::null(),
+                    0,
+                    595.28,
+                    841.89,
+                    56.69,
+                    56.69,
+                    56.69,
+                    56.69,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    18.0,
+                    18.0,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    2.0 / 3.0,
+                    &mut out_len,
+                )
+            } else {
+                gp_html_render_opts(
+                    html.as_ptr(),
+                    html.len(),
+                    std::ptr::null(),
+                    0,
+                    595.28,
+                    841.89,
+                    56.69,
+                    56.69,
+                    56.69,
+                    56.69,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    18.0,
+                    18.0,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    &mut out_len,
+                )
+            };
+            assert!(!ptr.is_null(), "a PDF buffer comes back");
+            let pdf = unsafe { std::slice::from_raw_parts(ptr, out_len) }.to_vec();
+            gp_free(ptr, out_len);
+            pdf
+        };
+        assert_eq!(render(false), render(true));
     }
 
     #[test]

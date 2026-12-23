@@ -1070,6 +1070,51 @@ describe("@qrcommunication/gigapdf-lib", () => {
     expect(pdf.length).toBeGreaterThan(200);
   });
 
+  it("passes fitToPage and fitMinScale through htmlRenderWith", () => {
+    const html = `<div style="position:absolute;left:100pt;top:60pt;width:20pt">MARQ</div>
+      <div style="position:absolute;left:1900pt;top:120pt;width:100pt">FAR</div>`;
+    const options = {
+      pageSize: "A4",
+      margin: 56.69,
+      fitToPage: true,
+      fitMinScale: 0.5,
+    } as const;
+    const doc = giga.open(giga.htmlRenderWith(html, [], options));
+    const marker = doc.textElements(1).find((e) => e.text.includes("MARQ"));
+    doc.close();
+    expect(marker).toBeDefined();
+    expect(marker!.x).toBeCloseTo(56.69 + 100 * 0.5, 0);
+
+    const convenienceDoc = giga.open(giga.htmlToPdf(html, options));
+    const convenienceMarker = convenienceDoc.textElements(1).find((e) => e.text.includes("MARQ"));
+    convenienceDoc.close();
+    expect(convenienceMarker!.x).toBeCloseTo(marker!.x, 5);
+  });
+
+  it("keeps the default HTML render byte-identical to explicit fit defaults", () => {
+    const html = "<p>Un paragraphe qui tient largement dans la page.</p>";
+    const page = { pageSize: "A4", margin: 56.69 } as const;
+    const standard = giga.htmlRenderWith(html, [], page);
+    const extended = giga.htmlRenderWith(html, [], {
+      ...page,
+      fitToPage: false,
+      fitMinScale: 2 / 3,
+    });
+    expect(Buffer.from(standard).equals(Buffer.from(extended))).toBe(true);
+  }, 30_000);
+
+  it("lists uncovered HTML glyphs and honours supplied fonts", () => {
+    const html = `<p style="font-family:'Noto Sans JP'">日本語日本</p>`;
+    expect(giga.uncoveredGlyphs(html)).toEqual(["日", "本", "語"]);
+    const ttf = new Uint8Array(readFileSync(new URL(
+      "../../crates/core/src/font/fixtures/notosansjp-subset.ttf",
+      import.meta.url
+    )));
+    expect(giga.uncoveredGlyphs(html, [
+      { family: "Noto Sans JP", weight: 400, italic: false, ttf },
+    ])).toEqual([]);
+  });
+
   it("signs with a PKCS#12 identity (native import, no node-forge)", () => {
     const doc = giga.open(giga.txtToPdf("Sign me with a real cert"));
     const signed = doc.signP12(MODERN_P12, "gigapdf", {
