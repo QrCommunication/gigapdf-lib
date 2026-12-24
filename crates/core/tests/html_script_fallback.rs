@@ -8,15 +8,16 @@
 //! 3. never lose a glyph **silently**: a character no available face carries
 //!    must be signalled in the produced PDF instead of quietly becoming `?`.
 //!
-//! The faces below are tiny OFL subsets of Noto Sans JP / SC / TC / KR and
-//! Noto Sans Arabic (`src/font/fixtures/`), standing in for what the host
-//! downloads through the two-phase contract.
+//! The faces below are tiny OFL subsets of Noto Sans JP / SC / TC / KR,
+//! Noto Sans Arabic and Noto Sans Hebrew (`src/font/fixtures/`), standing in
+//! for what the host downloads through the two-phase contract.
 
 use gigapdf_core::html::{needed_fonts, render, ProvidedFont};
 use gigapdf_core::Document;
 
 const JP_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosansjp-subset.ttf");
 const AR_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosansarabic-subset.ttf");
+const HEBREW_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanshebrew-subset.ttf");
 const SC_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanssc-subset.ttf");
 const TC_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanstc-subset.ttf");
 const KR_SUBSET: &[u8] = include_bytes!("../src/font/fixtures/notosanskr-subset.ttf");
@@ -169,6 +170,40 @@ fn an_uncovered_glyph_is_signalled_in_the_pdf() {
             .is_some_and(|m| m.contains("U+65E5") && m.contains("U+672C") && m.contains("U+8A9E")),
         "the uncovered characters must be reported in the PDF: {marker:?}"
     );
+}
+
+#[test]
+fn hebrew_and_digit_runs_keep_their_browser_word_order() {
+    let fonts = [face("Noto Sans Hebrew", HEBREW_SUBSET)];
+    for (dir, source, expected) in [
+        ("", "123 שלום 456", "123 456 םולש"),
+        ("dir=\"rtl\"", "123 שלום 456", "456 םולש 123"),
+        ("", "שלום 123 עולם", "םלוע 123 םולש"),
+        ("dir=\"rtl\"", "שלום 123 עולם", "םלוע 123 םולש"),
+        ("", "שלום עולם 123", "123 םלוע םולש"),
+        ("dir=\"rtl\"", "שלום עולם 123", "123 םלוע םולש"),
+        ("", "א36 ב45 ג67", "67ג 45ב 36א"),
+        ("dir=\"rtl\"", "א36 ב45 ג67", "67ג 45ב 36א"),
+        ("", "36ו 45ב 67ג", "36ג67 ב45 ו"),
+        ("dir=\"rtl\"", "36ו 45ב 67ג", "ג67 ב45 ו36"),
+        ("", "abc שלום def", "abc םולש def"),
+        ("dir=\"rtl\"", "abc שלום def", "def םולש abc"),
+        ("", "שלום abc עולם", "םולש abc םלוע"),
+        ("dir=\"rtl\"", "שלום abc עולם", "םלוע abc םולש"),
+    ] {
+        let html = format!(
+            r#"<p {dir} lang="he" style="font-family:'Latin Face';font-size:14pt;white-space:nowrap">{source}</p>"#
+        );
+        let pdf = render(&html, &fonts, 612.0, 792.0, 36.0);
+        let doc = Document::open(&pdf).expect("rendered PDF opens");
+        let visual: String = doc
+            .page_text_runs(1)
+            .expect("text runs")
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(visual, expected, "Chrome visual order for {dir} {source:?}");
+    }
 }
 
 /// The Arabic face must be used for an Arabic run that the declared family does
