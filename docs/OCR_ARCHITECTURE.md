@@ -194,11 +194,11 @@ paragraph in [`SDK.md`](SDK.md).
 
 ## 8. Quality
 
-### Mixing two readings of a mixed right-to-left line (measured, not implemented)
+### Re-reading numeric zones of a mixed right-to-left line
 
-On a line that carries both Hebrew and figures, no second recognizer can be merged into the
-Hebrew reading without losing accuracy. Measured on the 22 mixed lines of a real Israeli tax
-form (242 expected words: 194 Hebrew, 48 figures/Latin):
+On a line that carries both Hebrew and figures, merging the two **full-line** readings does not
+improve accuracy. Measured on the 22 mixed lines of a real Israeli tax form (242 expected words:
+194 Hebrew, 48 figures/Latin):
 
 | recognizer | Hebrew words | figures / Latin |
 |---|---|---|
@@ -221,9 +221,26 @@ aligned with the Hebrew reading. Measured, on both Hebrew pages:
   **neutral** — the position estimate does not isolate the figures (a 9 px crop reads as `DA`,
   `PPAP`, `RePe`).
 
-Getting the figures of a mixed line right needs either per-character boxes (the engine only has
-per-line boxes and per-timestep peaks) or a recognizer trained to read figures inside
-right-to-left text. Neither exists in the current model set.
+The implemented path gets those boxes from the line image itself: Otsu-style thresholding,
+8-connected components, and word groups separated by a gap derived from the median glyph height.
+On a line won by `he`, groups that sit in the same baseline band as figures are re-read with
+`latin`, including a second DBNet detection on the padded group crop. A reading competes only at
+confidence ≥ 0.95, when it contains only figures/separators and has no more digits than connected
+components. The readings are mapped monotonically to the Hebrew line's left-to-right runs by
+component count (maximum normalized cost 0.75); replacements are applied from the last offset to
+the first, so every Hebrew character stays in place.
+
+Paired whole-page measurements (all words / figures-Latin / Hebrew) on the reference build and the
+implemented pipeline:
+
+| page | reference build | component re-reading |
+|---|---|---|
+| tax form | 0.1542 / 0.5312 / 0.0962 | **0.1667 / 0.6250** / 0.0962 |
+| payslip | 0.3214 / 0.5538 / 0.0880 | 0.3214 / 0.5538 / 0.0880 |
+
+The simpler exact-count splice is neutral on both pages. Text-similarity alignment reaches the
+same tax-form score but changes more lines; component-count alignment with the confidence gate
+keeps the same gain with fewer replacements.
 
 
 PaddleOCR is state of the art and beats Tesseract on most scripts. Validated so far: a Chinese line
