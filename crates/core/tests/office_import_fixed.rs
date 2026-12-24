@@ -554,6 +554,59 @@ fn xlsx_with_absolute_image() -> Vec<u8> {
     z.finish()
 }
 
+fn xlsx_add_sheet(bytes: &[u8], number: usize, sheet_xml: &str) -> Vec<u8> {
+    let mut parts = gigapdf_core::convert::zip::read_zip(bytes);
+    for (name, replacement) in [
+        (
+            "xl/workbook.xml",
+            format!(
+                "<sheet name=\"Extra\" sheetId=\"{number}\" r:id=\"rId{number}\"/></sheets>"
+            ),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            format!(
+                "<Relationship Id=\"rId{number}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{number}.xml\"/></Relationships>"
+            ),
+        ),
+    ] {
+        let data = parts.get_mut(name).expect("workbook part");
+        let xml = String::from_utf8(data.clone()).expect("utf8 workbook");
+        let closing = if name.ends_with("workbook.xml") {
+            "</sheets>"
+        } else {
+            "</Relationships>"
+        };
+        *data = xml.replace(closing, &replacement).into_bytes();
+    }
+    parts.insert(
+        format!("xl/worksheets/sheet{number}.xml"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{sheet_xml}</worksheet>"
+        )
+        .into_bytes(),
+    );
+    let mut z = ZipWriter::new();
+    for (name, data) in parts {
+        z.add_deflated(&name, &data);
+    }
+    z.finish()
+}
+
+fn xlsx_two_axis_rows() -> String {
+    let text = "Wide ".repeat(35);
+    let mut rows = format!(
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{text}</t></is></c></row>"
+    );
+    for row in 2..52 {
+        rows.push_str(&format!("<row r=\"{row}\"></row>"));
+    }
+    rows.push_str(
+        "<row r=\"52\"><c r=\"A52\" t=\"inlineStr\"><is><t>Second band</t></is></c></row>",
+    );
+    format!("<sheetData>{rows}</sheetData>")
+}
+
 /// An absolute drawing is out of flow: its 540 pt height must not inflate the
 /// anchor row and push its bottom-aligned text 535 pt below the page margin.
 #[test]
@@ -615,6 +668,34 @@ fn xlsx_empty_sheet_with_positive_absolute_image_is_printed() {
         4,
         "the positive-origin empty sheet keeps one page beside the three-page grid"
     );
+}
+
+/// Text overflow on a fixed drawing canvas creates horizontal pages, but only
+/// on vertical bands occupied by that overflow or by content in the block.
+#[test]
+fn xlsx_text_overflow_paginates_only_occupied_vertical_bands() {
+    let bytes = xlsx_add_sheet(&xlsx_with_absolute_image(), 3, &xlsx_two_axis_rows());
+    let pdf = office_to_pdf_opts(&bytes, &[], false).expect("xlsx converts");
+    let doc = Document::open(&pdf).expect("open");
+    assert_eq!(
+        doc.page_count(),
+        7,
+        "three canvas pages plus two vertical bands on the first column block only"
+    );
+    assert_eq!(page_of(&pdf, "Wide"), Some(4));
+    assert_eq!(page_of(&pdf, "Second band"), Some(5));
+}
+
+/// Without a fixed drawing canvas, unbounded no-wrap prose must not manufacture
+/// empty horizontal pages on every vertical band.
+#[test]
+fn xlsx_unbounded_text_does_not_multiply_vertical_pages() {
+    let pdf = office_to_pdf_opts(&xlsx_sheet(&xlsx_two_axis_rows()), &[], false)
+        .expect("xlsx converts");
+    let doc = Document::open(&pdf).expect("open");
+    assert_eq!(doc.page_count(), 2, "only the two occupied vertical bands");
+    assert_eq!(page_of(&pdf, "Wide"), Some(1));
+    assert_eq!(page_of(&pdf, "Second band"), Some(2));
 }
 
 /// Empty reserve columns needed by a drawing must not reweight the populated
