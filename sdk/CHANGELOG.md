@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.40] - 2026-12-24
+
+### Fixed
+
+- Two words meeting inside a spreadsheet cell stay two words (the direction
+  boundary gets an ideographic space).
+- Mixed Hebrew lines are re-read by a Latin recognizer only where their digits
+  are, with no Hebrew word lost.
+
 ## [0.127.39] - 2026-12-23
 
 ### Fixed

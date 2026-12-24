@@ -32,6 +32,21 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+## [0.127.40] - 2026-12-24
+
+### Fixed
+
+- **Two words that meet inside a spreadsheet cell stay two words.** A number
+  meeting a right-to-left word inside one cell was drawn so close that a reader
+  of the *rendered* sheet read them as one. The single space at a direction
+  boundary is now written as an ideographic space: 13 glued tokens instead of 37
+  on the pay slip, and 0 between cells everywhere.
+- **A mixed Hebrew line is re-read by a Latin recognizer only where its digits
+  are.** Lines are segmented into 8-connected components, grouped by gaps, and the
+  digit-compatible zones are re-read and re-injected monotonically: the digits
+  read on teum-mass go from 0,5312 to 0,6250, with no Hebrew word lost and six new
+  segmentation/fusion tests.
+
 ## [0.127.39] - 2026-12-23
 
 ### Fixed
