@@ -2464,9 +2464,15 @@ impl Flow<'_> {
             if it.style.white_space == WhiteSpace::Nowrap {
                 // The whole (collapsed) run is ONE token, and the flow below
                 // never wraps a nowrap line, including at sibling-span boundaries.
-                // Real boundary spaces stay in the measured token.
+                // Non-empty runs keep real boundary spaces in the measured token.
                 let collapsed = collapse_ws(&it.text);
-                if !collapsed.trim().is_empty() {
+                if collapsed.trim().is_empty() {
+                    if !collapsed.is_empty() {
+                        if let Some(previous) = words.last_mut() {
+                            previous.space_after = true;
+                        }
+                    }
+                } else {
                     // Keep real leading/trailing spaces in the measured token;
                     // they are not a synthetic `space_after` gap.
                     push_text(&mut words, collapsed, &it.style, false);
@@ -10420,6 +10426,20 @@ mod tests {
             texts,
             vec!["abc", " ", "דהו", " ", "אבג"],
             "every inter-word space travels as its own run: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn nowrap_whitespace_only_spans_keep_their_bidi_atoms() {
+        let layout = run(
+            r#"<p dir="rtl" style="white-space:nowrap"><span>123</span><span> </span><span>שלום</span><span> </span><span>456</span></p>"#,
+        );
+        let boxes = text_boxes(&layout);
+        let texts: Vec<&str> = boxes.iter().map(|(_, _, text)| text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["456", " ", "שלום", " ", "123"],
+            "whitespace atoms must reach UAX #9: {texts:?}"
         );
     }
 

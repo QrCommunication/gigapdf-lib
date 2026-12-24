@@ -1650,12 +1650,37 @@ fn paint(
                         bundled_for(style),
                         fallback_id,
                     );
-                    let segs = segment_by_face(trimmed, &cands);
+                    let mut segs = segment_by_face(trimmed, &cands);
                     let single_id = match segs.as_slice() {
                         [(Some(i), _)] => Some(cands[*i].id),
                         _ => None,
                     };
                     if single_id.is_none() || single_id != whole_run_id {
+                        let is_rtl = |text: &str| {
+                            text.chars().any(|c| {
+                                matches!(
+                                    crate::html::bidi::bidi_class(c),
+                                    crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al
+                                )
+                            })
+                        };
+                        if is_rtl(trimmed) {
+                            // The writer mirrors the whole fragment. Once it is split
+                            // by face, reproduce that same permutation: reverse the
+                            // subrun order and pre-reverse only subruns the writer
+                            // will leave alone.
+                            segs = segs
+                                .into_iter()
+                                .rev()
+                                .map(|(pick, seg)| {
+                                    if is_rtl(&seg) {
+                                        (pick, seg)
+                                    } else {
+                                        (pick, seg.chars().rev().collect())
+                                    }
+                                })
+                                .collect();
+                        }
                         let base14 = base14_for(style);
                         let mut pen = *x;
                         let mut layer: Vec<crate::document::TextLayerRun> = Vec::new();
