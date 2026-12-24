@@ -5,6 +5,8 @@
 
 use std::path::Path;
 
+mod mixed;
+
 use gigapdf_core::Document;
 use image::imageops::FilterType;
 use image::RgbImage;
@@ -863,6 +865,11 @@ impl OcrEngine {
             let crop =
                 image::imageops::crop_imm(img, b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0).to_image();
             let (text, confidence, model) = self.recognize_line_auto(&crop)?;
+            let text = if model == "he" {
+                self.reread_mixed_hebrew_line(img, b, &text)?
+            } else {
+                text
+            };
             if !text.trim().is_empty() {
                 out.push(Line {
                     bbox: b,
@@ -1012,6 +1019,61 @@ impl OcrEngine {
     /// Whether the handwriting recognizer ([`HANDWRITING_MODEL`]) is loaded.
     pub fn has_handwriting(&self) -> bool {
         self.recs.iter().any(|m| m.name == HANDWRITING_MODEL)
+    }
+
+    fn reread_mixed_hebrew_line(
+        &self,
+        page: &RgbImage,
+        bbox: BBox,
+        text: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let has_hebrew = text.chars().any(|c| Script::Hebrew.contains(c));
+        let has_ltr = text.chars().any(|c| {
+            c.is_alphanumeric() && !Script::Hebrew.contains(c) && !Script::Arabic.contains(c)
+        });
+        let latin = self
+            .recs
+            .iter()
+            .find(|m| m.name == "latin" && m.profile == Profile::PaddleStd);
+        let Some(latin) = latin else {
+            return Ok(text.to_string());
+        };
+        if !has_hebrew || !has_ltr {
+            return Ok(text.to_string());
+        }
+
+        let line =
+            image::imageops::crop_imm(page, bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0)
+                .to_image();
+        let mut zones = Vec::new();
+        for group in mixed::digit_shaped_groups(&line) {
+            let x0 = (bbox.x0 + group.x0).saturating_sub(16);
+            let y0 = (bbox.y0 + group.y0).saturating_sub(16);
+            let x1 = (bbox.x1 + 16).min(page.width());
+            let y1 = (bbox.y1 + 16).min(page.height());
+            let x1 = (bbox.x0 + group.x1 + 17).min(x1);
+            let y1 = (bbox.y0 + group.y1 + 17).min(y1);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let crop = image::imageops::crop_imm(page, x0, y0, x1 - x0, y1 - y0).to_image();
+            let readings = self.recognize_page_with(&crop, &latin.name)?;
+            let confidence = readings
+                .iter()
+                .map(|line| line.confidence)
+                .fold(0.0, f32::max);
+            let text = readings
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            zones.push(mixed::NumericZone {
+                components: group.components,
+                text,
+                confidence,
+            });
+        }
+        Ok(mixed::merge_numeric_zones(text, &zones))
     }
 
     /// Run one rec model on a cropped line → (text, mean confidence). Reverses RTL output to logical.

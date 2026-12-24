@@ -10,7 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-rten = "0.27"
+rten = { version = "0.27", features = ["rten_format"] }
 rten-tensor = "0.27"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Native-only: rasterize a PDF page (PNG) so the OCR API can take a Document + page directly,
