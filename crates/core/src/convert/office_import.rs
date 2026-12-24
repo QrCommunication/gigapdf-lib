@@ -58,12 +58,13 @@ const ODS_RUNNING_BAND: f64 = 14.173;
 const ODS_RUNNING_GAP: f64 = 7.087;
 
 /// Width of a spreadsheet column that declares none, in points — measured on
-/// LibreOffice: 48.189 pt for an XLSX column (8.5 characters of the default
-/// 11 pt face), 63.978 pt for an ODS column (2.26 cm).
-const XLSX_DEFAULT_COL_W: f64 = 48.189;
+/// LibreOffice: 47.2047 pt for an XLSX column (16.65 mm), 63.978 pt for an ODS
+/// column (2.26 cm).
+const XLSX_DEFAULT_COL_W: f64 = 47.2047;
 const ODS_DEFAULT_COL_W: f64 = 63.978;
-/// Height of a spreadsheet row that declares none, in points (LibreOffice:
-/// 12.785 pt for both formats).
+/// Height of an XLSX row that declares none, in points (LibreOffice: 13.778 pt).
+const XLSX_DEFAULT_ROW_H: f64 = 13.778;
+/// Height of an ODS row that declares none, in points (LibreOffice: 12.785 pt).
 const SHEET_DEFAULT_ROW_H: f64 = 12.785;
 /// Points per character of an XLSX `<col width>` — LibreOffice lays a declared
 /// width out at 5.6693 pt per character (an 8.5-character column is 48.189 pt).
@@ -16619,12 +16620,41 @@ fn xlsx_column_widths(xml: &str) -> Vec<f64> {
 /// Include drawing anchors in the sheet's used column range. A drawing can be
 /// the only content beyond the last cell; excluding it would filter the image
 /// or chart out when the sheet is split into print blocks.
-fn xlsx_column_widths_with_drawings(xml: &str, drawings: &[XlsxDrawing]) -> Vec<f64> {
+fn xlsx_column_widths_with_drawings(
+    xml: &str,
+    drawings: &[XlsxDrawing],
+    has_cells: bool,
+) -> Vec<f64> {
     let mut widths = xlsx_column_widths(xml);
     if let Some(last) = drawings.iter().map(XlsxDrawing::col).max() {
         widths.resize((last + 1).max(widths.len()), XLSX_DEFAULT_COL_W);
     }
+    let mut used_w = widths.iter().sum::<f64>();
+    if has_cells {
+        for drawing in drawings {
+            if let Some((x, y, w, _)) = drawing.absolute_rect() {
+                if x >= 0.0 && y >= 0.0 {
+                    used_w = used_w.max(x + w);
+                }
+            }
+        }
+    }
+    while widths.iter().sum::<f64>() + 0.01 < used_w {
+        widths.push(XLSX_DEFAULT_COL_W);
+    }
     widths
+}
+
+fn xlsx_sheet_has_cells(xml: &str) -> bool {
+    let mut x = Xml::new(xml);
+    while let Some(tok) = x.next() {
+        if let Tok::Open(name, _, _) = tok {
+            if local(&name) == "c" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Split a sheet's columns into the blocks a spreadsheet application prints:
@@ -16653,8 +16683,8 @@ fn xlsx_column_blocks(widths: &[f64], content_w: f64) -> Vec<(usize, usize)> {
 /// The engine's table layout normalises *declared* column widths to the
 /// available width, so a sheet whose columns are narrower than the page would
 /// be stretched across it. Pinning the table to its own width keeps the declared
-/// grid; a sheet wider than the page keeps the page width (the layout then
-/// scales the grid down, as before — horizontal pagination is not modelled).
+/// grid; a wider sheet keeps the content width, with its caller splitting the
+/// columns into horizontal print blocks.
 fn sheet_wrap(total_w: f64, content_w: f64, table_html: &str) -> String {
     let width = if total_w > 0.0 && total_w <= content_w {
         total_w
@@ -16713,12 +16743,21 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // No sheet-name heading: a spreadsheet application never prints the
         // sheet name in the body (an ODS prints it in the running header).
         let drawings = xlsx_drawing_parts(zip, *n, xml, &shared, &styles, &mut resources);
+        let has_cells = xlsx_sheet_has_cells(xml);
+        if !has_cells
+            && drawings.iter().all(|d| {
+                d.absolute_rect()
+                    .is_some_and(|(x, y, _, _)| x < 0.0 || y < 0.0)
+            })
+        {
+            continue;
+        }
         // A sheet wider than the page prints as **column blocks**: as many
         // columns as fit the content width, then the next block on a fresh page
         // (top to bottom, then right — the order a spreadsheet application
         // prints). Without it the layout squeezed every column into the page.
         let blocks = xlsx_column_blocks(
-            &xlsx_column_widths_with_drawings(xml, &drawings),
+            &xlsx_column_widths_with_drawings(xml, &drawings, has_cells),
             content_w,
         );
         for (bi, (c0, c1)) in blocks.iter().enumerate() {
@@ -16838,12 +16877,12 @@ fn xlsx_sheet_table_with_images(
     // pinned by a `<colgroup>` so the engine's fixed-layout table cannot
     // renormalise them across the page. `block` restricts this table to one
     // column block of a sheet too wide for the page.
-    let widths = xlsx_column_widths_with_drawings(xml, drawings);
+    let widths = xlsx_column_widths_with_drawings(xml, drawings, xlsx_sheet_has_cells(xml));
     let (c0, c1) = block.unwrap_or((0, widths.len()));
     let c1 = c1.min(widths.len()).max(c0 + 1);
     let total_w: f64 = widths[c0..c1].iter().sum();
 
-    let table_style = format!("{default_font}white-space:nowrap;line-height:1;");
+    let table_style = format!("{default_font}white-space:nowrap;line-height:1;margin:0;");
     let mut out = format!("<table{}>", style_attr(&table_style));
     out.push_str("<colgroup>");
     for w in &widths[c0..c1] {
@@ -16888,7 +16927,7 @@ fn xlsx_sheet_table_with_images(
             if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col()) {
                 row_cells.push((
                     drawing.col(),
-                    xlsx_drawing_html(row, drawing.col(), drawings, resources),
+                    xlsx_drawing_html(row, drawing.col(), drawings, resources, false),
                     None,
                     String::new(),
                 ));
@@ -16899,17 +16938,11 @@ fn xlsx_sheet_table_with_images(
             return;
         }
         out.push_str(&format!("<tr{}>", style_attr(row_style)));
-        let max_col = row_cells
-            .iter()
-            .map(|(c, _, _, _)| *c)
-            .max()
-            .unwrap_or(0)
-            .min(c1 - 1);
         let mut by_col: BTreeMap<usize, (String, Option<String>, String)> = BTreeMap::new();
         for (c, h, bg, css) in row_cells.drain(..) {
             by_col.insert(c, (h, bg, css));
         }
-        for c in c0..=max_col {
+        for c in c0..c1 {
             // A cell covered by a merge whose anchor is IN this block is dropped
             // (the anchor already carries the colspan); one covered by a merge
             // anchored in another block keeps the grid aligned with a placeholder.
@@ -16950,14 +16983,14 @@ fn xlsx_sheet_table_with_images(
                         .unwrap_or(next_auto_row);
                     next_auto_row = row_idx + 1;
                     // `@ht` is the row height in points; a row that declares
-                    // none prints at the spreadsheet default (12.785 pt), which
-                    // the engine's content-sized rows never matched.
+                    // none prints at the XLSX application default, which the
+                    // engine's content-sized rows never matched.
                     row_style = match attr(&attrs, "ht")
                         .and_then(|v| v.trim().parse::<f64>().ok())
                         .filter(|h| *h > 0.0)
                     {
                         Some(h) => format!("height:{}pt", fmt_pt(h)),
-                        None => format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H)),
+                        None => format!("height:{}pt", fmt_pt(XLSX_DEFAULT_ROW_H)),
                     };
                 }
                 "c" if in_sheet_data => {
@@ -17022,7 +17055,7 @@ fn xlsx_sheet_table_with_images(
                         };
                         let mut content = escaped(resolved.trim());
                         content.push_str(&xlsx_drawing_html(
-                            row_idx, cell_col, drawings, resources,
+                            row_idx, cell_col, drawings, resources, false,
                         ));
                         row_cells.push((
                             cell_col,
@@ -17051,12 +17084,13 @@ fn xlsx_sheet_table_with_images(
         .map(|d| d.row())
         .filter(|row| !rendered_rows.contains(row))
         .collect();
-    let default_row_style = format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H));
+    let default_row_style = format!("height:{}pt", fmt_pt(XLSX_DEFAULT_ROW_H));
     for row in image_rows {
         flush_row(row, &default_row_style, &mut row_cells, &mut out);
     }
     out.push_str("</table>");
-    let absolute = xlsx_absolute_drawings_html(drawings, resources);
+    let block_x = widths[..c0].iter().sum::<f64>();
+    let absolute = xlsx_absolute_drawings_html(drawings, resources, block_x, total_w);
     let repeated = xlsx_merge_overlay_html(&sheet, &merges, &widths, c0, default_font);
     let table = sheet_wrap(total_w, content_w, &out);
     if absolute.is_empty() && repeated.is_empty() {
@@ -17080,11 +17114,14 @@ fn xlsx_drawing_html(
     col: usize,
     drawings: &[XlsxDrawing],
     resources: &BTreeMap<u64, model::ImageResource>,
+    include_absolute: bool,
 ) -> String {
     let mut out = String::new();
-    for drawing in drawings
-        .iter()
-        .filter(|d| d.row() == row && d.col() == col)
+    for drawing in drawings.iter().filter(|d| {
+        d.row() == row
+            && d.col() == col
+            && (include_absolute || d.absolute_rect().is_none())
+    })
     {
         match drawing {
             XlsxDrawing::Image(drawing) => {
@@ -17126,36 +17163,53 @@ fn xlsx_drawing_html(
     out
 }
 
-/// Paint absolute drawings at their sheet coordinates. They are out of flow:
-/// an image's dimensions must not inflate its anchor cell or its row height.
+/// Paint absolute drawings at their sheet coordinates within one horizontal
+/// print block. They are out of flow: an image's dimensions must not inflate
+/// its anchor cell or its row height.
 fn xlsx_absolute_drawings_html(
     drawings: &[XlsxDrawing],
     resources: &BTreeMap<u64, model::ImageResource>,
+    block_x: f64,
+    block_w: f64,
 ) -> String {
     let mut out = String::new();
+    let mut clip_h = 1.0f64;
     for drawing in drawings {
         let Some((x, y, w, h)) = drawing.absolute_rect() else {
             continue;
         };
+        if x + w <= block_x || x >= block_x + block_w {
+            continue;
+        }
         let inner = xlsx_drawing_html(
             drawing.row(),
             drawing.col(),
             std::slice::from_ref(drawing),
             resources,
+            true,
         );
         if inner.is_empty() {
             continue;
         }
+        clip_h = clip_h.max(y + h);
         out.push_str(&format!(
             "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
-            fmt_pt(x),
+            fmt_pt(x - block_x),
             fmt_pt(y),
             fmt_pt(w),
             fmt_pt(h),
             inner
         ));
     }
-    out
+    if out.is_empty() {
+        return out;
+    }
+    format!(
+        "<div style=\"position:absolute;left:0pt;top:0pt;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
+        fmt_pt(block_w),
+        fmt_pt(clip_h),
+        out
+    )
 }
 
 /// Repeat merge anchors crossing the left edge of a horizontal print block.
@@ -17207,13 +17261,13 @@ fn xlsx_merge_overlay_html(
             .rows
             .iter()
             .take(row)
-            .map(|line| line.height.unwrap_or(SHEET_DEFAULT_ROW_H))
+            .map(|line| line.height.unwrap_or(XLSX_DEFAULT_ROW_H))
             .sum::<f64>();
         let row_h = sheet
             .rows
             .get(row)
             .and_then(|line| line.height)
-            .unwrap_or(SHEET_DEFAULT_ROW_H);
+            .unwrap_or(XLSX_DEFAULT_ROW_H);
         let mut css = format!(
             "position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;padding:{}pt;white-space:{};line-height:1;overflow:visible;{}",
             fmt_pt(anchor_x - block_x),
@@ -22801,9 +22855,17 @@ fn odt_frame(
                 let ln = local(&name);
                 match ln {
                     "p" if !sc => {
+                        let css = attr(&attrs, "style-name")
+                            .and_then(|name| styles.get(name))
+                            .map(String::as_str)
+                            .unwrap_or_default();
                         let inner = odf_inline(x, zip, styles, frames, "p");
                         if !inner.html.trim().is_empty() {
-                            body.push_str(&format!("<p>{}</p>", inner.html.trim()));
+                            body.push_str(&format!(
+                                "<p{}>{}</p>",
+                                style_attr(css),
+                                inner.html.trim()
+                            ));
                         }
                     }
                     "image" => {
@@ -27980,7 +28042,7 @@ mod tests {
         // default, and its cell carries the spreadsheet cell defaults.
         let plain_row = format!(
             "<tr style=\"height:{}pt\"><td style=\"padding:{}pt;border:none;vertical-align:bottom\">Normal</td></tr>",
-            fmt_pt(SHEET_DEFAULT_ROW_H),
+            fmt_pt(XLSX_DEFAULT_ROW_H),
             fmt_pt(SHEET_CELL_PADDING)
         );
         assert!(table.contains(&plain_row), "plain row: {table}");

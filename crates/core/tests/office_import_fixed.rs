@@ -302,6 +302,41 @@ fn odt_fixed_layout_places_page_anchored_frames() {
     );
 }
 
+/// The paragraph style inside a positioned frame carries the fragment's font
+/// size; dropping it leaves every fixed-layout ODT run at the body default.
+#[test]
+fn odt_frame_applies_its_paragraph_text_style() {
+    let bytes = odt(
+        &[vec![odt_frame(
+            1, 100.0, 200.0, 200.0, 40.0, 1, "Styled frame",
+        )]],
+        595.3,
+        841.9,
+    );
+    let mut parts = gigapdf_core::convert::zip::read_zip(&bytes);
+    let content = String::from_utf8(parts.remove("content.xml").expect("content part"))
+        .expect("utf8 content")
+        .replace("fo:font-size=\"12pt\"", "fo:font-size=\"30.6pt\"");
+    parts.insert("content.xml".into(), content.into_bytes());
+    let mut z = ZipWriter::new();
+    for (name, data) in parts {
+        if name == "mimetype" {
+            z.add_stored(&name, &data);
+        } else {
+            z.add_deflated(&name, &data);
+        }
+    }
+    let pdf = office_to_pdf_opts(&z.finish(), &[], false).expect("odt converts");
+    let doc = Document::open(&pdf).expect("open");
+    let size = doc
+        .page_text_elements(1)
+        .into_iter()
+        .find(|e| e.text.contains("Styled frame"))
+        .expect("frame rendered")
+        .font_size;
+    assert!((size - 30.6).abs() < 0.2, "P0 declares 30.6 pt, got {size}");
+}
+
 /// An ODT frame declares `style:wrap="none"`: a fragment wider than its frame
 /// overflows on one line rather than being re-wrapped.
 #[test]
@@ -436,10 +471,10 @@ fn xlsx_honours_declared_portrait_page_setup() {
 /// spreadsheet application prints, in points (measured on LibreOffice).
 const XLSX_MARGIN_X: f64 = 53.858;
 const XLSX_MARGIN_Y: f64 = 70.866;
-const XLSX_COL_W: f64 = 48.189;
+const XLSX_COL_W: f64 = 47.2047;
 const ODS_MARGIN: f64 = 56.693;
 const ODS_COL_W: f64 = 63.978;
-const SHEET_ROW_H: f64 = 12.785;
+const XLSX_ROW_H: f64 = 13.778;
 const CELL_PAD: f64 = 0.99;
 
 /// An XLSX whose `sheet1.xml` carries `sheet_body` inside `<worksheet>`.
@@ -455,6 +490,166 @@ fn xlsx_sheet(sheet_body: &str) -> Vec<u8> {
     z.add_deflated("xl/_rels/workbook.xml.rels", XLSX_WORKBOOK_RELS.as_bytes());
     z.add_deflated("xl/worksheets/sheet1.xml", sheet.as_bytes());
     z.finish()
+}
+
+fn xlsx_with_absolute_image() -> Vec<u8> {
+    let base = xlsx_sheet(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cell A1</t></is></c><c r="B1" t="inlineStr"><is><t>B</t></is></c></row></sheetData><drawing r:id="rIdDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+    );
+    let mut parts = gigapdf_core::convert::zip::read_zip(&base);
+    for (name, replacement) in [
+        (
+            "xl/workbook.xml",
+            "<sheet name=\"Empty\" sheetId=\"2\" r:id=\"rId2\"/></sheets>",
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet2.xml\"/></Relationships>",
+        ),
+    ] {
+        let data = parts.get_mut(name).expect("workbook part");
+        let xml = String::from_utf8(data.clone()).expect("utf8 workbook");
+        let closing = if name.ends_with("workbook.xml") {
+            "</sheets>"
+        } else {
+            "</Relationships>"
+        };
+        *data = xml.replace(closing, replacement).into_bytes();
+    }
+    parts.insert(
+        "xl/worksheets/sheet2.xml".into(),
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"></row></sheetData><drawing r:id="rIdDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></worksheet>"#.to_vec(),
+    );
+    let mut z = ZipWriter::new();
+    for (name, data) in parts {
+        z.add_deflated(&name, &data);
+    }
+    z.add_deflated(
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDrawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#,
+    );
+    z.add_deflated(
+        "xl/drawings/drawing1.xml",
+        br#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="12192000" cy="6858000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="1" name="Background"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic></xdr:absoluteAnchor></xdr:wsDr>"#,
+    );
+    z.add_deflated(
+        "xl/drawings/_rels/drawing1.xml.rels",
+        br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#,
+    );
+    z.add_deflated(
+        "xl/worksheets/_rels/sheet2.xml.rels",
+        br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDrawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing2.xml"/></Relationships>"#,
+    );
+    z.add_deflated(
+        "xl/drawings/drawing2.xml",
+        br#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:absoluteAnchor><xdr:pos x="-47625" y="0"/><xdr:ext cx="12192000" cy="6858000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Empty background"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic></xdr:absoluteAnchor></xdr:wsDr>"#,
+    );
+    z.add_deflated(
+        "xl/drawings/_rels/drawing2.xml.rels",
+        br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImage" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#,
+    );
+    let rgba = [255u8, 0, 0, 255].repeat(16);
+    let png = gigapdf_core::raster::png::encode_png(4, 4, &rgba);
+    z.add_deflated("xl/media/image1.png", &png);
+    z.finish()
+}
+
+/// An absolute drawing is out of flow: its 540 pt height must not inflate the
+/// anchor row and push its bottom-aligned text 535 pt below the page margin.
+#[test]
+fn xlsx_absolute_drawing_does_not_move_anchor_cell_text() {
+    let pdf = office_to_pdf_opts(&xlsx_with_absolute_image(), &[], false).expect("xlsx converts");
+    let y = top_of(&pdf, "Cell A1").expect("anchor text rendered");
+    let without_image = xlsx_sheet(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cell A1</t></is></c></row></sheetData>"#,
+    );
+    let baseline = office_to_pdf_opts(&without_image, &[], false).expect("plain xlsx converts");
+    let expected = top_of(&baseline, "Cell A1").expect("plain anchor text rendered");
+    assert!(
+        (y - expected).abs() < 0.1,
+        "the absolute image moved A1 from y={expected} to y={y}"
+    );
+}
+
+/// A 960 pt absolute background crosses three ten-column print blocks. The
+/// image-only second sheet is omitted, as it is when LibreOffice prints the
+/// workbook, and the last block still carries its clipped red strip.
+#[test]
+fn xlsx_absolute_drawing_prints_horizontal_overflow() {
+    let pdf = office_to_pdf_opts(&xlsx_with_absolute_image(), &[], false).expect("xlsx converts");
+    let doc = Document::open(&pdf).expect("open");
+    assert_eq!(doc.page_count(), 3, "three horizontal blocks, no empty sheet");
+    assert_eq!(page_of(&pdf, "Cell A1"), Some(1));
+    let (_, _, pixels) = doc
+        .render_page_no_text_rgba(3, 0.25)
+        .expect("rasterise last block");
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|p| p[0] > 200 && p[1] < 50 && p[2] < 50),
+        "the last block must retain the background's clipped red strip"
+    );
+}
+
+/// A cell-less sheet whose absolute drawing starts at a positive origin still
+/// contributes its print pages; only the negative-origin empty deck fillers are
+/// omitted by the workbook print path.
+#[test]
+fn xlsx_empty_sheet_with_positive_absolute_image_is_printed() {
+    let bytes = xlsx_with_absolute_image();
+    let mut parts = gigapdf_core::convert::zip::read_zip(&bytes);
+    let drawing = parts
+        .get_mut("xl/drawings/drawing2.xml")
+        .expect("empty sheet drawing");
+    *drawing = String::from_utf8(drawing.clone())
+        .expect("utf8 drawing")
+        .replace("x=\"-47625\"", "x=\"0\"")
+        .into_bytes();
+    let mut z = ZipWriter::new();
+    for (name, data) in parts {
+        z.add_deflated(&name, &data);
+    }
+    let pdf = office_to_pdf_opts(&z.finish(), &[], false).expect("xlsx converts");
+    assert_eq!(
+        Document::open(&pdf).expect("open").page_count(),
+        4,
+        "the positive-origin empty sheet keeps one page beside the three-page grid"
+    );
+}
+
+/// Empty reserve columns needed by a drawing must not reweight the populated
+/// columns: the table grid has as many columns as its colgroup.
+#[test]
+fn xlsx_horizontal_reserve_keeps_populated_column_widths() {
+    let pdf = office_to_pdf_opts(&xlsx_with_absolute_image(), &[], false).expect("xlsx converts");
+    let a = left_of(&pdf, "Cell A1").expect("A1 rendered");
+    let b = left_of_on_page(&pdf, 1, "B").expect("B1 rendered on the first block");
+    assert!(
+        (b - a - 47.2047).abs() < 0.2,
+        "reserve columns changed B1's offset to {} pt",
+        b - a
+    );
+}
+
+/// The default column width measured on LibreOffice is 47.2047 pt (1665
+/// hundredths of a millimetre), not the old 48.189 pt approximation.
+#[test]
+fn xlsx_default_column_width_matches_calc() {
+    let pdf = office_to_pdf_opts(
+        &xlsx_sheet(
+            r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>A</t></is></c><c r="B1" t="inlineStr"><is><t>B</t></is></c></row></sheetData>"#,
+        ),
+        &[],
+        false,
+    )
+    .expect("xlsx converts");
+    let a = left_of(&pdf, "A").expect("A rendered");
+    let b = left_of(&pdf, "B").expect("B rendered");
+    assert!(
+        (b - a - 47.2047).abs() < 0.2,
+        "default column pitch must be 47.2047 pt, got {}",
+        b - a
+    );
 }
 
 /// A minimal ODS carrying `content_xml` verbatim and **no** `styles.xml` page
@@ -492,7 +687,7 @@ fn all_text(pdf: &[u8]) -> String {
 }
 
 /// A sheet's columns print at the width the application gives them: a column
-/// that declares no `<cols>` width is 48.189 pt wide, and its text starts one
+/// that declares no `<cols>` width is 47.2047 pt wide, and its text starts one
 /// cell padding inside it. The engine sized every column from its content, so a
 /// two-column sheet came out with the second column anywhere on the page.
 #[test]
@@ -517,6 +712,31 @@ fn xlsx_columns_print_at_the_application_width() {
     assert!(
         (b - a - XLSX_COL_W).abs() < 1.5,
         "column B starts one default column width right of A, got {b} (A at {a})"
+    );
+}
+
+/// The default XLSX grid starts at Calc's top margin, without the generic HTML
+/// table margin, and uses the 13.78 pt row pitch measured on LibreOffice.
+#[test]
+fn xlsx_default_grid_uses_calc_margin_and_row_pitch() {
+    let pdf = office_to_pdf_opts(
+        &xlsx_sheet(
+            r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>One</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Two</t></is></c></row></sheetData>"#,
+        ),
+        &[],
+        false,
+    )
+    .expect("xlsx converts");
+    let one = top_of(&pdf, "One").expect("row 1 rendered");
+    let two = top_of(&pdf, "Two").expect("row 2 rendered");
+    assert!(
+        (one - (XLSX_MARGIN_Y + 12.0)).abs() < 1.0,
+        "the first baseline must not include the 6 pt HTML table margin: {one}"
+    );
+    assert!(
+        (two - one - 13.78).abs() < 0.2,
+        "default row pitch must be 13.78 pt, got {}",
+        two - one
     );
 }
 
@@ -566,7 +786,7 @@ fn xlsx_rows_without_height_print_at_the_application_default() {
     let one = top_of(&pdf, "One").expect("row 1 rendered");
     let two = top_of(&pdf, "Two").expect("row 2 rendered");
     assert!(
-        (two - one - SHEET_ROW_H).abs() < 1.5,
+        (two - one - XLSX_ROW_H).abs() < 1.5,
         "rows are one default row height (12.785 pt) apart, got {one} → {two}"
     );
 }
