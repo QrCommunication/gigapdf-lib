@@ -494,7 +494,7 @@ fn xlsx_sheet(sheet_body: &str) -> Vec<u8> {
 
 fn xlsx_with_absolute_image() -> Vec<u8> {
     let base = xlsx_sheet(
-        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cell A1</t></is></c></row></sheetData><drawing r:id="rIdDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Cell A1</t></is></c><c r="B1" t="inlineStr"><is><t>B</t></is></c></row></sheetData><drawing r:id="rIdDrawing" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#,
     );
     let mut parts = gigapdf_core::convert::zip::read_zip(&base);
     for (name, replacement) in [
@@ -542,7 +542,7 @@ fn xlsx_with_absolute_image() -> Vec<u8> {
     );
     z.add_deflated(
         "xl/drawings/drawing2.xml",
-        br#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:absoluteAnchor><xdr:pos x="0" y="0"/><xdr:ext cx="12192000" cy="6858000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Empty background"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic></xdr:absoluteAnchor></xdr:wsDr>"#,
+        br#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:absoluteAnchor><xdr:pos x="-47625" y="0"/><xdr:ext cx="12192000" cy="6858000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="Empty background"/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic></xdr:absoluteAnchor></xdr:wsDr>"#,
     );
     z.add_deflated(
         "xl/drawings/_rels/drawing2.xml.rels",
@@ -588,6 +588,46 @@ fn xlsx_absolute_drawing_prints_horizontal_overflow() {
             .chunks_exact(4)
             .any(|p| p[0] > 200 && p[1] < 50 && p[2] < 50),
         "the last block must retain the background's clipped red strip"
+    );
+}
+
+/// A cell-less sheet whose absolute drawing starts at a positive origin still
+/// contributes its print pages; only the negative-origin empty deck fillers are
+/// omitted by the workbook print path.
+#[test]
+fn xlsx_empty_sheet_with_positive_absolute_image_is_printed() {
+    let bytes = xlsx_with_absolute_image();
+    let mut parts = gigapdf_core::convert::zip::read_zip(&bytes);
+    let drawing = parts
+        .get_mut("xl/drawings/drawing2.xml")
+        .expect("empty sheet drawing");
+    *drawing = String::from_utf8(drawing.clone())
+        .expect("utf8 drawing")
+        .replace("x=\"-47625\"", "x=\"0\"")
+        .into_bytes();
+    let mut z = ZipWriter::new();
+    for (name, data) in parts {
+        z.add_deflated(&name, &data);
+    }
+    let pdf = office_to_pdf_opts(&z.finish(), &[], false).expect("xlsx converts");
+    assert_eq!(
+        Document::open(&pdf).expect("open").page_count(),
+        6,
+        "both three-page sheets must print when the empty sheet is positive-origin"
+    );
+}
+
+/// Empty reserve columns needed by a drawing must not reweight the populated
+/// columns: the table grid has as many columns as its colgroup.
+#[test]
+fn xlsx_horizontal_reserve_keeps_populated_column_widths() {
+    let pdf = office_to_pdf_opts(&xlsx_with_absolute_image(), &[], false).expect("xlsx converts");
+    let a = left_of(&pdf, "Cell A1").expect("A1 rendered");
+    let b = left_of_on_page(&pdf, 1, "B").expect("B1 rendered on the first block");
+    assert!(
+        (b - a - 47.2047).abs() < 0.2,
+        "reserve columns changed B1's offset to {} pt",
+        b - a
     );
 }
 

@@ -16738,7 +16738,10 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // sheet name in the body (an ODS prints it in the running header).
         let drawings = xlsx_drawing_parts(zip, *n, xml, &shared, &styles, &mut resources);
         if !xlsx_sheet_has_cells(xml)
-            && drawings.iter().all(|d| d.absolute_rect().is_some())
+            && drawings.iter().all(|d| {
+                d.absolute_rect()
+                    .is_some_and(|(x, y, _, _)| x < 0.0 || y < 0.0)
+            })
         {
             continue;
         }
@@ -16928,17 +16931,11 @@ fn xlsx_sheet_table_with_images(
             return;
         }
         out.push_str(&format!("<tr{}>", style_attr(row_style)));
-        let max_col = row_cells
-            .iter()
-            .map(|(c, _, _, _)| *c)
-            .max()
-            .unwrap_or(0)
-            .min(c1 - 1);
         let mut by_col: BTreeMap<usize, (String, Option<String>, String)> = BTreeMap::new();
         for (c, h, bg, css) in row_cells.drain(..) {
             by_col.insert(c, (h, bg, css));
         }
-        for c in c0..=max_col {
+        for c in c0..c1 {
             // A cell covered by a merge whose anchor is IN this block is dropped
             // (the anchor already carries the colspan); one covered by a merge
             // anchored in another block keeps the grid aligned with a placeholder.
@@ -28038,7 +28035,7 @@ mod tests {
         // default, and its cell carries the spreadsheet cell defaults.
         let plain_row = format!(
             "<tr style=\"height:{}pt\"><td style=\"padding:{}pt;border:none;vertical-align:bottom\">Normal</td></tr>",
-            fmt_pt(SHEET_DEFAULT_ROW_H),
+            fmt_pt(XLSX_DEFAULT_ROW_H),
             fmt_pt(SHEET_CELL_PADDING)
         );
         assert!(table.contains(&plain_row), "plain row: {table}");
