@@ -7,6 +7,33 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.39] - 2026-12-23
+
+### Fixed
+
+- **A simple font with a MacRoman subset and no `/ToUnicode` is read through its
+  raw glyph codes**, as the rasteriser already did, instead of translating
+  Unicode → MacRoman before the glyph lookup: the registration file's dot leaders
+  no longer come out as `$`.
+- **Text covered by an opaque shape no longer reappears on top of it.** Occluded
+  runs, `Tr 3/7` runs and zero-alpha runs are emitted before the background image,
+  so they stay invisible but extractible, and a partially occluded run restores
+  its visible ink from the paint prefix that ends at the cover. The cover no
+  longer overprints « École Or Atorah-Aviv » or « 2025/2026 ».
+- **Arbitrarily rotated text stays extractible** instead of living only in the
+  background image: the cover's phone number, email and circular stamp are now
+  recovered by `pdftotext`.
+
+Measured on the 21-page registration file: 96,7 % → **98,76 %** matched words,
+with pages 2–21 at 99,63 % and a median error of 0,13 pt.
+
+### Added
+
+- The SC/TC/KR fallback is now **measured** with real Noto Sans SC/TC/KR subsets
+  (SIL OFL, from the official `google/fonts` variable TTFs): 3/3 words each, no
+  tofu, embedded as CID TrueType with `/ToUnicode`. The Japanese/Arabic corpus
+  stays at 13/13 words.
+
 ## [0.127.38] - 2026-12-23
 
 ### Added

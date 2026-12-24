@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.39] - 2026-12-23
+
+### Fixed
+
+- Simple fonts with a MacRoman subset and no `/ToUnicode` are read through their
+  raw glyph codes; text covered by an opaque shape no longer reappears on top of
+  it; arbitrarily rotated text stays extractible.
+
 ## [0.127.38] - 2026-12-23
 
 ### Added
