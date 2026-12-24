@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.41] - 2026-12-24
+
+### Fixed
+
+- The UAX#9 bidi permutation survives the paint pipeline: the words Chrome
+  renders but the engine lost go from 52 to 7 on `dossier-html`, with no
+  regression on the other cases.
+
 ## [0.127.40] - 2026-12-24
 
 ### Fixed

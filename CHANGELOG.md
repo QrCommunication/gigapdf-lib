@@ -32,6 +32,20 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+## [0.127.41] - 2026-12-24
+
+### Fixed
+
+- **The UAX#9 bidi permutation survives the paint pipeline.** After the layout's
+  reordering, splitting a fragment per font face let the writer reverse each RTL
+  sub-run separately, losing the permutation of the whole fragment; and in
+  `white-space:nowrap` a span holding only a space was dropped before the
+  algorithm ran. Measured against Chrome on 14 cases, with and without
+  `dir="rtl"`: the words Chrome renders but the engine lost go from 52 to 7 on
+  `dossier-html` and from 11 to 7 on `teum-html`, with no regression on the other
+  17 cases. The upstream permutation itself was already correct — 24 000 random
+  Hebrew/digit/Latin cases show zero divergence with ICU.
+
 ## [0.127.40] - 2026-12-24
 
 ### Fixed
