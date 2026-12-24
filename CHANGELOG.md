@@ -32,6 +32,23 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+## [0.127.42] - 2026-12-24
+
+### Fixed
+
+- **An absolute-positioned XLSX image is no longer also written into its cell.**
+  The image inflated the first row to 540 pt and pushed its bottom-aligned text
+  ~535 pt down the page: `pitch.xlsx` goes from 102/257 to **254/257** matched
+  words, with a median error of 434,01 → **6,72 pt**.
+- **The spreadsheet grid and its horizontal pagination match the reference.** The
+  default column is 47,2047 pt and the default row 13,778 pt (measured against
+  LibreOffice), the generic HTML margin is gone, the grid extends to the right
+  edge of the absolute images, and each image is clipped to its horizontal block.
+- **An ODT frame no longer drops its paragraph style**: `text:p/@text:style-name`
+  is applied, so a fragment declared at 30,6 pt is no longer rendered at 11 pt.
+  `pitch.odt` goes from 597/802 to **800/802** words, with a p95 of 146,67 →
+  **4,52 pt**.
+
 ## [0.127.41] - 2026-12-24
 
 ### Fixed

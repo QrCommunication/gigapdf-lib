@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.42] - 2026-12-24
+
+### Fixed
+
+- An absolute-positioned XLSX image is no longer also written into its cell;
+  the spreadsheet grid and its horizontal pagination match the reference; an ODT
+  frame no longer drops its paragraph style.
+
 ## [0.127.41] - 2026-12-24
 
 ### Fixed
