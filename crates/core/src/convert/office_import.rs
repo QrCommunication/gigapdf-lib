@@ -16620,16 +16620,22 @@ fn xlsx_column_widths(xml: &str) -> Vec<f64> {
 /// Include drawing anchors in the sheet's used column range. A drawing can be
 /// the only content beyond the last cell; excluding it would filter the image
 /// or chart out when the sheet is split into print blocks.
-fn xlsx_column_widths_with_drawings(xml: &str, drawings: &[XlsxDrawing]) -> Vec<f64> {
+fn xlsx_column_widths_with_drawings(
+    xml: &str,
+    drawings: &[XlsxDrawing],
+    has_cells: bool,
+) -> Vec<f64> {
     let mut widths = xlsx_column_widths(xml);
     if let Some(last) = drawings.iter().map(XlsxDrawing::col).max() {
         widths.resize((last + 1).max(widths.len()), XLSX_DEFAULT_COL_W);
     }
     let mut used_w = widths.iter().sum::<f64>();
-    for drawing in drawings {
-        if let Some((x, y, w, _)) = drawing.absolute_rect() {
-            if x >= 0.0 && y >= 0.0 {
-                used_w = used_w.max(x + w);
+    if has_cells {
+        for drawing in drawings {
+            if let Some((x, y, w, _)) = drawing.absolute_rect() {
+                if x >= 0.0 && y >= 0.0 {
+                    used_w = used_w.max(x + w);
+                }
             }
         }
     }
@@ -16737,7 +16743,8 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // No sheet-name heading: a spreadsheet application never prints the
         // sheet name in the body (an ODS prints it in the running header).
         let drawings = xlsx_drawing_parts(zip, *n, xml, &shared, &styles, &mut resources);
-        if !xlsx_sheet_has_cells(xml)
+        let has_cells = xlsx_sheet_has_cells(xml);
+        if !has_cells
             && drawings.iter().all(|d| {
                 d.absolute_rect()
                     .is_some_and(|(x, y, _, _)| x < 0.0 || y < 0.0)
@@ -16750,7 +16757,7 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // (top to bottom, then right — the order a spreadsheet application
         // prints). Without it the layout squeezed every column into the page.
         let blocks = xlsx_column_blocks(
-            &xlsx_column_widths_with_drawings(xml, &drawings),
+            &xlsx_column_widths_with_drawings(xml, &drawings, has_cells),
             content_w,
         );
         for (bi, (c0, c1)) in blocks.iter().enumerate() {
@@ -16870,7 +16877,7 @@ fn xlsx_sheet_table_with_images(
     // pinned by a `<colgroup>` so the engine's fixed-layout table cannot
     // renormalise them across the page. `block` restricts this table to one
     // column block of a sheet too wide for the page.
-    let widths = xlsx_column_widths_with_drawings(xml, drawings);
+    let widths = xlsx_column_widths_with_drawings(xml, drawings, xlsx_sheet_has_cells(xml));
     let (c0, c1) = block.unwrap_or((0, widths.len()));
     let c1 = c1.min(widths.len()).max(c0 + 1);
     let total_w: f64 = widths[c0..c1].iter().sum();

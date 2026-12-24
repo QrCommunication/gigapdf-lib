@@ -612,8 +612,8 @@ fn xlsx_empty_sheet_with_positive_absolute_image_is_printed() {
     let pdf = office_to_pdf_opts(&z.finish(), &[], false).expect("xlsx converts");
     assert_eq!(
         Document::open(&pdf).expect("open").page_count(),
-        6,
-        "both three-page sheets must print when the empty sheet is positive-origin"
+        4,
+        "the positive-origin empty sheet keeps one page beside the three-page grid"
     );
 }
 
