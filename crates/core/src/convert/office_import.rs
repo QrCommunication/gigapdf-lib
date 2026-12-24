@@ -16657,6 +16657,62 @@ fn xlsx_sheet_has_cells(xml: &str) -> bool {
     false
 }
 
+fn xlsx_column_widths_with_content(
+    xml: &str,
+    drawings: &[XlsxDrawing],
+    shared: &[String],
+    styles: &XlsxStyles,
+) -> Vec<f64> {
+    let has_cells = xlsx_sheet_has_cells(xml);
+    let mut widths = xlsx_column_widths_with_drawings(xml, drawings, has_cells);
+    if !has_cells {
+        return widths;
+    }
+    let sheet = xlsx_sheet_model(
+        String::new(),
+        xml,
+        shared,
+        styles,
+        &BTreeMap::new(),
+        None,
+        false,
+    );
+    let mut used_w = widths.iter().sum::<f64>();
+    for row in &sheet.rows {
+        for (col, cell) in row.cells.iter().enumerate() {
+            let model::CellValue::Text(text) = &cell.value else {
+                continue;
+            };
+            let text = text.trim();
+            if text.is_empty() || cell.wrap {
+                continue;
+            }
+            let size = if cell.style.size_pt > 0.0 {
+                cell.style.size_pt
+            } else {
+                11.0
+            };
+            let scale = cell.style.char_scale_pct.unwrap_or(100.0) / 100.0;
+            let bold = if cell.style.bold { 1.03 } else { 1.0 };
+            let text_w = text
+                .lines()
+                .map(|line| {
+                    crate::Document::helvetica_width(line, size)
+                        + line.chars().count() as f64 * cell.style.letter_spacing_pt
+                })
+                .fold(0.0, f64::max)
+                * scale
+                * bold;
+            let cell_x = widths[..col.min(widths.len())].iter().sum::<f64>();
+            used_w = used_w.max(cell_x + SHEET_CELL_PADDING + text_w);
+        }
+    }
+    while widths.iter().sum::<f64>() + 0.01 < used_w {
+        widths.push(XLSX_DEFAULT_COL_W);
+    }
+    widths
+}
+
 /// Split a sheet's columns into the blocks a spreadsheet application prints:
 /// each block holds as many columns as fit the content width, in order; a
 /// column wider than the content width gets a block of its own.
@@ -16757,7 +16813,7 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // (top to bottom, then right — the order a spreadsheet application
         // prints). Without it the layout squeezed every column into the page.
         let blocks = xlsx_column_blocks(
-            &xlsx_column_widths_with_drawings(xml, &drawings, has_cells),
+            &xlsx_column_widths_with_content(xml, &drawings, &shared, &styles),
             content_w,
         );
         for (bi, (c0, c1)) in blocks.iter().enumerate() {
@@ -16877,7 +16933,7 @@ fn xlsx_sheet_table_with_images(
     // pinned by a `<colgroup>` so the engine's fixed-layout table cannot
     // renormalise them across the page. `block` restricts this table to one
     // column block of a sheet too wide for the page.
-    let widths = xlsx_column_widths_with_drawings(xml, drawings, xlsx_sheet_has_cells(xml));
+    let widths = xlsx_column_widths_with_content(xml, drawings, shared, styles);
     let (c0, c1) = block.unwrap_or((0, widths.len()));
     let c1 = c1.min(widths.len()).max(c0 + 1);
     let total_w: f64 = widths[c0..c1].iter().sum();
@@ -17093,12 +17149,14 @@ fn xlsx_sheet_table_with_images(
     let absolute = xlsx_absolute_drawings_html(drawings, resources, block_x, total_w);
     let repeated = xlsx_merge_overlay_html(&sheet, &merges, &widths, c0, default_font);
     let table = sheet_wrap(total_w, content_w, &out);
-    if absolute.is_empty() && repeated.is_empty() {
+    if c0 == 0 && absolute.is_empty() && repeated.is_empty() {
         table
     } else {
+        let background = if c0 > 0 { ";background:#ffffff" } else { "" };
         format!(
-            "<div style=\"position:relative;width:{}pt\">{}{}{}</div>",
+            "<div style=\"position:relative;width:{}pt{}\">{}{}{}</div>",
             fmt_pt(content_w),
+            background,
             table,
             absolute,
             repeated
