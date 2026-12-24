@@ -16657,6 +16657,237 @@ fn xlsx_sheet_has_cells(xml: &str) -> bool {
     false
 }
 
+/// The dominant absolute drawing size describes the fixed canvas used by deck-like
+/// workbooks. Text may overflow within that canvas; without one, arbitrarily long
+/// cell prose must not create a tail of empty print blocks.
+fn xlsx_text_overflow_canvas(zip: &BTreeMap<String, Vec<u8>>, content_w: f64) -> Option<f64> {
+    let mut sizes: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for (_, raw) in zip.iter().filter(|(name, _)| {
+        name.starts_with("xl/drawings/drawing") && name.ends_with(".xml")
+    }) {
+        let xml = String::from_utf8_lossy(raw);
+        let mut x = Xml::new(&xml);
+        let mut in_absolute = false;
+        let mut extent = None;
+        while let Some(tok) = x.next() {
+            match tok {
+                Tok::Open(name, attrs, _) => match local(&name) {
+                    "absoluteAnchor" => {
+                        in_absolute = true;
+                        extent = None;
+                    }
+                    "ext" if in_absolute && extent.is_none() => {
+                        let w = attr(&attrs, "cx").and_then(|v| v.trim().parse::<i64>().ok());
+                        let h = attr(&attrs, "cy").and_then(|v| v.trim().parse::<i64>().ok());
+                        extent = w.zip(h).filter(|(w, h)| *w > 0 && *h > 0);
+                    }
+                    _ => {}
+                },
+                Tok::Close(name) if local(&name) == "absoluteAnchor" => {
+                    if let Some(size) = extent.take() {
+                        *sizes.entry(size).or_default() += 1;
+                    }
+                    in_absolute = false;
+                }
+                _ => {}
+            }
+        }
+    }
+    sizes
+        .into_iter()
+        .max_by_key(|((w, _), count)| (*count, *w))
+        .map(|((w, _), _)| w as f64 / EMU_PER_PT)
+        .filter(|w| *w > content_w + 0.01)
+}
+
+fn xlsx_column_widths_with_content(
+    xml: &str,
+    drawings: &[XlsxDrawing],
+    shared: &[String],
+    styles: &XlsxStyles,
+    canvas: Option<f64>,
+) -> Vec<f64> {
+    let has_cells = xlsx_sheet_has_cells(xml);
+    let mut widths = xlsx_column_widths_with_drawings(xml, drawings, has_cells);
+    if !has_cells {
+        return widths;
+    }
+    let text_limit = canvas.unwrap_or_else(|| widths.iter().sum());
+    let sheet = xlsx_sheet_model(
+        String::new(),
+        xml,
+        shared,
+        styles,
+        &BTreeMap::new(),
+        None,
+        false,
+    );
+    let mut used_w = widths.iter().sum::<f64>();
+    for row in &sheet.rows {
+        for (col, cell) in row.cells.iter().enumerate() {
+            let model::CellValue::Text(text) = &cell.value else {
+                continue;
+            };
+            let text = text.trim();
+            if text.is_empty() || cell.wrap {
+                continue;
+            }
+            let text_w = xlsx_no_wrap_text_width(cell, text);
+            let cell_x = widths[..col.min(widths.len())].iter().sum::<f64>();
+            used_w = used_w.max((cell_x + SHEET_CELL_PADDING + text_w).min(text_limit));
+        }
+    }
+    while widths.iter().sum::<f64>() + 0.01 < used_w {
+        widths.push(XLSX_DEFAULT_COL_W);
+    }
+    widths
+}
+
+fn xlsx_no_wrap_text_width(cell: &model::SheetCell, text: &str) -> f64 {
+    let size = if cell.style.size_pt > 0.0 {
+        cell.style.size_pt
+    } else {
+        11.0
+    };
+    let scale = cell.style.char_scale_pct.unwrap_or(100.0) / 100.0;
+    let bold = if cell.style.bold { 1.03 } else { 1.0 };
+    text.lines()
+        .map(|line| {
+            crate::Document::helvetica_width(line, size)
+                + line.chars().count() as f64 * cell.style.letter_spacing_pt
+        })
+        .fold(0.0, f64::max)
+        * scale
+        * bold
+}
+
+#[derive(Clone, Copy)]
+struct XlsxVerticalBand {
+    first_row: usize,
+    end_row: usize,
+    top: f64,
+    bottom: f64,
+}
+
+/// Vertical print bands for rows whose heights are known without running the HTML
+/// layout. Wrapped and content-auto-height rows deliberately use the legacy path.
+fn xlsx_vertical_bands(
+    xml: &str,
+    sheet: &model::Sheet,
+    content_h: f64,
+) -> Option<Vec<XlsxVerticalBand>> {
+    if sheet.rows.iter().any(|row| {
+        row.cells.iter().any(|cell| cell.wrap)
+            || row.cells.iter().any(|cell| {
+                !matches!(cell.value, model::CellValue::Empty)
+                    && crate::text::run_direction(match &cell.value {
+                        model::CellValue::Text(text) => text,
+                        _ => "",
+                    }) == crate::text::Direction::Rtl
+            })
+    }) {
+        return None;
+    }
+    let mut bands = Vec::new();
+    let mut first_row = 0usize;
+    let mut band_top = 0.0f64;
+    let mut y = 0.0f64;
+    let mut next_auto_row = 0usize;
+    let mut x = Xml::new(xml);
+    while let Some(tok) = x.next() {
+        let Tok::Open(name, attrs, self_closing) = tok else {
+            continue;
+        };
+        if local(&name) != "row" || self_closing {
+            continue;
+        }
+        let row = attr(&attrs, "r")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.saturating_sub(1))
+            .unwrap_or(next_auto_row);
+        next_auto_row = row + 1;
+        let height = attr(&attrs, "ht")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|h| *h > 0.0)
+            .unwrap_or(XLSX_DEFAULT_ROW_H);
+        if y > band_top && y + height - band_top > content_h + 0.01 {
+            bands.push(XlsxVerticalBand {
+                first_row,
+                end_row: row,
+                top: band_top,
+                bottom: y,
+            });
+            first_row = row;
+            band_top = y;
+        }
+        y += height;
+    }
+    if y > band_top || bands.is_empty() {
+        bands.push(XlsxVerticalBand {
+            first_row,
+            end_row: next_auto_row,
+            top: band_top,
+            bottom: y,
+        });
+    }
+    Some(bands)
+}
+
+fn xlsx_band_has_content(
+    band: XlsxVerticalBand,
+    c0: usize,
+    c1: usize,
+    sheet: &model::Sheet,
+    widths: &[f64],
+    drawings: &[XlsxDrawing],
+    text_canvas: Option<f64>,
+) -> bool {
+    let block_x = widths[..c0.min(widths.len())].iter().sum::<f64>();
+    let block_right = widths[..c1.min(widths.len())].iter().sum::<f64>();
+    for drawing in drawings {
+        let (x, y, w, h) = match drawing {
+            XlsxDrawing::Image(image) => {
+                let Some((w, h)) = image.image.size_pt else {
+                    continue;
+                };
+                (image.x, image.y, w, h)
+            }
+            XlsxDrawing::Chart(chart) => (chart.x, chart.y, chart.width, chart.height),
+        };
+        if x < block_right && x + w > block_x && y < band.bottom && y + h > band.top {
+            return true;
+        }
+    }
+    let text_limit = text_canvas.unwrap_or_else(|| widths.iter().sum());
+    for (row, line) in sheet.rows.iter().enumerate().take(band.end_row) {
+        if row < band.first_row {
+            continue;
+        }
+        for (col, cell) in line.cells.iter().enumerate() {
+            if matches!(cell.value, model::CellValue::Empty) {
+                continue;
+            }
+            if col >= c0 && col < c1 {
+                return true;
+            }
+            let model::CellValue::Text(text) = &cell.value else {
+                continue;
+            };
+            let text = text.trim();
+            if text.is_empty() || cell.wrap {
+                continue;
+            }
+            let x = widths[..col.min(widths.len())].iter().sum::<f64>();
+            let right = (x + SHEET_CELL_PADDING + xlsx_no_wrap_text_width(cell, text))
+                .min(text_limit);
+            if x < block_right && right > block_x {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn xlsx_row_is_rtl(sheet: &model::Sheet, row: usize) -> bool {
     let Some(line) = sheet.rows.get(row) else {
         return false;
@@ -16743,6 +16974,8 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
 
     let geom = xlsx_geom(zip);
     let content_w = (geom.w - geom.margins.left - geom.margins.right).max(1.0);
+    let content_h = (geom.h - geom.margins.top - geom.margins.bottom).max(1.0);
+    let text_canvas = xlsx_text_overflow_canvas(zip, content_w);
     // The workbook's default cell font (`<fonts>` entry 0): a cell that carries
     // no style still prints in the workbook's face, not in the engine's 12 pt
     // default, and the row heights above are sized for it.
@@ -16770,11 +17003,46 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // columns as fit the content width, then the next block on a fresh page
         // (top to bottom, then right — the order a spreadsheet application
         // prints). Without it the layout squeezed every column into the page.
-        let blocks = xlsx_column_blocks(
-            &xlsx_column_widths_with_drawings(xml, &drawings, has_cells),
-            content_w,
+        let widths = xlsx_column_widths_with_content(
+            xml, &drawings, &shared, &styles, text_canvas,
         );
-        for (bi, (c0, c1)) in blocks.iter().enumerate() {
+        let blocks = xlsx_column_blocks(&widths, content_w);
+        let vertical = if blocks.len() > 1 {
+            let sheet = xlsx_sheet_model(
+                String::new(),
+                xml,
+                &shared,
+                &styles,
+                &BTreeMap::new(),
+                None,
+                false,
+            );
+            xlsx_vertical_bands(xml, &sheet, content_h).map(|bands| (sheet, bands))
+        } else {
+            None
+        };
+        let mut tiles = Vec::new();
+        for (bi, &(c0, c1)) in blocks.iter().enumerate() {
+            let bands = vertical.as_ref().filter(|_| bi > 0);
+            if let Some((sheet, bands)) = bands.filter(|(_, bands)| bands.len() > 1) {
+                for &band in bands {
+                    if xlsx_band_has_content(
+                        band,
+                        c0,
+                        c1,
+                        sheet,
+                        &widths,
+                        &drawings,
+                        text_canvas,
+                    ) {
+                        tiles.push((bi, c0, c1, Some(band)));
+                    }
+                }
+            } else {
+                tiles.push((bi, c0, c1, None));
+            }
+        }
+        for (bi, c0, c1, band) in tiles {
             if idx > 0 || bi > 0 {
                 body.push_str("<div style=\"page-break-before:always\"></div>");
             }
@@ -16786,7 +17054,9 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
                 &resources,
                 content_w,
                 &default_font,
-                Some((*c0, *c1)),
+                &widths,
+                Some((c0, c1)),
+                band,
             ));
         }
     }
@@ -16843,7 +17113,19 @@ fn xlsx_default_font_css(xml: &str) -> String {
 /// table is wrapped at exactly that width ([`sheet_wrap`]).
 #[cfg(test)]
 fn xlsx_sheet_table(xml: &str, shared: &[String], styles: &XlsxStyles) -> String {
-    xlsx_sheet_table_with_images(xml, shared, styles, &[], &BTreeMap::new(), A4_W, "", None)
+    let widths = xlsx_column_widths(xml);
+    xlsx_sheet_table_with_images(
+        xml,
+        shared,
+        styles,
+        &[],
+        &BTreeMap::new(),
+        A4_W,
+        "",
+        &widths,
+        None,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16855,7 +17137,9 @@ fn xlsx_sheet_table_with_images(
     resources: &BTreeMap<u64, model::ImageResource>,
     content_w: f64,
     default_font: &str,
+    widths: &[f64],
     block: Option<(usize, usize)>,
+    band: Option<XlsxVerticalBand>,
 ) -> String {
     use model::CellValue;
 
@@ -16891,7 +17175,6 @@ fn xlsx_sheet_table_with_images(
     // pinned by a `<colgroup>` so the engine's fixed-layout table cannot
     // renormalise them across the page. `block` restricts this table to one
     // column block of a sheet too wide for the page.
-    let widths = xlsx_column_widths_with_drawings(xml, drawings, xlsx_sheet_has_cells(xml));
     let (c0, c1) = block.unwrap_or((0, widths.len()));
     let c1 = c1.min(widths.len()).max(c0 + 1);
     let total_w: f64 = widths[c0..c1].iter().sum();
@@ -16989,7 +17272,6 @@ fn xlsx_sheet_table_with_images(
             Tok::Open(name, attrs, sc) => match local(&name) {
                 "sheetData" => in_sheet_data = true,
                 "row" if in_sheet_data && !sc => {
-                    row_open = true;
                     row_cells.clear();
                     // `<row r="N">` is 1-based; fall back to the running counter.
                     row_idx = attr(&attrs, "r")
@@ -16997,6 +17279,9 @@ fn xlsx_sheet_table_with_images(
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(next_auto_row);
                     next_auto_row = row_idx + 1;
+                    row_open = band.is_none_or(|band| {
+                        row_idx >= band.first_row && row_idx < band.end_row
+                    });
                     // `@ht` is the row height in points. Undeclared RTL rows use
                     // their content height so mixed-script fallback faces are not
                     // clipped by the Latin/default row metric.
@@ -17103,6 +17388,9 @@ fn xlsx_sheet_table_with_images(
         .iter()
         .map(|d| d.row())
         .filter(|row| !rendered_rows.contains(row))
+        .filter(|row| {
+            band.is_none_or(|band| *row >= band.first_row && *row < band.end_row)
+        })
         .collect();
     let default_row_style = format!("height:{}pt", fmt_pt(XLSX_DEFAULT_ROW_H));
     for row in image_rows {
@@ -17110,15 +17398,17 @@ fn xlsx_sheet_table_with_images(
     }
     out.push_str("</table>");
     let block_x = widths[..c0].iter().sum::<f64>();
-    let absolute = xlsx_absolute_drawings_html(drawings, resources, block_x, total_w);
-    let repeated = xlsx_merge_overlay_html(&sheet, &merges, &widths, c0, default_font);
+    let absolute = xlsx_absolute_drawings_html(drawings, resources, block_x, total_w, band);
+    let repeated = xlsx_merge_overlay_html(&sheet, &merges, widths, c0, default_font, band);
     let table = sheet_wrap(total_w, content_w, &out);
-    if absolute.is_empty() && repeated.is_empty() {
+    if c0 == 0 && absolute.is_empty() && repeated.is_empty() {
         table
     } else {
+        let background = if c0 > 0 { ";background:#ffffff" } else { "" };
         format!(
-            "<div style=\"position:relative;width:{}pt\">{}{}{}</div>",
+            "<div style=\"position:relative;width:{}pt{}\">{}{}{}</div>",
             fmt_pt(content_w),
+            background,
             table,
             absolute,
             repeated
@@ -17191,14 +17481,22 @@ fn xlsx_absolute_drawings_html(
     resources: &BTreeMap<u64, model::ImageResource>,
     block_x: f64,
     block_w: f64,
+    band: Option<XlsxVerticalBand>,
 ) -> String {
     let mut out = String::new();
     let mut clip_h = 1.0f64;
+    let (band_top, band_bottom) = band
+        .map(|band| (band.top, band.bottom))
+        .unwrap_or((0.0, f64::INFINITY));
     for drawing in drawings {
         let Some((x, y, w, h)) = drawing.absolute_rect() else {
             continue;
         };
-        if x + w <= block_x || x >= block_x + block_w {
+        if x + w <= block_x
+            || x >= block_x + block_w
+            || y + h <= band_top
+            || y >= band_bottom
+        {
             continue;
         }
         let inner = xlsx_drawing_html(
@@ -17211,11 +17509,11 @@ fn xlsx_absolute_drawings_html(
         if inner.is_empty() {
             continue;
         }
-        clip_h = clip_h.max(y + h);
+        clip_h = clip_h.max(y + h - band_top);
         out.push_str(&format!(
             "<div style=\"position:absolute;left:{}pt;top:{}pt;width:{}pt;height:{}pt;overflow:hidden;line-height:0\">{}</div>",
             fmt_pt(x - block_x),
-            fmt_pt(y),
+            fmt_pt(y - band_top),
             fmt_pt(w),
             fmt_pt(h),
             inner
@@ -17241,6 +17539,7 @@ fn xlsx_merge_overlay_html(
     widths: &[f64],
     block_start: usize,
     default_font: &str,
+    band: Option<XlsxVerticalBand>,
 ) -> String {
     let mut out = String::new();
     if block_start == 0 {
@@ -17248,7 +17547,10 @@ fn xlsx_merge_overlay_html(
     }
     let block_x = widths[..block_start.min(widths.len())].iter().sum::<f64>();
     for (&(row, col), &(col_span, _)) in &merges.anchors {
-        if col >= block_start || col + col_span <= block_start {
+        if col >= block_start
+            || col + col_span <= block_start
+            || band.is_some_and(|band| row < band.first_row || row >= band.end_row)
+        {
             continue;
         }
         let Some(cell) = sheet
@@ -17282,7 +17584,8 @@ fn xlsx_merge_overlay_html(
             .iter()
             .take(row)
             .map(|line| line.height.unwrap_or(XLSX_DEFAULT_ROW_H))
-            .sum::<f64>();
+            .sum::<f64>()
+            - band.map(|band| band.top).unwrap_or(0.0);
         let row_h = sheet
             .rows
             .get(row)
@@ -41915,6 +42218,7 @@ mod malformed_input_never_panics {
   </row>
 </sheetData></worksheet>"#;
         let styles = XlsxStyles::default();
+        let widths = xlsx_column_widths(sheet);
         let out = no_panic("xlsx sheet table", || {
             xlsx_sheet_table_with_images(
                 sheet,
@@ -41924,6 +42228,8 @@ mod malformed_input_never_panics {
                 &BTreeMap::new(),
                 A4_W,
                 "",
+                &widths,
+                None,
                 None,
             )
         });
