@@ -16657,6 +16657,20 @@ fn xlsx_sheet_has_cells(xml: &str) -> bool {
     false
 }
 
+fn xlsx_row_is_rtl(sheet: &model::Sheet, row: usize) -> bool {
+    let Some(line) = sheet.rows.get(row) else {
+        return false;
+    };
+    let mut text = String::new();
+    for cell in &line.cells {
+        if let model::CellValue::Text(value) = &cell.value {
+            text.push_str(value);
+            text.push(' ');
+        }
+    }
+    crate::text::run_direction(&text) == crate::text::Direction::Rtl
+}
+
 /// Split a sheet's columns into the blocks a spreadsheet application prints:
 /// each block holds as many columns as fit the content width, in order; a
 /// column wider than the content width gets a block of its own.
@@ -16894,6 +16908,7 @@ fn xlsx_sheet_table_with_images(
     // (col_index, escaped html, optional `#RRGGBB` background, non-fill CSS).
     let mut row_cells: Vec<(usize, String, Option<String>, String)> = Vec::new();
     let mut row_open = false;
+    let mut row_rtl = false;
     let mut rendered_rows = BTreeSet::new();
     // 0-based index of the current row: from the row's `r` attribute when
     // present, else a running counter incremented per `<row>`.
@@ -16982,14 +16997,16 @@ fn xlsx_sheet_table_with_images(
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(next_auto_row);
                     next_auto_row = row_idx + 1;
-                    // `@ht` is the row height in points; a row that declares
-                    // none prints at the XLSX application default, which the
-                    // engine's content-sized rows never matched.
-                    row_style = match attr(&attrs, "ht")
+                    // `@ht` is the row height in points. Undeclared RTL rows use
+                    // their content height so mixed-script fallback faces are not
+                    // clipped by the Latin/default row metric.
+                    let declared_h = attr(&attrs, "ht")
                         .and_then(|v| v.trim().parse::<f64>().ok())
-                        .filter(|h| *h > 0.0)
-                    {
+                        .filter(|h| *h > 0.0);
+                    row_rtl = declared_h.is_none() && xlsx_row_is_rtl(&sheet, row_idx);
+                    row_style = match declared_h {
                         Some(h) => format!("height:{}pt", fmt_pt(h)),
+                        None if row_rtl => String::new(),
                         None => format!("height:{}pt", fmt_pt(XLSX_DEFAULT_ROW_H)),
                     };
                 }
@@ -17057,6 +17074,9 @@ fn xlsx_sheet_table_with_images(
                         content.push_str(&xlsx_drawing_html(
                             row_idx, cell_col, drawings, resources, false,
                         ));
+                        if row_rtl {
+                            cell_css.push_str("line-height:1.3;");
+                        }
                         row_cells.push((
                             cell_col,
                             content,

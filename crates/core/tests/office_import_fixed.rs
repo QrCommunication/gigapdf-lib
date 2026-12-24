@@ -740,6 +740,32 @@ fn xlsx_default_grid_uses_calc_margin_and_row_pitch() {
     );
 }
 
+/// An RTL row with mixed Hebrew and digits uses the content height measured on
+/// LibreOffice (16.42 pt), rather than the fixed Latin/default row height.
+#[test]
+fn xlsx_rtl_rows_use_content_auto_height() {
+    let pdf = office_to_pdf_opts(
+        &xlsx_sheet(
+            r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>3 ביוני, 2026</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>3 ביוני, 2026</t></is></c></row></sheetData>"#,
+        ),
+        &[],
+        false,
+    )
+    .expect("xlsx converts");
+    let one = top_of(&pdf, "3").expect("row 1 rendered");
+    let two = text_elements(&pdf)
+        .into_iter()
+        .filter(|(_, t, _, _)| t.contains("3"))
+        .nth(1)
+        .map(|(_, _, _, y)| y)
+        .expect("row 2 rendered");
+    assert!(
+        (two - one - 16.42).abs() < 0.3,
+        "RTL auto-height pitch must be 16.42 pt, got {}",
+        two - one
+    );
+}
+
 /// A row that declares `ht` prints at that height. Two declared rows of 100 pt
 /// and 20 pt, both bottom-aligned: the second row's text sits exactly one
 /// declared height below the first's. The engine ignored `<tr>` height entirely,
