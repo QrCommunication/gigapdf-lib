@@ -32,6 +32,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+## [0.127.43] - 2026-12-24
+
+### Fixed
+
+- **A right-to-left spreadsheet row without an explicit height is measured from
+  its content** instead of taking the fixed Latin row height: a row mixing Hebrew
+  and digits needs the height of the fallback faces. `line-height` is now
+  propagated to the `<td>`, because setting it on the `<tr>` never reached the
+  engine's cells. The median error on `teum.xlsx` goes from 39,13 to **18,68 pt**,
+  better than the 35,92 pt it had before this work, with no matched word lost and
+  no median worsened anywhere in the 27-container corpus.
+
 ## [0.127.42] - 2026-12-24
 
 ### Fixed

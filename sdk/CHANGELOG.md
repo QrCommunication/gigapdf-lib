@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.43] - 2026-12-24
+
+### Fixed
+
+- A right-to-left spreadsheet row without an explicit height is measured from its
+  content, and `line-height` now reaches the cells.
+
 ## [0.127.42] - 2026-12-24
 
 ### Fixed
