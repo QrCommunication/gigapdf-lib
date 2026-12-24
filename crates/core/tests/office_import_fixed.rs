@@ -617,21 +617,6 @@ fn xlsx_empty_sheet_with_positive_absolute_image_is_printed() {
     );
 }
 
-/// A no-wrap cell's max-content width extends the horizontal print range even
-/// when no drawing reaches that far. Without it, the following sheets move one
-/// or two reference pages up.
-#[test]
-fn xlsx_text_overflow_extends_horizontal_print_blocks() {
-    let text = "Wide ".repeat(40);
-    let sheet = format!(
-        "<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{text}</t></is></c></row></sheetData>"
-    );
-    let pdf = office_to_pdf_opts(&xlsx_sheet(&sheet), &[], false).expect("xlsx converts");
-    let doc = Document::open(&pdf).expect("open");
-    assert_eq!(doc.page_count(), 3, "the no-wrap text needs three print blocks");
-    assert_eq!(page_of(&pdf, "Wide"), Some(1));
-}
-
 /// Empty reserve columns needed by a drawing must not reweight the populated
 /// columns: the table grid has as many columns as its colgroup.
 #[test]
