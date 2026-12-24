@@ -32,6 +32,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+## [0.127.44] - 2026-12-24
+
+### Fixed
+
+- **XLSX pagination now works in two axes.** The dominant absolute canvas is
+  detected from the drawing rectangles, the no-wrap text is measured per sheet and
+  combined with them, and a tile is only materialised when it intersects content
+  horizontally **and** vertically — so no empty block is ever produced.
+  `pitch.xlsx` now produces 28/28 pages, with its titles landing on the same pages
+  as the reference, while `dossier.xlsx` is byte-identical to before. No matched
+  word lost and no median error worsened across the 27-container corpus.
+
 ## [0.127.43] - 2026-12-24
 
 ### Fixed

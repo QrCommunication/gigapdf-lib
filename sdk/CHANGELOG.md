@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.44] - 2026-12-24
+
+### Fixed
+
+- XLSX pagination now works in two axes: `pitch.xlsx` produces 28/28 pages with
+  no regression anywhere in the corpus.
+
 ## [0.127.43] - 2026-12-24
 
 ### Fixed
