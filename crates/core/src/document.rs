@@ -9335,7 +9335,15 @@ impl Document {
         let func = dict.get(b"Function").map(|o| self.resolve(o).clone())?;
         let cs = dict
             .get(b"ColorSpace")
-            .and_then(|o| self.resolve_color_space(o, 0))?;
+            .and_then(|o| self.resolve_color_space(o, 0))
+            .or_else(|| {
+                // A type-1 shading without `/ColorSpace` defaults to the
+                // function's own colour space, then to DeviceRGB.
+                func.as_dict()
+                    .and_then(|d| d.get(b"ColorSpace"))
+                    .and_then(|o| self.resolve_color_space(o, 0))
+                    .or(Some(crate::raster::colorspace::ColorSpace::DeviceRgb))
+            })?;
 
         // Map a grid index (`0..GRID`) to its domain coordinate on axis `[lo, hi]`.
         let denom = (GRID - 1).max(1) as f64;
@@ -9401,13 +9409,21 @@ impl Document {
 
         // Resolve the colour space; a mesh shading's `/ColorSpace` is normally an
         // inline device name or array (DeviceRGB/Gray/CMYK, ICCBased, Separation…).
+        // Fall back to the `/Function`'s own colour space, then DeviceRGB.
+        let func = dict.get(b"Function").map(|o| self.resolve(o).clone());
         let cs = dict
             .get(b"ColorSpace")
-            .and_then(|o| self.resolve_color_space(o, 0))?;
+            .and_then(|o| self.resolve_color_space(o, 0))
+            .or_else(|| {
+                func.as_ref()
+                    .and_then(|f| f.as_dict())
+                    .and_then(|d| d.get(b"ColorSpace"))
+                    .and_then(|o| self.resolve_color_space(o, 0))
+                    .or(Some(crate::raster::colorspace::ColorSpace::DeviceRgb))
+            })?;
         // When a `/Function` is present each vertex carries a single parametric
         // value (mapped through the function into the colour space); otherwise it
         // carries one value per colour-space component.
-        let func = dict.get(b"Function").map(|o| self.resolve(o).clone());
         let n_color = if func.is_some() { 1 } else { cs.components() };
 
         // `/VerticesPerRow` (type 5 only).
@@ -9462,6 +9478,18 @@ impl Document {
     /// the first three outputs as RGB.
     fn sample_function_rgb(&self, func: &Object, t: f64) -> [u8; 3] {
         let outputs = self.eval_function(func, t);
+        // Resolve the function's `/ColorSpace` when present so a 1-output
+        // function in DeviceRGB is not mistaken for a gray ramp (and vice
+        // versa). Falls back to the arity heuristic when no colour space is
+        // declared — the historical behaviour.
+        if let Some(dict) = func.as_dict() {
+            if let Some(cs) = dict
+                .get(b"ColorSpace")
+                .and_then(|o| self.resolve_color_space(o, 0))
+            {
+                return cs.to_rgb(&outputs, self);
+            }
+        }
         match outputs.len() {
             0 => [0, 0, 0],
             1 => {
@@ -9978,11 +10006,17 @@ impl Document {
                     ((x - domain[0]) / span).clamp(0.0, 1.0).powf(nexp)
                 };
                 let len = c0.len().max(c1.len());
+                let range = read_vec(self, dict, b"Range").unwrap_or_default();
                 (0..len)
                     .map(|i| {
                         let a = c0.get(i).copied().unwrap_or(0.0);
                         let b = c1.get(i).copied().unwrap_or(0.0);
-                        a + xn * (b - a)
+                        let mut v = a + xn * (b - a);
+                        // Clamp to the function's `/Range` pair for this output.
+                        if range.len() >= 2 * i + 2 {
+                            v = v.clamp(range[2 * i].min(range[2 * i + 1]), range[2 * i + 1].max(range[2 * i]));
+                        }
+                        v
                     })
                     .collect()
             }
@@ -10022,6 +10056,7 @@ impl Document {
                 self.eval_function(&functions[idx], enc)
             }
             0 => self.eval_sampled_function(func, x, domain),
+            4 => self.eval_postscript_function(func, &[x]),
             _ => Vec::new(),
         }
     }
@@ -10054,6 +10089,7 @@ impl Document {
             return Vec::new();
         }
         let outs = range.len() / 2;
+        let decode = read_vec(self, dict, b"Decode").unwrap_or_default();
         let data = match decode_stream(stream) {
             Ok(d) => d,
             Err(_) => return Vec::new(),
@@ -10075,7 +10111,13 @@ impl Document {
             let s1 = read_sample(&data, (i1 * outs + c) as u64, bps as u32) as f64 / max_val;
             let v = s0 + frac * (s1 - s0);
             let (r0, r1) = (range[2 * c], range[2 * c + 1]);
-            out.push(r0 + v * (r1 - r0));
+            // `/Decode` maps the sample value into the output range (default:
+            // the `/Range` pair itself).
+            let (d0, d1) = (
+                decode.get(2 * c).copied().unwrap_or(r0),
+                decode.get(2 * c + 1).copied().unwrap_or(r1),
+            );
+            out.push(d0 + v * (d1 - d0));
         }
         out
     }
@@ -10152,6 +10194,7 @@ impl Document {
         }
         let outs = range.len() / 2;
         let encode = read_vec(self, dict, b"Encode").unwrap_or_default();
+        let decode = read_vec(self, dict, b"Decode").unwrap_or_default();
         let data = match decode_stream(stream) {
             Ok(d) => d,
             Err(_) => return Vec::new(),
@@ -10186,7 +10229,6 @@ impl Document {
             stride *= size[i] as u64;
         }
         let max_val = ((1u64 << bps.min(32)) - 1) as f64;
-        let decode = read_vec(self, dict, b"Decode").unwrap_or_default();
         let mut out = Vec::with_capacity(outs);
         for c in 0..outs {
             let s = read_sample(&data, flat * outs as u64 + c as u64, bps as u32) as f64 / max_val;
@@ -10212,6 +10254,7 @@ impl Document {
             return Vec::new();
         }
         let outs = range.len() / 2;
+        let domain = read_vec(self, &stream.dict, b"Domain").unwrap_or_default();
         let src = match decode_stream(stream) {
             Ok(d) => d,
             Err(_) => return Vec::new(),
@@ -10221,7 +10264,18 @@ impl Document {
             Some(p) => p,
             None => return Vec::new(),
         };
-        let mut stack: Vec<f64> = inputs.to_vec();
+        // Clamp each input to its `/Domain` pair before running the program.
+        let mut stack: Vec<f64> = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if domain.len() >= 2 * i + 2 {
+                    v.clamp(domain[2 * i].min(domain[2 * i + 1]), domain[2 * i].max(domain[2 * i + 1]))
+                } else {
+                    v
+                }
+            })
+            .collect();
         if ps_exec(&prog, &mut stack).is_none() {
             return Vec::new();
         }
@@ -42553,6 +42607,103 @@ mod tests {
             px(&canvas, 80, 20),
             [255, 255, 255],
             "outside the domain is unpainted"
+        );
+    }
+
+    #[test]
+    fn exponential_function_clamps_to_range() {
+        // Type-2 function with C0/C1 outside `/Range`: the interpolated value
+        // must be clamped to the declared range, not extrapolated.
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let func = "<< /FunctionType 2 /Domain [0 1] /C0 [-1] /C1 [2] /N 1 /Range [0 1] >>";
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into()), (6, func.into())],
+        );
+        // t=0 → C0=-1 clamped to 0 (black); t=1 → C1=2 clamped to 1 (white).
+        assert!(
+            px(&canvas, 5, 50)[0] < 20,
+            "left edge clamped to 0, got {:?}",
+            px(&canvas, 5, 50)
+        );
+        assert!(
+            px(&canvas, 95, 50)[0] > 235,
+            "right edge clamped to 1, got {:?}",
+            px(&canvas, 95, 50)
+        );
+    }
+
+    #[test]
+    fn sampled_function_honours_decode() {
+        // Type-0 sampled function: samples 0..255 map through `/Decode [1 0]`
+        // (inverted) into `/Range [0 1]`, so t=0 must be white and t=1 black.
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        // Two 8-bit samples: 0 and 255. Build the whole PDF in bytes so the
+        // raw 0xFF sample survives (a String literal can't hold it).
+        let mut func_bytes: Vec<u8> = b"<< /FunctionType 0 /Domain [0 1] /Size [2] /BitsPerSample 8 /Range [0 1] /Decode [1 0] /Length 2 >>\nstream\n".to_vec();
+        func_bytes.extend_from_slice(&[0u8, 255u8]);
+        func_bytes.extend_from_slice(b"\nendstream");
+        let page_stream = "q 0 0 100 100 re W n /Sh0 sh Q";
+        let pdf = raw_pdf_binary(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                     /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >> stream\n{page_stream}\nendstream",
+                    page_stream.len()
+                )
+                .into_bytes(),
+            ),
+            (5, shading.as_bytes().to_vec()),
+            (6, func_bytes),
+        ]);
+        let doc = Document::open(&pdf).unwrap();
+        let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert!(
+            px(&canvas, 5, 50)[0] > 235,
+            "left edge inverted to 1, got {:?}",
+            px(&canvas, 5, 50)
+        );
+        assert!(
+            px(&canvas, 95, 50)[0] < 20,
+            "right edge inverted to 0, got {:?}",
+            px(&canvas, 95, 50)
+        );
+    }
+
+    #[test]
+    fn postscript_function_clamps_inputs_to_domain() {
+        // Type-4 function with Domain [0 1]: an out-of-domain input must be
+        // clamped before evaluation, so the ramp stays within [0,1].
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let func = ps_function_obj("0 1", "0 1", "{ dup 0.5 lt { 0 } { 1 } ifelse }");
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into()), (6, func)],
+        );
+        // t=0.25 → 0 (black), t=0.75 → 1 (white).
+        assert!(
+            px(&canvas, 25, 50)[0] < 20,
+            "t=0.25 → 0, got {:?}",
+            px(&canvas, 25, 50)
+        );
+        assert!(
+            px(&canvas, 75, 50)[0] > 235,
+            "t=0.75 → 1, got {:?}",
+            px(&canvas, 75, 50)
         );
     }
 
