@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.45] - 2027-01-01
+
+### Added
+
+- Packagist metadata (`composer.json`, `qrcommunication/gigapdf-lib`) so the
+  engine is installable from PHP consumers alongside the npm SDK.
+
 ## [0.127.44] - 2026-12-24
 
 ### Fixed

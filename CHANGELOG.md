@@ -32,6 +32,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+## [0.127.45] - 2027-01-01
+
+### Added
+
+- **`composer.json` for Packagist** (`qrcommunication/gigapdf-lib`): the
+  Rust/WASM engine is now discoverable from PHP consumers via
+  `composer require qrcommunication/gigapdf-lib`. The package is metadata-only
+  (no PHP code): it pins the release and points at the Rust crates plus the
+  `@qrcommunication/gigapdf-lib` npm SDK.
+
 ## [0.127.44] - 2026-12-24
 
 ### Fixed

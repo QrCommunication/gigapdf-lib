@@ -1,0 +1,36 @@
+{
+    "name": "qrcommunication/gigapdf-lib",
+    "description": "PDF/Office/image engine (Rust -> WASM) - read/edit/render, OCR, full-text search, AcroForm fields, annotations, signing, encryption, PDF<->Office/HTML/RTF conversions, and a native HTML+CSS->PDF renderer. PHP metadata package: the engine ships as Rust crates (crates/core, crates/wasm, crates/ocr-rten) plus the @qrcommunication/gigapdf-lib npm SDK; this package pins the release for PHP consumers.",
+    "type": "library",
+    "license": "PolyForm-Noncommercial-1.0.0",
+    "authors": [
+        {
+            "name": "Rony Licha / QR Communication"
+        }
+    ],
+    "homepage": "https://github.com/QrCommunication/gigapdf-lib",
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/QrCommunication/gigapdf-lib.git"
+    },
+    "require": {
+        "php": ">=8.1"
+    },
+    "keywords": [
+        "pdf",
+        "wasm",
+        "ocr",
+        "pdf-editor",
+        "pdf-to-docx",
+        "office-to-pdf",
+        "pdf-forms",
+        "zero-dependency"
+    ],
+    "config": {
+        "sort-packages": true
+    },
+    "extra": {
+        "engine": "rust-wasm",
+        "sdk": "@qrcommunication/gigapdf-lib"
+    }
+}
