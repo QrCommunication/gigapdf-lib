@@ -33,6 +33,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.49] - 2027-01-01
+
+### Fixed
+
+- **Axial/radial shadings without `/Function` paint `/Background`.**
+  `read_shading` built a black ramp when `/Function` was absent; ISO
+  32000-1 §8.7.4.5.3 defines `/Background` as the colour used in that
+  case. It is now resolved through the shading's `/ColorSpace` (default
+  `DeviceRGB`), falling back to black. Covered by a test with
+  `/Background [1 0 0]`.
+
 ## [0.127.48] - 2027-01-01
 
 ### Fixed
