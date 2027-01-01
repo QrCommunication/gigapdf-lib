@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.47] - 2027-01-01
+
+### Fixed
+
+- Type-0 sampled functions honour `/Encode`: the domain is mapped through
+  the `/Encode` pair (default `0..n-1`) instead of linearly onto the sample
+  table, matching the multi-input path. Covered by a new inverted
+  `/Encode [1 0]` test.
+
 ## [0.127.46] - 2027-01-01
 
 ### Fixed

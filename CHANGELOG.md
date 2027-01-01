@@ -33,6 +33,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.47] - 2027-01-01
+
+### Fixed
+
+- **Type-0 sampled functions honour `/Encode`.** `eval_sampled_function`
+  mapped the domain linearly onto the sample table and ignored `/Encode`;
+  it now maps through the `/Encode` pair (default `0..n-1`), matching
+  `eval_sampled_function_multi`. Covered by a new test with an inverted
+  `/Encode [1 0]` (no `/Decode`), complementing the existing `/Decode`
+  test and the type-3 stitching test.
+
 ## [0.127.46] - 2027-01-01
 
 ### Fixed
