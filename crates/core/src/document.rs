@@ -10090,17 +10090,25 @@ impl Document {
         }
         let outs = range.len() / 2;
         let decode = read_vec(self, dict, b"Decode").unwrap_or_default();
+        let encode = read_vec(self, dict, b"Encode").unwrap_or_default();
         let data = match decode_stream(stream) {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
         // Map x → sample index (continuous), then linearly interpolate.
+        // `/Encode` maps the domain interval onto the sample-index interval
+        // (default: 0..n-1); without it the domain maps linearly onto the table.
         let span = domain[1] - domain[0];
+        let (e0, e1) = (
+            encode.first().copied().unwrap_or(0.0),
+            encode.get(1).copied().unwrap_or((n - 1) as f64),
+        );
         let e = if span.abs() < 1e-12 {
-            0.0
+            e0
         } else {
-            ((x - domain[0]) / span).clamp(0.0, 1.0) * (n - 1) as f64
+            e0 + ((x - domain[0]) / span).clamp(0.0, 1.0) * (e1 - e0)
         };
+        let e = e.clamp(0.0, (n - 1) as f64);
         let i0 = e.floor() as usize;
         let i1 = (i0 + 1).min(n - 1);
         let frac = e - i0 as f64;
@@ -42705,6 +42713,38 @@ mod tests {
             "t=0.75 → 1, got {:?}",
             px(&canvas, 75, 50)
         );
+    }
+
+    #[test]
+    fn stitching_function_selects_subdomain() {
+        // Type-3 stitching: two type-2 sub-functions split at /Bounds [0.5],
+        // each with its own /Encode. Left half ramps 0→1, right half ramps
+        // 1→0 (inverted via /Encode [1 0]).
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let func = "<< /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 1 0] \
+                    /Functions [ << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> \
+                                 << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> ] >>";
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into()), (6, func.into())],
+        );
+        // t=0.25 (left subdomain, Encode [0 1]) → 0.5 gray.
+        let mid_left = px(&canvas, 25, 50)[0];
+        assert!(
+            (100..=160).contains(&mid_left),
+            "t=0.25 → ~128, got {mid_left}"
+        );
+        // t=0.75 (right subdomain, Encode [1 0]) → 0.5 gray as well (inverted).
+        let mid_right = px(&canvas, 75, 50)[0];
+        assert!(
+            (100..=160).contains(&mid_right),
+            "t=0.75 → ~128, got {mid_right}"
+        );
+        // t=0.05 → near black; t=0.95 → near black (inverted right half).
+        assert!(px(&canvas, 5, 50)[0] < 40, "t=0.05 → near 0, got {:?}", px(&canvas, 5, 50));
+        assert!(px(&canvas, 95, 50)[0] < 40, "t=0.95 → near 0, got {:?}", px(&canvas, 95, 50));
     }
 
     /// Append `value` as `n` big-endian, MSB-first bits to `out` at bit cursor
