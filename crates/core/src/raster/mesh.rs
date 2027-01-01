@@ -219,14 +219,21 @@ where
         match flag {
             0 => {
                 // Start a fresh triangle: this vertex plus the next two (which the
-                // spec guarantees also carry flag 0). Read them now.
+                // spec guarantees also carry flag 0). Read them now, verifying
+                // their flags — a non-zero flag here would desynchronise the
+                // stream, so bail rather than emit a malformed triangle.
+                let read_flagged = |reader: &mut BitReader, p: &MeshParams, color: &F| {
+                    reader.read(p.bits_per_flag).and_then(|f| {
+                        if f == 0 {
+                            read_vertex(reader, p, color)
+                        } else {
+                            None
+                        }
+                    })
+                };
                 let (Some(v2), Some(v3)) = (
-                    reader
-                        .read(p.bits_per_flag)
-                        .and(read_vertex(reader, p, color)),
-                    reader
-                        .read(p.bits_per_flag)
-                        .and(read_vertex(reader, p, color)),
+                    read_flagged(reader, p, color),
+                    read_flagged(reader, p, color),
                 ) else {
                     return;
                 };
@@ -717,6 +724,33 @@ mod tests {
         assert!((tris[2].y - 100.0).abs() < 0.5);
         assert_eq!(tris[0].color, [0, 0, 0]);
         assert_eq!(tris[1].color, [255, 255, 255]);
+    }
+
+    #[test]
+    fn free_form_nonzero_flag_inside_triangle_bails() {
+        // A flag-0 triangle whose second vertex carries flag 1 (malformed per
+        // spec) must not emit a triangle — the stream is desynchronised.
+        let p = MeshParams {
+            shading_type: 4,
+            bits_per_coord: 8,
+            bits_per_comp: 8,
+            bits_per_flag: 8,
+            decode: vec![0.0, 100.0, 0.0, 100.0, 0.0, 1.0],
+            n_color: 1,
+            vertices_per_row: 0,
+        };
+        let mut w = BitWriter::new();
+        for (flag, x, y, c) in [(0u32, 0u32, 0u32, 0u32), (1, 255, 0, 255), (0, 0, 255, 128)] {
+            w.write(flag, 8);
+            w.write(x, 8);
+            w.write(y, 8);
+            w.write(c, 8);
+        }
+        let tris = decode_mesh(&w.bytes, &p, grey);
+        assert!(
+            tris.is_empty(),
+            "malformed flag-1 second vertex → no triangle"
+        );
     }
 
     #[test]
