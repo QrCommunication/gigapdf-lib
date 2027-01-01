@@ -345,6 +345,11 @@ fn decode_patches<F>(
         let Some(flag) = reader.read(p.bits_per_flag) else {
             return;
         };
+        // Only 0 (standalone) and 1..=3 (shared edge) are defined; anything
+        // else is malformed and would desynchronise the patch stream.
+        if flag > 3 {
+            return;
+        }
         let new_pts = if flag == 0 { total_pts } else { total_pts - 4 };
         let new_cols = if flag == 0 { 4 } else { 2 };
 
@@ -822,5 +827,32 @@ mod tests {
             assert!((-1.0..=101.0).contains(&v.x));
             assert!((-1.0..=101.0).contains(&v.y));
         }
+    }
+
+    #[test]
+    fn coons_patch_with_invalid_flag_bails() {
+        // A flag > 3 is not a defined patch edge flag; the decode must bail
+        // instead of treating it as a shared-edge patch.
+        let p = MeshParams {
+            shading_type: 6,
+            bits_per_coord: 8,
+            bits_per_comp: 8,
+            bits_per_flag: 8,
+            decode: vec![0.0, 100.0, 0.0, 100.0, 0.0, 1.0],
+            n_color: 1,
+            vertices_per_row: 0,
+        };
+        let mut w = BitWriter::new();
+        w.align();
+        w.write(4, 8); // invalid flag
+        for _ in 0..8 {
+            w.write(0, 8);
+            w.write(0, 8);
+        }
+        for _ in 0..2 {
+            w.write(128, 8);
+        }
+        let tris = decode_mesh(&w.bytes, &p, grey);
+        assert!(tris.is_empty(), "invalid flag 4 → no patch");
     }
 }
