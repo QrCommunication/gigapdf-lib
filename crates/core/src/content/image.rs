@@ -380,11 +380,7 @@ fn decode_tiff_pages_bounded(
 /// Decode the single IFD at `ifd_off` into `(width, height, rgba, next_ifd)`,
 /// where `next_ifd` is the chained offset (0 = last page). `None` for
 /// unsupported or malformed input.
-fn decode_tiff_ifd(
-    data: &[u8],
-    le: bool,
-    ifd_off: usize,
-) -> Option<(u32, u32, Vec<u8>, u32)> {
+fn decode_tiff_ifd(data: &[u8], le: bool, ifd_off: usize) -> Option<(u32, u32, Vec<u8>, u32)> {
     let rd16 = |o: usize| -> Option<u16> {
         let b = data.get(o..o + 2)?;
         Some(if le {
@@ -1173,7 +1169,12 @@ mod tests {
             (278, 3, 1, 1),
             (279, 4, 1, 6),
         ];
-        make_tiff_two_pages_le(&gray_2x2, &[10, 20, 30, 40], &rgb_2x1, &[255, 0, 0, 0, 255, 0])
+        make_tiff_two_pages_le(
+            &gray_2x2,
+            &[10, 20, 30, 40],
+            &rgb_2x1,
+            &[255, 0, 0, 0, 255, 0],
+        )
     }
 
     #[test]
@@ -1223,7 +1224,10 @@ mod tests {
         let mut tiff = two_distinct_pages_tiff();
         // First IFD (9 entries) has its next-IFD field at 8+2+9*12 = 118.
         tiff[118..122].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
-        assert!(decode_tiff_pages(&tiff).is_none(), "dangling offset → reject");
+        assert!(
+            decode_tiff_pages(&tiff).is_none(),
+            "dangling offset → reject"
+        );
         assert!(decode_tiff(&tiff).is_none());
     }
 

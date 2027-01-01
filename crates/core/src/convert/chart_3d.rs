@@ -41,9 +41,9 @@
 
 use super::chart::{
     data_label, draw_cat_axis_title, draw_legend, draw_legend_items, draw_val_axis_title_below,
-    fmt_num, label_block, lighten, line_shape, marker_shape, nice_step, plot_rect,
-    push_data_label, series_color, shape_block, text_path_shape, text_path_width, value_range,
-    Chart, Grouping, AXIS_RGB, CHART_H, CHART_W, DATA_LABEL_SIZE, GRID_RGB,
+    fmt_num, label_block, lighten, line_shape, marker_shape, nice_step, plot_rect, push_data_label,
+    series_color, shape_block, text_path_shape, text_path_width, value_range, Chart, Grouping,
+    AXIS_RGB, CHART_H, CHART_W, DATA_LABEL_SIZE, GRID_RGB,
 };
 use crate::content::vector::PathSeg;
 use crate::model::{Align, Block, Rect};
@@ -401,15 +401,7 @@ fn pie_layout(view: &View3D, plot: (f64, f64, f64, f64)) -> (f64, f64, f64, f64,
 /// centre `(cx, cy)`, radii `(rx, ry)`, from angle `a0` to `a1` (radians,
 /// point(θ) = `(cx + rx·cos θ, cy + ry·sin θ)`), split into ≤ 90° spans.
 /// Assumes the current point is already at the arc start.
-fn ellipse_arc_to(
-    segs: &mut Vec<PathSeg>,
-    cx: f64,
-    cy: f64,
-    rx: f64,
-    ry: f64,
-    a0: f64,
-    a1: f64,
-) {
+fn ellipse_arc_to(segs: &mut Vec<PathSeg>, cx: f64, cy: f64, rx: f64, ry: f64, a0: f64, a1: f64) {
     ellipse_axes_arc(segs, (cx, cy), (rx, 0.0), (0.0, ry), a0, a1);
 }
 
@@ -433,13 +425,19 @@ fn ellipse_axes_arc(
     for _ in 0..n {
         let next = a + delta;
         let k = 4.0 / 3.0 * (delta / 4.0).tan();
-        let p0 = (m.0 + u.0 * a.cos() + v.0 * a.sin(), m.1 + u.1 * a.cos() + v.1 * a.sin());
+        let p0 = (
+            m.0 + u.0 * a.cos() + v.0 * a.sin(),
+            m.1 + u.1 * a.cos() + v.1 * a.sin(),
+        );
         let p1 = (
             m.0 + u.0 * next.cos() + v.0 * next.sin(),
             m.1 + u.1 * next.cos() + v.1 * next.sin(),
         );
         // dP/dθ = −u·sin θ + v·cos θ.
-        let d0 = (-u.0 * a.sin() + v.0 * a.cos(), -u.1 * a.sin() + v.1 * a.cos());
+        let d0 = (
+            -u.0 * a.sin() + v.0 * a.cos(),
+            -u.1 * a.sin() + v.1 * a.cos(),
+        );
         let d1 = (
             -u.0 * next.sin() + v.0 * next.cos(),
             -u.1 * next.sin() + v.1 * next.cos(),
@@ -503,10 +501,22 @@ fn draw_walls_axes(
         out.push(shape_block(segs, Some(fill), None, 0.0));
     };
     // Back wall (z = 0), then the visible side wall, then the floor.
-    quad([(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, hh, 0.0), (0.0, hh, 0.0)], [0.93, 0.93, 0.93], out);
+    quad(
+        [(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, hh, 0.0), (0.0, hh, 0.0)],
+        [0.93, 0.93, 0.93],
+        out,
+    );
     let xs = if proj.side_x0_visible() { 0.0 } else { w };
-    quad([(xs, 0.0, 0.0), (xs, 0.0, zd), (xs, hh, zd), (xs, hh, 0.0)], [0.96, 0.96, 0.96], out);
-    quad([(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, 0.0, zd), (0.0, 0.0, zd)], [0.90, 0.90, 0.90], out);
+    quad(
+        [(xs, 0.0, 0.0), (xs, 0.0, zd), (xs, hh, zd), (xs, hh, 0.0)],
+        [0.96, 0.96, 0.96],
+        out,
+    );
+    quad(
+        [(0.0, 0.0, 0.0), (w, 0.0, 0.0), (w, 0.0, zd), (0.0, 0.0, zd)],
+        [0.90, 0.90, 0.90],
+        out,
+    );
 
     let span = (hi - lo).max(f64::MIN_POSITIVE);
     let step = nice_step(hi - lo, 5);
@@ -571,7 +581,14 @@ fn draw_walls_axes(
         let ky = hh / w;
         for (i, c) in cats.iter().enumerate() {
             let (px, py) = p(0.0, hh - slot * (i as f64 + 0.5) * ky, zd);
-            out.push(label_block(c, px - 42.0, CHART_H - py - 5.0, 38.0, 8.0, Align::Right));
+            out.push(label_block(
+                c,
+                px - 42.0,
+                CHART_H - py - 5.0,
+                38.0,
+                8.0,
+                Align::Right,
+            ));
         }
         return;
     }
@@ -581,7 +598,14 @@ fn draw_walls_axes(
     let sw = (s1x - s0x).abs().max(8.0);
     for (i, c) in cats.iter().enumerate() {
         let (px, py) = p(slot * (i as f64 + 0.5), 0.0, zd);
-        out.push(label_block(c, px - sw / 2.0, CHART_H - py + 2.0, sw, 8.0, Align::Center));
+        out.push(label_block(
+            c,
+            px - sw / 2.0,
+            CHART_H - py + 2.0,
+            sw,
+            8.0,
+            Align::Center,
+        ));
     }
 
     // Value-axis title: a text path rotated −90° along the left margin, like
@@ -590,9 +614,14 @@ fn draw_walls_axes(
         let size = 8.0;
         let drawn = text_path_width(&chart.val_axis_title, size);
         let (_, edge_cy) = p(0.0, hh / 2.0, 0.0);
-        if let Some(b) =
-            text_path_shape(&chart.val_axis_title, 9.0, edge_cy - drawn / 2.0, size, 90.0, AXIS_RGB)
-        {
+        if let Some(b) = text_path_shape(
+            &chart.val_axis_title,
+            9.0,
+            edge_cy - drawn / 2.0,
+            size,
+            90.0,
+            AXIS_RGB,
+        ) {
             out.push(b);
         }
     }
@@ -733,12 +762,7 @@ struct TaperedSeg {
 /// The blocks of a pyramid or truncated pyramid: straight-edged tapering
 /// faces (side, end caps, front), in the box prisms' emission order. The
 /// section tapers in BOTH x and z, like a box that shrinks to its tip.
-fn pyramid_blocks(
-    proj: &BarProj,
-    seg: &TaperedSeg,
-    side_x0: bool,
-    color: [f64; 3],
-) -> Vec<Block> {
+fn pyramid_blocks(proj: &BarProj, seg: &TaperedSeg, side_x0: bool, color: [f64; 3]) -> Vec<Block> {
     let (x0, y0, x1, y1) = seg.rect;
     let (f0, f1) = seg.taper;
     let cx = (x0 + x1) / 2.0;
@@ -924,7 +948,11 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
     let bproj = BarProj::new(&proj, horizontal);
     let stacked = matches!(chart.grouping, Grouping::Stacked | Grouping::PercentStacked);
     let percent = matches!(chart.grouping, Grouping::PercentStacked);
-    let (lo, hi) = if percent { (0.0, 1.0) } else { value_range(chart) };
+    let (lo, hi) = if percent {
+        (0.0, 1.0)
+    } else {
+        value_range(chart)
+    };
     draw_walls_axes(chart, &proj, lo, hi, out, horizontal);
 
     let (hh, zd) = (proj.hh, proj.zd);
@@ -950,7 +978,11 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
                 .iter()
                 .map(|s2| s2.values.get(ci).copied().unwrap_or(0.0).abs())
                 .sum();
-            if tot > 0.0 { raw / tot } else { 0.0 }
+            if tot > 0.0 {
+                raw / tot
+            } else {
+                0.0
+            }
         } else {
             raw
         }
@@ -1049,9 +1081,7 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
             let rect = (cx_slot - bw / 2.0, yb, cx_slot + bw / 2.0, yt);
             let blocks = match shape {
                 Bar3DShape::Box => box_prism_blocks(&bproj, rect, z_back, z_front, side_x0, color),
-                Bar3DShape::Cylinder => {
-                    cylinder_prism_blocks(&bproj, rect, z_back, z_front, color)
-                }
+                Bar3DShape::Cylinder => cylinder_prism_blocks(&bproj, rect, z_back, z_front, color),
                 Bar3DShape::Cone
                 | Bar3DShape::ConeToMax
                 | Bar3DShape::Pyramid
@@ -1071,10 +1101,18 @@ pub(crate) fn render_bar3d(chart: &Chart, out: &mut Vec<Block>) {
                             }
                         }
                         Bar3DShape::Cone | Bar3DShape::Pyramid => {
-                            if v >= 0.0 { yt } else { yb }
+                            if v >= 0.0 {
+                                yt
+                            } else {
+                                yb
+                            }
                         }
                         _ => {
-                            if v >= 0.0 { mapv(hi) } else { mapv(lo) }
+                            if v >= 0.0 {
+                                mapv(hi)
+                            } else {
+                                mapv(lo)
+                            }
                         }
                     };
                     let (f0, f1) = taper_factors(yb, yt, y_base, y_apex);
@@ -1231,7 +1269,12 @@ fn render_line_or_area3d(chart: &Chart, out: &mut Vec<Block>, area: bool) {
             }
             segs.push(PathSeg::Line(b1.0, b1.1));
             segs.push(PathSeg::Close);
-            out.push(shape_block(segs, Some(lighten(color, 0.45)), Some(color), 1.0));
+            out.push(shape_block(
+                segs,
+                Some(lighten(color, 0.45)),
+                Some(color),
+                1.0,
+            ));
         }
         // The polyline itself (always drawn, also atop an area fill).
         if pts.len() >= 2 {
@@ -1306,8 +1349,8 @@ pub(crate) fn render_pie3d(chart: &Chart, out: &mut Vec<Block>) {
 
     struct Wedge {
         i: usize,
-        p0: f64, // screen angle of the arc start
-        p1: f64, // screen angle of the arc end (p1 < p0)
+        p0: f64,  // screen angle of the arc start
+        p1: f64,  // screen angle of the arc end (p1 < p0)
         key: f64, // painter key: sin of the mid angle (up-screen ⇒ far)
     }
     let mut wedges: Vec<Wedge> = Vec::new();
@@ -1659,15 +1702,10 @@ mod tests {
             ..Default::default()
         };
         let p = Projection::new(&view, PLOT);
-        let pts: Vec<(f64, f64)> = [
-            (0.0, 0.0),
-            (p.w, 0.0),
-            (p.w, p.hh),
-            (0.0, p.hh),
-        ]
-        .iter()
-        .map(|&(x, y)| p.project_raw(x, y, p.zd))
-        .collect();
+        let pts: Vec<(f64, f64)> = [(0.0, 0.0), (p.w, 0.0), (p.w, p.hh), (0.0, p.hh)]
+            .iter()
+            .map(|&(x, y)| p.project_raw(x, y, p.zd))
+            .collect();
         assert!(
             polygon_area(&pts) < 1e-9,
             "front face area at rotX=90: {}",
@@ -1703,7 +1741,7 @@ mod tests {
     fn oblique_rangax_uses_fixed_depth_vector() {
         let view = View3D {
             rot_x: 15.0,
-            rot_y: 90.0, // ignored in rAngAx mode
+            rot_y: 90.0,        // ignored in rAngAx mode
             perspective: 100.0, // ignored too
             r_ang_ax: true,
             ..Default::default()
@@ -1723,10 +1761,7 @@ mod tests {
             p.zd * f
         );
         // rotY truly ignored: the same vector with rotY=0.
-        let view0 = View3D {
-            rot_y: 0.0,
-            ..view
-        };
+        let view0 = View3D { rot_y: 0.0, ..view };
         let p0 = Projection::new(&view0, PLOT);
         let (a0, b0) = p0.project_raw(0.0, 0.0, 0.0);
         let (a1, b1) = p0.project_raw(0.0, 0.0, p0.zd);
@@ -1766,7 +1801,10 @@ mod tests {
         let (rx, ry) = pie_radii(100.0, 15.0);
         assert!((rx - 100.0).abs() < 1e-9, "rx unchanged: {rx}");
         assert!(ry < rx, "ry < rx at elevation 15°: {ry}");
-        assert!((ry - 100.0 * 15.0_f64.to_radians().sin()).abs() < 1e-9, "ry = r·sin: {ry}");
+        assert!(
+            (ry - 100.0 * 15.0_f64.to_radians().sin()).abs() < 1e-9,
+            "ry = r·sin: {ry}"
+        );
         let (rx, ry) = pie_radii(100.0, 90.0);
         assert!((ry - rx).abs() < 1e-9, "top view: full circle");
         let (_, ry) = pie_radii(100.0, 0.0);
@@ -1794,15 +1832,32 @@ mod tests {
         // fronts in the series colour, tops lightened, sides shaded.
         assert_eq!(filled_with(&blocks, c0).len(), 2, "series 0 fronts");
         assert_eq!(filled_with(&blocks, c1).len(), 2, "series 1 fronts");
-        assert_eq!(filled_with(&blocks, lighten(c0, 0.2)).len(), 2, "series 0 tops");
-        assert_eq!(filled_with(&blocks, lighten(c1, 0.2)).len(), 2, "series 1 tops");
-        assert_eq!(filled_with(&blocks, shade(c0, 0.25)).len(), 2, "series 0 sides");
-        assert_eq!(filled_with(&blocks, shade(c1, 0.25)).len(), 2, "series 1 sides");
+        assert_eq!(
+            filled_with(&blocks, lighten(c0, 0.2)).len(),
+            2,
+            "series 0 tops"
+        );
+        assert_eq!(
+            filled_with(&blocks, lighten(c1, 0.2)).len(),
+            2,
+            "series 1 tops"
+        );
+        assert_eq!(
+            filled_with(&blocks, shade(c0, 0.25)).len(),
+            2,
+            "series 0 sides"
+        );
+        assert_eq!(
+            filled_with(&blocks, shade(c1, 0.25)).len(),
+            2,
+            "series 1 sides"
+        );
         // Box shapes: straight edges only (no curves anywhere).
         assert!(
-            filled_with(&blocks, c0)
+            filled_with(&blocks, c0).iter().all(|s| !s
+                .segments
                 .iter()
-                .all(|s| !s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "box prisms have no curves"
         );
         // Front faces are projected quads (Move + 3 Line + Close).
@@ -1830,17 +1885,19 @@ mod tests {
             let fronts: Vec<_> = filled_with(&blocks, c);
             assert_eq!(fronts.len(), 2, "one tube front per category");
             assert!(
-                fronts
+                fronts.iter().all(|s| s
+                    .segments
                     .iter()
-                    .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
                 "curved cylinder front"
             );
         }
         // The elliptical cap is drawn too (lightened, curved).
         assert!(
-            filled_with(&blocks, lighten(c0, 0.2))
+            filled_with(&blocks, lighten(c0, 0.2)).iter().any(|s| s
+                .segments
                 .iter()
-                .any(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "elliptical cap"
         );
     }
@@ -1865,8 +1922,10 @@ mod tests {
                 .iter()
                 .map(|f| poly_points(f))
                 .find(|p1| {
-                    (p1[0].0 - p0[3].0).abs() < 1e-6 && (p1[0].1 - p0[3].1).abs() < 1e-6
-                        && (p1[1].0 - p0[2].0).abs() < 1e-6 && (p1[1].1 - p0[2].1).abs() < 1e-6
+                    (p1[0].0 - p0[3].0).abs() < 1e-6
+                        && (p1[0].1 - p0[3].1).abs() < 1e-6
+                        && (p1[1].0 - p0[2].0).abs() < 1e-6
+                        && (p1[1].1 - p0[2].1).abs() < 1e-6
                 })
                 .unwrap_or_else(|| panic!("a stacked prism shares the depth row: {p0:?}"));
             assert_eq!(f1.len(), 4, "quad front face");
@@ -1896,12 +1955,17 @@ mod tests {
                 // full width.
                 let top = band_width(&pts, true);
                 let base = band_width(&pts, false);
-                assert!(top < 0.5, "converging tip (not a cylinder): top width {top}");
+                assert!(
+                    top < 0.5,
+                    "converging tip (not a cylinder): top width {top}"
+                );
                 assert!(base > 1.0, "wide circular base: {base}");
                 // The circular base projects to a curve — a pyramid would be
                 // all straight edges.
                 assert!(
-                    f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    f.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                     "curved base arc: {:?}",
                     f.segments
                 );
@@ -1945,8 +2009,14 @@ mod tests {
             let pts = all_endpoints(f);
             let top = band_width(&pts, true);
             let base = band_width(&pts, false);
-            assert!(top > 0.5, "truncated tip (a cone would be pointed), front {i}: {top}");
-            assert!(top < base * 0.95, "tapered (not a cylinder), front {i}: {top} vs {base}");
+            assert!(
+                top > 0.5,
+                "truncated tip (a cone would be pointed), front {i}: {top}"
+            );
+            assert!(
+                top < base * 0.95,
+                "tapered (not a cylinder), front {i}: {top} vs {base}"
+            );
         }
         // The truncation tracks the value (the full cone would reach the axis
         // max): the taller bar has the narrower flat tip.
@@ -1960,8 +2030,10 @@ mod tests {
         let caps = filled_with(&blocks, lighten(c0, 0.2));
         assert_eq!(caps.len(), 2, "one tip cap per frustum");
         assert!(
-            caps.iter()
-                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+            caps.iter().all(|s| s
+                .segments
+                .iter()
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "curved tip caps"
         );
         // S2 spans 15 and 25 (= the axis max): one frustum, one full cone.
@@ -1995,7 +2067,9 @@ mod tests {
             for f in &fronts {
                 // Straight edges only — a cone would carry Béziers.
                 assert!(
-                    !f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    !f.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                     "pyramids have straight edges only: {:?}",
                     f.segments
                 );
@@ -2011,9 +2085,10 @@ mod tests {
             let sides = filled_with(&blocks, shade(c, 0.25));
             assert_eq!(sides.len(), 2, "pyramid side faces");
             assert!(
-                sides
+                sides.iter().all(|s| !s
+                    .segments
                     .iter()
-                    .all(|s| !s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
                 "straight side faces"
             );
         }
@@ -2041,14 +2116,22 @@ mod tests {
         assert_eq!(fronts.len(), 2, "frustum front faces");
         for (i, f) in fronts.iter().enumerate() {
             assert!(
-                !f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                !f.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                 "straight edges, front {i}"
             );
             let pts = all_endpoints(f);
             let top = band_width(&pts, true);
             let base = band_width(&pts, false);
-            assert!(top > 0.5, "flat top (a full pyramid would be pointed), front {i}: {top}");
-            assert!(top < base * 0.95, "tapered (not a box), front {i}: {top} vs {base}");
+            assert!(
+                top > 0.5,
+                "flat top (a full pyramid would be pointed), front {i}: {top}"
+            );
+            assert!(
+                top < base * 0.95,
+                "tapered (not a box), front {i}: {top} vs {base}"
+            );
         }
         // A small flat top face (lightened quad), strictly narrower than the
         // front base — a box's top face would span the full front width.
@@ -2056,7 +2139,9 @@ mod tests {
         assert_eq!(tops.len(), 2, "flat top faces");
         for t in &tops {
             assert!(
-                !t.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                !t.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                 "straight top face"
             );
             assert!(x_span(&all_endpoints(t)) > 0.5, "non-degenerate top face");
@@ -2287,11 +2372,16 @@ mod tests {
             "",
         ));
         let caps0 = filled_with(&blocks, lighten(series_color(0), 0.2));
-        assert_eq!(caps0.len(), 2, "baseline disks of the first hanging segment");
+        assert_eq!(
+            caps0.len(),
+            2,
+            "baseline disks of the first hanging segment"
+        );
         assert!(
-            caps0
+            caps0.iter().all(|s| s
+                .segments
                 .iter()
-                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "curved baseline disks"
         );
         assert_eq!(
@@ -2324,7 +2414,8 @@ mod tests {
     fn bar3d_pyramid_from_below_shows_its_base() {
         // rotX = −60° (camera below): the square BASE (y0) of every full
         // pyramid faces the camera and must be drawn, like the cone's disk.
-        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_xml_vals(
             Some("pyramid"),
             None,
@@ -2338,16 +2429,26 @@ mod tests {
         assert_eq!(bases.len(), 2, "base squares visible from below");
         for b in &bases {
             assert!(
-                !b.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                !b.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                 "straight-edged base"
             );
             let pts = poly_points(b);
             assert!(polygon_area(&pts) > 1.0, "non-degenerate base: {pts:?}");
         }
-        assert_eq!(filled_with(&blocks, c0).len(), 2, "front faces still rendered");
+        assert_eq!(
+            filled_with(&blocks, c0).len(),
+            2,
+            "front faces still rendered"
+        );
         for s in shapes(&blocks) {
             for p in all_endpoints(s) {
-                assert!(p.0.is_finite() && p.1.is_finite(), "no NaN: {:?}", s.segments);
+                assert!(
+                    p.0.is_finite() && p.1.is_finite(),
+                    "no NaN: {:?}",
+                    s.segments
+                );
             }
         }
     }
@@ -2356,7 +2457,8 @@ mod tests {
     fn bar3d_pyramid_to_max_from_below_shows_base_not_plateau() {
         // From below: exactly one horizontal face per bar — the wide BASE.
         // The plateau faces up and stays hidden.
-        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_xml_vals(
             Some("pyramidToMax"),
             None,
@@ -2389,7 +2491,8 @@ mod tests {
     fn bar3d_cone_to_max_from_below_shows_base_disk() {
         // The cone's existing below-camera behaviour (kept in parity): the
         // base disk shows, the plateau stays hidden.
-        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_xml_vals(
             Some("coneToMax"),
             None,
@@ -2401,9 +2504,10 @@ mod tests {
         let caps = filled_with(&blocks, lighten(series_color(0), 0.2));
         assert_eq!(caps.len(), 2, "base disks from below — plateau hidden");
         assert!(
-            caps
+            caps.iter().all(|s| s
+                .segments
                 .iter()
-                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "curved base disks"
         );
     }
@@ -2488,7 +2592,14 @@ mod tests {
 
     #[test]
     fn bar3d_horizontal_is_horizontal_under_ortho() {
-        let blocks = parse_chart(&bar3d_h_xml(None, None, (10.0, 30.0), (20.0, 15.0), ORTHO, ""));
+        let blocks = parse_chart(&bar3d_h_xml(
+            None,
+            None,
+            (10.0, 30.0),
+            (20.0, 15.0),
+            ORTHO,
+            "",
+        ));
         let texts = label_texts(&blocks);
         assert!(
             !texts.iter().any(|t| t.contains("not rendered")),
@@ -2519,7 +2630,14 @@ mod tests {
 
     #[test]
     fn bar3d_horizontal_first_category_on_top() {
-        let blocks = parse_chart(&bar3d_h_xml(None, None, (10.0, 30.0), (20.0, 15.0), ORTHO, ""));
+        let blocks = parse_chart(&bar3d_h_xml(
+            None,
+            None,
+            (10.0, 30.0),
+            (20.0, 15.0),
+            ORTHO,
+            "",
+        ));
         let fronts = filled_with(&blocks, series_color(0));
         assert_eq!(fronts.len(), 2);
         // Category A (value 10, the shorter bar) sits ABOVE category B.
@@ -2541,7 +2659,14 @@ mod tests {
 
     #[test]
     fn bar3d_horizontal_negative_left_positive_right() {
-        let blocks = parse_chart(&bar3d_h_xml(None, None, (-20.0, 10.0), (5.0, 5.0), ORTHO, ""));
+        let blocks = parse_chart(&bar3d_h_xml(
+            None,
+            None,
+            (-20.0, 10.0),
+            (5.0, 5.0),
+            ORTHO,
+            "",
+        ));
         let fronts = filled_with(&blocks, series_color(0));
         assert_eq!(fronts.len(), 2);
         let ranges: Vec<(f64, f64)> = fronts
@@ -2590,8 +2715,10 @@ mod tests {
                 .iter()
                 .map(|f| poly_points(f))
                 .find(|p1| {
-                    (p1[0].0 - p0[3].0).abs() < 1e-6 && (p1[0].1 - p0[3].1).abs() < 1e-6
-                        && (p1[1].0 - p0[2].0).abs() < 1e-6 && (p1[1].1 - p0[2].1).abs() < 1e-6
+                    (p1[0].0 - p0[3].0).abs() < 1e-6
+                        && (p1[0].1 - p0[3].1).abs() < 1e-6
+                        && (p1[1].0 - p0[2].0).abs() < 1e-6
+                        && (p1[1].1 - p0[2].1).abs() < 1e-6
                 })
                 .unwrap_or_else(|| panic!("a stacked prism shares the vertical edge: {p0:?}"));
             assert_eq!(f1.len(), 4, "quad front face");
@@ -2633,8 +2760,22 @@ mod tests {
 
     #[test]
     fn bar3d_horizontal_all_shapes_render_natively() {
-        for shape in ["box", "cylinder", "cone", "coneToMax", "pyramid", "pyramidToMax"] {
-            let blocks = parse_chart(&bar3d_h_xml(Some(shape), None, (10.0, 30.0), (20.0, 15.0), "", ""));
+        for shape in [
+            "box",
+            "cylinder",
+            "cone",
+            "coneToMax",
+            "pyramid",
+            "pyramidToMax",
+        ] {
+            let blocks = parse_chart(&bar3d_h_xml(
+                Some(shape),
+                None,
+                (10.0, 30.0),
+                (20.0, 15.0),
+                "",
+                "",
+            ));
             let texts = label_texts(&blocks);
             assert!(
                 !texts.iter().any(|t| t.contains("not rendered")),
@@ -2672,9 +2813,10 @@ mod tests {
             let fronts = filled_with(&blocks, c);
             assert_eq!(fronts.len(), 2, "one tube front per category");
             assert!(
-                fronts
+                fronts.iter().all(|s| s
+                    .segments
                     .iter()
-                    .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
                 "curved cylinder front"
             );
         }
@@ -2682,7 +2824,10 @@ mod tests {
         assert!(
             filled_with(&blocks, lighten(series_color(0), 0.2))
                 .iter()
-                .any(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|s| s
+                    .segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "elliptical end cap"
         );
     }
@@ -2699,7 +2844,9 @@ mod tests {
             assert_eq!(ends.len(), 2, "one end face per bar: {}", ends.len());
             for e in &ends {
                 assert!(
-                    !e.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    !e.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                     "straight-edged end face: {:?}",
                     e.segments
                 );
@@ -2716,8 +2863,10 @@ mod tests {
             let pts = poly_points(e);
             assert!(
                 fronts.iter().map(|f| poly_points(f)).any(|fp| {
-                    (pts[0].0 - fp[0].0).abs() < 1e-6 && (pts[0].1 - fp[0].1).abs() < 1e-6
-                        && (pts[1].0 - fp[1].0).abs() < 1e-6 && (pts[1].1 - fp[1].1).abs() < 1e-6
+                    (pts[0].0 - fp[0].0).abs() < 1e-6
+                        && (pts[0].1 - fp[0].1).abs() < 1e-6
+                        && (pts[1].0 - fp[1].0).abs() < 1e-6
+                        && (pts[1].1 - fp[1].1).abs() < 1e-6
                 }),
                 "end face sharing the front's free-end edge: {pts:?}"
             );
@@ -2729,14 +2878,25 @@ mod tests {
         // The vertical mirror of the same defect: rotX=−60 (camera below) ⇒
         // the BOTTOM (y0) faces of the box prisms show — previously nothing
         // closed them.
-        let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
-        let blocks = parse_chart(&bar3d_xml_vals(None, None, (10.0, 30.0), (20.0, 15.0), view, ""));
+        let view =
+            r#"<c:view3D><c:rotX val="-60"/><c:rotY val="20"/><c:perspective val="0"/></c:view3D>"#;
+        let blocks = parse_chart(&bar3d_xml_vals(
+            None,
+            None,
+            (10.0, 30.0),
+            (20.0, 15.0),
+            view,
+            "",
+        ));
         let c0 = series_color(0);
         let ends = filled_with(&blocks, lighten(c0, 0.2));
         assert_eq!(ends.len(), 2, "bottom end faces from below");
         for e in &ends {
             let pts = poly_points(e);
-            assert!(polygon_area(&pts) > 1.0, "non-degenerate bottom face: {pts:?}");
+            assert!(
+                polygon_area(&pts) > 1.0,
+                "non-degenerate bottom face: {pts:?}"
+            );
         }
         assert_eq!(filled_with(&blocks, c0).len(), 2, "fronts still rendered");
         assert_eq!(
@@ -2766,7 +2926,9 @@ mod tests {
             assert_eq!(caps.len(), 2, "one cap per bar");
             for cap in &caps {
                 assert!(
-                    cap.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    cap.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                     "curved cap"
                 );
                 let pts = all_endpoints(cap);
@@ -2789,7 +2951,8 @@ mod tests {
         // rotY=200: the +X world side faces the camera — the cap stays at the
         // y1 (value) end of every bar. World X projects RIGHT-TO-LEFT at this
         // rotation, so the value end is the tube's MIN screen-x extremity.
-        let view = r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_h_xml(
             Some("cylinder"),
             None,
@@ -2820,7 +2983,14 @@ mod tests {
 
     #[test]
     fn bar3d_horizontal_cone_converges_rightward() {
-        let blocks = parse_chart(&bar3d_h_xml(Some("cone"), None, (10.0, 30.0), (20.0, 15.0), ORTHO, ""));
+        let blocks = parse_chart(&bar3d_h_xml(
+            Some("cone"),
+            None,
+            (10.0, 30.0),
+            (20.0, 15.0),
+            ORTHO,
+            "",
+        ));
         for c in [series_color(0), series_color(1)] {
             let fronts = filled_with(&blocks, c);
             assert_eq!(fronts.len(), 2, "one cone side per category");
@@ -2833,9 +3003,14 @@ mod tests {
                 let tip = band_height(&pts, true);
                 let base = band_height(&pts, false);
                 assert!(tip < 0.5, "apex at the value (right) end: {tip}");
-                assert!(base > 1.0, "wide circular base at the baseline (left): {base}");
                 assert!(
-                    f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    base > 1.0,
+                    "wide circular base at the baseline (left): {base}"
+                );
+                assert!(
+                    f.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                     "curved base arc: {:?}",
                     f.segments
                 );
@@ -2868,8 +3043,14 @@ mod tests {
             let pts = all_endpoints(f);
             let tip = band_height(&pts, true);
             let base = band_height(&pts, false);
-            assert!(tip > 0.5, "truncated (a cone would be pointed), front {i}: {tip}");
-            assert!(tip < base * 0.95, "tapered (not a cylinder), front {i}: {tip} vs {base}");
+            assert!(
+                tip > 0.5,
+                "truncated (a cone would be pointed), front {i}: {tip}"
+            );
+            assert!(
+                tip < base * 0.95,
+                "tapered (not a cylinder), front {i}: {tip} vs {base}"
+            );
         }
         // The truncation tracks the value: the longer bar has the narrower
         // flat end.
@@ -2897,7 +3078,9 @@ mod tests {
             assert_eq!(fronts.len(), 2, "pyramid front faces");
             for f in &fronts {
                 assert!(
-                    !f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                    !f.segments
+                        .iter()
+                        .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                     "pyramids have straight edges only: {:?}",
                     f.segments
                 );
@@ -2906,8 +3089,14 @@ mod tests {
                     pts.iter().all(|p| p.0.is_finite() && p.1.is_finite()),
                     "no NaN/degenerate points: {pts:?}"
                 );
-                assert!(band_height(&pts, true) < 0.5, "converging apex at the right");
-                assert!(band_height(&pts, false) > 1.0, "wide square base at the left");
+                assert!(
+                    band_height(&pts, true) < 0.5,
+                    "converging apex at the right"
+                );
+                assert!(
+                    band_height(&pts, false) > 1.0,
+                    "wide square base at the left"
+                );
             }
         }
     }
@@ -2927,14 +3116,22 @@ mod tests {
         assert_eq!(fronts.len(), 2, "frustum front faces");
         for (i, f) in fronts.iter().enumerate() {
             assert!(
-                !f.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                !f.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                 "straight edges, front {i}"
             );
             let pts = all_endpoints(f);
             let tip = band_height(&pts, true);
             let base = band_height(&pts, false);
-            assert!(tip > 0.5, "flat value end (a full pyramid would be pointed), front {i}: {tip}");
-            assert!(tip < base * 0.95, "tapered (not a box), front {i}: {tip} vs {base}");
+            assert!(
+                tip > 0.5,
+                "flat value end (a full pyramid would be pointed), front {i}: {tip}"
+            );
+            assert!(
+                tip < base * 0.95,
+                "tapered (not a box), front {i}: {tip} vs {base}"
+            );
         }
     }
 
@@ -2953,10 +3150,16 @@ mod tests {
         ));
         let c0 = series_color(0);
         let flats = filled_with(&blocks, lighten(c0, 0.2));
-        assert_eq!(flats.len(), 2, "base squares only — plateau hidden at rotY=20");
+        assert_eq!(
+            flats.len(),
+            2,
+            "base squares only — plateau hidden at rotY=20"
+        );
         for fl in &flats {
             assert!(
-                !fl.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                !fl.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                 "straight-edged base"
             );
             let pts = poly_points(fl);
@@ -2968,7 +3171,8 @@ mod tests {
     fn bar3d_horizontal_pyramid_to_max_opposite_side_shows_plateau() {
         // rotY = 200° turns the world +X side (the value end) toward the
         // camera: the truncated plateau shows; the baseline base hides.
-        let view = r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_h_xml(
             Some("pyramidToMax"),
             None,
@@ -2979,10 +3183,16 @@ mod tests {
         ));
         let c0 = series_color(0);
         let flats = filled_with(&blocks, lighten(c0, 0.2));
-        assert_eq!(flats.len(), 2, "one plateau per frustum (value end visible)");
+        assert_eq!(
+            flats.len(),
+            2,
+            "one plateau per frustum (value end visible)"
+        );
         for fl in &flats {
             assert!(
-                !fl.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..))),
+                !fl.segments
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Cubic(..))),
                 "straight plateau"
             );
             let pts = poly_points(fl);
@@ -3008,9 +3218,10 @@ mod tests {
         let caps0 = filled_with(&blocks, lighten(series_color(0), 0.2));
         assert_eq!(caps0.len(), 2, "baseline disks of the first segment");
         assert!(
-            caps0
+            caps0.iter().all(|s| s
+                .segments
                 .iter()
-                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "curved baseline disks"
         );
         assert_eq!(
@@ -3025,7 +3236,8 @@ mod tests {
         // rotY=200 ⇒ the value end (+X world) faces the camera: category B's
         // frustum keeps its terminal plateau; the junction caps and category
         // A's full-cone tip stay suppressed.
-        let view = r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_h_xml(
             Some("coneToMax"),
             Some("stacked"),
@@ -3055,7 +3267,8 @@ mod tests {
         // A hanging stack seen from the +X side (rotY=200): the FIRST
         // (baseline-adjacent) segment's far end faces the camera — its disks
         // stay. The junction cap and the pointed tip invent nothing.
-        let view = r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
+        let view =
+            r#"<c:view3D><c:rotX val="15"/><c:rotY val="200"/><c:perspective val="0"/></c:view3D>"#;
         let blocks = parse_chart(&bar3d_h_xml(
             Some("cone"),
             Some("stacked"),
@@ -3065,11 +3278,16 @@ mod tests {
             "",
         ));
         let caps0 = filled_with(&blocks, lighten(series_color(0), 0.2));
-        assert_eq!(caps0.len(), 2, "baseline disks of the first hanging segment");
+        assert_eq!(
+            caps0.len(),
+            2,
+            "baseline disks of the first hanging segment"
+        );
         assert!(
-            caps0
+            caps0.iter().all(|s| s
+                .segments
                 .iter()
-                .all(|s| s.segments.iter().any(|seg| matches!(seg, PathSeg::Cubic(..)))),
+                .any(|seg| matches!(seg, PathSeg::Cubic(..)))),
             "curved baseline disks"
         );
         assert_eq!(
@@ -3085,8 +3303,22 @@ mod tests {
         // every shape still renders natively, with side faces and no NaN, and
         // the painter sort stays deterministic (a second render is identical).
         let view = r#"<c:view3D><c:rotX val="-60"/><c:rotY val="200"/><c:perspective val="30"/></c:view3D>"#;
-        for shape in ["box", "cylinder", "cone", "coneToMax", "pyramid", "pyramidToMax"] {
-            let blocks = parse_chart(&bar3d_h_xml(Some(shape), None, (10.0, 30.0), (20.0, 15.0), view, ""));
+        for shape in [
+            "box",
+            "cylinder",
+            "cone",
+            "coneToMax",
+            "pyramid",
+            "pyramidToMax",
+        ] {
+            let blocks = parse_chart(&bar3d_h_xml(
+                Some(shape),
+                None,
+                (10.0, 30.0),
+                (20.0, 15.0),
+                view,
+                "",
+            ));
             let texts = label_texts(&blocks);
             assert!(
                 !texts.iter().any(|t| t.contains("not rendered")),
@@ -3106,7 +3338,14 @@ mod tests {
                     );
                 }
             }
-            let again = parse_chart(&bar3d_h_xml(Some(shape), None, (10.0, 30.0), (20.0, 15.0), view, ""));
+            let again = parse_chart(&bar3d_h_xml(
+                Some(shape),
+                None,
+                (10.0, 30.0),
+                (20.0, 15.0),
+                view,
+                "",
+            ));
             assert_eq!(blocks, again, "{shape}: deterministic painter sort");
         }
     }
@@ -3229,9 +3468,7 @@ mod tests {
             let blocks = parse_chart(&bar3d_xml(
                 None,
                 None,
-                &format!(
-                    r#"<c:gapDepth val="1e999"/><c:overlap val="{overlap}"/>"#
-                ),
+                &format!(r#"<c:gapDepth val="1e999"/><c:overlap val="{overlap}"/>"#),
             ));
             for s in shapes(&blocks) {
                 for p in all_endpoints(s) {
@@ -3324,8 +3561,7 @@ mod tests {
             vertical_grid_xs(&blocks)
         );
         for t in ["0", "10", "20", "30"] {
-            let f = label_frame(&blocks, t)
-                .unwrap_or_else(|| panic!("value label {t}: {texts:?}"));
+            let f = label_frame(&blocks, t).unwrap_or_else(|| panic!("value label {t}: {texts:?}"));
             assert!(
                 f.x + f.w / 2.0 >= 46.0 && f.y > 200.0,
                 "value label {t} under the wall, centred on its tick: ({}, {})",
@@ -3347,15 +3583,20 @@ mod tests {
         );
         // Value-axis title below the axis (a paragraph); category-axis title
         // vertical (a stroked text path, like the 2D horizontal bars).
-        assert!(texts.iter().any(|t| t == "UNITS"), "value title below: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "UNITS"),
+            "value title below: {texts:?}"
+        );
         assert!(
             !texts.iter().any(|t| t == "QUARTER"),
             "category title is a vector path, not a paragraph: {texts:?}"
         );
         assert!(
-            shapes(&blocks).iter().any(|s| s.stroke.is_some_and(|st| rgb_eq(st, AXIS_RGB))
-                && s.fill.is_none()
-                && s.segments.len() > 4),
+            shapes(&blocks)
+                .iter()
+                .any(|s| s.stroke.is_some_and(|st| rgb_eq(st, AXIS_RGB))
+                    && s.fill.is_none()
+                    && s.segments.len() > 4),
             "vertical category title text path"
         );
     }
@@ -3371,7 +3612,10 @@ mod tests {
             r#"<c:dLbls><c:showVal val="1"/></c:dLbls>"#,
         ));
         let texts = label_texts(&blocks);
-        assert!(texts.iter().any(|t| t == "-20"), "negative label: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "-20"),
+            "negative label: {texts:?}"
+        );
         assert!(texts.iter().any(|t| t == "10"), "positive label: {texts:?}");
         // The baseline x (value 0) is the negative bar's right edge.
         let fronts = filled_with(&blocks, series_color(0));
@@ -3404,7 +3648,8 @@ mod tests {
     fn bar3d_unknown_bardir_defaults_to_col() {
         // An unrecognized barDir value keeps the schema default `col` — only
         // genuinely unknown SHAPES keep the named fallback.
-        let xml = bar3d_xml(None, None, "").replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="diagonal"/>"#);
+        let xml = bar3d_xml(None, None, "")
+            .replace(r#"<c:barDir val="col"/>"#, r#"<c:barDir val="diagonal"/>"#);
         let blocks = parse_chart(&xml);
         let texts = label_texts(&blocks);
         assert!(
@@ -3435,10 +3680,17 @@ mod tests {
 
     #[test]
     fn line3d_series_planes() {
-        let xml = chart3d_xml("line3DChart", &format!("{}{}", ser("S1", 10.0, 30.0), ser("S2", 20.0, 15.0)), "");
+        let xml = chart3d_xml(
+            "line3DChart",
+            &format!("{}{}", ser("S1", 10.0, 30.0), ser("S2", 20.0, 15.0)),
+            "",
+        );
         let blocks = parse_chart(&xml);
         let texts = label_texts(&blocks);
-        assert!(!texts.iter().any(|t| t.contains("not rendered")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "{texts:?}"
+        );
         // One open polyline per series, in the series colour.
         for (i, c) in [series_color(0), series_color(1)].into_iter().enumerate() {
             let polylines: Vec<_> = shapes(&blocks)
@@ -3458,10 +3710,17 @@ mod tests {
 
     #[test]
     fn area3d_filled_planes() {
-        let xml = chart3d_xml("area3DChart", &format!("{}{}", ser("S1", 10.0, 30.0), ser("S2", 20.0, 15.0)), "");
+        let xml = chart3d_xml(
+            "area3DChart",
+            &format!("{}{}", ser("S1", 10.0, 30.0), ser("S2", 20.0, 15.0)),
+            "",
+        );
         let blocks = parse_chart(&xml);
         let texts = label_texts(&blocks);
-        assert!(!texts.iter().any(|t| t.contains("not rendered")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "{texts:?}"
+        );
         // One filled plane per series (lightened fill like the 2D area).
         for (i, c) in [series_color(0), series_color(1)].into_iter().enumerate() {
             assert_eq!(
@@ -3474,14 +3733,18 @@ mod tests {
 
     #[test]
     fn pie3d_extrusion_and_first_slice_ang() {
-        let view3d = r#"<c:view3D><c:rotX val="30"/><c:rotY val="0"/><c:perspective val="0"/></c:view3D>"#;
+        let view3d =
+            r#"<c:view3D><c:rotX val="30"/><c:rotY val="0"/><c:perspective val="0"/></c:view3D>"#;
         let body = format!(
             r#"{s}<c:firstSliceAng val="90"/>"#,
             s = ser("S1", 40.0, 30.0)
         );
         let blocks = parse_chart(&chart3d_xml("pie3DChart", &body, view3d));
         let texts = label_texts(&blocks);
-        assert!(!texts.iter().any(|t| t.contains("not rendered")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("not rendered")),
+            "{texts:?}"
+        );
 
         // The layout the renderer must have used (same helpers — in-module).
         let view = View3D {
@@ -3530,9 +3793,7 @@ mod tests {
     fn bar3d_non_finite_gaps_match_omitted_options() {
         let reference = parse_chart(&bar3d_xml(None, None, ""));
         for value in ["NaN", "inf", "-inf"] {
-            let extras = format!(
-                r#"<c:gapWidth val="{value}"/><c:gapDepth val="{value}"/>"#
-            );
+            let extras = format!(r#"<c:gapWidth val="{value}"/><c:gapDepth val="{value}"/>"#);
             assert_eq!(
                 reference,
                 parse_chart(&bar3d_xml(None, None, &extras)),
@@ -3548,6 +3809,4 @@ mod tests {
         let blocks = parse_chart(&bar3d_xml(None, None, ""));
         assert_eq!(filled_with(&blocks, shade(series_color(0), 0.25)).len(), 2);
     }
-
-
 }

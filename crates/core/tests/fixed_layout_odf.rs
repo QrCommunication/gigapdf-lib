@@ -29,7 +29,9 @@ fn pdf(objects: &[String]) -> Vec<u8> {
         out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for offset in &offsets {
         out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
@@ -45,7 +47,10 @@ fn pdf(objects: &[String]) -> Vec<u8> {
 
 /// A content stream object body.
 fn stream(content: &str) -> String {
-    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+    format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    )
 }
 
 /// A PDF whose pages are `(width, height, content)` — all sharing one Helvetica
@@ -78,8 +83,13 @@ fn pages_pdf(pages: &[(f64, f64, String)]) -> Vec<u8> {
 
 fn part(package: &[u8], name: &str) -> String {
     let parts = read_zip(package);
-    String::from_utf8(parts.get(name).unwrap_or_else(|| panic!("missing part {name}")).clone())
-        .expect("part is UTF-8")
+    String::from_utf8(
+        parts
+            .get(name)
+            .unwrap_or_else(|| panic!("missing part {name}"))
+            .clone(),
+    )
+    .expect("part is UTF-8")
 }
 
 fn count(haystack: &str, needle: &str) -> usize {
@@ -139,7 +149,9 @@ fn expand_spaces(raw: &str) -> String {
             return out;
         };
         let tag = &tail[..=end];
-        let count = attr(tag, "text:c").and_then(|v| v.parse().ok()).unwrap_or(1);
+        let count = attr(tag, "text:c")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
         out.extend(std::iter::repeat_n(' ', count));
         rest = &tail[end + 1..];
     }
@@ -152,7 +164,10 @@ fn frames(xml: &str) -> Vec<Frame> {
     let mut rest = xml;
     while let Some(start) = rest.find("<draw:frame") {
         let after = &rest[start..];
-        let end = after.find("</draw:frame>").map(|e| e + "</draw:frame>".len()).unwrap_or(after.len());
+        let end = after
+            .find("</draw:frame>")
+            .map(|e| e + "</draw:frame>".len())
+            .unwrap_or(after.len());
         let block = &after[..end];
         rest = &after[end..];
         let mut f = Frame {
@@ -169,7 +184,9 @@ fn frames(xml: &str) -> Vec<Frame> {
         f.h = attr_f64(block, "svg:height").unwrap_or(0.0);
         if f.text_box {
             if let Some(open) = block.find("<text:p") {
-                let Some(gt) = block[open..].find('>') else { continue };
+                let Some(gt) = block[open..].find('>') else {
+                    continue;
+                };
                 let body = &block[open + gt + 1..];
                 let end = body.find("</text:p>").unwrap_or(body.len());
                 f.text = expand_spaces(&body[..end])
@@ -189,8 +206,13 @@ fn text_boxes(xml: &str) -> Vec<Frame> {
 
 /// The automatic styles of a part (`<office:automatic-styles>…`).
 fn auto_styles(xml: &str) -> String {
-    let start = xml.find("<office:automatic-styles>").expect("automatic styles");
-    let end = xml[start..].find("</office:automatic-styles>").map(|e| start + e).unwrap_or(xml.len());
+    let start = xml
+        .find("<office:automatic-styles>")
+        .expect("automatic styles");
+    let end = xml[start..]
+        .find("</office:automatic-styles>")
+        .map(|e| start + e)
+        .unwrap_or(xml.len());
     xml[start..end].to_string()
 }
 
@@ -210,7 +232,8 @@ fn len(block: &str, name: &str) -> Option<f64> {
 fn hhea_descent(program: &[u8]) -> f64 {
     let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as f64;
     let bei16 = |d: &[u8], o: usize| i16::from_be_bytes([d[o], d[o + 1]]) as f64;
-    let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
+    let be32 =
+        |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
     let count = be16(program, 4) as usize;
     let mut hhea = None;
     let mut head = None;
@@ -226,15 +249,23 @@ fn hhea_descent(program: &[u8]) -> f64 {
         }
     }
     let hhea = hhea.expect("hhea table");
-    let upem = head.map(|t| be16(t, 18)).filter(|v| *v > 0.0).unwrap_or(1000.0);
+    let upem = head
+        .map(|t| be16(t, 18))
+        .filter(|v| *v > 0.0)
+        .unwrap_or(1000.0);
     -bei16(hhea, 6) / upem
 }
 
 fn style_block(xml: &str, name: &str) -> String {
     let needle = format!("style:name=\"{name}\"");
-    let start = xml.find(&needle).unwrap_or_else(|| panic!("no style {name}"));
+    let start = xml
+        .find(&needle)
+        .unwrap_or_else(|| panic!("no style {name}"));
     let start = xml[..start].rfind("<style:style").unwrap_or(0);
-    let end = xml[start..].find("</style:style>").map(|e| start + e).unwrap_or(xml.len());
+    let end = xml[start..]
+        .find("</style:style>")
+        .map(|e| start + e)
+        .unwrap_or(xml.len());
     xml[start..end].to_string()
 }
 
@@ -248,9 +279,21 @@ fn fixture(name: &str) -> Vec<u8> {
 #[test]
 fn odt_emits_one_anchored_page_per_source_page() {
     let doc = Document::open(&pages_pdf(&[
-        (200.0, 300.0, "BT /F1 12 Tf 20 100 Td (one) Tj ET".to_string()),
-        (400.0, 500.0, "BT /F1 12 Tf 20 100 Td (two) Tj ET".to_string()),
-        (612.0, 792.0, "BT /F1 12 Tf 20 100 Td (three) Tj ET".to_string()),
+        (
+            200.0,
+            300.0,
+            "BT /F1 12 Tf 20 100 Td (one) Tj ET".to_string(),
+        ),
+        (
+            400.0,
+            500.0,
+            "BT /F1 12 Tf 20 100 Td (two) Tj ET".to_string(),
+        ),
+        (
+            612.0,
+            792.0,
+            "BT /F1 12 Tf 20 100 Td (three) Tj ET".to_string(),
+        ),
     ]))
     .unwrap();
 
@@ -284,7 +327,11 @@ fn odp_emits_one_slide_per_source_page() {
     let odp = doc.to_odp_fixed();
     let content = part(&odp, "content.xml");
 
-    assert_eq!(count(&content, "<draw:page "), doc.page_count() as usize, "one slide per source page");
+    assert_eq!(
+        count(&content, "<draw:page "),
+        doc.page_count() as usize,
+        "one slide per source page"
+    );
     assert!(
         !content.contains("text:anchor-page-number"),
         "an ODP frame is positioned by its slide, not by a page anchor"
@@ -302,12 +349,17 @@ fn odp_declares_the_styles_element_libreoffice_needs_for_the_page_size() {
         styles.contains("<office:styles"),
         "styles.xml must carry an <office:styles> element or the page size is lost"
     );
-    assert!(styles.contains("fo:page-width=\"612pt\""), "the source page size must be declared: {styles}");
+    assert!(
+        styles.contains("fo:page-width=\"612pt\""),
+        "the source page size must be declared: {styles}"
+    );
 }
 
 #[test]
 fn page_margins_are_zero() {
-    let package = Document::open(&fixture("simple-text.pdf")).unwrap().to_odt_fixed();
+    let package = Document::open(&fixture("simple-text.pdf"))
+        .unwrap()
+        .to_odt_fixed();
     let styles = part(&package, "styles.xml");
     assert!(
         styles.contains("fo:margin=\"0pt\""),
@@ -325,7 +377,10 @@ fn every_page_gets_a_full_page_background_image_behind_the_text() {
     let images: Vec<Frame> = frames(&content).into_iter().filter(|f| f.image).collect();
     assert_eq!(images.len(), pages, "one background picture per page");
     for bg in &images {
-        assert!(bg.x.abs() < 0.5 && bg.y.abs() < 0.5, "page picture at the page origin, got {bg:?}");
+        assert!(
+            bg.x.abs() < 0.5 && bg.y.abs() < 0.5,
+            "page picture at the page origin, got {bg:?}"
+        );
         assert!(
             (bg.w - 612.0).abs() < 0.5 && (bg.h - 792.0).abs() < 0.5,
             "page picture covers the page, got {bg:?}"
@@ -335,7 +390,10 @@ fn every_page_gets_a_full_page_background_image_behind_the_text() {
     // is what puts it behind them (ODF z-order is document order).
     let first_image = content.find("<draw:image").expect("a page picture");
     let first_box = content.find("<draw:text-box").expect("a text box");
-    assert!(first_image < first_box, "the page picture must be emitted before the text boxes");
+    assert!(
+        first_image < first_box,
+        "the page picture must be emitted before the text boxes"
+    );
 
     let parts = read_zip(&odt);
     let media = parts.keys().filter(|k| k.starts_with("Pictures/")).count();
@@ -405,7 +463,8 @@ fn text_box_geometry_matches_the_engine_box() {
         // The engine box is [baseline − 0.2·size, baseline + size], so the
         // baseline sits at y + height/6 in page space.
         let props = para_props(&content, b);
-        let line_height = len(&props, "fo:line-height").unwrap_or_else(|| panic!("no line height: {props}"));
+        let line_height =
+            len(&props, "fo:line-height").unwrap_or_else(|| panic!("no line height: {props}"));
         let size = len(&props, "fo:font-size").unwrap_or_else(|| panic!("no font size: {props}"));
         let baseline = page_h - (run.y + run.height / 6.0);
         let rendered_baseline = b.y + line_height - descent * size;
@@ -428,11 +487,18 @@ fn justified_run_is_tiled_per_segment_without_duplicating_the_run() {
     )]))
     .unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert!(run.segments.len() >= 2, "the fixture must produce segments, got {run:?}");
+    assert!(
+        run.segments.len() >= 2,
+        "the fixture must produce segments, got {run:?}"
+    );
 
     let content = part(&doc.to_odt_fixed(), "content.xml");
     let boxes = text_boxes(&content);
-    assert_eq!(boxes.len(), run.segments.len(), "one box per segment, no extra box for the run");
+    assert_eq!(
+        boxes.len(),
+        run.segments.len(),
+        "one box per segment, no extra box for the run"
+    );
     for seg in &run.segments {
         let b = boxes
             .iter()
@@ -452,14 +518,21 @@ fn invisible_text_is_not_emitted() {
             .to_string(),
     )]))
     .unwrap();
-    assert_eq!(doc.page_text_elements(1).len(), 2, "both runs are extracted");
+    assert_eq!(
+        doc.page_text_elements(1).len(),
+        2,
+        "both runs are extracted"
+    );
 
     for content in [
         part(&doc.to_odt_fixed(), "content.xml"),
         part(&doc.to_odp_fixed(), "content.xml"),
     ] {
         assert!(content.contains("VISIBLE"));
-        assert!(!content.contains("HIDDEN"), "rendering mode 3 is invisible in the source");
+        assert!(
+            !content.contains("HIDDEN"),
+            "rendering mode 3 is invisible in the source"
+        );
     }
 }
 
@@ -512,14 +585,28 @@ fn rtl_runs_are_written_in_drawn_order_inside_an_override() {
     )]))
     .unwrap();
     let content = part(&doc.to_odt_fixed(), "content.xml");
-    assert!(!content.contains('\u{202D}'), "an LTR run needs no override");
-    assert!(!content.contains("style:writing-mode=\"rl-tb\""), "an LTR run is not right-to-left");
+    assert!(
+        !content.contains('\u{202D}'),
+        "an LTR run needs no override"
+    );
+    assert!(
+        !content.contains("style:writing-mode=\"rl-tb\""),
+        "an LTR run is not right-to-left"
+    );
     let props = para_props(&content, &text_boxes(&content)[0]);
-    assert_eq!(attr(&props, "style:writing-mode").as_deref(), Some("lr-tb"), "{props}");
+    assert_eq!(
+        attr(&props, "style:writing-mode").as_deref(),
+        Some("lr-tb"),
+        "{props}"
+    );
 
     let doc = Document::open(&hebrew_pdf()).unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert_eq!(run.direction, gigapdf_core::Direction::Rtl, "fixture must be RTL: {run:?}");
+    assert_eq!(
+        run.direction,
+        gigapdf_core::Direction::Rtl,
+        "fixture must be RTL: {run:?}"
+    );
 
     // Default: drawn order inside a left-to-right override, so no consumer bidi
     // pass can re-order or mirror it.
@@ -543,7 +630,10 @@ fn rtl_runs_are_written_in_drawn_order_inside_an_override() {
         content.contains("style:writing-mode=\"rl-tb\""),
         "a logical-order fragment needs a right-to-left paragraph"
     );
-    assert!(!content.contains('\u{202D}'), "a logical-order fragment needs no override");
+    assert!(
+        !content.contains('\u{202D}'),
+        "a logical-order fragment needs no override"
+    );
 }
 
 /// A one-page PDF whose single run decodes to Hebrew through a Type0 font.
@@ -609,7 +699,11 @@ fn a_mixed_direction_fragment_is_split_into_chunks_that_keep_the_drawn_order() {
     // mirrored. One frame per directional chunk keeps every chunk as written.
     let doc = Document::open(&hebrew_mixed_pdf()).unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert_eq!(run.direction, gigapdf_core::Direction::Rtl, "fixture must be RTL: {run:?}");
+    assert_eq!(
+        run.direction,
+        gigapdf_core::Direction::Rtl,
+        "fixture must be RTL: {run:?}"
+    );
 
     let content = part(&doc.to_odt_fixed(), "content.xml");
     let boxes = text_boxes(&content);
@@ -697,7 +791,10 @@ fn picture(package: &[u8]) -> Vec<u8> {
 fn rotated_runs_are_emitted_as_rotated_frames_not_painted() {
     let doc = Document::open(&tilted_page("0.866 0.5 -0.5 0.866", "TILTED")).unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert!(run.rotation_deg.abs() > 1.0, "the fixture must rotate the run: {run:?}");
+    assert!(
+        run.rotation_deg.abs() > 1.0,
+        "the fixture must rotate the run: {run:?}"
+    );
 
     // The same page with no text at all: its picture is what the page picture
     // must look like when the run is *not* painted into it.
@@ -735,7 +832,10 @@ fn a_rotated_frame_keeps_the_source_angle_and_position() {
         .into_iter()
         .find(|f| f.text == "TILTED")
         .expect("the rotated frame");
-    let transform = frame.transform.clone().expect("the frame carries a transform");
+    let transform = frame
+        .transform
+        .clone()
+        .expect("the frame carries a transform");
     let radians: f64 = transform
         .trim_start_matches("rotate (")
         .trim_end_matches(')')
@@ -748,7 +848,10 @@ fn a_rotated_frame_keeps_the_source_angle_and_position() {
     );
     // The frame's own box, un-rotated, must reproduce the source frame: the
     // baseline sits `line_height − descent · size` below the frame's top edge.
-    assert!(frame.w > 0.0 && frame.h > 0.0, "the frame has a box: {frame:?}");
+    assert!(
+        frame.w > 0.0 && frame.h > 0.0,
+        "the frame has a box: {frame:?}"
+    );
 }
 
 #[test]
@@ -793,9 +896,6 @@ fn a_rotated_frame_lands_on_the_source_pen_after_rendering() {
     }
 }
 
-
-
-
 #[test]
 fn frames_declare_zero_insets_on_all_four_sides() {
     // Measured: `fo:padding="0pt"` alone leaves Impress's default 0.25 cm /
@@ -824,7 +924,8 @@ fn text_boxes_never_wrap() {
     let content = part(&doc.to_odt_fixed(), "content.xml");
     let styles = auto_styles(&content);
     assert!(
-        styles.contains("draw:auto-grow-width=\"false\"") && styles.contains("draw:auto-grow-height=\"false\""),
+        styles.contains("draw:auto-grow-width=\"false\"")
+            && styles.contains("draw:auto-grow-height=\"false\""),
         "a frame must not grow on its own: {styles}"
     );
     for box_frame in text_boxes(&content) {
@@ -881,7 +982,9 @@ fn the_glyph_scale_makes_the_fragment_fill_its_own_advance() {
         // The face the frame really references, through its `<style:font-face>`.
         let family = attr(&props, "style:font-name").expect("font name");
         let href = font_face_part(&content, &family);
-        let Some(program) = href.and_then(|h| parts.get(&h)) else { continue };
+        let Some(program) = href.and_then(|h| parts.get(&h)) else {
+            continue;
+        };
         let Some(natural) = natural_width_em(program, &run.text).map(|em| em * size) else {
             continue;
         };
@@ -910,7 +1013,10 @@ fn the_glyph_scale_makes_the_fragment_fill_its_own_advance() {
         );
         checked += 1;
     }
-    assert!(checked > 0, "no fragment could be checked against its program");
+    assert!(
+        checked > 0,
+        "no fragment could be checked against its program"
+    );
     // And the stretched run really did get its scale.
     let widened = text_boxes(&content)
         .into_iter()
@@ -958,7 +1064,10 @@ fn complex_script_frames_carry_a_wide_wrap_guard() {
     let props = para_props(&content, &frame);
     let family = attr(&props, "style:font-name").expect("font name");
     let program = font_face_part(&content, &family).and_then(|h| parts.get(&h).cloned());
-    assert!(program.is_some(), "the run must be backed by an embedded program");
+    assert!(
+        program.is_some(),
+        "the run must be backed by an embedded program"
+    );
     assert!(
         natural_width_em(&program.unwrap(), &run.text).is_some(),
         "the fixture's text must be measurable in its program"
@@ -978,10 +1087,19 @@ fn used_font_programs_are_embedded() {
     let parts = read_zip(&odt);
 
     let fonts: Vec<&String> = parts.keys().filter(|k| k.starts_with("Fonts/")).collect();
-    assert!(!fonts.is_empty(), "the run's embedded program must be embedded in the ODT");
+    assert!(
+        !fonts.is_empty(),
+        "the run's embedded program must be embedded in the ODT"
+    );
     let content = part(&odt, "content.xml");
-    assert!(content.contains("<office:font-face-decls>"), "content.xml declares the faces");
-    assert!(content.contains("<svg:font-face-uri"), "the face points at its embedded part");
+    assert!(
+        content.contains("<office:font-face-decls>"),
+        "content.xml declares the faces"
+    );
+    assert!(
+        content.contains("<svg:font-face-uri"),
+        "the face points at its embedded part"
+    );
     let manifest = part(&odt, "META-INF/manifest.xml");
     for font in &fonts {
         assert!(
@@ -1006,7 +1124,11 @@ fn output_weight_stays_bounded() {
     for package in [doc.to_odt_fixed(), doc.to_odp_fixed()] {
         // 5 A4 pages of background at the default scale must stay far below a
         // megabyte per page — a 21-page document must not weigh hundreds of MB.
-        assert!(package.len() < 5 * 1024 * 1024, "5 pages produced {} bytes", package.len());
+        assert!(
+            package.len() < 5 * 1024 * 1024,
+            "5 pages produced {} bytes",
+            package.len()
+        );
     }
 }
 
@@ -1042,18 +1164,31 @@ fn rotated_pages_are_exported_in_the_displayed_frame() {
 fn the_package_is_a_well_formed_odf_container() {
     let doc = Document::open(&fixture("simple-text.pdf")).unwrap();
     for (package, mimetype) in [
-        (doc.to_odt_fixed(), "application/vnd.oasis.opendocument.text"),
-        (doc.to_odp_fixed(), "application/vnd.oasis.opendocument.presentation"),
+        (
+            doc.to_odt_fixed(),
+            "application/vnd.oasis.opendocument.text",
+        ),
+        (
+            doc.to_odp_fixed(),
+            "application/vnd.oasis.opendocument.presentation",
+        ),
     ] {
         // The `mimetype` part must be the first entry and stored uncompressed.
-        assert_eq!(&package[30..38], b"mimetype", "mimetype must be the first zip entry");
+        assert_eq!(
+            &package[30..38],
+            b"mimetype",
+            "mimetype must be the first zip entry"
+        );
         let parts = read_zip(&package);
         assert_eq!(parts["mimetype"], mimetype.as_bytes());
         for required in ["content.xml", "styles.xml", "META-INF/manifest.xml"] {
             assert!(parts.contains_key(required), "missing {required}");
         }
         let manifest = part(&package, "META-INF/manifest.xml");
-        assert!(manifest.contains(&format!("manifest:media-type=\"{mimetype}\"")), "root media type");
+        assert!(
+            manifest.contains(&format!("manifest:media-type=\"{mimetype}\"")),
+            "root media type"
+        );
     }
 }
 
@@ -1063,13 +1198,20 @@ fn the_docx_export_is_unchanged_by_the_odf_writers() {
     // test that the DOCX path still produces its fixed-layout drawing.
     let doc = Document::open(&fixture("simple-text.pdf")).unwrap();
     let xml = part(&doc.to_docx_fixed(), "word/document.xml");
-    assert!(xml.contains("<wp:anchor"), "the DOCX fixed export must keep its anchored drawings");
-    assert!(xml.contains("<wps:txbx>"), "the DOCX fixed export must keep its text boxes");
+    assert!(
+        xml.contains("<wp:anchor"),
+        "the DOCX fixed export must keep its anchored drawings"
+    );
+    assert!(
+        xml.contains("<wps:txbx>"),
+        "the DOCX fixed export must keep its text boxes"
+    );
 }
 
 fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
     let be16 = |d: &[u8], o: usize| u16::from_be_bytes([d[o], d[o + 1]]) as f64;
-    let be32 = |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
+    let be32 =
+        |d: &[u8], o: usize| u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]) as usize;
     let n = be16(program, 4) as usize;
     let (mut head, mut hhea, mut hmtx, mut cmap) = (None, None, None, None);
     for i in 0..n {
@@ -1123,7 +1265,11 @@ fn natural_width_em(program: &[u8], text: &str) -> Option<f64> {
                 } else {
                     let at = ranges_at + k * 2 + range + (ch as u32 - start) as usize * 2;
                     let raw = be16(sub, at);
-                    gid = Some(if raw == 0.0 { 0 } else { (raw as u32 + delta as u32) & 0xFFFF });
+                    gid = Some(if raw == 0.0 {
+                        0
+                    } else {
+                        (raw as u32 + delta as u32) & 0xFFFF
+                    });
                 }
                 break;
             }

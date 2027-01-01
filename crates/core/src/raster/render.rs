@@ -726,8 +726,8 @@ fn stroke_edges(
         let second = (vertex.0 + normal1.0, vertex.1 + normal1.1);
 
         if line_join == 0 {
-            let cosine = (incoming.0 * outgoing.0 + incoming.1 * outgoing.1)
-                / (incoming_len * outgoing_len);
+            let cosine =
+                (incoming.0 * outgoing.0 + incoming.1 * outgoing.1) / (incoming_len * outgoing_len);
             let denominator = 1.0 + cosine;
             let ratio = 1.0 / ((1.0 - cosine).max(0.0) * 0.5).sqrt();
             if denominator > 1e-9 && ratio <= miter_limit {
@@ -850,8 +850,7 @@ fn stroke_edges(
                     remaining = pattern[index];
                 }
             }
-            if seg_index + 2 < sub.len()
-                && dash_on_at(&pattern, total, dash_phase, travelled + len)
+            if seg_index + 2 < sub.len() && dash_on_at(&pattern, total, dash_phase, travelled + len)
             {
                 push_join(
                     &mut edges,
@@ -865,9 +864,7 @@ fn stroke_edges(
             }
             travelled += len;
         }
-        if closed
-            && (total <= 1e-12 || dash_on_at(&pattern, total, dash_phase, travelled))
-        {
+        if closed && (total <= 1e-12 || dash_on_at(&pattern, total, dash_phase, travelled)) {
             push_join(
                 &mut edges,
                 sub[sub.len() - 2],
@@ -1010,7 +1007,9 @@ fn render_content_inherited_into_ctx(
         && operations
             .first()
             .is_some_and(|op| op.operator.as_slice() == b"d1");
-    let mut state = initial_state.cloned().unwrap_or_else(|| GState::new(Matrix::IDENTITY));
+    let mut state = initial_state
+        .cloned()
+        .unwrap_or_else(|| GState::new(Matrix::IDENTITY));
     if type3_d1 {
         state.stroke = state.fill;
         state.stroke_alpha = state.fill_alpha;
@@ -1040,7 +1039,7 @@ fn render_content_inherited_into_ctx(
     let mut start_new_subpath = false;
     // Pending clip armed by `W`/`W*`, applied at the next path-painting operator.
     let mut pending_clip: Option<bool> = None; // Some(even_odd)
-    // Glyph outlines accumulated by Tr 4..7 within the current BT..ET object.
+                                               // Glyph outlines accumulated by Tr 4..7 within the current BT..ET object.
     let mut text_clip_edges: Vec<Edge> = Vec::new();
 
     // Text state.
@@ -1082,7 +1081,19 @@ fn render_content_inherited_into_ctx(
         if type3_d1
             && matches!(
                 op.operator.as_slice(),
-                b"rg" | b"RG" | b"g" | b"G" | b"k" | b"K" | b"cs" | b"CS" | b"sc" | b"scn" | b"SC" | b"SCN" | b"gs"
+                b"rg"
+                    | b"RG"
+                    | b"g"
+                    | b"G"
+                    | b"k"
+                    | b"K"
+                    | b"cs"
+                    | b"CS"
+                    | b"sc"
+                    | b"scn"
+                    | b"SC"
+                    | b"SCN"
+                    | b"gs"
             )
         {
             continue;
@@ -1186,7 +1197,7 @@ fn render_content_inherited_into_ctx(
                 let name = op.operands.first().and_then(Object::as_name);
                 if name == Some(b"Pattern".as_slice()) {
                     state.stroke_cs = None;
-                state.stroke_pattern = None;
+                    state.stroke_pattern = None;
                 } else {
                     state.stroke_cs = name.map(|n| n.to_vec());
                     state.stroke = [0, 0, 0];
@@ -1345,7 +1356,15 @@ fn render_content_inherited_into_ctx(
                         } else {
                             let lw = device_scale(&state.ctm, &base) * state.line_width;
                             canvas.fill_ext(
-                                &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
+                                &stroke_edges(
+                                    &subpaths,
+                                    lw,
+                                    &state.dash,
+                                    state.dash_phase,
+                                    state.line_cap,
+                                    state.line_join,
+                                    state.miter_limit,
+                                ),
                                 state.stroke,
                                 false,
                                 global_alpha * state.stroke_alpha,
@@ -1382,7 +1401,15 @@ fn render_content_inherited_into_ctx(
                     } else {
                         let lw = device_scale(&state.ctm, &base) * state.line_width;
                         canvas.fill_ext(
-                            &stroke_edges(&subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
+                            &stroke_edges(
+                                &subpaths,
+                                lw,
+                                &state.dash,
+                                state.dash_phase,
+                                state.line_cap,
+                                state.line_join,
+                                state.miter_limit,
+                            ),
                             state.stroke,
                             false,
                             global_alpha * state.stroke_alpha,
@@ -2007,13 +2034,8 @@ fn type3_d1_device_bounds(
     if n.len() != 6 {
         return None;
     }
-    let corners = [
-        (n[2], n[3]),
-        (n[4], n[3]),
-        (n[4], n[5]),
-        (n[2], n[5]),
-    ]
-    .map(|(x, y)| glyph_base.apply(x, y));
+    let corners = [(n[2], n[3]), (n[4], n[3]), (n[4], n[5]), (n[2], n[5])]
+        .map(|(x, y)| glyph_base.apply(x, y));
     let min_x = corners
         .iter()
         .map(|point| point.0)
@@ -2127,8 +2149,7 @@ fn show_text_type3(
                 };
                 if let Some((min_x, min_y, max_x, max_y)) = coverage_bounds {
                     if min_x < max_x && min_y < max_y {
-                        let mut mask =
-                            Canvas::new((max_x - min_x) as u32, (max_y - min_y) as u32);
+                        let mut mask = Canvas::new((max_x - min_x) as u32, (max_y - min_y) as u32);
                         let mut mask_state = state.clone();
                         mask_state.fill = [0, 0, 0];
                         mask_state.stroke = [0, 0, 0];
@@ -2141,10 +2162,8 @@ fn show_text_type3(
                         mask_state.stroke_pattern = None;
                         mask_state.fill_cs = None;
                         mask_state.stroke_cs = None;
-                        let crop_base = glyph_base.then(&Matrix::translate(
-                            -(min_x as f64),
-                            -(min_y as f64),
-                        ));
+                        let crop_base =
+                            glyph_base.then(&Matrix::translate(-(min_x as f64), -(min_y as f64)));
                         render_content_inherited_into_ctx(
                             &mut mask,
                             content,
@@ -2178,9 +2197,9 @@ fn show_text_type3(
                                         .min(mask.pixels[index + 2]);
                                     let px = min_x + local_x;
                                     let py = min_y + local_y;
-                                    let output = (py as usize) * canvas.width as usize + px as usize;
-                                    coverage_mask.cover[output] =
-                                        1.0 - f32::from(darkest) / 255.0;
+                                    let output =
+                                        (py as usize) * canvas.width as usize + px as usize;
+                                    coverage_mask.cover[output] = 1.0 - f32::from(darkest) / 255.0;
                                 }
                             }
                             let pattern_clip = match state.paint_clip() {
@@ -2628,7 +2647,15 @@ fn paint_pattern_fill(
         ClipMask::from_edges(
             canvas.width,
             canvas.height,
-            &stroke_edges(subpaths, lw, &state.dash, state.dash_phase, state.line_cap, state.line_join, state.miter_limit),
+            &stroke_edges(
+                subpaths,
+                lw,
+                &state.dash,
+                state.dash_phase,
+                state.line_cap,
+                state.line_join,
+                state.miter_limit,
+            ),
             false,
         )
     } else {
@@ -2735,14 +2762,8 @@ fn paint_pattern_coverage(
             }
             for iy in first_y..=last_y {
                 for ix in first_x..=last_x {
-                    let translation = Matrix::new(
-                        1.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                        ix as f64 * x_step,
-                        iy as f64 * y_step,
-                    );
+                    let translation =
+                        Matrix::new(1.0, 0.0, 0.0, 1.0, ix as f64 * x_step, iy as f64 * y_step);
                     let tile_ctm = translation.then(&form_ctm);
                     let tile_base = tile_ctm.then(base);
                     let [x0, y0, x1, y1] = form.bbox;
@@ -3260,11 +3281,10 @@ mod tests {
     }
 
     fn bundled_outline_fonts() -> RenderFonts {
-        let face = crate::font::bundled::bundled_program_for_base14(
-            crate::font::bundled::Base14::Sans,
-        )
-        .unwrap()
-        .clone();
+        let face =
+            crate::font::bundled::bundled_program_for_base14(crate::font::bundled::Base14::Sans)
+                .unwrap()
+                .clone();
         let mut fonts = RenderFonts::new();
         fonts.insert(
             b"F1".to_vec(),
@@ -3295,21 +3315,18 @@ mod tests {
             )
             .pixels
         };
-        let persistent = render(
-            b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm (A) Tj ET",
-        );
-        let explicit = render(
-            b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm 20 Ts (A) Tj ET",
-        );
-        let without_rise = render(
-            b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm 0 Ts (A) Tj ET",
-        );
+        let persistent = render(b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm (A) Tj ET");
+        let explicit = render(b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm 20 Ts (A) Tj ET");
+        let without_rise = render(b"BT /F1 40 Tf 20 Ts ET BT 1 0 0 1 20 60 Tm 0 Ts (A) Tj ET");
         let restored = render(b"q 20 Ts Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET");
         assert!(
             persistent == explicit,
             "BT must preserve Ts, exactly like reapplying the same rise"
         );
-        assert!(persistent != without_rise, "the test must distinguish raised text");
+        assert!(
+            persistent != without_rise,
+            "the test must distinguish raised text"
+        );
         assert!(
             restored == without_rise,
             "Q must restore the text rise saved by q"
@@ -3340,20 +3357,17 @@ mod tests {
         }
         let base_space = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (A A) Tj ET");
         assert!(
-            render(b"q 10 Tw Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A A) Tj ET")
-                == base_space,
+            render(b"q 10 Tw Q BT /F1 40 Tf 1 0 0 1 20 60 Tm (A A) Tj ET") == base_space,
             "Q must restore Tw"
         );
         let base_a = render(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET");
         assert!(
-            render(b"BT /F1 40 Tf ET q /F1 10 Tf Q BT 1 0 0 1 20 60 Tm (A) Tj ET")
-                == base_a,
+            render(b"BT /F1 40 Tf ET q /F1 10 Tf Q BT 1 0 0 1 20 60 Tm (A) Tj ET") == base_a,
             "Q must restore font size"
         );
         let base_star = render(b"BT /F1 20 Tf 1 0 0 1 20 100 Tm (A) Tj T* (B) Tj ET");
         assert!(
-            render(b"q 30 TL Q BT /F1 20 Tf 1 0 0 1 20 100 Tm (A) Tj T* (B) Tj ET")
-                == base_star,
+            render(b"q 30 TL Q BT /F1 20 Tf 1 0 0 1 20 100 Tm (A) Tj T* (B) Tj ET") == base_star,
             "Q must restore TL"
         );
         assert!(
@@ -3443,7 +3457,10 @@ mod tests {
             raised == translated,
             "Type3 Ts must equal the same translation in the text matrix"
         );
-        assert!(raised != baseline, "the test must distinguish raised Type3 text");
+        assert!(
+            raised != baseline,
+            "the test must distinguish raised Type3 text"
+        );
     }
 
     // ── text rendering mode (Tr, ISO 32000-1 §9.3.6) ──
@@ -3476,7 +3493,9 @@ mod tests {
         for y in 0..canvas.height as i32 {
             for x in 0..canvas.width as i32 {
                 let i = ((y as usize) * canvas.width as usize + x as usize) * 4;
-                if canvas.pixels[i] != 255 || canvas.pixels[i + 1] != 255 || canvas.pixels[i + 2] != 255
+                if canvas.pixels[i] != 255
+                    || canvas.pixels[i + 1] != 255
+                    || canvas.pixels[i + 2] != 255
                 {
                     any = true;
                     x0 = x0.min(x);
@@ -3513,10 +3532,7 @@ mod tests {
     #[test]
     fn tr7_clips_at_et_and_q_restores_the_previous_clip() {
         let fonts = bundled_outline_fonts();
-        let visible = render_tr(
-            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET",
-            &fonts,
-        );
+        let visible = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
         let clipped = render_tr(
             b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 7 Tr (A) Tj ET 1 0 0 rg 0 0 160 160 re f",
             &fonts,
@@ -3585,15 +3601,24 @@ mod tests {
     fn tr3_invisible_paints_nothing() {
         let fonts = bundled_outline_fonts();
         let invisible = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr (ABC) Tj ET", &fonts);
-        assert!(is_blank(&invisible), "Tr 3 must paint no ink (OCR text layer)");
+        assert!(
+            is_blank(&invisible),
+            "Tr 3 must paint no ink (OCR text layer)"
+        );
         let visible = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 0 Tr (ABC) Tj ET", &fonts);
-        assert!(!is_blank(&visible), "the test must distinguish visible text");
+        assert!(
+            !is_blank(&visible),
+            "the test must distinguish visible text"
+        );
     }
 
     #[test]
     fn tr3_invisible_preserves_advance() {
         let fonts = bundled_outline_fonts();
-        let inv = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (B) Tj ET", &fonts);
+        let inv = render_tr(
+            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (B) Tj ET",
+            &fonts,
+        );
         let vis = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (AB) Tj ET", &fonts);
         let b_at_start = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm (B) Tj ET", &fonts);
         let inv_bb = ink_bbox(&inv).expect("B must still paint after an invisible A");
@@ -3621,8 +3646,14 @@ mod tests {
             b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 1 Tr (O) Tj ET",
             &fonts,
         );
-        let has_blue = canvas.pixels.chunks(4).any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255);
-        let has_red = canvas.pixels.chunks(4).any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0);
+        let has_blue = canvas
+            .pixels
+            .chunks(4)
+            .any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255);
+        let has_red = canvas
+            .pixels
+            .chunks(4)
+            .any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0);
         assert!(has_blue, "Tr 1 must stroke the glyph outline");
         assert!(!has_red, "Tr 1 must not fill the glyph");
         assert!(!is_blank(&canvas));
@@ -3635,8 +3666,14 @@ mod tests {
             b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 2 Tr (O) Tj ET",
             &fonts,
         );
-        let has_red = canvas.pixels.chunks(4).any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0);
-        let has_blue = canvas.pixels.chunks(4).any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255);
+        let has_red = canvas
+            .pixels
+            .chunks(4)
+            .any(|p| p[0] == 255 && p[1] == 0 && p[2] == 0);
+        let has_blue = canvas
+            .pixels
+            .chunks(4)
+            .any(|p| p[0] == 0 && p[1] == 0 && p[2] == 255);
         assert!(has_red, "Tr 2 must fill the glyph");
         assert!(has_blue, "Tr 2 must also stroke the glyph (faux bold)");
         let fill_only = render_tr(
@@ -3647,8 +3684,14 @@ mod tests {
             b"1 0 0 rg 0 0 1 RG 3 w BT /F1 60 Tf 1 0 0 1 20 40 Tm 1 Tr (O) Tj ET",
             &fonts,
         );
-        assert!(canvas.pixels != fill_only.pixels, "Tr 2 differs from fill-only");
-        assert!(canvas.pixels != stroke_only.pixels, "Tr 2 differs from stroke-only");
+        assert!(
+            canvas.pixels != fill_only.pixels,
+            "Tr 2 differs from fill-only"
+        );
+        assert!(
+            canvas.pixels != stroke_only.pixels,
+            "Tr 2 differs from stroke-only"
+        );
     }
 
     #[test]
@@ -3677,18 +3720,33 @@ mod tests {
     #[test]
     fn tr_persists_across_bt_et() {
         let fonts = bundled_outline_fonts();
-        let invisible = render_tr(b"BT /F1 40 Tf 3 Tr ET BT 1 0 0 1 20 60 Tm (A) Tj ET", &fonts);
+        let invisible = render_tr(
+            b"BT /F1 40 Tf 3 Tr ET BT 1 0 0 1 20 60 Tm (A) Tj ET",
+            &fonts,
+        );
         assert!(is_blank(&invisible), "Tr must persist across ET/BT");
-        let visible = render_tr(b"BT /F1 40 Tf 3 Tr ET BT 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
-        assert!(!is_blank(&visible), "resetting Tr to 0 in the new BT must paint");
+        let visible = render_tr(
+            b"BT /F1 40 Tf 3 Tr ET BT 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET",
+            &fonts,
+        );
+        assert!(
+            !is_blank(&visible),
+            "resetting Tr to 0 in the new BT must paint"
+        );
     }
 
     #[test]
     fn tr3_applies_to_tj_and_preserves_advance() {
         let fonts = bundled_outline_fonts();
-        let blank = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr [(A) (B) (C)] TJ ET", &fonts);
+        let blank = render_tr(
+            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr [(A) (B) (C)] TJ ET",
+            &fonts,
+        );
         assert!(is_blank(&blank), "Tr 3 must make TJ invisible");
-        let inv = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr [(A)] TJ 0 Tr [(B)] TJ ET", &fonts);
+        let inv = render_tr(
+            b"BT /F1 40 Tf 1 0 0 1 20 60 Tm 3 Tr [(A)] TJ 0 Tr [(B)] TJ ET",
+            &fonts,
+        );
         let vis = render_tr(b"BT /F1 40 Tf 1 0 0 1 20 60 Tm [(A) (B)] TJ ET", &fonts);
         assert_eq!(
             ink_bbox(&inv).unwrap().2,
@@ -3730,10 +3788,7 @@ mod tests {
 
     #[test]
     fn type3_d0_inherits_text_fill_colour() {
-        let canvas = render_red_type3(
-            b"1000 0 d0 0 0 1000 1000 re f",
-            RenderImages::new(),
-        );
+        let canvas = render_red_type3(b"1000 0 d0 0 0 1000 1000 re f", RenderImages::new());
         assert_eq!(px(&canvas, 40, 80), [255, 0, 0]);
     }
 
@@ -3771,7 +3826,8 @@ mod tests {
 
     #[test]
     fn type3_d1_cropped_coverage_mask_matches_single_marks_under_clip() {
-        let content = b"10 10 140 140 re W n /GS0 gs 1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET";
+        let content =
+            b"10 10 140 140 re W n /GS0 gs 1 0 0 rg BT /F3 40 Tf 1 0 0 1 20 60 Tm (A) Tj ET";
         let mut one = Canvas::new(160, 160);
         render_content_into_ctx(
             &mut one,
@@ -3954,9 +4010,8 @@ mod tests {
     #[test]
     fn type3_d1_pattern_applies_outer_alpha_once_to_overlapping_marks() {
         let one = render_type3_pattern(b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
-        let overlapping = render_type3_pattern(
-            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f",
-        );
+        let overlapping =
+            render_type3_pattern(b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f");
         assert_eq!(overlapping.pixels, one.pixels);
         let pixel = px(&one, 40, 80);
         assert!(pixel[2] > 200 && pixel[0] < 160 && pixel[0] == pixel[1]);
@@ -3982,9 +4037,8 @@ mod tests {
 
     #[test]
     fn type3_d1_pattern_applies_intrinsic_alpha_once_to_overlapping_marks() {
-        let one = render_type3_intrinsic_alpha_pattern(
-            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f",
-        );
+        let one =
+            render_type3_intrinsic_alpha_pattern(b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
         let overlapping = render_type3_intrinsic_alpha_pattern(
             b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f 0 0 1000 1000 re f",
         );
@@ -3996,15 +4050,17 @@ mod tests {
         assert_eq!(overlapping.pixels, one.pixels);
         let pixel = px(&one, 40, 80);
         assert_eq!(pixel[2], 255);
-        assert!((127..=128).contains(&pixel[0]), "intrinsic alpha: {pixel:?}");
+        assert!(
+            (127..=128).contains(&pixel[0]),
+            "intrinsic alpha: {pixel:?}"
+        );
         assert_eq!(pixel[0], pixel[1]);
     }
 
     #[test]
     fn type3_d1_pattern_preserves_the_direct_glyph_mapping() {
-        let d1 = render_type3_intrinsic_alpha_pattern(
-            b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f",
-        );
+        let d1 =
+            render_type3_intrinsic_alpha_pattern(b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
         let d0 = render_type3_intrinsic_alpha_pattern(b"1000 0 d0 0 0 1000 1000 re f");
         assert_eq!(px(&d1, 20, 99), px(&d0, 20, 99));
         assert!(
@@ -4100,22 +4156,30 @@ mod tests {
             b"0 0 1 RG 12 w BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET",
             &fonts,
         );
-        assert!(!is_blank(&visible), "a Type3 charproc must still paint in Tr 0");
         assert!(
-            is_blank(&render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj ET", &fonts)),
+            !is_blank(&visible),
+            "a Type3 charproc must still paint in Tr 0"
+        );
+        assert!(
+            is_blank(&render_tr(
+                b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj ET",
+                &fonts
+            )),
             "Type3 Tr 3 must be invisible"
         );
         for mode in [1, 2, 4, 5, 6, 7] {
-            let content = format!(
-                "0 0 1 RG 12 w BT /F3 40 Tf 1 0 0 1 20 60 Tm {mode} Tr (A) Tj ET"
-            );
+            let content =
+                format!("0 0 1 RG 12 w BT /F3 40 Tf 1 0 0 1 20 60 Tm {mode} Tr (A) Tj ET");
             let rendered = render_tr(content.as_bytes(), &fonts);
             assert!(
                 rendered.pixels == visible.pixels,
                 "Type3 Tr {mode} must preserve the charproc's own paint and ignore external stroke state"
             );
         }
-        let two = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (A) Tj ET", &fonts);
+        let two = render_tr(
+            b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 3 Tr (A) Tj 0 Tr (A) Tj ET",
+            &fonts,
+        );
         let one = render_tr(b"BT /F3 40 Tf 1 0 0 1 20 60 Tm 0 Tr (A) Tj ET", &fonts);
         assert!(
             ink_bbox(&two).unwrap().2 > ink_bbox(&one).unwrap().2,

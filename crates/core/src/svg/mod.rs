@@ -1817,7 +1817,14 @@ fn resolve_gradient(id: &str, grads: &Grads, bbox: [f64; 4], ctm: &Mat) -> Optio
         } else {
             raw.inner_radius.unwrap_or(0.0) * ((bw * bw + bh * bh) / 2.0).sqrt()
         };
-        GradKind::Radial { cx, cy, r0, r, fx, fy }
+        GradKind::Radial {
+            cx,
+            cy,
+            r0,
+            r,
+            fx,
+            fy,
+        }
     };
     let mut stops = raw.stops;
     stops.sort_by(|a, b| {
@@ -3542,7 +3549,10 @@ mod tests {
             (dw - 200.0).abs() < 1e-9 && (dh - 200.0).abs() < 1e-9,
             "covers the viewport ({dw}×{dh})"
         );
-        assert!((dy + 50.0).abs() < 1e-9, "overflow centred vertically ({dy})");
+        assert!(
+            (dy + 50.0).abs() < 1e-9,
+            "overflow centred vertically ({dy})"
+        );
         // Alignment variants pin the corresponding edge.
         let pinned = parse_preserve_aspect_ratio("xMinYMin slice");
         let ((px, py, ..), _) = place_viewport(pinned, 100.0, 100.0, 0.0, 0.0, 200.0, 100.0);
@@ -3630,7 +3640,11 @@ mod tests {
         // Solid strokes are untouched: no dasharray ⇒ single combined prim.
         let solid = r##"<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="#eeeeee" stroke="#000000"/></svg>"##;
         let simg = parse_svg(solid).expect("parsed");
-        assert_eq!(simg.prims.len(), 1, "no dash ⇒ one combined fill+stroke prim");
+        assert_eq!(
+            simg.prims.len(),
+            1,
+            "no dash ⇒ one combined fill+stroke prim"
+        );
         // `stroke-dasharray: none` and an all-zero list disable dashing too.
         let none = r##"<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" stroke="#000000" fill="none" stroke-dasharray="none"/></svg>"##;
         let nimg = parse_svg(none).expect("parsed");

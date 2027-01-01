@@ -11,7 +11,9 @@ use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let input = args.next().expect("usage: pdf2docx <in.pdf> <out.docx> [fixed|flow] [scale]");
+    let input = args
+        .next()
+        .expect("usage: pdf2docx <in.pdf> <out.docx> [fixed|flow] [scale]");
     let output = args.next().expect("output path");
     let mode = args.next().unwrap_or_else(|| "fixed".to_string());
     // Remaining arguments: a number is the background scale, `logical` switches
@@ -37,8 +39,7 @@ fn main() {
                 options.background_scale = scale;
             }
             if rtl_logical {
-                options.rtl_text_order =
-                    gigapdf_core::convert::export_fixed::RtlTextOrder::Logical;
+                options.rtl_text_order = gigapdf_core::convert::export_fixed::RtlTextOrder::Logical;
             }
             doc.to_docx_fixed_with_options(&options)
         }

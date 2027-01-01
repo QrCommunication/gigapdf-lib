@@ -11,11 +11,11 @@ use gigapdf_core::Document;
 
 /// A 1×1 RGB PNG (red) — the smallest raster the engine embeds as an XObject.
 const TINY_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-    0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
-    0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
-    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -146,9 +146,18 @@ fn text_on_opposite_sides_of_an_image_gets_distinct_paint_layers() {
         .unwrap();
 
     let blocks = doc.page_blocks(1);
-    let before = blocks.iter().find(|b| block_text(b).contains("BEFORE")).unwrap();
-    let image = blocks.iter().find(|b| matches!(b.kind, BlockKind::Image(_))).unwrap();
-    let after = blocks.iter().find(|b| block_text(b).contains("AFTER")).unwrap();
+    let before = blocks
+        .iter()
+        .find(|b| block_text(b).contains("BEFORE"))
+        .unwrap();
+    let image = blocks
+        .iter()
+        .find(|b| matches!(b.kind, BlockKind::Image(_)))
+        .unwrap();
+    let after = blocks
+        .iter()
+        .find(|b| block_text(b).contains("AFTER"))
+        .unwrap();
     let before_key = before.paint_order.unwrap();
     let image_key = image.paint_order.unwrap();
     let after_key = after.paint_order.unwrap();
@@ -163,12 +172,32 @@ fn later_opaque_image_drops_only_the_text_it_completely_occludes() {
     let mut doc = Document::open(&fixture("simple.pdf")).expect("open fixture");
     let (width, height, _) = doc.page_info(1).expect("page dimensions");
     let black = [0.0, 0.0, 0.0];
-    doc.add_text_standard(1, 72.0, 700.0, 12.0, "OLD LAYER", "Helvetica", black, 1.0, 0.0)
-        .unwrap();
+    doc.add_text_standard(
+        1,
+        72.0,
+        700.0,
+        12.0,
+        "OLD LAYER",
+        "Helvetica",
+        black,
+        1.0,
+        0.0,
+    )
+    .unwrap();
     doc.add_image(1, TINY_PNG, 0.0, 0.0, width, height, 1.0)
         .unwrap();
-    doc.add_text_standard(1, 72.0, 700.0, 12.0, "FINAL LAYER", "Helvetica", black, 1.0, 0.0)
-        .unwrap();
+    doc.add_text_standard(
+        1,
+        72.0,
+        700.0,
+        12.0,
+        "FINAL LAYER",
+        "Helvetica",
+        black,
+        1.0,
+        0.0,
+    )
+    .unwrap();
 
     let model = doc.reconstruct_model();
     let text = model
@@ -179,5 +208,8 @@ fn later_opaque_image_drops_only_the_text_it_completely_occludes() {
         .map(block_text)
         .collect::<String>();
     assert!(!text.contains("OLD LAYER"), "occluded text: {text}");
-    assert!(text.contains("FINAL LAYER"), "final text must survive: {text}");
+    assert!(
+        text.contains("FINAL LAYER"),
+        "final text must survive: {text}"
+    );
 }

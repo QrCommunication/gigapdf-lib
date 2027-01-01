@@ -1492,10 +1492,7 @@ pub(crate) fn reader_appearance(dict: &Dictionary) -> Option<ReaderAppearance> {
     let [rx0, ry0, rx1, ry1] = rect;
     let color = read_rgb(dict, b"C");
     let interior = read_rgb(dict, b"IC");
-    let alpha = dict
-        .get(b"CA")
-        .and_then(Object::as_f64)
-        .unwrap_or(1.0);
+    let alpha = dict.get(b"CA").and_then(Object::as_f64).unwrap_or(1.0);
     let quads: Vec<[f64; 8]> = read_flat_nums(dict, b"QuadPoints")
         .chunks_exact(8)
         .map(|c| [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
@@ -1665,10 +1662,26 @@ pub(crate) fn reader_appearance(dict: &Dictionary) -> Option<ReaderAppearance> {
             let k = BEZIER_CIRCLE;
             push_point(&mut body, "m", cx + irx, cy);
             for (c1, c2, end) in [
-                ((cx + irx, cy + k * iry), (cx + k * irx, cy + iry), (cx, cy + iry)),
-                ((cx - k * irx, cy + iry), (cx - irx, cy + k * iry), (cx - irx, cy)),
-                ((cx - irx, cy - k * iry), (cx - k * irx, cy - iry), (cx, cy - iry)),
-                ((cx + k * irx, cy - iry), (cx + irx, cy - k * iry), (cx + irx, cy)),
+                (
+                    (cx + irx, cy + k * iry),
+                    (cx + k * irx, cy + iry),
+                    (cx, cy + iry),
+                ),
+                (
+                    (cx - k * irx, cy + iry),
+                    (cx - irx, cy + k * iry),
+                    (cx - irx, cy),
+                ),
+                (
+                    (cx - irx, cy - k * iry),
+                    (cx - k * irx, cy - iry),
+                    (cx, cy - iry),
+                ),
+                (
+                    (cx + k * irx, cy - iry),
+                    (cx + irx, cy - k * iry),
+                    (cx + irx, cy),
+                ),
             ] {
                 body.extend_from_slice(
                     format!(
@@ -1724,9 +1737,7 @@ pub(crate) fn reader_appearance(dict: &Dictionary) -> Option<ReaderAppearance> {
                     bbox_extend(&mut bbox, x, y);
                 }
                 let (ex, ey) = segment_end(vertices[last - 1], vertices[last]);
-                body.extend_from_slice(
-                    format!("{} {} l S\n", n2(ex), n2(ey)).as_bytes(),
-                );
+                body.extend_from_slice(format!("{} {} l S\n", n2(ex), n2(ey)).as_bytes());
                 bbox_extend(&mut bbox, ex, ey);
             } else {
                 for &(x, y) in &vertices[1..] {

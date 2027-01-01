@@ -11,7 +11,9 @@ use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let input = args.next().expect("usage: office2pdf <in.office> <out.pdf> [tagged|raw]");
+    let input = args
+        .next()
+        .expect("usage: office2pdf <in.office> <out.pdf> [tagged|raw]");
     let output = args.next().expect("output path");
     let tagged = args.next().map(|m| m != "raw").unwrap_or(true);
 

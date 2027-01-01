@@ -348,15 +348,19 @@ fn spans_independent_panels(
     };
     for panel in &panels {
         let straddles_a_text_line = table.covered_lines.iter().any(|&i| {
-            lines[i].runs.iter().fold((false, false), |(inside, outside), run| {
-                let x = run.x + run.w / 2.0;
-                let y = run.y + run.h / 2.0;
-                let contained = x >= panel.x
-                    && x <= panel.x + panel.width
-                    && y >= panel.y
-                    && y <= panel.y + panel.height;
-                (inside || contained, outside || !contained)
-            }) == (true, true)
+            lines[i]
+                .runs
+                .iter()
+                .fold((false, false), |(inside, outside), run| {
+                    let x = run.x + run.w / 2.0;
+                    let y = run.y + run.h / 2.0;
+                    let contained = x >= panel.x
+                        && x <= panel.x + panel.width
+                        && y >= panel.y
+                        && y <= panel.y + panel.height;
+                    (inside || contained, outside || !contained)
+                })
+                == (true, true)
         });
         if straddles_a_text_line {
             return true;

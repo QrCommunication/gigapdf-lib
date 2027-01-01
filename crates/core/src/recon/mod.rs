@@ -1066,7 +1066,9 @@ pub fn reconstruct_page(
     let page_background = |vp: &VectorPath| -> bool {
         vp.stroke.is_none()
             && vp.fill_gradient.is_none()
-            && vp.fill.is_some_and(|rgb| rgb.iter().all(|c| *c >= 1.0 - 1e-6))
+            && vp
+                .fill
+                .is_some_and(|rgb| rgb.iter().all(|c| *c >= 1.0 - 1e-6))
             && vp
                 .bounds
                 .is_some_and(|b| b.width >= page_w_geom * 0.9 && b.height >= page_h * 0.9)
@@ -1161,9 +1163,9 @@ pub fn reconstruct_page(
         let is_page_fill = matches!(&block.kind, BlockKind::Shape(shape)
             if shape.stroke.is_none()
                 && (shape.fill.is_some() || shape.fill_gradient.is_some()))
-            && block.frame.is_some_and(|f| {
-                f.w >= page_w_geom * 0.9 && f.h >= page_h * 0.9
-            });
+            && block
+                .frame
+                .is_some_and(|f| f.w >= page_w_geom * 0.9 && f.h >= page_h * 0.9);
         !is_page_fill
     });
 
@@ -1459,8 +1461,14 @@ fn split_lines_by_paint_layer(
         for (layer, runs) in by_layer {
             let x = runs.iter().map(|run| run.x).fold(f64::INFINITY, f64::min);
             let y = runs.iter().map(|run| run.y).fold(f64::INFINITY, f64::min);
-            let right = runs.iter().map(ReconRun::right).fold(f64::NEG_INFINITY, f64::max);
-            let top = runs.iter().map(ReconRun::top).fold(f64::NEG_INFINITY, f64::max);
+            let right = runs
+                .iter()
+                .map(ReconRun::right)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = runs
+                .iter()
+                .map(ReconRun::top)
+                .fold(f64::NEG_INFINITY, f64::max);
             layers.entry(layer).or_default().push(lines::ReconLine {
                 runs,
                 x,
@@ -1923,12 +1931,32 @@ mod tests {
             run
         };
         let runs = vec![
-            placed("Guidance Consumer social expertise as we optimize mechanics", 78.75, 114.18, 362.551),
-            placed("Built, live, and serving real users.", 506.25, 105.48, 186.948),
+            placed(
+                "Guidance Consumer social expertise as we optimize mechanics",
+                78.75,
+                114.18,
+                362.551,
+            ),
+            placed(
+                "Built, live, and serving real users.",
+                506.25,
+                105.48,
+                186.948,
+            ),
             placed("Validation", 78.75, 92.28, 58.656),
-            placed(" Credibility signal for follow-on rounds and ", 137.479, 92.28, 244.128),
+            placed(
+                " Credibility signal for follow-on rounds and ",
+                137.479,
+                92.28,
+                244.128,
+            ),
             placed("partnerships", 381.803, 92.28, 71.376),
-            placed("We're asking you to fund proof, not construction.", 506.25, 86.58, 286.656),
+            placed(
+                "We're asking you to fund proof, not construction.",
+                506.25,
+                86.58,
+                286.656,
+            ),
         ];
         let blocks = reconstruct_page(
             runs,
@@ -3378,5 +3406,4 @@ mod tests {
             "zero-alpha paths must stay invisible: {blocks:?}"
         );
     }
-
 }

@@ -1220,7 +1220,9 @@ pub fn to_linearized_with_header(
     if part.page_groups.len() != part.npages
         || part.page_groups.iter().any(|group| group.is_empty())
         || ordered.iter().any(|id| !objects.contains_key(id))
-        || placed.clone().any(|id| !objects.contains_key(id) || !remap.contains_key(id))
+        || placed
+            .clone()
+            .any(|id| !objects.contains_key(id) || !remap.contains_key(id))
     {
         return None;
     }
@@ -1229,7 +1231,10 @@ pub fn to_linearized_with_header(
     // ── 4. Encode every object body (references remapped). ──
     let encode_body = |id: &ObjectId| -> Option<Vec<u8>> {
         let mut b = Vec::new();
-        write_object(&mut b, &drop_unresolved_kids(remap_refs(objects.get(id)?, &remap)));
+        write_object(
+            &mut b,
+            &drop_unresolved_kids(remap_refs(objects.get(id)?, &remap)),
+        );
         Some(b)
     };
     let obj_span = |num: u32, body: &[u8]| -> usize {
@@ -3263,7 +3268,10 @@ mod tests {
         let mut objects: BTreeMap<ObjectId, Object> = BTreeMap::new();
         objects.insert(
             (1, 0),
-            Object::Dictionary(mkdict(vec![("Type", tname(b"Catalog")), ("Pages", tref(2))])),
+            Object::Dictionary(mkdict(vec![
+                ("Type", tname(b"Catalog")),
+                ("Pages", tref(2)),
+            ])),
         );
         objects.insert(
             (2, 0),

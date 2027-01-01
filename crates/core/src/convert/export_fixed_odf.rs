@@ -157,7 +157,12 @@ fn num(v: f64) -> String {
 
 fn hex_color(color: [f64; 3]) -> String {
     let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("#{:02X}{:02X}{:02X}", channel(color[0]), channel(color[1]), channel(color[2]))
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2])
+    )
 }
 
 /// Write one fragment's text into its paragraph.
@@ -478,7 +483,11 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<
     // program cannot be measured does the matrix ratio stand in. LibreOffice
     // rounds `style:text-scale` to 1 %, so the residual stays under half a
     // percent of the advance.
-    let matrix_ratio = if fragment.scale_y.abs() > 1e-9 { fragment.scale_x / fragment.scale_y } else { 1.0 };
+    let matrix_ratio = if fragment.scale_y.abs() > 1e-9 {
+        fragment.scale_x / fragment.scale_y
+    } else {
+        1.0
+    };
     let natural = face
         .and_then(|f| natural_width_em(&f.bytes, &fragment.text))
         .map(|em| em * size);
@@ -532,7 +541,12 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<
     // right edge: the wrap guard would otherwise shift the text.
     let right_aligned = fragment.direction == Direction::Rtl && !fragment.force_ltr;
     let along = if right_aligned { -(w - advance) } else { 0.0 };
-    let corner = |offset: f64| (ox + ux * below + dx * (offset + along), oy + uy * below + dy * (offset + along));
+    let corner = |offset: f64| {
+        (
+            ox + ux * below + dx * (offset + along),
+            oy + uy * below + dy * (offset + along),
+        )
+    };
 
     let (x, y) = corner(0.0);
     let rotation_deg = angle.to_degrees();
@@ -589,7 +603,11 @@ fn place(fragment: &Fragment, frame: &Frame, face: Option<&FaceProgram>) -> Vec<
         .zip(widths)
         .map(|(((text, rtl), offset), chunk_advance)| {
             let chunk_advance = chunk_advance.max(0.0);
-            let chunk_guard = if complex { chunk_advance + 10.0 } else { (chunk_advance * 0.02).max(1.0) };
+            let chunk_guard = if complex {
+                chunk_advance + 10.0
+            } else {
+                (chunk_advance * 0.02).max(1.0)
+            };
             let (x, y) = corner(offset);
             Placed {
                 // A chunk of punctuation, digits or Latin letters needs no
@@ -666,7 +684,11 @@ fn fragment_style_body(
     family: &str,
     face_is_embedded: bool,
 ) -> String {
-    let writing_mode = if placed.right_to_left { "rl-tb" } else { "lr-tb" };
+    let writing_mode = if placed.right_to_left {
+        "rl-tb"
+    } else {
+        "lr-tb"
+    };
     let mut family_attr = String::new();
     esc_attr(family, &mut family_attr);
     // ODF resolves a run's face per script slot: `style:font-name` covers
@@ -728,7 +750,10 @@ fn masters_for(pages: &[Page]) -> Vec<Master> {
     let mut masters: Vec<Master> = Vec::new();
     for page in pages.iter() {
         let (w, h) = (page.frame.width, page.frame.height);
-        if masters.iter().any(|m| (m.width - w).abs() < 0.01 && (m.height - h).abs() < 0.01) {
+        if masters
+            .iter()
+            .any(|m| (m.width - w).abs() < 0.01 && (m.height - h).abs() < 0.01)
+        {
             continue;
         }
         let index = masters.len() + 1;
@@ -737,7 +762,11 @@ fn masters_for(pages: &[Page]) -> Vec<Master> {
         // named `Standard` is ignored and every page falls back to A4 (measured).
         // Impress takes the first master page whatever its name.
         masters.push(Master {
-            name: if index == 1 { "Standard".to_string() } else { format!("Standard{index}") },
+            name: if index == 1 {
+                "Standard".to_string()
+            } else {
+                format!("Standard{index}")
+            },
             layout: format!("pm{index}"),
             width: w,
             height: h,
@@ -845,7 +874,9 @@ xlink:show=\"embed\" xlink:actuate=\"onLoad\"/>"
         match kind {
             Kind::Odt => {
                 let anchor = styles.paragraph("Pg", page_anchor_style_body(&master.name));
-                body.push_str(&format!("<text:p text:style-name=\"{anchor}\">{frames}</text:p>"));
+                body.push_str(&format!(
+                    "<text:p text:style-name=\"{anchor}\">{frames}</text:p>"
+                ));
             }
             Kind::Odp => {
                 body.push_str(&format!(
@@ -882,7 +913,11 @@ draw:master-page-name=\"{}\">{frames}</draw:page>",
     let mut layouts = String::new();
     let mut master_pages = String::new();
     for master in &masters {
-        let orientation = if master.width > master.height { "landscape" } else { "portrait" };
+        let orientation = if master.width > master.height {
+            "landscape"
+        } else {
+            "portrait"
+        };
         layouts.push_str(&format!(
             "<style:page-layout style:name=\"{}\"><style:page-layout-properties \
 fo:page-width=\"{}pt\" fo:page-height=\"{}pt\" fo:margin=\"0pt\" \
@@ -1045,7 +1080,11 @@ manifest:media-type=\"{}\"/>\
         zip.add_deflated(&name, bytes);
     }
     for (name, bytes) in &fonts {
-        let media = if name.ends_with(".otf") { "application/x-font-otf" } else { "application/x-font-ttf" };
+        let media = if name.ends_with(".otf") {
+            "application/x-font-otf"
+        } else {
+            "application/x-font-ttf"
+        };
         manifest.push_str(&format!(
             "<manifest:file-entry manifest:full-path=\"{name}\" manifest:media-type=\"{media}\"/>"
         ));

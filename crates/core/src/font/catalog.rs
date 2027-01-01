@@ -11888,7 +11888,8 @@ pub fn preferred_family(script: Script, lang: Option<&str>) -> Option<&'static s
     let lang = lang.to_ascii_lowercase();
     let wanted = if lang.starts_with("ja") {
         "Noto Sans JP"
-    } else if lang.starts_with("zh-hant") || lang.starts_with("zh-tw") || lang.starts_with("zh-hk") {
+    } else if lang.starts_with("zh-hant") || lang.starts_with("zh-tw") || lang.starts_with("zh-hk")
+    {
         "Noto Sans TC"
     } else if lang.starts_with("zh") {
         "Noto Sans SC"
@@ -11897,7 +11898,10 @@ pub fn preferred_family(script: Script, lang: Option<&str>) -> Option<&'static s
     } else {
         return Some(fams[0]);
     };
-    fams.iter().copied().find(|f| *f == wanted).or(Some(fams[0]))
+    fams.iter()
+        .copied()
+        .find(|f| *f == wanted)
+        .or(Some(fams[0]))
 }
 
 /// Whether `family` is one of the families the catalog maps to `script`.
@@ -11997,10 +12001,22 @@ mod tests {
 
     #[test]
     fn han_follows_the_language_and_defaults_to_japanese() {
-        assert_eq!(preferred_family(Script::Han, Some("ja")), Some("Noto Sans JP"));
-        assert_eq!(preferred_family(Script::Han, Some("zh-CN")), Some("Noto Sans SC"));
-        assert_eq!(preferred_family(Script::Han, Some("zh-Hant")), Some("Noto Sans TC"));
-        assert_eq!(preferred_family(Script::Han, Some("ko")), Some("Noto Sans KR"));
+        assert_eq!(
+            preferred_family(Script::Han, Some("ja")),
+            Some("Noto Sans JP")
+        );
+        assert_eq!(
+            preferred_family(Script::Han, Some("zh-CN")),
+            Some("Noto Sans SC")
+        );
+        assert_eq!(
+            preferred_family(Script::Han, Some("zh-Hant")),
+            Some("Noto Sans TC")
+        );
+        assert_eq!(
+            preferred_family(Script::Han, Some("ko")),
+            Some("Noto Sans KR")
+        );
         assert_eq!(preferred_family(Script::Han, None), Some("Noto Sans JP"));
         // A non-Han script ignores the language.
         assert_eq!(

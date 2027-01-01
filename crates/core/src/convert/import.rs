@@ -705,35 +705,44 @@ mod tests {
         (w1, h1, gray): (u16, u16, &[u8]),
         (w2, h2, rgb): (u16, u16, &[u8]),
     ) -> Vec<u8> {
-        let ifd = |w: u16, h: u16, spp: u16, phot: u16, strip_len: u32, strip_off: u32, next: u32| {
-            let mut v = Vec::new();
-            v.extend_from_slice(&9u16.to_le_bytes());
-            for (tag, val) in [
-                (256u16, w as u32),
-                (257, h as u32),
-                (258, 8),
-                (259, 1),
-                (262, phot as u32),
-                (273, strip_off),
-                (277, spp as u32),
-                (278, h as u32),
-                (279, strip_len),
-            ] {
-                v.extend_from_slice(&tag.to_le_bytes());
-                v.extend_from_slice(&3u16.to_le_bytes());
-                v.extend_from_slice(&1u32.to_le_bytes());
-                let val = if tag == 273 { strip_off } else { val };
-                v.extend_from_slice(&val.to_le_bytes());
-            }
-            v.extend_from_slice(&next.to_le_bytes());
-            v
-        };
+        let ifd =
+            |w: u16, h: u16, spp: u16, phot: u16, strip_len: u32, strip_off: u32, next: u32| {
+                let mut v = Vec::new();
+                v.extend_from_slice(&9u16.to_le_bytes());
+                for (tag, val) in [
+                    (256u16, w as u32),
+                    (257, h as u32),
+                    (258, 8),
+                    (259, 1),
+                    (262, phot as u32),
+                    (273, strip_off),
+                    (277, spp as u32),
+                    (278, h as u32),
+                    (279, strip_len),
+                ] {
+                    v.extend_from_slice(&tag.to_le_bytes());
+                    v.extend_from_slice(&3u16.to_le_bytes());
+                    v.extend_from_slice(&1u32.to_le_bytes());
+                    let val = if tag == 273 { strip_off } else { val };
+                    v.extend_from_slice(&val.to_le_bytes());
+                }
+                v.extend_from_slice(&next.to_le_bytes());
+                v
+            };
         let ifd_len = 2 + 9 * 12 + 4;
         let strip1_off = 8 + ifd_len;
         let ifd2_off = strip1_off + gray.len();
         let strip2_off = ifd2_off + ifd_len;
         let mut out: Vec<u8> = vec![b'I', b'I', 0x2A, 0x00, 8, 0, 0, 0];
-        out.extend_from_slice(&ifd(w1, h1, 1, 1, gray.len() as u32, strip1_off as u32, ifd2_off as u32));
+        out.extend_from_slice(&ifd(
+            w1,
+            h1,
+            1,
+            1,
+            gray.len() as u32,
+            strip1_off as u32,
+            ifd2_off as u32,
+        ));
         out.extend_from_slice(gray);
         out.extend_from_slice(&ifd(w2, h2, 3, 2, rgb.len() as u32, strip2_off as u32, 0));
         out.extend_from_slice(rgb);
@@ -780,7 +789,10 @@ mod tests {
         let f1 = pages[0].blocks[0].frame.expect("frame");
         let f2 = pages[1].blocks[0].frame.expect("frame");
         assert!((f1.w - f1.h).abs() < 0.01, "2×2 page is square");
-        assert!((f2.w - 2.0 * f2.h).abs() < 0.01, "2×1 page is twice as wide");
+        assert!(
+            (f2.w - 2.0 * f2.h).abs() < 0.01,
+            "2×1 page is twice as wide"
+        );
     }
 
     #[test]

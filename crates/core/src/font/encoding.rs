@@ -831,8 +831,16 @@ mod tests {
                 "byte {b:#04X} must round-trip through {c:?}"
             );
         }
-        assert_eq!(char_to_mac_roman('\u{e9}'), Some(0x8E), "e-acute is Mac byte 0x8E");
-        assert_eq!(char_to_mac_roman('\u{4E2D}'), None, "CJK has no Mac Roman byte");
+        assert_eq!(
+            char_to_mac_roman('\u{e9}'),
+            Some(0x8E),
+            "e-acute is Mac byte 0x8E"
+        );
+        assert_eq!(
+            char_to_mac_roman('\u{4E2D}'),
+            None,
+            "CJK has no Mac Roman byte"
+        );
     }
 
     #[test]

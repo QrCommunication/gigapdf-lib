@@ -2612,13 +2612,7 @@ mod tests {
     #[test]
     fn oversized_page_is_an_error() {
         let mut stream = Vec::new();
-        push_segment(
-            &mut stream,
-            0,
-            48,
-            &[],
-            page_info_bytes(1 << 20, 1 << 20),
-        );
+        push_segment(&mut stream, 0, 48, &[], page_info_bytes(1 << 20, 1 << 20));
         assert!(jbig2_decode(&stream, None, None).is_err());
     }
 

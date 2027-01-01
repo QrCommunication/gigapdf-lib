@@ -881,9 +881,21 @@ mod tests {
         // "Summary" as a genuine section head at different heights on three
         // pages: same text, different position → not a running header.
         let mut sections = vec![section_of_pages(vec![
-            vec![framed_heading("Summary", 18.0, Rect::new(72.0, 120.0, 200.0, 20.0))],
-            vec![framed_heading("Summary", 18.0, Rect::new(72.0, 400.0, 200.0, 20.0))],
-            vec![framed_heading("Summary", 18.0, Rect::new(72.0, 650.0, 200.0, 20.0))],
+            vec![framed_heading(
+                "Summary",
+                18.0,
+                Rect::new(72.0, 120.0, 200.0, 20.0),
+            )],
+            vec![framed_heading(
+                "Summary",
+                18.0,
+                Rect::new(72.0, 400.0, 200.0, 20.0),
+            )],
+            vec![framed_heading(
+                "Summary",
+                18.0,
+                Rect::new(72.0, 650.0, 200.0, 20.0),
+            )],
         ])];
         demote_repeated_headings(&mut sections);
         assert_eq!(heading_count(&sections), 3, "moving headings are structure");

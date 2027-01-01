@@ -999,10 +999,10 @@ fn collect_group_cells(stream: &[u8], spgr: &RecHeader) -> Vec<GroupCell> {
             };
             for (id, value) in fopt_properties(d) {
                 match id {
-                    0x0181 => cell.fill = Some(value), // fillColor
-                    0x01C0 => cell.stroke = Some(value), // lineColor
+                    0x0181 => cell.fill = Some(value),             // fillColor
+                    0x01C0 => cell.stroke = Some(value),           // lineColor
                     0x01CB => cell.stroke_width_emu = Some(value), // lineWidth (EMU)
-                    0x0087 => cell.anchor_text = Some(value), // anchorText (v-align)
+                    0x0087 => cell.anchor_text = Some(value),      // anchorText (v-align)
                     _ => {}
                 }
             }
@@ -1430,7 +1430,11 @@ fn decode_client_textbox(
 /// `StyleTextPropAtom` formatting. Paragraph breaks are `\r` (0x0D); a
 /// vertical-tab (0x0B) becomes a soft line break within the paragraph. Runs are
 /// styled from the style atom's character-run table when present.
-fn build_paragraphs(text: &str, style: Option<&[u8]>, scheme: Option<&ColorScheme>) -> Vec<ModelPara> {
+fn build_paragraphs(
+    text: &str,
+    style: Option<&[u8]>,
+    scheme: Option<&ColorScheme>,
+) -> Vec<ModelPara> {
     // Character-run styling: a flat list of `(run_char_count, CharStyle)` and a
     // flat list of `(para_char_count, Align)`, both covering the text in order.
     let parsed = style.map(|d| parse_style_text_prop(d, char_count(text), scheme));
@@ -1549,7 +1553,11 @@ impl ParsedStyle {
 /// (the trailing paragraph mark). We decode alignment from the paragraph mask
 /// and bold/italic/underline/size/colour from the character mask; unknown masks
 /// are length-skipped so the table stays in sync. Best-effort and fully bounded.
-fn parse_style_text_prop(data: &[u8], text_len: usize, scheme: Option<&ColorScheme>) -> ParsedStyle {
+fn parse_style_text_prop(
+    data: &[u8],
+    text_len: usize,
+    scheme: Option<&ColorScheme>,
+) -> ParsedStyle {
     let target = text_len.saturating_add(1);
     let mut para_runs = Vec::new();
     let mut budget = 16_384usize;
@@ -1798,12 +1806,7 @@ struct ColorScheme([u32; 8]);
 /// when the atom is absent or shorter than 8 × 4 bytes; reads are
 /// length-checked, so a truncated atom is simply ignored.
 fn read_color_scheme(stream: &[u8], doc: RecHeader) -> Option<ColorScheme> {
-    let atom = find_child(
-        stream,
-        doc.data_start,
-        doc.data_end,
-        RT_COLOR_SCHEME_ATOM,
-    )?;
+    let atom = find_child(stream, doc.data_start, doc.data_end, RT_COLOR_SCHEME_ATOM)?;
     let data = atom.data(stream)?;
     let mut colors = [0u32; 8];
     for (i, slot) in colors.iter_mut().enumerate() {
@@ -2911,7 +2914,11 @@ mod tests {
         // Literal RGB is unaffected by the presence of a scheme.
         assert_eq!(
             colorref_to_rgb(0x00A0_B0C0, Some(&scheme)),
-            Some([0xC0 as f64 / 255.0, 0xB0 as f64 / 255.0, 0xA0 as f64 / 255.0])
+            Some([
+                0xC0 as f64 / 255.0,
+                0xB0 as f64 / 255.0,
+                0xA0 as f64 / 255.0
+            ])
         );
     }
 
@@ -2945,12 +2952,8 @@ mod tests {
             *c = i as u32; // distinct, recognisable entries
         }
         colors[2] = 0x00BB_7E4A; // third scheme entry: r=0x4A g=0x7E b=0xBB
-        let doc_stream = build_doc_stream_full(
-            &[(2, 256, sp)],
-            &[],
-            None,
-            Some(color_scheme_atom(colors)),
-        );
+        let doc_stream =
+            build_doc_stream_full(&[(2, 256, sp)], &[], None, Some(color_scheme_atom(colors)));
         let bytes = build_ppt_cfb(
             &current_user_stream(doc_stream.offset_user_edit),
             &doc_stream.bytes,
@@ -2962,7 +2965,11 @@ mod tests {
         assert_eq!(run.text, "Hi");
         assert_eq!(
             run.style.color,
-            Some([0x4A as f64 / 255.0, 0x7E as f64 / 255.0, 0xBB as f64 / 255.0]),
+            Some([
+                0x4A as f64 / 255.0,
+                0x7E as f64 / 255.0,
+                0xBB as f64 / 255.0
+            ]),
             "scheme index 2 resolves to the third ColorSchemeAtom colour"
         );
     }
@@ -3006,7 +3013,13 @@ mod tests {
     /// An OfficeArtFOPT carrying the given simple `(propertyId, value)` pairs.
     fn fopt(props: &[(u16, u32)]) -> Vec<u8> {
         let mut r = Vec::new();
-        rec_header(&mut r, 0, props.len() as u16, 0xF00B, (props.len() * 6) as u32);
+        rec_header(
+            &mut r,
+            0,
+            props.len() as u16,
+            0xF00B,
+            (props.len() * 6) as u32,
+        );
         for (id, value) in props {
             r.extend_from_slice(&id.to_le_bytes());
             r.extend_from_slice(&value.to_le_bytes());
@@ -3074,9 +3087,30 @@ mod tests {
     fn table_group_2x2(scramble: bool) -> Vec<u8> {
         let mut cells = vec![
             table_cell(800, 400, 2000, 1120, Some(cell_textbox("A1")), &[CELL_FILL]),
-            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("B1")), &[CELL_FILL]),
-            table_cell(800, 1120, 2000, 1840, Some(cell_textbox("A2")), &[CELL_FILL]),
-            table_cell(2000, 1120, 3200, 1840, Some(cell_textbox("B2")), &[CELL_FILL]),
+            table_cell(
+                2000,
+                400,
+                3200,
+                1120,
+                Some(cell_textbox("B1")),
+                &[CELL_FILL],
+            ),
+            table_cell(
+                800,
+                1120,
+                2000,
+                1840,
+                Some(cell_textbox("A2")),
+                &[CELL_FILL],
+            ),
+            table_cell(
+                2000,
+                1120,
+                3200,
+                1840,
+                Some(cell_textbox("B2")),
+                &[CELL_FILL],
+            ),
         ];
         if scramble {
             cells.swap(0, 3);
@@ -3182,10 +3216,38 @@ mod tests {
         let width = (0x01CB, 25_400u32); // 2pt in EMU
         let styled = styled_client_textbox(4, text_chars_atom("A1"), style_atom_bold(2));
         let group = shape_group(vec![
-            table_cell(800, 400, 2000, 1120, Some(styled), &[CELL_FILL, stroke, width]),
-            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("B1")), &[CELL_FILL]),
-            table_cell(800, 1120, 2000, 1840, Some(cell_textbox("A2")), &[CELL_FILL]),
-            table_cell(2000, 1120, 3200, 1840, Some(cell_textbox("B2")), &[CELL_FILL]),
+            table_cell(
+                800,
+                400,
+                2000,
+                1120,
+                Some(styled),
+                &[CELL_FILL, stroke, width],
+            ),
+            table_cell(
+                2000,
+                400,
+                3200,
+                1120,
+                Some(cell_textbox("B1")),
+                &[CELL_FILL],
+            ),
+            table_cell(
+                800,
+                1120,
+                2000,
+                1840,
+                Some(cell_textbox("A2")),
+                &[CELL_FILL],
+            ),
+            table_cell(
+                2000,
+                1120,
+                3200,
+                1840,
+                Some(cell_textbox("B2")),
+                &[CELL_FILL],
+            ),
         ]);
         let bytes = build_ppt(&[(2, 256, group)], &[]);
         let doc = ppt_to_model(&bytes).expect("table slide must parse");
@@ -3218,9 +3280,30 @@ mod tests {
         // shapes + text-placeholders behaviour applies instead.
         let group = shape_group(vec![
             table_cell(800, 400, 2000, 1120, Some(cell_textbox("A1")), &[CELL_FILL]),
-            table_cell(2000, 400, 3200, 1120, Some(cell_textbox("B1")), &[CELL_FILL]),
-            table_cell(800, 1120, 2000, 1840, Some(cell_textbox("A2")), &[CELL_FILL]),
-            table_cell(2040, 1120, 3240, 1840, Some(cell_textbox("B2")), &[CELL_FILL]),
+            table_cell(
+                2000,
+                400,
+                3200,
+                1120,
+                Some(cell_textbox("B1")),
+                &[CELL_FILL],
+            ),
+            table_cell(
+                800,
+                1120,
+                2000,
+                1840,
+                Some(cell_textbox("A2")),
+                &[CELL_FILL],
+            ),
+            table_cell(
+                2040,
+                1120,
+                3240,
+                1840,
+                Some(cell_textbox("B2")),
+                &[CELL_FILL],
+            ),
         ]);
         let bytes = build_ppt(&[(2, 256, group)], &[]);
         let doc = ppt_to_model(&bytes).expect("slide must parse");
@@ -3252,11 +3335,8 @@ mod tests {
         sp.extend_from_slice(&table_group_2x2(false));
         let notes_sp = sp_with_text(2, text_bytes_atom("note body"));
         let master = sp_with_text(8, text_chars_atom("MASQUE"));
-        let doc_stream = build_doc_stream_with_master(
-            &[(4, 256, sp)],
-            &[(5, 256, notes_sp)],
-            Some((2, master)),
-        );
+        let doc_stream =
+            build_doc_stream_with_master(&[(4, 256, sp)], &[(5, 256, notes_sp)], Some((2, master)));
         let bytes = build_ppt_cfb(
             &current_user_stream(doc_stream.offset_user_edit),
             &doc_stream.bytes,

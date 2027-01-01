@@ -151,12 +151,7 @@ fn text_elements(pdf: &[u8]) -> Vec<(usize, String, f64, f64)> {
     for page in 1..=doc.page_count() as u32 {
         let media = doc.page_media_box(page).unwrap_or([0.0, 0.0, 595.0, 842.0]);
         for e in doc.page_text_elements(page) {
-            out.push((
-                page as usize,
-                e.text.clone(),
-                e.x,
-                media[3] - e.y,
-            ));
+            out.push((page as usize, e.text.clone(), e.x, media[3] - e.y));
         }
     }
     out
@@ -284,8 +279,24 @@ fn docx_textbox_wrap_none_keeps_one_line() {
 fn odt_fixed_layout_places_page_anchored_frames() {
     let bytes = odt(
         &[
-            vec![odt_frame(1, 100.0, 200.0, 200.0, 20.0, 1, "First page frame")],
-            vec![odt_frame(2, 100.0, 200.0, 200.0, 20.0, 2, "Second page frame")],
+            vec![odt_frame(
+                1,
+                100.0,
+                200.0,
+                200.0,
+                20.0,
+                1,
+                "First page frame",
+            )],
+            vec![odt_frame(
+                2,
+                100.0,
+                200.0,
+                200.0,
+                20.0,
+                2,
+                "Second page frame",
+            )],
         ],
         595.3,
         841.9,
@@ -308,7 +319,13 @@ fn odt_fixed_layout_places_page_anchored_frames() {
 fn odt_frame_applies_its_paragraph_text_style() {
     let bytes = odt(
         &[vec![odt_frame(
-            1, 100.0, 200.0, 200.0, 40.0, 1, "Styled frame",
+            1,
+            100.0,
+            200.0,
+            200.0,
+            40.0,
+            1,
+            "Styled frame",
         )]],
         595.3,
         841.9,
@@ -421,7 +438,10 @@ fn xlsx_without_page_setup_defaults_to_a4_portrait() {
         w < h,
         "a sheet with no pageSetup must print portrait (A4), got {w} x {h}"
     );
-    assert!((w - 595.3).abs() < 2.0 && (h - 841.9).abs() < 2.0, "A4: {w} x {h}");
+    assert!(
+        (w - 595.3).abs() < 2.0 && (h - 841.9).abs() < 2.0,
+        "A4: {w} x {h}"
+    );
 }
 
 /// A sheet that declares `pageSetup@orientation="landscape"` must print
@@ -595,9 +615,8 @@ fn xlsx_add_sheet(bytes: &[u8], number: usize, sheet_xml: &str) -> Vec<u8> {
 
 fn xlsx_two_axis_rows() -> String {
     let text = "Wide ".repeat(35);
-    let mut rows = format!(
-        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{text}</t></is></c></row>"
-    );
+    let mut rows =
+        format!("<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{text}</t></is></c></row>");
     for row in 2..52 {
         rows.push_str(&format!("<row r=\"{row}\"></row>"));
     }
@@ -631,7 +650,11 @@ fn xlsx_absolute_drawing_does_not_move_anchor_cell_text() {
 fn xlsx_absolute_drawing_prints_horizontal_overflow() {
     let pdf = office_to_pdf_opts(&xlsx_with_absolute_image(), &[], false).expect("xlsx converts");
     let doc = Document::open(&pdf).expect("open");
-    assert_eq!(doc.page_count(), 3, "three horizontal blocks, no empty sheet");
+    assert_eq!(
+        doc.page_count(),
+        3,
+        "three horizontal blocks, no empty sheet"
+    );
     assert_eq!(page_of(&pdf, "Cell A1"), Some(1));
     let (_, _, pixels) = doc
         .render_page_no_text_rgba(3, 0.25)
@@ -690,8 +713,8 @@ fn xlsx_text_overflow_paginates_only_occupied_vertical_bands() {
 /// empty horizontal pages on every vertical band.
 #[test]
 fn xlsx_unbounded_text_does_not_multiply_vertical_pages() {
-    let pdf = office_to_pdf_opts(&xlsx_sheet(&xlsx_two_axis_rows()), &[], false)
-        .expect("xlsx converts");
+    let pdf =
+        office_to_pdf_opts(&xlsx_sheet(&xlsx_two_axis_rows()), &[], false).expect("xlsx converts");
     let doc = Document::open(&pdf).expect("open");
     assert_eq!(doc.page_count(), 2, "only the two occupied vertical bands");
     assert_eq!(page_of(&pdf, "Wide"), Some(1));
@@ -985,7 +1008,9 @@ fn lro_wrapped_visual_fragment_is_painted_as_stored() {
         .concat();
     let strip = |s: &str| {
         s.chars()
-            .filter(|c| !c.is_whitespace() && !matches!(*c as u32, 0x202A..=0x202E | 0x2066..=0x2069))
+            .filter(|c| {
+                !c.is_whitespace() && !matches!(*c as u32, 0x202A..=0x202E | 0x2066..=0x2069)
+            })
             .collect::<String>()
     };
     assert!(
@@ -1064,7 +1089,11 @@ fn xlsx_merged_cell_does_not_wrap_by_default() {
         .collect();
     lines.sort_by(|a, b| a.partial_cmp(b).unwrap());
     lines.dedup_by(|a, b| (*a - *b).abs() < 1.0);
-    assert_eq!(lines.len(), 1, "the merged cell stays on one line: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "the merged cell stays on one line: {lines:?}"
+    );
 }
 
 /// An ODS `table:number-columns-spanned` merge: the anchor must really SPAN the

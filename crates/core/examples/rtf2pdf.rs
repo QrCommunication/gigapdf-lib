@@ -11,7 +11,9 @@ use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let input = args.next().expect("usage: rtf2pdf <in.rtf> <out.pdf> [html-out]");
+    let input = args
+        .next()
+        .expect("usage: rtf2pdf <in.rtf> <out.pdf> [html-out]");
     let output = args.next().expect("output path");
     let html_out = args.next();
 

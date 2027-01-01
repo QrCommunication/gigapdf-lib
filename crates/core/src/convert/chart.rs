@@ -1098,12 +1098,15 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                         if current_plot == Some(ChartKind::Bar3D) {
                             // Both directions render natively; an unrecognized
                             // value keeps the schema default `col`.
-                            chart.bar3d_dir =
-                                Some(if attr(&attrs, "val").is_some_and(|v| v.eq_ignore_ascii_case("bar")) {
+                            chart.bar3d_dir = Some(
+                                if attr(&attrs, "val")
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("bar"))
+                                {
                                     super::chart_3d::Bar3DDir::Bar
                                 } else {
                                     super::chart_3d::Bar3DDir::Col
-                                });
+                                },
+                            );
                         } else if let Some(v) = attr(&attrs, "val") {
                             let bar_kind = if v.eq_ignore_ascii_case("bar") {
                                 ChartKind::Bar
@@ -1256,7 +1259,9 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                     // area): parsed wherever it appears; its children carry
                     // the camera parameters.
                     "view3D" => {
-                        chart.view3d.get_or_insert_with(super::chart_3d::View3D::default);
+                        chart
+                            .view3d
+                            .get_or_insert_with(super::chart_3d::View3D::default);
                         if !sc {
                             in_view3d = true;
                         }
@@ -1466,7 +1471,10 @@ fn parse_chart_xml_inner(xml: &str, mut resolver: Option<&mut ChartRefResolver>)
                             dlbls.deleted = on;
                         }
                     }
-                    "showLegendKey" | "showVal" | "showCatName" | "showSerName" | "showPercent" | "showBubbleSize" if in_dlbls => {
+                    "showLegendKey" | "showVal" | "showCatName" | "showSerName" | "showPercent"
+                    | "showBubbleSize"
+                        if in_dlbls =>
+                    {
                         let on = xml_bool(attr(&attrs, "val"));
                         let flags = if in_dlbl {
                             dlbl.has_flags = true;
@@ -2121,7 +2129,14 @@ pub(crate) fn line_shape(x1: f64, y1: f64, x2: f64, y2: f64, stroke: [f64; 3], w
 /// A small text label as a positioned [`Paragraph`] block. `(x, y_top)` is the
 /// top-left of the label box in **top-left / Y-down** canvas points (the block
 /// frame convention); `align` sets the in-box horizontal alignment.
-pub(crate) fn label_block(text: &str, x: f64, y_top: f64, w: f64, size_pt: f64, align: Align) -> Block {
+pub(crate) fn label_block(
+    text: &str,
+    x: f64,
+    y_top: f64,
+    w: f64,
+    size_pt: f64,
+    align: Align,
+) -> Block {
     let h = size_pt * 1.4;
     Block {
         frame: Some(Rect::new(x, y_top, w, h)),
@@ -2182,7 +2197,13 @@ fn data_label_coordinates_with_gap(
 /// percentage is the point's share of the series' positive total (the pie
 /// convention), formatted by the label's `numFmt` when that is a `%` code, else
 /// as a rounded integer + `%`. Bubble sizes use the same number format as values.
-pub(crate) fn data_label(chart: &Chart, si: usize, ci: usize, v: f64, cats: &[String]) -> Option<String> {
+pub(crate) fn data_label(
+    chart: &Chart,
+    si: usize,
+    ci: usize,
+    v: f64,
+    cats: &[String],
+) -> Option<String> {
     let (flags, format, separator, _) = chart.point_label(si, ci)?;
     let mut parts: Vec<String> = Vec::new();
     if flags.show_ser_name {
@@ -2672,9 +2693,7 @@ fn render_chart(chart: &Chart, out: &mut Vec<Block>) {
             super::chart_surface::render_surface(chart, out)
         }
         ChartKind::Surface => render_surface_fallback(chart, out),
-        ChartKind::Unsupported | ChartKind::Combination => {
-            render_unsupported_fallback(chart, out)
-        }
+        ChartKind::Unsupported | ChartKind::Combination => render_unsupported_fallback(chart, out),
         ChartKind::Pie => render_pie(chart, out),
         ChartKind::OfPie => super::chart_ofpie::render_of_pie(chart, out),
         ChartKind::Stock | ChartKind::StockVolume => super::chart_stock::render_stock(chart, out),
@@ -2785,9 +2804,8 @@ pub(crate) fn draw_value_axis_in(
     let value_axis_deleted = value_axis_is_deleted(chart);
     let value_tick_labels_hidden = value_tick_labels_hidden(chart);
     let value_tick_mark = value_tick_mark(chart);
-    let bound_ticks = bound_ticks
-        || major_unit.is_some()
-        || explicit_bar_value_range(chart, (lo, hi)).is_some();
+    let bound_ticks =
+        bound_ticks || major_unit.is_some() || explicit_bar_value_range(chart, (lo, hi)).is_some();
     let (x0, y0, w, h) = rect;
     let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
     // First tick at or below `lo`, last at or above `hi`.
@@ -2809,7 +2827,11 @@ pub(crate) fn draw_value_axis_in(
                     AxisLabelSide::Left => x0,
                     AxisLabelSide::Right => x0 + w,
                 };
-                let outward = if side == AxisLabelSide::Left { -3.0 } else { 3.0 };
+                let outward = if side == AxisLabelSide::Left {
+                    -3.0
+                } else {
+                    3.0
+                };
                 let (tx0, tx1) = match mode {
                     TickMark::In => (axis_x, axis_x - outward),
                     TickMark::Out => (axis_x, axis_x + outward),
@@ -2961,8 +2983,8 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
         let category_tick_labels_hidden = category_tick_labels_hidden(chart);
         let category_label_skip = category_label_skip(chart);
         let category_label_offset = category_label_offset(chart);
-        let bound_ticks = major_unit.is_some()
-            || explicit_bar_value_range(chart, (lo, hi)).is_some();
+        let bound_ticks =
+            major_unit.is_some() || explicit_bar_value_range(chart, (lo, hi)).is_some();
         let step = major_unit.unwrap_or_else(|| nice_step(hi - lo, 5));
         let start = (lo / step).floor() * step;
         let tick_tolerance = (step * 1e-9).min((hi - lo).abs() * 1e-9);
@@ -3071,16 +3093,12 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                             .and_then(|(_, _, _, position)| position)
                             .unwrap_or(DataLabelPosition::Center);
                         let (label_x, align) = match position {
-                            DataLabelPosition::InsideEnd if v >= 0.0 => {
-                                (x_to - 43.0, Align::Right)
-                            }
+                            DataLabelPosition::InsideEnd if v >= 0.0 => (x_to - 43.0, Align::Right),
                             DataLabelPosition::InsideEnd => (x_to + 3.0, Align::Left),
                             DataLabelPosition::InsideBase if v >= 0.0 => {
                                 (x_from + 3.0, Align::Left)
                             }
-                            DataLabelPosition::InsideBase => {
-                                (x_from - 43.0, Align::Right)
-                            }
+                            DataLabelPosition::InsideBase => (x_from - 43.0, Align::Right),
                             _ => ((x_from + x_to) / 2.0 - 20.0, Align::Center),
                         };
                         push_data_label(
@@ -3123,34 +3141,19 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                             .and_then(|(_, _, _, position)| position)
                             .unwrap_or(DataLabelPosition::OutsideEnd);
                         let (label_x, align) = match position {
-                            DataLabelPosition::InsideEnd if v >= 0.0 => {
-                                (x_to - 49.0, Align::Right)
-                            }
+                            DataLabelPosition::InsideEnd if v >= 0.0 => (x_to - 49.0, Align::Right),
                             DataLabelPosition::InsideEnd => (x_to + 3.0, Align::Left),
                             DataLabelPosition::InsideBase if v >= 0.0 => {
                                 (baseline_x + 3.0, Align::Left)
                             }
-                            DataLabelPosition::InsideBase => {
-                                (baseline_x - 49.0, Align::Right)
-                            }
+                            DataLabelPosition::InsideBase => (baseline_x - 49.0, Align::Right),
                             DataLabelPosition::Center => {
                                 ((baseline_x + x_to) / 2.0 - 23.0, Align::Center)
                             }
-                            _ if v >= 0.0 => (
-                                (x_to + 3.0).min(CHART_W - 48.0),
-                                Align::Left,
-                            ),
+                            _ if v >= 0.0 => ((x_to + 3.0).min(CHART_W - 48.0), Align::Left),
                             _ => ((x_to - 49.0).max(2.0), Align::Right),
                         };
-                        push_data_label(
-                            out,
-                            &mut placed,
-                            &text,
-                            label_x,
-                            y_top,
-                            46.0,
-                            align,
-                        );
+                        push_data_label(out, &mut placed, &text, label_x, y_top, 46.0, align);
                     }
                 }
             }
@@ -3204,19 +3207,13 @@ fn render_bars(chart: &Chart, out: &mut Vec<Block>, horizontal: bool) {
                             .unwrap_or(DataLabelPosition::Center);
                         let label_h = DATA_LABEL_SIZE * 1.4;
                         let label_y = match position {
-                            DataLabelPosition::InsideEnd if v >= 0.0 => {
-                                CHART_H - y_to + 2.0
-                            }
-                            DataLabelPosition::InsideEnd => {
-                                CHART_H - y_to - label_h - 2.0
-                            }
+                            DataLabelPosition::InsideEnd if v >= 0.0 => CHART_H - y_to + 2.0,
+                            DataLabelPosition::InsideEnd => CHART_H - y_to - label_h - 2.0,
                             DataLabelPosition::InsideBase if v >= 0.0 => {
                                 CHART_H - y_from - label_h - 2.0
                             }
                             DataLabelPosition::InsideBase => CHART_H - y_from + 2.0,
-                            _ => {
-                                CHART_H - (y_from + y_to) / 2.0 - DATA_LABEL_SIZE * 0.7
-                            }
+                            _ => CHART_H - (y_from + y_to) / 2.0 - DATA_LABEL_SIZE * 0.7,
                         };
                         push_data_label(
                             out,
@@ -3610,8 +3607,7 @@ fn render_bubble(chart: &Chart, out: &mut Vec<Block>) {
                     .point_label(si, i)
                     .and_then(|(_, _, _, position)| position)
                     .unwrap_or(DataLabelPosition::Top);
-                let (label_x, label_y) =
-                    data_label_coordinates_with_gap(cx, cy, position, r + 4.0);
+                let (label_x, label_y) = data_label_coordinates_with_gap(cx, cy, position, r + 4.0);
                 push_data_label(
                     out,
                     &mut placed,
@@ -3989,7 +3985,14 @@ fn render_pie(chart: &Chart, out: &mut Vec<Block>) {
 /// canvas Y-up coordinates: from `a0` to `a1` (radians, sweeping the short way as
 /// given), outer radius `r`, inner radius `inner` (`0` ⇒ a solid pie wedge from
 /// the centre). Arcs are approximated with cubic Béziers (≤ 90° each).
-pub(crate) fn wedge_segments(cx: f64, cy: f64, r: f64, inner: f64, a0: f64, a1: f64) -> Vec<PathSeg> {
+pub(crate) fn wedge_segments(
+    cx: f64,
+    cy: f64,
+    r: f64,
+    inner: f64,
+    a0: f64,
+    a1: f64,
+) -> Vec<PathSeg> {
     let mut segs = Vec::new();
     let p = |rad: f64, ang: f64| (cx + rad * ang.cos(), cy + rad * ang.sin());
 
@@ -4881,7 +4884,12 @@ mod tests {
             (bubble_radius_width(25.0, 100.0) - BUBBLE_MAX_RADIUS / 4.0).abs() < 1e-9,
             "quarter size ⇒ quarter radius"
         );
-        for (size, max) in [(-1.0, 100.0), (f64::NAN, 100.0), (5.0, 0.0), (5.0, f64::NAN)] {
+        for (size, max) in [
+            (-1.0, 100.0),
+            (f64::NAN, 100.0),
+            (5.0, 0.0),
+            (5.0, f64::NAN),
+        ] {
             assert_eq!(bubble_radius_width(size, max), 0.0, "size={size} max={max}");
         }
     }
@@ -5111,7 +5119,10 @@ mod tests {
             assert!((c.0 - ex).abs() < 0.5, "bubble at its X: {cs:?}");
         }
         let cells = table_cell_texts(&blocks);
-        assert!(cells.iter().any(|c| c == "95"), "sizes preserved: {cells:?}");
+        assert!(
+            cells.iter().any(|c| c == "95"),
+            "sizes preserved: {cells:?}"
+        );
     }
 
     #[test]
@@ -5134,7 +5145,10 @@ mod tests {
             assert!((c.0 - ex).abs() < 0.5, "centres do not move: {cs:?}");
         }
         let cells = table_cell_texts(&blocks);
-        assert!(cells.iter().any(|c| c == "95"), "sizes preserved: {cells:?}");
+        assert!(
+            cells.iter().any(|c| c == "95"),
+            "sizes preserved: {cells:?}"
+        );
     }
 
     #[test]
@@ -5159,7 +5173,8 @@ mod tests {
         let cs = circles(&non_finite);
         assert_eq!(cs.len(), 3, "invalid scale uses the default: {cs:?}");
         assert!(
-            cs.iter().all(|(x, y, r)| x.is_finite() && y.is_finite() && r.is_finite()),
+            cs.iter()
+                .all(|(x, y, r)| x.is_finite() && y.is_finite() && r.is_finite()),
             "NaN scale never creates non-finite geometry: {cs:?}"
         );
         assert!((cs[2].2 - 12.0).abs() < 0.01, "default max radius: {cs:?}");
@@ -5260,7 +5275,10 @@ mod tests {
             assert_eq!(frame(Some(position)), default);
         }
         let centered = frame(Some("ctr"));
-        assert!(centered.y > default.y, "centre moves below the default top slot");
+        assert!(
+            centered.y > default.y,
+            "centre moves below the default top slot"
+        );
 
         let (x0, y0, w, h) = plot_rect();
         let (cx, cy) = (x0 + w / 2.0, y0 + h / 2.0);
@@ -5303,11 +5321,13 @@ mod tests {
             }
             _ => false,
         });
-        assert!(top_vertex, "category-0 vertex at (cx, cy + R/3): {polygon:?}");
+        assert!(
+            top_vertex,
+            "category-0 vertex at (cx, cy + R/3): {polygon:?}"
+        );
         let max_vertex = polygon.segments.iter().any(|seg| match seg {
             PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
-                (*x - (cx - radius * 0.866)).abs() < 1.0
-                    && (*y - (cy - radius * 0.5)).abs() < 0.6
+                (*x - (cx - radius * 0.866)).abs() < 1.0 && (*y - (cy - radius * 0.5)).abs() < 0.6
             }
             _ => false,
         });
@@ -5452,7 +5472,9 @@ mod tests {
         );
         let texts = label_texts(&blocks);
         assert!(
-            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("combination")),
             "signal names the combination: {texts:?}"
         );
         assert!(texts.iter().any(|t| t == "Titre"), "title preserved");
@@ -5546,7 +5568,9 @@ mod tests {
         // NO combination fallback: real geometry.
         let texts = label_texts(&blocks);
         assert!(
-            !texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            !texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("combination")),
             "no fallback signal: {texts:?}"
         );
         // The column series ("Cols", PALETTE[0]) draws bars at the grouped
@@ -5610,7 +5634,10 @@ mod tests {
             .iter()
             .filter(|s| s.stroke == Some(GRID_RGB) && s.segments.len() == 2)
             .count();
-        assert_eq!(grid_lines, 6, "one shared value axis (nice-step grid lines)");
+        assert_eq!(
+            grid_lines, 6,
+            "one shared value axis (nice-step grid lines)"
+        );
         for name in ["Cols", "Tendance"] {
             assert_eq!(
                 texts.iter().filter(|t| *t == name).count(),
@@ -5621,7 +5648,10 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Mixte"), "title preserved");
         let cells = table_cell_texts(&blocks);
         for want in ["Cols", "Tendance", "30", "95"] {
-            assert!(cells.iter().any(|c| c == want), "table cell {want}: {cells:?}");
+            assert!(
+                cells.iter().any(|c| c == want),
+                "table cell {want}: {cells:?}"
+            );
         }
     }
 
@@ -5636,7 +5666,9 @@ mod tests {
         );
         let texts = label_texts(&blocks);
         assert!(
-            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("combination")),
             "combination signal for bar-combo: {texts:?}"
         );
         // lineChart + scatterChart.
@@ -5647,13 +5679,12 @@ mod tests {
         )));
         let texts = label_texts(&blocks);
         assert!(
-            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("combination")),
             "combination signal for scatter-combo: {texts:?}"
         );
-        assert!(
-            shapes(&blocks).is_empty(),
-            "no geometry for scatter-combo"
-        );
+        assert!(shapes(&blocks).is_empty(), "no geometry for scatter-combo");
     }
 
     const BAR_CHART: &str = r#"<?xml version="1.0"?>
@@ -5694,13 +5725,9 @@ mod tests {
 </c:chartSpace>"#;
 
     fn bar_chart_with_scaling(scaling: &str) -> Chart {
-        let axis = format!(
-            r#"<c:valAx><c:axId val="2"/><c:scaling>{scaling}</c:scaling></c:valAx>"#
-        );
-        parse_chart_xml(&BAR_CHART.replace(
-            r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
-            &axis,
-        ))
+        let axis =
+            format!(r#"<c:valAx><c:axId val="2"/><c:scaling>{scaling}</c:scaling></c:valAx>"#);
+        parse_chart_xml(&BAR_CHART.replace(r#"<c:valAx><c:axId val="2"/></c:valAx>"#, &axis))
     }
 
     #[test]
@@ -5863,7 +5890,9 @@ mod tests {
                 let reference = parse_chart(&source);
                 let xml = source.replace(
                     r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
-                    &format!(r#"<c:valAx><c:axId val="2"/><c:majorTickMark val="{mode}"/></c:valAx>"#),
+                    &format!(
+                        r#"<c:valAx><c:axId val="2"/><c:majorTickMark val="{mode}"/></c:valAx>"#
+                    ),
                 );
                 let blocks = parse_chart(&xml);
                 let reference_shapes = shapes(&reference);
@@ -5882,16 +5911,19 @@ mod tests {
                     ("cross", true) => (x0, y0 - 3.0, x0, y0 + 3.0),
                     _ => unreachable!(),
                 };
-                assert!(ticks.iter().any(|shape| {
-                    matches!(
-                        shape.segments.as_slice(),
-                        [PathSeg::Move(mx, my), PathSeg::Line(lx, ly)]
-                            if (*mx - x).abs() < 1e-9
-                                && (*my - y).abs() < 1e-9
-                                && (*lx - tx).abs() < 1e-9
-                                && (*ly - ty).abs() < 1e-9
-                    )
-                }), "wrong {mode} endpoints, horizontal={is_horizontal}");
+                assert!(
+                    ticks.iter().any(|shape| {
+                        matches!(
+                            shape.segments.as_slice(),
+                            [PathSeg::Move(mx, my), PathSeg::Line(lx, ly)]
+                                if (*mx - x).abs() < 1e-9
+                                    && (*my - y).abs() < 1e-9
+                                    && (*lx - tx).abs() < 1e-9
+                                    && (*ly - ty).abs() < 1e-9
+                        )
+                    }),
+                    "wrong {mode} endpoints, horizontal={is_horizontal}"
+                );
                 assert_eq!(label_texts(&blocks), label_texts(&reference));
             }
         }
@@ -6049,20 +6081,26 @@ mod tests {
                 ]
             } else {
                 let slot = w / 3.0;
-                vec![(x0, y0, x0, y0 - 3.0), (x0 + 2.0 * slot, y0, x0 + 2.0 * slot, y0 - 3.0)]
+                vec![
+                    (x0, y0, x0, y0 - 3.0),
+                    (x0 + 2.0 * slot, y0, x0 + 2.0 * slot, y0 - 3.0),
+                ]
             };
             for (x, y, lx, ly) in expected {
-                assert!(ticks.iter().any(|shape| {
-                    shape.stroke == Some(AXIS_RGB)
-                        && matches!(
-                            shape.segments.as_slice(),
-                            [PathSeg::Move(mx, my), PathSeg::Line(tx, ty)]
-                                if (*mx - x).abs() < 1e-9
-                                    && (*my - y).abs() < 1e-9
-                                    && (*tx - lx).abs() < 1e-9
-                                    && (*ty - ly).abs() < 1e-9
-                        )
-                }), "missing outer tick at ({x}, {y})");
+                assert!(
+                    ticks.iter().any(|shape| {
+                        shape.stroke == Some(AXIS_RGB)
+                            && matches!(
+                                shape.segments.as_slice(),
+                                [PathSeg::Move(mx, my), PathSeg::Line(tx, ty)]
+                                    if (*mx - x).abs() < 1e-9
+                                        && (*my - y).abs() < 1e-9
+                                        && (*tx - lx).abs() < 1e-9
+                                        && (*ty - ly).abs() < 1e-9
+                            )
+                    }),
+                    "missing outer tick at ({x}, {y})"
+                );
             }
             assert_eq!(label_texts(&blocks), label_texts(&reference));
         }
@@ -6094,7 +6132,9 @@ mod tests {
                 let reference = parse_chart(&source);
                 let xml = source.replace(
                     r#"<c:catAx><c:axId val="1"/></c:catAx>"#,
-                    &format!(r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="{mode}"/></c:catAx>"#),
+                    &format!(
+                        r#"<c:catAx><c:axId val="1"/><c:majorTickMark val="{mode}"/></c:catAx>"#
+                    ),
                 );
                 let blocks = parse_chart(&xml);
                 let reference_shapes = shapes(&reference);
@@ -6104,7 +6144,11 @@ mod tests {
                     .collect();
                 assert_eq!(ticks.len(), 4, "{mode} ticks at every boundary");
                 let (x0, y0, _w, h) = plot_rect();
-                let (x, y) = if is_horizontal { (x0, y0 + h) } else { (x0, y0) };
+                let (x, y) = if is_horizontal {
+                    (x0, y0 + h)
+                } else {
+                    (x0, y0)
+                };
                 let (dx1, dy1, dx2, dy2) = match (mode, is_horizontal) {
                     ("in", false) => (0.0, 0.0, 0.0, 3.0),
                     ("in", true) => (0.0, 0.0, 3.0, 0.0),
@@ -6112,16 +6156,19 @@ mod tests {
                     ("cross", true) => (-3.0, 0.0, 3.0, 0.0),
                     _ => unreachable!(),
                 };
-                assert!(ticks.iter().any(|shape| {
-                    matches!(
-                        shape.segments.as_slice(),
-                        [PathSeg::Move(mx, my), PathSeg::Line(tx, ty)]
-                            if (*mx - (x + dx1)).abs() < 1e-9
-                                && (*my - (y + dy1)).abs() < 1e-9
-                                && (*tx - (x + dx2)).abs() < 1e-9
-                                && (*ty - (y + dy2)).abs() < 1e-9
-                    )
-                }), "wrong {mode} endpoints, horizontal={is_horizontal}");
+                assert!(
+                    ticks.iter().any(|shape| {
+                        matches!(
+                            shape.segments.as_slice(),
+                            [PathSeg::Move(mx, my), PathSeg::Line(tx, ty)]
+                                if (*mx - (x + dx1)).abs() < 1e-9
+                                    && (*my - (y + dy1)).abs() < 1e-9
+                                    && (*tx - (x + dx2)).abs() < 1e-9
+                                    && (*ty - (y + dy2)).abs() < 1e-9
+                        )
+                    }),
+                    "wrong {mode} endpoints, horizontal={is_horizontal}"
+                );
                 assert_eq!(label_texts(&blocks), label_texts(&reference));
             }
         }
@@ -6390,7 +6437,11 @@ mod tests {
             let expected: Vec<f64> = (0..=10)
                 .map(|index| map_value_y(index as f64 * 2.0, 0.0, 20.0, y0, h))
                 .collect();
-            assert_eq!(ticks.len(), expected.len(), "two-point major ticks for {plot}");
+            assert_eq!(
+                ticks.len(),
+                expected.len(),
+                "two-point major ticks for {plot}"
+            );
             for (actual, expected) in ticks.into_iter().zip(expected) {
                 assert!((actual - expected).abs() < 1e-9);
             }
@@ -6401,13 +6452,9 @@ mod tests {
     fn bar_major_unit_invalid_values_match_omitted_option() {
         let reference = parse_chart(BAR_CHART);
         for value in ["NaN", "inf", "0", "-2"] {
-            let axis = format!(
-                r#"<c:valAx><c:axId val="2"/><c:majorUnit val="{value}"/></c:valAx>"#
-            );
-            let xml = BAR_CHART.replace(
-                r#"<c:valAx><c:axId val="2"/></c:valAx>"#,
-                &axis,
-            );
+            let axis =
+                format!(r#"<c:valAx><c:axId val="2"/><c:majorUnit val="{value}"/></c:valAx>"#);
+            let xml = BAR_CHART.replace(r#"<c:valAx><c:axId val="2"/></c:valAx>"#, &axis);
             assert_eq!(reference, parse_chart(&xml), "invalid major unit {value}");
         }
     }
@@ -6423,7 +6470,10 @@ mod tests {
             .into_iter()
             .filter(|shape| shape.stroke == Some(GRID_RGB))
             .count();
-        assert!((900..=1002).contains(&tick_count), "bounded ticks: {tick_count}");
+        assert!(
+            (900..=1002).contains(&tick_count),
+            "bounded ticks: {tick_count}"
+        );
     }
 
     #[test]
@@ -6508,7 +6558,10 @@ mod tests {
                         if *y > top + f64::EPSILON)
                 })
             });
-        assert!(has_margin_tick, "automatic half-step tick above 45 must remain");
+        assert!(
+            has_margin_tick,
+            "automatic half-step tick above 45 must remain"
+        );
     }
 
     #[test]
@@ -7209,7 +7262,11 @@ mod tests {
                 .count()
         };
         let blocks = render(Some("1"));
-        assert_eq!(keys(&blocks), 2, "point marker plus one series-coloured key");
+        assert_eq!(
+            keys(&blocks),
+            2,
+            "point marker plus one series-coloured key"
+        );
         assert_eq!(keys(&render(None)), 1, "point marker only");
         assert_eq!(keys(&render(Some("0"))), 1, "point marker only");
         let frame = data_label_frame(&blocks, "10");
@@ -7529,10 +7586,7 @@ mod tests {
         assert_eq!(frame(false, Some("ctr")), default);
         assert_eq!(frame(false, Some("inBase")), default);
         assert!(distance(frame(false, Some("inEnd"))) > distance(default));
-        assert_eq!(
-            frame(false, Some("bestFit")),
-            frame(false, Some("inEnd"))
-        );
+        assert_eq!(frame(false, Some("bestFit")), frame(false, Some("inEnd")));
         assert!(distance(frame(false, Some("inEnd"))) < radius);
         assert!(distance(frame(false, Some("outEnd"))) > radius);
 
@@ -7737,11 +7791,17 @@ mod tests {
         let right = frame(Some("r"));
         let center = frame(Some("ctr"));
         assert_eq!(top, omitted, "explicit top preserves the existing default");
-        assert!(bottom.y > top.y + DATA_LABEL_SIZE, "bottom is below the point");
+        assert!(
+            bottom.y > top.y + DATA_LABEL_SIZE,
+            "bottom is below the point"
+        );
         assert!(left.x < top.x, "left is before the point");
         assert!(right.x > top.x, "right is after the point");
         assert_eq!(center.x, top.x);
-        assert!(center.y > top.y && center.y < bottom.y, "centre is vertically centred");
+        assert!(
+            center.y > top.y && center.y < bottom.y,
+            "centre is vertically centred"
+        );
     }
 
     #[test]
@@ -7758,8 +7818,7 @@ mod tests {
                     else {
                         return None;
                     };
-                    ((x2 - x - 5.0).abs() < 1e-6 && (y2 - y - 5.0).abs() < 1e-6)
-                        .then_some((*x, *y))
+                    ((x2 - x - 5.0).abs() < 1e-6 && (y2 - y - 5.0).abs() < 1e-6).then_some((*x, *y))
                 })
                 .collect()
         }
@@ -7784,9 +7843,9 @@ mod tests {
         assert_eq!(keys.len(), 4, "one series-coloured key per data label");
         let frame = data_label_frame(&blocks, "Thu → 20");
         let expected = (frame.x - 7.0, CHART_H - frame.y - frame.h / 2.0 - 2.5);
-        assert!(keys.iter().any(|key| {
-            (key.0 - expected.0).abs() < 1e-6 && (key.1 - expected.1).abs() < 1e-6
-        }));
+        assert!(keys
+            .iter()
+            .any(|key| { (key.0 - expected.0).abs() < 1e-6 && (key.1 - expected.1).abs() < 1e-6 }));
         assert!(legend_keys(&render(true, None)).is_empty());
         assert!(legend_keys(&render(true, Some("0"))).is_empty());
         assert!(legend_keys(&render(false, Some("1"))).is_empty());
@@ -7815,7 +7874,10 @@ mod tests {
             assert_eq!(frame(true, Some(position)), default);
         }
         let center = frame(true, Some("ctr"));
-        assert!(center.y > default.y, "centre remains supported on area charts");
+        assert!(
+            center.y > default.y,
+            "centre remains supported on area charts"
+        );
         assert!(frame(false, Some("l")).x < frame(false, None).x);
         assert!(frame(false, Some("r")).x > frame(false, None).x);
     }
@@ -7825,7 +7887,9 @@ mod tests {
         let positioned = |point: &str| {
             let xml = LINE_CHART.replace(
                 "<c:ser>",
-                &format!(r#"<c:ser><c:dLbls>{point}<c:showVal val="1"/><c:dLblPos val="t"/></c:dLbls>"#),
+                &format!(
+                    r#"<c:ser><c:dLbls>{point}<c:showVal val="1"/><c:dLblPos val="t"/></c:dLbls>"#
+                ),
             );
             parse_chart(&xml)
         };

@@ -139,17 +139,40 @@ fn render_stock_volume(chart: &Chart, out: &mut Vec<Block>) {
     // pane, zero baseline, own max — an all-zero volume gets a unit span and
     // draws nothing).
     let (lo, hi) = stock_value_range_of(chart, &stock_idx);
-    draw_value_axis_in(chart, out, lo, hi, (x0, price_y0, w, price_h), AxisLabelSide::Left, true);
+    draw_value_axis_in(
+        chart,
+        out,
+        lo,
+        hi,
+        (x0, price_y0, w, price_h),
+        AxisLabelSide::Left,
+        true,
+    );
     let vol_hi = chart.series[vol_idx]
         .values
         .iter()
         .copied()
         .fold(0.0_f64, f64::max);
     let vol_hi = if vol_hi > 0.0 { vol_hi } else { 1.0 };
-    draw_value_axis_in(chart, out, 0.0, vol_hi, (x0, y0, w, vol_h), AxisLabelSide::Right, true);
+    draw_value_axis_in(
+        chart,
+        out,
+        0.0,
+        vol_hi,
+        (x0, y0, w, vol_h),
+        AxisLabelSide::Right,
+        true,
+    );
     draw_category_labels(&cats, out);
 
-    draw_stock_geometry(chart, out, roles, &stock_idx, (x0, price_y0, w, price_h), price_y0);
+    draw_stock_geometry(
+        chart,
+        out,
+        roles,
+        &stock_idx,
+        (x0, price_y0, w, price_h),
+        price_y0,
+    );
 
     // Volume columns: same slots/width as the candles (shared `gapWidth`),
     // baseline zero, palette colour of the volume series' REAL global index.
@@ -251,10 +274,21 @@ fn draw_stock_geometry(
                 if (yo - yc).abs() < f64::EPSILON {
                     // Doji (open == close): a horizontal tick — never a
                     // zero-height rect, which renderers can drop or distort.
-                    out.push(line_shape(cx - bw / 2.0, yc, cx + bw / 2.0, yc, AXIS_RGB, 1.0));
+                    out.push(line_shape(
+                        cx - bw / 2.0,
+                        yc,
+                        cx + bw / 2.0,
+                        yc,
+                        AXIS_RGB,
+                        1.0,
+                    ));
                 } else {
                     // Up days (close ≥ open) are white candles, down days dark.
-                    let fill = if close >= o { [1.0, 1.0, 1.0] } else { AXIS_RGB };
+                    let fill = if close >= o {
+                        [1.0, 1.0, 1.0]
+                    } else {
+                        AXIS_RGB
+                    };
                     out.push(rect_shape(
                         cx - bw / 2.0,
                         yo.min(yc),
@@ -295,8 +329,8 @@ fn draw_stock_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::convert::chart::{parse_chart, series_color, Series};
     use crate::content::vector::PathSeg;
+    use crate::convert::chart::{parse_chart, series_color, Series};
     use crate::model::{BlockKind, Inline, Shape, Table};
 
     // ── local mini-helpers ──────────────────────────────────────────────────
@@ -543,7 +577,10 @@ mod tests {
         }
         let cells = table_cell_texts(&blocks);
         for name in ["Open", "High", "Low", "Close"] {
-            assert!(cells.iter().any(|c| c == name), "table header {name}: {cells:?}");
+            assert!(
+                cells.iter().any(|c| c == name),
+                "table header {name}: {cells:?}"
+            );
         }
         assert!(cells.iter().any(|c| c == "14"), "data preserved: {cells:?}");
     }
@@ -632,7 +669,13 @@ mod tests {
     fn stock_five_series_falls_back() {
         // Volume-* variants (≥ 5 series) are NOT rendered natively.
         let blocks = parse_chart(&stock_xml(
-            &[(10.0, 12.0), (14.0, 13.0), (9.0, 8.0), (12.0, 11.0), (100.0, 90.0)],
+            &[
+                (10.0, 12.0),
+                (14.0, 13.0),
+                (9.0, 8.0),
+                (12.0, 11.0),
+                (100.0, 90.0),
+            ],
             r#"<c:hiLowLines/>"#,
         ));
         let texts = label_texts(&blocks);
@@ -646,7 +689,10 @@ mod tests {
 
     #[test]
     fn stock_two_series_falls_back() {
-        let blocks = parse_chart(&stock_xml(&[(14.0, 13.0), (9.0, 8.0)], r#"<c:hiLowLines/>"#));
+        let blocks = parse_chart(&stock_xml(
+            &[(14.0, 13.0), (9.0, 8.0)],
+            r#"<c:hiLowLines/>"#,
+        ));
         let texts = label_texts(&blocks);
         assert!(
             texts.iter().any(|t| t.contains("stockChart")),
@@ -657,14 +703,9 @@ mod tests {
     #[test]
     fn stock_non_finite_gap_matches_omitted_option() {
         let series = [(10.0, 12.0), (14.0, 13.0), (9.0, 8.0), (12.0, 11.0)];
-        let reference = parse_chart(&stock_xml(
-            &series,
-            r#"<c:hiLowLines/><c:upDownBars/>"#,
-        ));
+        let reference = parse_chart(&stock_xml(&series, r#"<c:hiLowLines/><c:upDownBars/>"#));
         for value in ["NaN", "inf", "-inf"] {
-            let extras = format!(
-                r#"<c:hiLowLines/><c:upDownBars/><c:gapWidth val="{value}"/>"#
-            );
+            let extras = format!(r#"<c:hiLowLines/><c:upDownBars/><c:gapWidth val="{value}"/>"#);
             assert_eq!(
                 reference,
                 parse_chart(&stock_xml(&series, &extras)),
@@ -1018,7 +1059,9 @@ mod tests {
         );
         let texts = label_texts(&parse_chart(&xml));
         assert!(
-            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("combination")),
             "explicit combination fallback: {texts:?}"
         );
     }
@@ -1026,8 +1069,14 @@ mod tests {
     #[test]
     fn other_volume_stock_arities_fall_back() {
         for prices in [
-            &[(14.0, 13.0), (9.0, 8.0)][..],                 // 1 + 2
-            &[(10.0, 12.0), (14.0, 13.0), (9.0, 8.0), (12.0, 11.0), (7.0, 6.0)][..], // 1 + 5
+            &[(14.0, 13.0), (9.0, 8.0)][..], // 1 + 2
+            &[
+                (10.0, 12.0),
+                (14.0, 13.0),
+                (9.0, 8.0),
+                (12.0, 11.0),
+                (7.0, 6.0),
+            ][..], // 1 + 5
         ] {
             let texts = label_texts(&parse_chart(&volume_stock_xml(
                 true,
@@ -1036,7 +1085,9 @@ mod tests {
                 r#"<c:hiLowLines/>"#,
             )));
             assert!(
-                texts.iter().any(|t| t.to_lowercase().contains("combination")),
+                texts
+                    .iter()
+                    .any(|t| t.to_lowercase().contains("combination")),
                 "arity 1+{} is not renderable: {texts:?}",
                 prices.len()
             );
@@ -1061,7 +1112,9 @@ mod tests {
         );
         let texts = label_texts(&parse_chart(&xml));
         assert!(
-            texts.iter().any(|t| t.to_lowercase().contains("combination")),
+            texts
+                .iter()
+                .any(|t| t.to_lowercase().contains("combination")),
             "2 volume columns is not Volume-*: {texts:?}"
         );
     }
@@ -1082,7 +1135,10 @@ mod tests {
             }
             let cells = table_cell_texts(&blocks);
             for v in ["90", "100", "14", "8"] {
-                assert!(cells.iter().any(|c| c == v), "data {v} preserved: {cells:?}");
+                assert!(
+                    cells.iter().any(|c| c == v),
+                    "data {v} preserved: {cells:?}"
+                );
             }
         }
     }
@@ -1144,7 +1200,10 @@ mod tests {
         );
         // In-range ticks are still drawn.
         for tick in ["80", "10", "12"] {
-            assert!(texts.iter().any(|t| t == tick), "tick {tick} kept: {texts:?}");
+            assert!(
+                texts.iter().any(|t| t == tick),
+                "tick {tick} kept: {texts:?}"
+            );
         }
     }
 

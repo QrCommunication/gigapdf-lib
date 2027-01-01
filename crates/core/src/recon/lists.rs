@@ -238,7 +238,12 @@ pub fn split_lists<'a>(lines: &[&'a ReconLine]) -> Vec<Segment<'a>> {
         if is_item {
             // A marker line continues a list run, or starts one out of prose.
             if !run_is_list {
-                push_run(&mut segments, std::mem::take(&mut run), run_is_list, &mut resume);
+                push_run(
+                    &mut segments,
+                    std::mem::take(&mut run),
+                    run_is_list,
+                    &mut resume,
+                );
                 run_is_list = true;
             }
             run.push(line);
@@ -252,7 +257,12 @@ pub fn split_lists<'a>(lines: &[&'a ReconLine]) -> Vec<Segment<'a>> {
         } else {
             // Plain prose: break the run (whatever it was) and start anew.
             if run_is_list {
-                push_run(&mut segments, std::mem::take(&mut run), run_is_list, &mut resume);
+                push_run(
+                    &mut segments,
+                    std::mem::take(&mut run),
+                    run_is_list,
+                    &mut resume,
+                );
                 run_is_list = false;
             }
             run.push(line);
@@ -1683,7 +1693,10 @@ mod tests {
             detect_marker("1.1.2 item text"),
             Some(Marker::DecimalCompound)
         );
-        assert_eq!(detect_marker("2.3.1. dotted too"), Some(Marker::DecimalCompound));
+        assert_eq!(
+            detect_marker("2.3.1. dotted too"),
+            Some(Marker::DecimalCompound)
+        );
         let runs = vec![
             run("1.1.1 premier point", 72.0, 700.0),
             run("1.1.2 deuxième point", 72.0, 686.0),
@@ -1700,10 +1713,18 @@ mod tests {
             panic!("expected list");
         };
         assert!(list.ordered);
-        assert_eq!(list.marker, ListMarker::Decimal, "compound lowers to Decimal");
+        assert_eq!(
+            list.marker,
+            ListMarker::Decimal,
+            "compound lowers to Decimal"
+        );
         assert_eq!(list.start, 1, "sequenced on the LAST component");
         assert_eq!(list.items.len(), 3);
-        assert_eq!(item_text(&list.items[0]), "premier point", "marker stripped");
+        assert_eq!(
+            item_text(&list.items[0]),
+            "premier point",
+            "marker stripped"
+        );
     }
 
     #[test]
@@ -1743,9 +1764,7 @@ mod tests {
         let refs: Vec<&ReconLine> = lines.iter().collect();
         let segs = split_lists(&refs);
         assert_eq!(list_segments(&segs), 1, "the bullet survives as a list");
-        let Some(Segment::List(list_lines)) = segs
-            .iter()
-            .find(|s| matches!(s, Segment::List(_)))
+        let Some(Segment::List(list_lines)) = segs.iter().find(|s| matches!(s, Segment::List(_)))
         else {
             panic!("expected a list segment");
         };

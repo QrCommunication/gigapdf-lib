@@ -303,7 +303,12 @@ impl Colrv1 {
             }
         }
         let (bx0, by0, bx1, by1) = if let Some(c) = root_clip {
-            (x + c[0] * s, baseline + c[1] * s, x + c[2] * s, baseline + c[3] * s)
+            (
+                x + c[0] * s,
+                baseline + c[1] * s,
+                x + c[2] * s,
+                baseline + c[3] * s,
+            )
         } else {
             let layers = self.layers(base_gid)?;
             let mut b = [
@@ -545,7 +550,14 @@ impl Colrv1 {
             11 => {
                 let gid = be16(d, off + 1);
                 match self.base_paints.binary_search_by_key(&gid, |p| p.0) {
-                    Ok(i) => self.eval(self.base_paints[i].1 as usize, ctm, glyph, depth + 1, ctx, b),
+                    Ok(i) => self.eval(
+                        self.base_paints[i].1 as usize,
+                        ctm,
+                        glyph,
+                        depth + 1,
+                        ctx,
+                        b,
+                    ),
                     Err(_) => blank(ctx.w, ctx.h, b),
                 }
             }
@@ -716,7 +728,12 @@ fn paint_unbounded_leaf(buf: &mut FilterRaster, layer: &Colrv1Layer, ctx: &Ctx) 
 /// Paint one flattened layer into a transparent buffer: rasterize the glyph
 /// outline to a coverage mask, then sample the fill per covered pixel. The edge
 /// list and coverage mask are charged against the byte budget.
-fn paint_leaf(buf: &mut FilterRaster, layer: &Colrv1Layer, ctx: &Ctx, b: &mut Budget) -> Option<()> {
+fn paint_leaf(
+    buf: &mut FilterRaster,
+    layer: &Colrv1Layer,
+    ctx: &Ctx,
+    b: &mut Budget,
+) -> Option<()> {
     let contours = ctx.face.glyph_polygons(layer.gid);
     if contours.is_empty() {
         return Some(());
@@ -776,7 +793,13 @@ fn sample_fill(fill: &PaintFill, fx: f64, fy: f64, fg: [f64; 3]) -> [f64; 4] {
             let c = if *use_foreground { fg } else { *rgb };
             [c[0], c[1], c[2], *alpha]
         }
-        PaintFill::Linear { p0, p1, p2, extend, stops } => {
+        PaintFill::Linear {
+            p0,
+            p1,
+            p2,
+            extend,
+            stops,
+        } => {
             let (ex, ey) = effective_p1(*p0, *p1, *p2);
             let (dx, dy) = (ex - p0.0, ey - p0.1);
             let len2 = dx * dx + dy * dy;
@@ -787,12 +810,17 @@ fn sample_fill(fill: &PaintFill, fx: f64, fy: f64, fg: [f64; 3]) -> [f64; 4] {
             };
             sample_stops(stops, t, fg, *extend)
         }
-        PaintFill::Radial { c0, r0, c1, r1, extend, stops } => {
-            match radial_t(*c0, *r0, *c1, *r1, fx, fy) {
-                Some(t) => sample_stops(stops, t, fg, *extend),
-                None => [0.0; 4],
-            }
-        }
+        PaintFill::Radial {
+            c0,
+            r0,
+            c1,
+            r1,
+            extend,
+            stops,
+        } => match radial_t(*c0, *r0, *c1, *r1, fx, fy) {
+            Some(t) => sample_stops(stops, t, fg, *extend),
+            None => [0.0; 4],
+        },
         PaintFill::Sweep {
             center,
             start_angle,
@@ -803,7 +831,12 @@ fn sample_fill(fill: &PaintFill, fx: f64, fy: f64, fg: [f64; 3]) -> [f64; 4] {
             if *extend != GradientExtend::Pad && (start_angle - end_angle).abs() < 1e-9 {
                 [0.0; 4]
             } else {
-                sample_stops(stops, sweep_t(*center, *start_angle, *end_angle, fx, fy), fg, *extend)
+                sample_stops(
+                    stops,
+                    sweep_t(*center, *start_angle, *end_angle, fx, fy),
+                    fg,
+                    *extend,
+                )
             }
         }
     }
@@ -1088,7 +1121,8 @@ mod tests {
         fn color_line_extend(&mut self, stops: &[(f64, u16, f64)], extend: u8) -> usize {
             let cl = self.b.len();
             self.b.push(extend);
-            self.b.extend_from_slice(&(stops.len() as u16).to_be_bytes());
+            self.b
+                .extend_from_slice(&(stops.len() as u16).to_be_bytes());
             for &(so, pi, al) in stops {
                 self.b.extend_from_slice(&f2(so));
                 self.b.extend_from_slice(&pi.to_be_bytes());
@@ -1188,7 +1222,11 @@ mod tests {
             let base_list_len = 4 + bases.len() * 6;
             let layer_list_off = base_list_off + base_list_len;
             let has_layers = !self.layers.is_empty();
-            let layer_list_len = if has_layers { 4 + self.layers.len() * 4 } else { 0 };
+            let layer_list_len = if has_layers {
+                4 + self.layers.len() * 4
+            } else {
+                0
+            };
             let paints_start = layer_list_off + layer_list_len;
             let mut colr = vec![0u8; 34];
             colr[0..2].copy_from_slice(&1u16.to_be_bytes()); // version 1
@@ -1245,7 +1283,12 @@ mod tests {
     }
     fn px(img: &DecodedImage, x: usize, y: usize) -> [u8; 4] {
         let j = (y * img.width as usize + x) * 4;
-        [img.rgba[j], img.rgba[j + 1], img.rgba[j + 2], img.rgba[j + 3]]
+        [
+            img.rgba[j],
+            img.rgba[j + 1],
+            img.rgba[j + 2],
+            img.rgba[j + 3],
+        ]
     }
 
     // ── tests ────────────────────────────────────────────────────────────────
@@ -1290,11 +1333,7 @@ mod tests {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
-        let root = pb.composite(
-            5,
-            |p| p.solid(0, 0.5),
-            |p| p.glyph(1, |p| p.solid(1, 1.0)),
-        );
+        let root = pb.composite(5, |p| p.solid(0, 0.5), |p| p.glyph(1, |p| p.solid(1, 1.0)));
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
         assert_eq!(px(&img, 40, 40), [255, 0, 0, 128]);
@@ -1305,11 +1344,7 @@ mod tests {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
-        let root = pb.composite(
-            6,
-            |p| p.glyph(1, |p| p.solid(1, 0.5)),
-            |p| p.solid(0, 1.0),
-        );
+        let root = pb.composite(6, |p| p.glyph(1, |p| p.solid(1, 0.5)), |p| p.solid(0, 1.0));
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
         assert_eq!(px(&img, 40, 40), [255, 0, 0, 128]);
@@ -1371,7 +1406,7 @@ mod tests {
                     5, // outer SRC_IN
                     |p| {
                         p.composite(
-                            3, // inner SRC_OVER
+                            3,                                    // inner SRC_OVER
                             |p| p.glyph(1, |p| p.solid(1, 0.5)),  // red source
                             |p| p.glyph(1, |p| p.solid(3, 0.25)), // yellow backdrop
                         )
@@ -1393,7 +1428,12 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
-            p.linear((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 1.0), (1.0, 0, 0.0)])
+            p.linear(
+                (0, 0),
+                (1000, 0),
+                (0, 1000),
+                &[(0.0, 0, 1.0), (1.0, 0, 0.0)],
+            )
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         assert!(cg.needs_raster(7), "per-stop alpha needs raster sampling");
@@ -1412,7 +1452,12 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
-            p.linear((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 0.5), (1.0, 0, 0.5)])
+            p.linear(
+                (0, 0),
+                (1000, 0),
+                (0, 1000),
+                &[(0.0, 0, 0.5), (1.0, 0, 0.5)],
+            )
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         assert!(cg.needs_raster(7), "COLR stops interpolate in linear light");
@@ -1423,10 +1468,19 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
-            p.radial((500, 500), 100, (500, 500), 500, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+            p.radial(
+                (500, 500),
+                100,
+                (500, 500),
+                500,
+                &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+            )
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-        assert!(cg.needs_raster(7), "nonzero inner radius needs raster sampling");
+        assert!(
+            cg.needs_raster(7),
+            "nonzero inner radius needs raster sampling"
+        );
     }
 
     #[test]
@@ -1434,7 +1488,13 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
-            p.radial((500, 500), 0, (500, 500), 500, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+            p.radial(
+                (500, 500),
+                0,
+                (500, 500),
+                500,
+                &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+            )
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         assert!(cg.needs_raster(7), "COLR stops interpolate in linear light");
@@ -1448,7 +1508,10 @@ mod tests {
             p.radial((0, 0), 0, (100, 0), 50, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-        assert!(cg.needs_raster(7), "outside focus needs transparent cone handling");
+        assert!(
+            cg.needs_raster(7),
+            "outside focus needs transparent cone handling"
+        );
     }
 
     #[test]
@@ -1460,7 +1523,10 @@ mod tests {
                 p.radial((0, 0), 0, c1, r1, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
             });
             let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-            assert!(cg.needs_raster(7), "focus must be strictly inside outer circle");
+            assert!(
+                cg.needs_raster(7),
+                "focus must be strictly inside outer circle"
+            );
         }
     }
 
@@ -1469,10 +1535,18 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
-            p.linear((0, 0), (1000, 0), (0, 1000), &[(0.2, 0, 1.0), (1.5, 1, 1.0)])
+            p.linear(
+                (0, 0),
+                (1000, 0),
+                (0, 1000),
+                &[(0.2, 0, 1.0), (1.5, 1, 1.0)],
+            )
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-        assert!(cg.needs_raster(7), "native stops must span exactly zero to one");
+        assert!(
+            cg.needs_raster(7),
+            "native stops must span exactly zero to one"
+        );
     }
 
     #[test]
@@ -1482,7 +1556,13 @@ mod tests {
         for (extend, expected) in [(1, [225, 0, 137, 255]), (2, [137, 0, 225, 255])] {
             let mut pb = PaintBuf::new();
             let root = pb.glyph(1, |p| {
-                p.linear_extend((0, 0), (405, 0), (0, 405), &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
+                p.linear_extend(
+                    (0, 0),
+                    (405, 0),
+                    (0, 405),
+                    &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+                    extend,
+                )
             });
             let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
             assert!(cg.needs_raster(7), "extend {extend} needs raster sampling");
@@ -1504,7 +1584,14 @@ mod tests {
         for (extend, expected) in [(1, [225, 0, 137, 255]), (2, [137, 0, 225, 255])] {
             let mut pb = PaintBuf::new();
             let root = pb.glyph(1, |p| {
-                p.radial_extend((405, 305), 0, (405, 305), 400, &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
+                p.radial_extend(
+                    (405, 305),
+                    0,
+                    (405, 305),
+                    400,
+                    &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+                    extend,
+                )
             });
             let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
             assert!(cg.needs_raster(7));
@@ -1517,8 +1604,18 @@ mod tests {
     #[test]
     fn gradient_midpoint_uses_linear_light_srgb() {
         let stops = vec![
-            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop {
+                offset: 0.0,
+                rgb: [1.0, 0.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 1.0,
+                rgb: [0.0, 0.0, 1.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
         ];
         let color = sample_stops(&stops, 0.5, [0.0; 3], GradientExtend::Pad);
         assert_eq!(color.map(|v| (v * 255.0).round() as u8), [188, 0, 188, 255]);
@@ -1527,8 +1624,18 @@ mod tests {
     #[test]
     fn gradient_interpolation_premultiplies_linear_alpha() {
         let stops = vec![
-            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 0.0, use_foreground: false },
+            Colrv1Stop {
+                offset: 0.0,
+                rgb: [1.0, 0.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 1.0,
+                rgb: [0.0, 0.0, 1.0],
+                alpha: 0.0,
+                use_foreground: false,
+            },
         ];
         let color = sample_stops(&stops, 0.5, [0.0; 3], GradientExtend::Pad);
         assert_eq!(color.map(|v| (v * 255.0).round() as u8), [255, 0, 0, 128]);
@@ -1537,10 +1644,30 @@ mod tests {
     #[test]
     fn duplicate_stop_offset_uses_last_stop_at_offset() {
         let stops = vec![
-            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 0.5, rgb: [0.0, 1.0, 0.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 0.5, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 1.0, rgb: [1.0, 1.0, 0.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop {
+                offset: 0.0,
+                rgb: [1.0, 0.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 0.5,
+                rgb: [0.0, 1.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 0.5,
+                rgb: [0.0, 0.0, 1.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 1.0,
+                rgb: [1.0, 1.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
         ];
         let color = sample_stops(&stops, 0.5, [0.0; 3], GradientExtend::Pad);
         assert_eq!(color, [0.0, 0.0, 1.0, 1.0]);
@@ -1555,13 +1682,29 @@ mod tests {
     #[test]
     fn color_line_extend_uses_defined_stop_interval() {
         let stops = vec![
-            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 0.5, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop {
+                offset: 0.0,
+                rgb: [1.0, 0.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 0.5,
+                rgb: [0.0, 0.0, 1.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
         ];
         let repeat = sample_stops(&stops, 0.75, [0.0; 3], GradientExtend::Repeat);
-        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [188, 0, 188, 255]);
+        assert_eq!(
+            repeat.map(|v| (v * 255.0).round() as u8),
+            [188, 0, 188, 255]
+        );
         let reflect = sample_stops(&stops, 0.6, [0.0; 3], GradientExtend::Reflect);
-        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [124, 0, 231, 255]);
+        assert_eq!(
+            reflect.map(|v| (v * 255.0).round() as u8),
+            [124, 0, 231, 255]
+        );
     }
 
     #[test]
@@ -1572,7 +1715,11 @@ mod tests {
             alpha: 1.0,
             use_foreground: false,
         }];
-        for extend in [GradientExtend::Pad, GradientExtend::Repeat, GradientExtend::Reflect] {
+        for extend in [
+            GradientExtend::Pad,
+            GradientExtend::Repeat,
+            GradientExtend::Reflect,
+        ] {
             let fill = PaintFill::Radial {
                 c0: (0.0, 0.0),
                 r0: 0.0,
@@ -1608,10 +1755,9 @@ mod tests {
         let face = full_frame_face();
         let cpal = cpal(&[[255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
-        let root = pb.transform(
-            [32767 << 16, 0, 0, 32767 << 16, 0, 0],
-            |p| p.glyph(1, |p| p.solid(0, 1.0)),
-        );
+        let root = pb.transform([32767 << 16, 0, 0, 32767 << 16, 0, 0], |p| {
+            p.glyph(1, |p| p.solid(0, 1.0))
+        });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         assert!(cg
             .raster_glyph(7, &face, 0.0, 0.0, f64::MAX, [0.0, 0.0, 0.0])
@@ -1627,7 +1773,10 @@ mod tests {
         let unbounded = pb.solid(1, 1.0);
         let root = pb.colr_layers(&[bounded, unbounded]);
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
-        assert!(cg.needs_raster(7), "unbounded graphs must not use native output");
+        assert!(
+            cg.needs_raster(7),
+            "unbounded graphs must not use native output"
+        );
         assert!(cg
             .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
             .is_none());
@@ -1672,7 +1821,10 @@ mod tests {
         let root = pb.glyph(1, |p| p.solid(0, 1.0));
         let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [100, 200, 400, 600])]);
         let cg = Colrv1::parse(&colr, &cpal).unwrap();
-        assert!(!cg.needs_raster(7), "a root clip remains native in PDF output");
+        assert!(
+            !cg.needs_raster(7),
+            "a root clip remains native in PDF output"
+        );
         let r = cg
             .raster_glyph(7, &face, 0.0, 0.0, 10.0, [0.0, 0.0, 0.0])
             .unwrap();
@@ -1714,7 +1866,13 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(0, |p| {
-            p.linear_extend((0, 0), (1000, 0), (0, 1000), &[(0.0, 0, 1.0), (1.0, 0, 1.0)], 1)
+            p.linear_extend(
+                (0, 0),
+                (1000, 0),
+                (0, 1000),
+                &[(0.0, 0, 1.0), (1.0, 0, 1.0)],
+                1,
+            )
         });
         let colr = with_clip_list(pb.finalize(&[(7, root)]), &[(7, 7, [0, 0, 1000, 1000])]);
         let cg = Colrv1::parse(&colr, &cpal).unwrap();
@@ -1750,7 +1908,10 @@ mod tests {
             &[(9, 9, [0, 0, 500, 1000])],
         );
         let cg = Colrv1::parse(&colr, &cpal).unwrap();
-        assert!(!cg.needs_raster(7), "a referenced ClipBox is not a paint node");
+        assert!(
+            !cg.needs_raster(7),
+            "a referenced ClipBox is not a paint node"
+        );
         let img = render(&cg, &face, 7, 10.0);
         assert_eq!(px(&img, 20, 40), [0, 255, 0, 255]);
         assert_eq!(px(&img, 60, 40), [0, 255, 0, 255]);
@@ -1796,7 +1957,13 @@ mod tests {
         ] {
             let mut pb = PaintBuf::new();
             let root = pb.glyph(1, |p| {
-                p.sweep_extend((405, 305), 0.0, 0.5, &[(0.0, 0, 1.0), (1.0, 1, 1.0)], extend)
+                p.sweep_extend(
+                    (405, 305),
+                    0.0,
+                    0.5,
+                    &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+                    extend,
+                )
             });
             let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
             assert!(cg.needs_raster(7), "sweep uses per-pixel raster sampling");
@@ -1817,13 +1984,29 @@ mod tests {
         );
         assert!((t - 1.75).abs() < 1e-9, "raw sweep parameter: {t}");
         let stops = vec![
-            Colrv1Stop { offset: 0.0, rgb: [1.0, 0.0, 0.0], alpha: 1.0, use_foreground: false },
-            Colrv1Stop { offset: 1.0, rgb: [0.0, 0.0, 1.0], alpha: 1.0, use_foreground: false },
+            Colrv1Stop {
+                offset: 0.0,
+                rgb: [1.0, 0.0, 0.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
+            Colrv1Stop {
+                offset: 1.0,
+                rgb: [0.0, 0.0, 1.0],
+                alpha: 1.0,
+                use_foreground: false,
+            },
         ];
         let repeat = sample_stops(&stops, t, [0.0; 3], GradientExtend::Repeat);
-        assert_eq!(repeat.map(|v| (v * 255.0).round() as u8), [137, 0, 225, 255]);
+        assert_eq!(
+            repeat.map(|v| (v * 255.0).round() as u8),
+            [137, 0, 225, 255]
+        );
         let reflect = sample_stops(&stops, t, [0.0; 3], GradientExtend::Reflect);
-        assert_eq!(reflect.map(|v| (v * 255.0).round() as u8), [225, 0, 137, 255]);
+        assert_eq!(
+            reflect.map(|v| (v * 255.0).round() as u8),
+            [225, 0, 137, 255]
+        );
     }
 
     #[test]
@@ -1878,7 +2061,13 @@ mod tests {
         let cpal = cpal(&[[255, 0, 0, 255], [0, 0, 255, 255]]);
         let mut pb = PaintBuf::new();
         let root = pb.glyph(1, |p| {
-            p.radial((500, 500), 0, (500, 500), 500, &[(0.0, 0, 1.0), (1.0, 1, 1.0)])
+            p.radial(
+                (500, 500),
+                0,
+                (500, 500),
+                500,
+                &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+            )
         });
         let cg = Colrv1::parse(&pb.finalize(&[(7, root)]), &cpal).unwrap();
         let img = render(&cg, &face, 7, 10.0);
@@ -1978,9 +2167,7 @@ mod tests {
         let face = full_frame_face();
         let cg = exponential_dag(16);
         // size 1 → tiny 8×8 frames, so the visit budget (not bytes) is the limit.
-        assert!(cg
-            .raster_glyph(0, &face, 0.0, 0.0, 1.0, [0.0; 3])
-            .is_none());
+        assert!(cg.raster_glyph(0, &face, 0.0, 0.0, 1.0, [0.0; 3]).is_none());
     }
 
     /// A tiny pixel budget fails controlled (None) rather than panicking/allocating.

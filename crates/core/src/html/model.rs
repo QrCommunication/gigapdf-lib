@@ -258,7 +258,11 @@ fn list_item(
         }));
         blocks.insert(0, para);
     }
-    ListItem { blocks, level, label: None }
+    ListItem {
+        blocks,
+        level,
+        label: None,
+    }
 }
 
 /// Build a [`Table`] from a `table`: every `tr` (anywhere under it) becomes a

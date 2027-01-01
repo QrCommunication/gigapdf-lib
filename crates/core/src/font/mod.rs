@@ -15,18 +15,18 @@ pub mod embed;
 pub mod encoding;
 pub mod glyphless;
 pub mod google;
-pub mod shape;
 pub mod script;
 pub(crate) mod sfnt_names;
+pub mod shape;
 pub mod truetype;
 pub mod type1;
 
-pub(crate) mod eot;
 mod brotli;
 mod brotli_dict;
 mod brotli_tables;
 #[cfg(test)]
 mod brotli_test_vectors;
+pub(crate) mod eot;
 pub mod webfont;
 
 /// A glyph outline source: an embedded TrueType (`/FontFile2`) or CFF

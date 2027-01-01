@@ -12,7 +12,10 @@ use gigapdf_core::Document;
 /// A form XObject object body: `inner` is the dictionary's entries (without
 /// `/Length` and the closing `>>`), `body` the content stream.
 fn form_object(inner: &str, body: &str) -> String {
-    format!("<< {inner} /Length {} >>\nstream\n{body}\nendstream", body.len())
+    format!(
+        "<< {inner} /Length {} >>\nstream\n{body}\nendstream",
+        body.len()
+    )
 }
 
 fn pdf_with_annot(annot: &str, appearance: Option<&str>, extra: &[&str]) -> Vec<u8> {
@@ -90,7 +93,10 @@ fn widget_appearance_text_is_extracted_at_its_rect() {
         .iter()
         .find(|e| e.text.contains("PageBody"))
         .expect("page content run");
-    assert!(!body.from_annotation, "page content is not an annotation run");
+    assert!(
+        !body.from_annotation,
+        "page content is not an annotation run"
+    );
     // The form's BBox is fitted into the annotation's /Rect: the run drawn at
     // form-space (0, 10) lands at page-space x 100, with its baseline at y 110
     // (the reported `y` is the run box bottom, a couple of points lower).
@@ -129,7 +135,10 @@ fn appearance_state_selects_the_drawn_variant() {
          /AP << /N << /Off 8 0 R /On 7 0 R >> >> >>",
         Some(&form_object(FORM_INNER, FORM_BODY)),
         // Object 8 — the unselected `/Off` state, which must stay unpainted.
-        &[&form_object(FORM_INNER, "BT /F1 10 Tf 0 10 Td (OffState) Tj ET")],
+        &[&form_object(
+            FORM_INNER,
+            "BT /F1 10 Tf 0 10 Td (OffState) Tj ET",
+        )],
     );
     let doc = Document::open(&pdf).expect("opens");
     let texts: Vec<String> = doc

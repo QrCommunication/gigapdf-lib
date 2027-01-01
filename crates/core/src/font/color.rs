@@ -777,10 +777,7 @@ impl Colrv1 {
     /// multi-layer alpha blend, and the linear-light, premultiplied-alpha colour
     /// calculations required by OpenType, which native PDF output cannot represent.
     pub(crate) fn needs_raster(&self, base_gid: u16) -> bool {
-        let Ok(idx) = self
-            .base_paints
-            .binary_search_by_key(&base_gid, |p| p.0)
-        else {
+        let Ok(idx) = self.base_paints.binary_search_by_key(&base_gid, |p| p.0) else {
             return false;
         };
         let mut budget = 4096usize;
@@ -872,10 +869,22 @@ impl Colrv1 {
                     return true;
                 }
                 match self.leaf_layer(off, Affine::identity(), Some(0), BlendName::Normal) {
-                    Some(Colrv1Layer { fill: PaintFill::Linear { stops, .. }, .. }) => {
-                        gradient_stops_require_raster(&stops)
-                    }
-                    Some(Colrv1Layer { fill: PaintFill::Radial { c0, r0, c1, r1, stops, .. }, .. }) => {
+                    Some(Colrv1Layer {
+                        fill: PaintFill::Linear { stops, .. },
+                        ..
+                    }) => gradient_stops_require_raster(&stops),
+                    Some(Colrv1Layer {
+                        fill:
+                            PaintFill::Radial {
+                                c0,
+                                r0,
+                                c1,
+                                r1,
+                                stops,
+                                ..
+                            },
+                        ..
+                    }) => {
                         let dx = c1.0 - c0.0;
                         let dy = c1.1 - c0.1;
                         r0 != 0.0
@@ -2206,10 +2215,7 @@ mod tests {
         h
     }
 
-    fn append_clip_list(
-        colr: &mut Vec<u8>,
-        clips: &[(u16, u16, [i16; 4], Option<u32>)],
-    ) {
+    fn append_clip_list(colr: &mut Vec<u8>, clips: &[(u16, u16, [i16; 4], Option<u32>)]) {
         let list = colr.len();
         colr[22..26].copy_from_slice(&(list as u32).to_be_bytes());
         colr.push(1);
@@ -2708,7 +2714,9 @@ mod tests {
             out
         };
         for mode in 0..=27 {
-            for (source_bounded, backdrop_bounded) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (source_bounded, backdrop_bounded) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
                 let source = paint(source_bounded);
                 let backdrop = paint(backdrop_bounded);
                 let mut colr = vec![0; 4];
@@ -2815,7 +2823,11 @@ mod tests {
             &mut walk_budget,
         );
         assert_eq!(walk_budget, 0);
-        assert_eq!(layers.len(), 2, "root + list + two leaves consume the budget");
+        assert_eq!(
+            layers.len(),
+            2,
+            "root + list + two leaves consume the budget"
+        );
     }
 
     #[test]
@@ -2830,7 +2842,10 @@ mod tests {
         colr.extend_from_slice(&[2, 0, 0, 0x40, 0]);
         let mut cg = composite_detection_graph(colr, vec![(2, 4)]);
         cg.layer_list_off = 10;
-        assert!(cg.needs_raster(2), "blend backdrop must exclude earlier siblings");
+        assert!(
+            cg.needs_raster(2),
+            "blend backdrop must exclude earlier siblings"
+        );
     }
 
     #[test]
@@ -2871,9 +2886,23 @@ mod tests {
         };
         assert!(!gradient_stops_require_raster(&[]));
         assert!(gradient_stops_require_raster(&[stop(0.0)]));
-        assert!(gradient_stops_require_raster(&[stop(0.0), stop(1.2), stop(1.0)]));
-        assert!(gradient_stops_require_raster(&[stop(0.0), stop(0.8), stop(0.4), stop(1.0)]));
-        assert!(gradient_stops_require_raster(&[stop(0.0), stop(0.4), stop(0.8), stop(1.0)]));
+        assert!(gradient_stops_require_raster(&[
+            stop(0.0),
+            stop(1.2),
+            stop(1.0)
+        ]));
+        assert!(gradient_stops_require_raster(&[
+            stop(0.0),
+            stop(0.8),
+            stop(0.4),
+            stop(1.0)
+        ]));
+        assert!(gradient_stops_require_raster(&[
+            stop(0.0),
+            stop(0.4),
+            stop(0.8),
+            stop(1.0)
+        ]));
     }
 
     #[test]
@@ -2964,7 +2993,11 @@ mod tests {
         let data = [0, 0, 0xFF, 0xFF, 0];
         let map = parse_delta_set_index_map(&data, 0);
         assert_eq!(map, vec![(0, 0)]);
-        assert_eq!(map.capacity(), 1, "declared mapCount must not drive allocation");
+        assert_eq!(
+            map.capacity(),
+            1,
+            "declared mapCount must not drive allocation"
+        );
     }
 
     #[test]

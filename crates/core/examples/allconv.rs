@@ -15,7 +15,9 @@ const ALL: &[&str] = &["txt", "xlsx", "ods", "rtf", "html", "md", "csv", "docx"]
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let input = args.next().expect("usage: allconv <in.pdf> <out-dir> [format…]");
+    let input = args
+        .next()
+        .expect("usage: allconv <in.pdf> <out-dir> [format…]");
     let out_dir = args.next().expect("output directory");
     let formats: Vec<String> = args.collect();
     let formats: Vec<&str> = if formats.is_empty() {
@@ -55,10 +57,7 @@ fn main() {
             other => panic!("unknown format {other}"),
         }
         .expect("write output");
-        timings.push(format!(
-            "{format}={}ms",
-            started.elapsed().as_millis()
-        ));
+        timings.push(format!("{format}={}ms", started.elapsed().as_millis()));
     }
     println!(
         "{} pages -> {base}.* ({})",

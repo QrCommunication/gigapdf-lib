@@ -258,8 +258,14 @@ mod tests {
         boundary.extend(std::iter::repeat_n(4095u16, 16));
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("full-table boundary", encode_codes(&boundary, true)),
-            ("always the next code", encode_codes(&(258..700).collect::<Vec<_>>(), true)),
-            ("always the next code, no early change", encode_codes(&(258..700).collect::<Vec<_>>(), false)),
+            (
+                "always the next code",
+                encode_codes(&(258..700).collect::<Vec<_>>(), true),
+            ),
+            (
+                "always the next code, no early change",
+                encode_codes(&(258..700).collect::<Vec<_>>(), false),
+            ),
             ("out-of-range code", encode_codes(&[0, 4000, 4001], true)),
             ("empty", Vec::new()),
             ("garbage", vec![0xFF; 64]),

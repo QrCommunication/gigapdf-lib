@@ -8,7 +8,9 @@ use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let input = args.next().expect("usage: html2pdf <in.html> <out.pdf> [w] [h] [margin]");
+    let input = args
+        .next()
+        .expect("usage: html2pdf <in.html> <out.pdf> [w] [h] [margin]");
     let output = args.next().expect("output path");
     let w: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(595.2756);
     let h: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(841.8898);
@@ -20,5 +22,11 @@ fn main() {
     let started = Instant::now();
     let pdf = render_with(&html, &[], &opts);
     std::fs::write(&output, &pdf).expect("write output");
-    println!("{} -> {} ({} bytes, {:?})", input, output, pdf.len(), started.elapsed());
+    println!(
+        "{} -> {} ({} bytes, {:?})",
+        input,
+        output,
+        pdf.len(),
+        started.elapsed()
+    );
 }

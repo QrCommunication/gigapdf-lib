@@ -3694,7 +3694,12 @@ pub fn xlsx_to_model(zip: &BTreeMap<String, Vec<u8>>) -> Document {
                     // anchor box (scaled + centred, like the PPTX path).
                     XlsxDrawing::Chart(chart) => fit_chart_blocks(
                         chart.blocks,
-                        Some(model::Rect::new(chart.x, chart.y, chart.width, chart.height)),
+                        Some(model::Rect::new(
+                            chart.x,
+                            chart.y,
+                            chart.width,
+                            chart.height,
+                        )),
                     ),
                 }),
         );
@@ -4072,7 +4077,9 @@ fn defined_name(
     key_lower: &str,
 ) -> Option<String> {
     if let Some(sheet_name) = sheet {
-        let idx = names.iter().position(|n| n.eq_ignore_ascii_case(sheet_name))?;
+        let idx = names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(sheet_name))?;
         if let Some(f) = defined_names.local.get(&(idx, key_lower.to_string())) {
             return Some(f.clone());
         }
@@ -6150,11 +6157,7 @@ enum PptxGeom {
     /// `straightConnector1`, …); lowered by [`pptx_preset_segments`].
     Preset(String),
     /// A single or double arrow with literal `a:avLst` adjustments (defaults 50000).
-    Arrow {
-        name: String,
-        adj1: f64,
-        adj2: f64,
-    },
+    Arrow { name: String, adj1: f64, adj2: f64 },
     /// A rounded rectangle with its literal `adj` radius (default 16667).
     RoundedRect { adj: f64 },
     /// A partially rounded rectangle with its preset-specific adjustments.
@@ -6192,14 +6195,12 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
     match name {
         "roundRect" => PptxGeom::RoundedRect { adj },
         "plaque" => PptxGeom::Plaque { adj },
-        "round1Rect" | "round2SameRect" | "round2DiagRect" => {
-            PptxGeom::PartialRoundedRect {
-                name: name.to_string(),
-                adj,
-                adj1,
-                adj2,
-            }
-        }
+        "round1Rect" | "round2SameRect" | "round2DiagRect" => PptxGeom::PartialRoundedRect {
+            name: name.to_string(),
+            adj,
+            adj1,
+            adj2,
+        },
         "snip1Rect" | "snip2SameRect" | "snip2DiagRect" | "snipRoundRect" => {
             PptxGeom::SnippedRect {
                 name: name.to_string(),
@@ -6209,24 +6210,23 @@ fn pptx_preset_geom(name: &str, adj1: f64, adj2: f64, adj: f64) -> PptxGeom {
             }
         }
         "bevel" => PptxGeom::Bevel { adj },
-        "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "diagStripe" | "hexagon" | "octagon"
-        | "pentagon" | "star4" | "star5" | "star6" | "star7" | "star8" | "mathPlus" | "mathMinus"
-        | "mathMultiply" => {
-            PptxGeom::AdjustablePolygon {
+        "parallelogram" | "trapezoid" | "homePlate" | "chevron" | "diagStripe" | "hexagon"
+        | "octagon" | "pentagon" | "star4" | "star5" | "star6" | "star7" | "star8" | "mathPlus"
+        | "mathMinus" | "mathMultiply" => PptxGeom::AdjustablePolygon {
+            name: name.to_string(),
+            adj: if matches!(name, "mathPlus" | "mathMinus" | "mathMultiply") {
+                adj1
+            } else {
+                adj
+            },
+        },
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow" | "upDownArrow" => {
+            PptxGeom::Arrow {
                 name: name.to_string(),
-                adj: if matches!(name, "mathPlus" | "mathMinus" | "mathMultiply") {
-                    adj1
-                } else {
-                    adj
-                },
+                adj1,
+                adj2,
             }
         }
-        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
-        | "upDownArrow" => PptxGeom::Arrow {
-            name: name.to_string(),
-            adj1,
-            adj2,
-        },
         _ => PptxGeom::Preset(name.to_string()),
     }
 }
@@ -6676,12 +6676,18 @@ fn pptx_geom_segments(geom: &PptxGeom, w_pt: f64, h_pt: f64) -> Vec<PathSeg> {
                 .unwrap_or_else(|| pptx_rect_segments(w_pt, h_pt))
         }
         PptxGeom::RoundedRect { adj } => pptx_rounded_rect_segments(w_pt, h_pt, *adj),
-        PptxGeom::PartialRoundedRect { name, adj, adj1, adj2 } => {
-            pptx_partial_rounded_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
-        }
-        PptxGeom::SnippedRect { name, adj, adj1, adj2 } => {
-            pptx_snipped_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2)
-        }
+        PptxGeom::PartialRoundedRect {
+            name,
+            adj,
+            adj1,
+            adj2,
+        } => pptx_partial_rounded_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2),
+        PptxGeom::SnippedRect {
+            name,
+            adj,
+            adj1,
+            adj2,
+        } => pptx_snipped_rect_segments(name, w_pt, h_pt, *adj, *adj1, *adj2),
         PptxGeom::Plaque { adj } => pptx_plaque_segments(w_pt, h_pt, *adj),
         // A bevel's single-path silhouette is its outer rectangle; the banded
         // surfaces are only emitted by the text-less shape paths (model + direct
@@ -7341,8 +7347,7 @@ fn pptx_preset_segments(prst: &str, w: f64, h: f64) -> Vec<PathSeg> {
             PathSeg::Line(4.0 * w / 5.0, h),
             PathSeg::Close,
         ],
-        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow"
-        | "upDownArrow" => {
+        "rightArrow" | "leftArrow" | "upArrow" | "downArrow" | "leftRightArrow" | "upDownArrow" => {
             pptx_arrow_segments(prst, w, h).unwrap_or_else(|| pptx_rect_segments(w, h))
         }
         // Rectangles and everything else: the bounding box rectangle.
@@ -7368,14 +7373,8 @@ fn pptx_arrow_segments_adjusted(
     let a1 = adj1.clamp(0.0, 100_000.0);
     let a2 = adj2.clamp(0.0, 100_000.0);
     let head = w.min(h) * a2 / 100_000.0;
-    let (x1, x2) = (
-        w / 2.0 - w * a1 / 200_000.0,
-        w / 2.0 + w * a1 / 200_000.0,
-    );
-    let (y1, y2) = (
-        h / 2.0 - h * a1 / 200_000.0,
-        h / 2.0 + h * a1 / 200_000.0,
-    );
+    let (x1, x2) = (w / 2.0 - w * a1 / 200_000.0, w / 2.0 + w * a1 / 200_000.0);
+    let (y1, y2) = (h / 2.0 - h * a1 / 200_000.0, h / 2.0 + h * a1 / 200_000.0);
     let points: Vec<(f64, f64)> = match prst {
         "rightArrow" => {
             let head = head.min(w);
@@ -7898,11 +7897,13 @@ fn pptx_group_paras_to_blocks(paras: Vec<PptxPara>) -> Vec<Block> {
                     label: None,
                 };
                 let extend = cur.as_ref().is_some_and(|open| {
-                    open.ordered == ordered
-                        && (start_at.is_none() || start_at == open.start_at)
+                    open.ordered == ordered && (start_at.is_none() || start_at == open.start_at)
                 });
                 if extend {
-                    cur.as_mut().expect("open list just matched").items.push(item);
+                    cur.as_mut()
+                        .expect("open list just matched")
+                        .items
+                        .push(item);
                 } else {
                     flush(&mut out, &mut cur);
                     cur = Some(PptxOpenList {
@@ -8179,10 +8180,10 @@ fn pptx_shape_or_textbox(
                             stroke: style.stroke,
                             stroke_width: style.stroke_width,
                             dash: style.dash,
-            dash_phase: None,
-            line_cap: None,
-            line_join: None,
-            miter_limit: None,
+                            dash_phase: None,
+                            line_cap: None,
+                            line_join: None,
+                            miter_limit: None,
                             fill_alpha: style.fill_alpha,
                             stroke_alpha: style.stroke_alpha,
                             fill_gradient: style.fill_gradient,
@@ -9063,9 +9064,7 @@ impl PptxPlaceholderGeom {
             ),
             (
                 1_u8,
-                key.ty
-                    .as_ref()
-                    .and_then(|ty| self.bullets_by_type.get(ty)),
+                key.ty.as_ref().and_then(|ty| self.bullets_by_type.get(ty)),
             ),
         ] {
             if let Some((priority, bullet)) = levels.and_then(|levels| levels.get(&level)) {
@@ -12093,9 +12092,7 @@ fn pptx_embedded_fonts(zip: &BTreeMap<String, Vec<u8>>) -> Vec<ProvidedFont> {
                 "font" if in_embedded_font => {
                     family = attr(&attrs, "typeface").map(str::to_string);
                 }
-                slot @ ("regular" | "bold" | "italic" | "boldItalic")
-                    if in_embedded_font =>
-                {
+                slot @ ("regular" | "bold" | "italic" | "boldItalic") if in_embedded_font => {
                     let (Some(family), Some(rel_id)) = (
                         family.as_ref(),
                         attr(&attrs, "id").or_else(|| attr(&attrs, "rid")),
@@ -13148,8 +13145,8 @@ impl RunStyle {
         // Word's categorical superscript/subscript runs shrink like Word paints
         // them (~65% of the base size). A PPTX `baseline` offset is only a
         // displacement and keeps the authored font size.
-        let sup_sub = !matches!(self.vertical_align, model::VAlign::Baseline)
-            && self.baseline_pct.is_none();
+        let sup_sub =
+            !matches!(self.vertical_align, model::VAlign::Baseline) && self.baseline_pct.is_none();
         match (self.size_half_pt, sup_sub) {
             (Some(half), false) => css.push_str(&format!("font-size:{}pt;", half / 2.0)),
             (Some(half), true) => {
@@ -16662,9 +16659,10 @@ fn xlsx_sheet_has_cells(xml: &str) -> bool {
 /// cell prose must not create a tail of empty print blocks.
 fn xlsx_text_overflow_canvas(zip: &BTreeMap<String, Vec<u8>>, content_w: f64) -> Option<f64> {
     let mut sizes: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    for (_, raw) in zip.iter().filter(|(name, _)| {
-        name.starts_with("xl/drawings/drawing") && name.ends_with(".xml")
-    }) {
+    for (_, raw) in zip
+        .iter()
+        .filter(|(name, _)| name.starts_with("xl/drawings/drawing") && name.ends_with(".xml"))
+    {
         let xml = String::from_utf8_lossy(raw);
         let mut x = Xml::new(&xml);
         let mut in_absolute = false;
@@ -16878,8 +16876,8 @@ fn xlsx_band_has_content(
                 continue;
             }
             let x = widths[..col.min(widths.len())].iter().sum::<f64>();
-            let right = (x + SHEET_CELL_PADDING + xlsx_no_wrap_text_width(cell, text))
-                .min(text_limit);
+            let right =
+                (x + SHEET_CELL_PADDING + xlsx_no_wrap_text_width(cell, text)).min(text_limit);
             if x < block_right && right > block_x {
                 return true;
             }
@@ -17003,9 +17001,7 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
         // columns as fit the content width, then the next block on a fresh page
         // (top to bottom, then right — the order a spreadsheet application
         // prints). Without it the layout squeezed every column into the page.
-        let widths = xlsx_column_widths_with_content(
-            xml, &drawings, &shared, &styles, text_canvas,
-        );
+        let widths = xlsx_column_widths_with_content(xml, &drawings, &shared, &styles, text_canvas);
         let blocks = xlsx_column_blocks(&widths, content_w);
         let vertical = if blocks.len() > 1 {
             let sheet = xlsx_sheet_model(
@@ -17026,15 +17022,7 @@ fn xlsx_body_html(zip: &BTreeMap<String, Vec<u8>>) -> String {
             let bands = vertical.as_ref().filter(|_| bi > 0);
             if let Some((sheet, bands)) = bands.filter(|(_, bands)| bands.len() > 1) {
                 for &band in bands {
-                    if xlsx_band_has_content(
-                        band,
-                        c0,
-                        c1,
-                        sheet,
-                        &widths,
-                        &drawings,
-                        text_canvas,
-                    ) {
+                    if xlsx_band_has_content(band, c0, c1, sheet, &widths, &drawings, text_canvas) {
                         tiles.push((bi, c0, c1, Some(band)));
                     }
                 }
@@ -17157,14 +17145,9 @@ fn xlsx_sheet_table_with_images(
         .iter()
         .enumerate()
         .flat_map(|(r, row)| {
-            row.cells
-                .iter()
-                .enumerate()
-                .filter_map(move |(c, cell)| {
-                    cell.formula
-                        .as_ref()
-                        .map(|_| ((r, c), cell.value.clone()))
-                })
+            row.cells.iter().enumerate().filter_map(move |(c, cell)| {
+                cell.formula.as_ref().map(|_| ((r, c), cell.value.clone()))
+            })
         })
         .collect();
 
@@ -17216,12 +17199,9 @@ fn xlsx_sheet_table_with_images(
                      row_style: &str,
                      row_cells: &mut Vec<(usize, String, Option<String>, String)>,
                      out: &mut String| {
-        for drawing in drawings
-            .iter()
-            .filter(|d| {
-                d.absolute_rect().is_none() && d.row() == row && d.col() >= c0 && d.col() < c1
-            })
-        {
+        for drawing in drawings.iter().filter(|d| {
+            d.absolute_rect().is_none() && d.row() == row && d.col() >= c0 && d.col() < c1
+        }) {
             if !row_cells.iter().any(|(col, _, _, _)| *col == drawing.col()) {
                 row_cells.push((
                     drawing.col(),
@@ -17279,9 +17259,8 @@ fn xlsx_sheet_table_with_images(
                         .map(|n| n.saturating_sub(1))
                         .unwrap_or(next_auto_row);
                     next_auto_row = row_idx + 1;
-                    row_open = band.is_none_or(|band| {
-                        row_idx >= band.first_row && row_idx < band.end_row
-                    });
+                    row_open =
+                        band.is_none_or(|band| row_idx >= band.first_row && row_idx < band.end_row);
                     // `@ht` is the row height in points. Undeclared RTL rows use
                     // their content height so mixed-script fallback faces are not
                     // clipped by the Latin/default row metric.
@@ -17388,9 +17367,7 @@ fn xlsx_sheet_table_with_images(
         .iter()
         .map(|d| d.row())
         .filter(|row| !rendered_rows.contains(row))
-        .filter(|row| {
-            band.is_none_or(|band| *row >= band.first_row && *row < band.end_row)
-        })
+        .filter(|row| band.is_none_or(|band| *row >= band.first_row && *row < band.end_row))
         .collect();
     let default_row_style = format!("height:{}pt", fmt_pt(XLSX_DEFAULT_ROW_H));
     for row in image_rows {
@@ -17428,11 +17405,8 @@ fn xlsx_drawing_html(
 ) -> String {
     let mut out = String::new();
     for drawing in drawings.iter().filter(|d| {
-        d.row() == row
-            && d.col() == col
-            && (include_absolute || d.absolute_rect().is_none())
-    })
-    {
+        d.row() == row && d.col() == col && (include_absolute || d.absolute_rect().is_none())
+    }) {
         match drawing {
             XlsxDrawing::Image(drawing) => {
                 let Some(resource) = resources.get(&drawing.image.resource) else {
@@ -17492,11 +17466,7 @@ fn xlsx_absolute_drawings_html(
         let Some((x, y, w, h)) = drawing.absolute_rect() else {
             continue;
         };
-        if x + w <= block_x
-            || x >= block_x + block_w
-            || y + h <= band_top
-            || y >= band_bottom
-        {
+        if x + w <= block_x || x >= block_x + block_w || y + h <= band_top || y >= band_bottom {
             continue;
         }
         let inner = xlsx_drawing_html(
@@ -17553,18 +17523,12 @@ fn xlsx_merge_overlay_html(
         {
             continue;
         }
-        let Some(cell) = sheet
-            .rows
-            .get(row)
-            .and_then(|cells| cells.cells.get(col))
-        else {
+        let Some(cell) = sheet.rows.get(row).and_then(|cells| cells.cells.get(col)) else {
             continue;
         };
         let text = match &cell.value {
             model::CellValue::Text(text) => text.clone(),
-            model::CellValue::Bool(value) => {
-                if *value { "TRUE" } else { "FALSE" }.to_string()
-            }
+            model::CellValue::Bool(value) => if *value { "TRUE" } else { "FALSE" }.to_string(),
             model::CellValue::Number(number) => cell
                 .number_format
                 .as_deref()
@@ -19508,15 +19472,13 @@ fn pptx_shape(
                     } else {
                         None
                     };
-                    if let Some(para) =
-                        pptx_content_paragraph_data(
-                            x,
-                            theme,
-                            font_scale,
-                            Some(&shape_list_style),
-                            inheritance,
-                        )
-                    {
+                    if let Some(para) = pptx_content_paragraph_data(
+                        x,
+                        theme,
+                        font_scale,
+                        Some(&shape_list_style),
+                        inheritance,
+                    ) {
                         pending_paras.push(para);
                     }
                 }
@@ -19643,9 +19605,7 @@ fn pptx_shape(
         };
         out.push_str(&format!(
             "<div style=\"{}{}\">{}</div>",
-            positioned,
-            paint,
-            body
+            positioned, paint, body
         ));
     } else if !paint.is_empty() {
         out.push_str(&format!("<div style=\"{paint}\">{body}</div>"));
@@ -19972,10 +19932,16 @@ fn pptx_html_paragraph_css(para: &PptxHtmlPara, bulleted: bool) -> String {
         css.push_str(&format!("text-indent:{}pt;", fmt_pt(first_line)));
     }
     if para.style.space_before_pt != 0.0 {
-        css.push_str(&format!("margin-top:{}pt;", fmt_pt(para.style.space_before_pt)));
+        css.push_str(&format!(
+            "margin-top:{}pt;",
+            fmt_pt(para.style.space_before_pt)
+        ));
     }
     if para.style.space_after_pt != 0.0 {
-        css.push_str(&format!("margin-bottom:{}pt;", fmt_pt(para.style.space_after_pt)));
+        css.push_str(&format!(
+            "margin-bottom:{}pt;",
+            fmt_pt(para.style.space_after_pt)
+        ));
     }
     match para.style.line_height {
         MLineHeight::Normal => {}
@@ -20025,12 +19991,9 @@ fn flush_pptx_html_paras(paras: &mut Vec<PptxHtmlPara>, out: &mut String) {
         };
         let mut end = i + 1;
         while end < paras.len()
-            && classify(paras[end].bullet).is_some_and(
-                |(next_ordered, _, next_start)| {
-                    next_ordered == ordered
-                        && (next_start.is_none() || next_start == start_at)
-                },
-            )
+            && classify(paras[end].bullet).is_some_and(|(next_ordered, _, next_start)| {
+                next_ordered == ordered && (next_start.is_none() || next_start == start_at)
+            })
         {
             end += 1;
         }
@@ -20221,9 +20184,7 @@ fn pptx_content_paragraph_data(
     let bullet = ppr
         .bullet
         .or_else(|| local_style.and_then(|style| style.bullet(ppr.level)))
-        .or_else(|| {
-            inheritance.and_then(|(key, inherit)| inherit.bullet(key, ppr.level))
-        });
+        .or_else(|| inheritance.and_then(|(key, inherit)| inherit.bullet(key, ppr.level)));
     Some(PptxHtmlPara {
         html: para.trim().to_string(),
         bullet,
@@ -23200,7 +23161,14 @@ fn odt_frame(
                         }
                     }
                     "table" if !sc => {
-                        odf_table(x, zip, styles, &BTreeMap::new(), &BTreeMap::new(), &mut body);
+                        odf_table(
+                            x,
+                            zip,
+                            styles,
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            &mut body,
+                        );
                     }
                     _ => {}
                 }
@@ -23873,9 +23841,7 @@ fn ods_table(
                     let row_css = attr(&attrs, "style-name")
                         .and_then(|s| row_heights.get(s))
                         .map(|h| format!("height:{}pt", fmt_pt(*h)))
-                        .unwrap_or_else(|| {
-                            format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H))
-                        });
+                        .unwrap_or_else(|| format!("height:{}pt", fmt_pt(SHEET_DEFAULT_ROW_H)));
                     let row_default = attr(&attrs, "default-cell-style-name");
                     let row = ods_row(x, cell_styles, &col_defaults, row_default, zip);
                     // Skip emitting many identical *empty* trailing rows.
@@ -25219,7 +25185,9 @@ mod tests {
     #[test]
     fn tmp_ddd_html_stats() {
         let path = std::env::var("GIGAPDF_SRC_PDF").unwrap_or_default();
-        if path.is_empty() { return; }
+        if path.is_empty() {
+            return;
+        }
         let bytes = std::fs::read(&path).unwrap();
         let src = crate::Document::open(&bytes).unwrap();
         let docx = src.to_docx();
@@ -25253,7 +25221,11 @@ mod tests {
         </w:body></w:document>"##;
         let parts = docx_html_parts(&read_zip(&build_docx(document, None, &[])));
         let html = parts.body;
-        assert_eq!(html.matches("<p").count(), 1, "only the text paragraph: {html}");
+        assert_eq!(
+            html.matches("<p").count(),
+            1,
+            "only the text paragraph: {html}"
+        );
         assert!(html.contains("Real text"), "text kept: {html}");
     }
 
@@ -25283,7 +25255,8 @@ mod tests {
         );
         z.add_stored(
             "word/footer2.xml",
-            r#"<w:ftr xmlns:w="x"><w:p><w:r><w:t>SECONDFOOTER</w:t></w:r></w:p></w:ftr>"#.as_bytes(),
+            r#"<w:ftr xmlns:w="x"><w:p><w:r><w:t>SECONDFOOTER</w:t></w:r></w:p></w:ftr>"#
+                .as_bytes(),
         );
         let parts = docx_html_parts(&read_zip(&z.finish()));
         let footer = parts.footer.expect("a running footer");
@@ -25296,15 +25269,6 @@ mod tests {
             "no other footer part is stacked on it: {footer}"
         );
     }
-
-
-
-
-
-
-
-
-
 
     fn build_docx(
         document_xml: &str,
@@ -31018,7 +30982,9 @@ mod tests {
     fn parse_odf_pt_rejects_non_finite_values() {
         assert_eq!(parse_odf_pt("12pt"), Some(12.0));
         assert_eq!(parse_odf_pt("1in"), Some(72.0));
-        for value in ["NaNpt", "infcm", "-infmm", "NaNin", "infpx", "NaN", "1e308cm"] {
+        for value in [
+            "NaNpt", "infcm", "-infmm", "NaNin", "infpx", "NaN", "1e308cm",
+        ] {
             assert_eq!(parse_odf_pt(value), None, "{value}");
         }
     }
@@ -32821,9 +32787,16 @@ mod tests {
         let PathSeg::Move(x, y) = shape.segments[0] else {
             panic!("rounded rectangle starts with Move");
         };
-        assert!(x.abs() < 1e-9 && (y - radius).abs() < 1e-6, "start ({x},{y})");
+        assert!(
+            x.abs() < 1e-9 && (y - radius).abs() < 1e-6,
+            "start ({x},{y})"
+        );
         assert_eq!(
-            shape.segments.iter().filter(|seg| matches!(seg, PathSeg::Cubic(..))).count(),
+            shape
+                .segments
+                .iter()
+                .filter(|seg| matches!(seg, PathSeg::Cubic(..)))
+                .count(),
             4,
             "four rounded corners: {:?}",
             shape.segments
@@ -32844,8 +32817,14 @@ mod tests {
             panic!("expected Shape");
         };
         assert_eq!(shape.segments.len(), 9, "eight vertices plus close");
-        assert!(shape.segments.iter().all(|seg| !matches!(seg, PathSeg::Cubic(..))));
-        assert_ne!(shape.segments, pptx_rect_segments(4.0 * 28.3464567, 2.0 * 28.3464567));
+        assert!(shape
+            .segments
+            .iter()
+            .all(|seg| !matches!(seg, PathSeg::Cubic(..))));
+        assert_ne!(
+            shape.segments,
+            pptx_rect_segments(4.0 * 28.3464567, 2.0 * 28.3464567)
+        );
     }
 
     #[test]
@@ -34471,7 +34450,10 @@ mod tests {
         for b in &slide.shapes {
             let f = b.frame.expect("bevel band frame");
             assert!(
-                f.x.abs() < 1e-9 && f.y.abs() < 1e-9 && (f.w - 100.0).abs() < 1e-9 && (f.h - 80.0).abs() < 1e-9,
+                f.x.abs() < 1e-9
+                    && f.y.abs() < 1e-9
+                    && (f.w - 100.0).abs() < 1e-9
+                    && (f.h - 80.0).abs() < 1e-9,
                 "band frame: {f:?}"
             );
         }
@@ -34584,7 +34566,10 @@ mod tests {
         );
         assert!(body.contains("#FF8080"), "lightened band: {body}");
         assert!(body.contains("#800000"), "darkened band: {body}");
-        assert!(body.contains("#FF0000"), "inner surface keeps the fill: {body}");
+        assert!(
+            body.contains("#FF0000"),
+            "inner surface keeps the fill: {body}"
+        );
     }
 
     #[test]
@@ -34764,14 +34749,26 @@ mod tests {
         };
         assert_eq!(same.segments[0], PathSeg::Move(20.0, 0.0));
         assert!(same.segments.contains(&PathSeg::Line(10.0, 80.0)));
-        assert_eq!(same.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 4);
+        assert_eq!(
+            same.segments
+                .iter()
+                .filter(|s| matches!(s, PathSeg::Cubic(..)))
+                .count(),
+            4
+        );
         let BlockKind::Shape(diag) = &slide.shapes[2].kind else {
             panic!("expected round2DiagRect Shape");
         };
         assert_eq!(diag.segments[0], PathSeg::Move(20.0, 0.0));
         assert_eq!(diag.segments[1], PathSeg::Line(90.0, 0.0));
         assert!(diag.segments.contains(&PathSeg::Line(10.0, 80.0)));
-        assert_eq!(diag.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 4);
+        assert_eq!(
+            diag.segments
+                .iter()
+                .filter(|s| matches!(s, PathSeg::Cubic(..)))
+                .count(),
+            4
+        );
     }
 
     #[test]
@@ -34792,25 +34789,50 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FFFF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let BlockKind::Shape(one) = &slide.shapes[0].kind else { panic!("expected snip1Rect"); };
-        assert_eq!(one.segments, vec![
-            PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 20.0),
-            PathSeg::Line(100.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Close,
-        ]);
-        let BlockKind::Shape(same) = &slide.shapes[1].kind else { panic!("expected snip2SameRect"); };
+        let BlockKind::Shape(one) = &slide.shapes[0].kind else {
+            panic!("expected snip1Rect");
+        };
+        assert_eq!(
+            one.segments,
+            vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Line(100.0, 20.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        let BlockKind::Shape(same) = &slide.shapes[1].kind else {
+            panic!("expected snip2SameRect");
+        };
         assert_eq!(same.segments[0], PathSeg::Move(20.0, 0.0));
         assert_eq!(same.segments[1], PathSeg::Line(80.0, 0.0));
         assert!(same.segments.contains(&PathSeg::Line(10.0, 80.0)));
-        assert!(!same.segments.iter().any(|s| matches!(s, PathSeg::Cubic(..))));
-        let BlockKind::Shape(diag) = &slide.shapes[2].kind else { panic!("expected snip2DiagRect"); };
+        assert!(!same
+            .segments
+            .iter()
+            .any(|s| matches!(s, PathSeg::Cubic(..))));
+        let BlockKind::Shape(diag) = &slide.shapes[2].kind else {
+            panic!("expected snip2DiagRect");
+        };
         assert_eq!(diag.segments[0], PathSeg::Move(20.0, 0.0));
         assert_eq!(diag.segments[1], PathSeg::Line(90.0, 0.0));
         assert!(diag.segments.contains(&PathSeg::Line(80.0, 80.0)));
-        let BlockKind::Shape(mixed) = &slide.shapes[3].kind else { panic!("expected snipRoundRect"); };
+        let BlockKind::Shape(mixed) = &slide.shapes[3].kind else {
+            panic!("expected snipRoundRect");
+        };
         assert_eq!(mixed.segments[0], PathSeg::Move(20.0, 0.0));
         assert_eq!(mixed.segments[1], PathSeg::Line(90.0, 0.0));
         assert_eq!(mixed.segments[2], PathSeg::Line(100.0, 10.0));
-        assert_eq!(mixed.segments.iter().filter(|s| matches!(s, PathSeg::Cubic(..))).count(), 1);
+        assert_eq!(
+            mixed
+                .segments
+                .iter()
+                .filter(|s| matches!(s, PathSeg::Cubic(..)))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -34831,27 +34853,59 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FFFF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
-        assert_eq!(shapes[0], &vec![
-            PathSeg::Move(0.0, 80.0), PathSeg::Line(16.0, 0.0),
-            PathSeg::Line(100.0, 0.0), PathSeg::Line(84.0, 80.0), PathSeg::Close,
-        ]);
-        assert_eq!(shapes[1], &vec![
-            PathSeg::Move(0.0, 80.0), PathSeg::Line(16.0, 0.0),
-            PathSeg::Line(84.0, 0.0), PathSeg::Line(100.0, 80.0), PathSeg::Close,
-        ]);
-        assert_eq!(shapes[2], &vec![
-            PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 40.0),
-            PathSeg::Line(80.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Close,
-        ]);
-        assert_eq!(shapes[3], &vec![
-            PathSeg::Move(0.0, 0.0), PathSeg::Line(80.0, 0.0), PathSeg::Line(100.0, 40.0),
-            PathSeg::Line(80.0, 80.0), PathSeg::Line(0.0, 80.0), PathSeg::Line(20.0, 40.0),
-            PathSeg::Close,
-        ]);
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
+        assert_eq!(
+            shapes[0],
+            &vec![
+                PathSeg::Move(0.0, 80.0),
+                PathSeg::Line(16.0, 0.0),
+                PathSeg::Line(100.0, 0.0),
+                PathSeg::Line(84.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        assert_eq!(
+            shapes[1],
+            &vec![
+                PathSeg::Move(0.0, 80.0),
+                PathSeg::Line(16.0, 0.0),
+                PathSeg::Line(84.0, 0.0),
+                PathSeg::Line(100.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        assert_eq!(
+            shapes[2],
+            &vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(80.0, 80.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        assert_eq!(
+            shapes[3],
+            &vec![
+                PathSeg::Move(0.0, 0.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(80.0, 80.0),
+                PathSeg::Line(0.0, 80.0),
+                PathSeg::Line(20.0, 40.0),
+                PathSeg::Close,
+            ]
+        );
     }
 
     #[test]
@@ -34869,26 +34923,54 @@ mod tests {
                 <a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
-        assert_eq!(shapes[0], &vec![
-            PathSeg::Move(0.0, 40.0), PathSeg::Line(16.0, 0.0), PathSeg::Line(84.0, 0.0),
-            PathSeg::Line(100.0, 40.0), PathSeg::Line(84.0, 80.0), PathSeg::Line(16.0, 80.0),
-            PathSeg::Close,
-        ]);
-        assert_eq!(shapes[1], &vec![
-            PathSeg::Move(0.0, 20.0), PathSeg::Line(20.0, 0.0), PathSeg::Line(80.0, 0.0),
-            PathSeg::Line(100.0, 20.0), PathSeg::Line(100.0, 60.0), PathSeg::Line(80.0, 80.0),
-            PathSeg::Line(20.0, 80.0), PathSeg::Line(0.0, 60.0), PathSeg::Close,
-        ]);
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
+        assert_eq!(
+            shapes[0],
+            &vec![
+                PathSeg::Move(0.0, 40.0),
+                PathSeg::Line(16.0, 0.0),
+                PathSeg::Line(84.0, 0.0),
+                PathSeg::Line(100.0, 40.0),
+                PathSeg::Line(84.0, 80.0),
+                PathSeg::Line(16.0, 80.0),
+                PathSeg::Close,
+            ]
+        );
+        assert_eq!(
+            shapes[1],
+            &vec![
+                PathSeg::Move(0.0, 20.0),
+                PathSeg::Line(20.0, 0.0),
+                PathSeg::Line(80.0, 0.0),
+                PathSeg::Line(100.0, 20.0),
+                PathSeg::Line(100.0, 60.0),
+                PathSeg::Line(80.0, 80.0),
+                PathSeg::Line(20.0, 80.0),
+                PathSeg::Line(0.0, 60.0),
+                PathSeg::Close,
+            ]
+        );
         let y = 80.0 * 0.381_966_011_250_105_1;
-        assert_eq!(shapes[2], &vec![
-            PathSeg::Move(0.0, y), PathSeg::Line(50.0, 0.0), PathSeg::Line(100.0, y),
-            PathSeg::Line(100.0 * 0.809_016_994_374_947_5, 80.0),
-            PathSeg::Line(100.0 * 0.190_983_005_625_052_55, 80.0), PathSeg::Close,
-        ]);
+        assert_eq!(
+            shapes[2],
+            &vec![
+                PathSeg::Move(0.0, y),
+                PathSeg::Line(50.0, 0.0),
+                PathSeg::Line(100.0, y),
+                PathSeg::Line(100.0 * 0.809_016_994_374_947_5, 80.0),
+                PathSeg::Line(100.0 * 0.190_983_005_625_052_55, 80.0),
+                PathSeg::Close,
+            ]
+        );
     }
 
     #[test]
@@ -34903,10 +34985,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         for segments in &shapes {
             assert_eq!(segments.len(), 11, "ten star vertices plus close");
             assert_eq!(segments[2], PathSeg::Line(50.0, 0.0));
@@ -34938,10 +35026,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         for segments in &shapes {
             assert_eq!(segments.len(), 9, "eight star vertices plus close");
             assert_eq!(segments[0], PathSeg::Move(0.0, 50.0));
@@ -34973,10 +35067,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         for segments in &shapes {
             assert_eq!(segments.len(), 13, "twelve star vertices plus close");
             assert_eq!(segments[2], PathSeg::Line(50.0, 0.0));
@@ -35009,10 +35109,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         assert_eq!(shapes[0].len(), 13, "twelve plus-sign vertices plus close");
         assert_eq!(shapes[1].len(), 13, "twelve plus-sign vertices plus close");
         let assert_point = |segment: &PathSeg, expected_x: f64, expected_y: f64| {
@@ -35041,10 +35147,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         for segments in &shapes {
             assert_eq!(segments.len(), 5, "four minus-sign vertices plus close");
         }
@@ -35074,10 +35186,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         let assert_point = |segment: &PathSeg, expected_x: f64, expected_y: f64| {
             let (x, y) = match *segment {
                 PathSeg::Move(x, y) | PathSeg::Line(x, y) => (x, y),
@@ -35087,10 +35205,18 @@ mod tests {
             assert!((y - expected_y).abs() < 1e-9);
         };
         for segments in &shapes {
-            assert_eq!(segments.len(), 13, "twelve multiply-sign vertices plus close");
+            assert_eq!(
+                segments.len(),
+                13,
+                "twelve multiply-sign vertices plus close"
+            );
         }
         assert_point(&shapes[0][0], 15.701_924_253_246_208, 32.333_075_746_753_8);
-        assert_point(&shapes[0][1], 32.333_075_746_753_806, 15.701_924_253_246_203);
+        assert_point(
+            &shapes[0][1],
+            32.333_075_746_753_806,
+            15.701_924_253_246_203,
+        );
         assert_point(&shapes[0][2], 50.0, 33.368_848_506_492_39);
         assert_point(&shapes[1][0], 5.645_098_057_820_533, 42.389_901_942_179_48);
         assert_point(&shapes[1][1], 42.389_901_942_179_48, 5.645_098_057_820_53);
@@ -35109,10 +35235,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         let assert_point = |segment: &PathSeg, expected_x: f64, expected_y: f64| {
             let (x, y) = match *segment {
                 PathSeg::Move(x, y) | PathSeg::Line(x, y) => (x, y),
@@ -35125,9 +35257,17 @@ mod tests {
             assert_eq!(segments.len(), 15, "fourteen star vertices plus close");
             assert_eq!(segments[4], PathSeg::Line(50.0, 0.0));
         }
-        assert_point(&shapes[0][1], 15.398_820_088_640_406, 44.504_445_983_508_006);
+        assert_point(
+            &shapes[0][1],
+            15.398_820_088_640_406,
+            44.504_445_983_508_006,
+        );
         assert_point(&shapes[0][11], 50.0, 89.008_712_100_000_01);
-        assert_point(&shapes[1][1], 39.999_948_004_000_004, 50.263_867_080_000_004);
+        assert_point(
+            &shapes[1][1],
+            39.999_948_004_000_004,
+            50.263_867_080_000_004,
+        );
         assert_point(&shapes[1][11], 50.0, 63.126_000_000_000_005);
     }
 
@@ -35143,10 +35283,16 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         for segments in &shapes {
             assert_eq!(segments.len(), 17, "sixteen star vertices plus close");
             assert_eq!(segments[0], PathSeg::Move(0.0, 50.0));
@@ -35155,7 +35301,9 @@ mod tests {
             assert_eq!(segments[12], PathSeg::Line(50.0, 100.0));
         }
         let assert_point = |segment: &PathSeg, expected_x: f64, expected_y: f64| {
-            let PathSeg::Line(x, y) = *segment else { panic!("expected inner vertex"); };
+            let PathSeg::Line(x, y) = *segment else {
+                panic!("expected inner vertex");
+            };
             assert!((x - expected_x).abs() < 1e-9);
             assert!((y - expected_y).abs() < 1e-9);
         };
@@ -35175,17 +35323,26 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         const K: f64 = 0.552_284_749_830_793_4;
         for (index, radius) in [16.667, 25.0].into_iter().enumerate() {
             let segments = shapes[index];
             let k = radius * K;
             assert_eq!(segments.len(), 9, "four concave arcs, four sides and close");
             assert_eq!(segments[0], PathSeg::Move(0.0, radius));
-            assert_eq!(segments[1], PathSeg::Cubic(k, radius, radius, k, radius, 0.0));
+            assert_eq!(
+                segments[1],
+                PathSeg::Cubic(k, radius, radius, k, radius, 0.0)
+            );
             assert_eq!(segments[2], PathSeg::Line(100.0 - radius, 0.0));
             assert_eq!(segments[8], PathSeg::Close);
         }
@@ -35203,18 +35360,27 @@ mod tests {
                 <a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr><p:txBody><a:p/></p:txBody></p:sp>
             </p:spTree></p:cSld></p:sld>"#,
         );
-        let shapes: Vec<&Vec<PathSeg>> = slide.shapes.iter().map(|b| {
-            let BlockKind::Shape(shape) = &b.kind else { panic!("expected Shape"); };
-            &shape.segments
-        }).collect();
+        let shapes: Vec<&Vec<PathSeg>> = slide
+            .shapes
+            .iter()
+            .map(|b| {
+                let BlockKind::Shape(shape) = &b.kind else {
+                    panic!("expected Shape");
+                };
+                &shape.segments
+            })
+            .collect();
         for (index, offset) in [50.0, 25.0].into_iter().enumerate() {
-            assert_eq!(shapes[index], &vec![
-                PathSeg::Move(0.0, offset),
-                PathSeg::Line(offset, 0.0),
-                PathSeg::Line(100.0, 0.0),
-                PathSeg::Line(0.0, 100.0),
-                PathSeg::Close,
-            ]);
+            assert_eq!(
+                shapes[index],
+                &vec![
+                    PathSeg::Move(0.0, offset),
+                    PathSeg::Line(offset, 0.0),
+                    PathSeg::Line(100.0, 0.0),
+                    PathSeg::Line(0.0, 100.0),
+                    PathSeg::Close,
+                ]
+            );
         }
     }
 
@@ -35381,10 +35547,7 @@ mod tests {
             kind: BlockKind::Shape(model::Shape::default()),
             ..Block::default()
         }];
-        let placed = place_graphic_blocks(
-            blocks,
-            Some(model::Rect::new(50.0, 60.0, 300.0, 200.0)),
-        );
+        let placed = place_graphic_blocks(blocks, Some(model::Rect::new(50.0, 60.0, 300.0, 200.0)));
         let frame = placed[0].frame.expect("placed graphic block");
         assert_eq!(frame.x, 50.0);
         assert_eq!(frame.y, 60.0, "canvas top aligns with the frame top");
@@ -35590,7 +35753,10 @@ mod tests {
                     "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
                     r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
                 ),
-                ("ppt/slideMasters/slideMaster1.xml", r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree/></p:cSld></p:sldMaster>"#),
+                (
+                    "ppt/slideMasters/slideMaster1.xml",
+                    r#"<p:sldMaster xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree/></p:cSld></p:sldMaster>"#,
+                ),
             ],
             &[],
         );
@@ -35687,8 +35853,12 @@ mod tests {
             other => panic!("expected a TextBox, got {other:?}"),
         };
         assert_eq!(blocks.len(), 2);
-        assert!(matches!(&blocks[0].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('•')));
-        assert!(matches!(&blocks[1].kind, BlockKind::List(list) if list.ordered && list.marker == ListMarker::LowerAlpha));
+        assert!(
+            matches!(&blocks[0].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('•'))
+        );
+        assert!(
+            matches!(&blocks[1].kind, BlockKind::List(list) if list.ordered && list.marker == ListMarker::LowerAlpha)
+        );
     }
 
     #[test]
@@ -35706,7 +35876,10 @@ mod tests {
             ty: Some("body".to_string()),
             idx: Some("1".to_string()),
         };
-        assert!(matches!(inherit.bullet(&key, 0), Some(PptxBullet::Char('▪'))));
+        assert!(matches!(
+            inherit.bullet(&key, 0),
+            Some(PptxBullet::Char('▪'))
+        ));
     }
 
     #[test]
@@ -35738,7 +35911,9 @@ mod tests {
         };
         assert_eq!(blocks.len(), 2);
         assert!(matches!(blocks[0].kind, BlockKind::Paragraph(_)));
-        assert!(matches!(&blocks[1].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('•')));
+        assert!(
+            matches!(&blocks[1].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('•'))
+        );
     }
 
     #[test]
@@ -35767,7 +35942,11 @@ mod tests {
         }
         let zip = read_zip(&z.finish());
         let (body, _) = pptx_body_geom(&zip);
-        assert_eq!(body.matches('▪').count(), 2, "inherited direct markers: {body}");
+        assert_eq!(
+            body.matches('▪').count(),
+            2,
+            "inherited direct markers: {body}"
+        );
         assert!(body.contains("First") && body.contains("Second"));
     }
 
@@ -36026,7 +36205,9 @@ mod tests {
             BlockKind::TextBox(tb) => &tb.blocks,
             other => panic!("expected a TextBox, got {other:?}"),
         };
-        assert!(matches!(&blocks[0].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('◆')));
+        assert!(
+            matches!(&blocks[0].kind, BlockKind::List(list) if list.marker == ListMarker::Bullet('◆'))
+        );
         assert!(matches!(blocks[1].kind, BlockKind::Paragraph(_)));
     }
 
@@ -36362,12 +36543,19 @@ mod tests {
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:lstStyle><a:lvl1pPr><a:defRPr b="1" i="1" sz="2800" cap="all"><a:solidFill><a:srgbClr val="445566"/></a:solidFill><a:latin typeface="Verdana"/></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>Shape</a:t></a:r><a:r><a:rPr b="0" sz="1600"/><a:t>Override</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
         );
         let runs = first_textbox_runs(&slide.shapes[0]);
-        let Inline::Run(shape) = &runs[0] else { panic!("expected a run") };
+        let Inline::Run(shape) = &runs[0] else {
+            panic!("expected a run")
+        };
         assert!(shape.style.bold && shape.style.italic && shape.style.caps);
         assert_eq!(shape.style.size_pt, 28.0);
         assert_eq!(shape.style.family, "Verdana");
-        assert_eq!(shape.style.color, Some([68.0 / 255.0, 85.0 / 255.0, 102.0 / 255.0]));
-        let Inline::Run(explicit) = &runs[1] else { panic!("expected a run") };
+        assert_eq!(
+            shape.style.color,
+            Some([68.0 / 255.0, 85.0 / 255.0, 102.0 / 255.0])
+        );
+        let Inline::Run(explicit) = &runs[1] else {
+            panic!("expected a run")
+        };
         assert!(!explicit.style.bold && explicit.style.italic && explicit.style.caps);
         assert_eq!(explicit.style.size_pt, 16.0);
         assert_eq!(explicit.style.family, "Verdana");
@@ -36389,7 +36577,10 @@ mod tests {
         let zip = read_zip(&z.finish());
         let (body, _) = pptx_body_geom(&zip);
         assert!(body.contains("font-weight:bold;font-style:italic;font-size:28pt;color:#445566;font-family:Verdana;"), "{body}");
-        assert!(body.contains("font-style:italic;font-size:16pt;color:#445566;font-family:Verdana;"), "{body}");
+        assert!(
+            body.contains("font-style:italic;font-size:16pt;color:#445566;font-family:Verdana;"),
+            "{body}"
+        );
         assert!(body.contains("SHAPE</span>"), "{body}");
         assert!(body.contains("OVERRIDE</span>"), "{body}");
     }
@@ -36400,15 +36591,22 @@ mod tests {
             r#"<p:sld xmlns:a="a" xmlns:p="p"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:pPr><a:defRPr b="1" i="1" sz="3200" spc="150" cap="all"><a:solidFill><a:srgbClr val="112233"/></a:solidFill><a:latin typeface="Arial"/></a:defRPr></a:pPr><a:r><a:t>Default</a:t></a:r><a:r><a:rPr b="0" sz="1800"/><a:t>Explicit</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
         );
         let runs = first_textbox_runs(&slide.shapes[0]);
-        let Inline::Run(default) = &runs[0] else { panic!("expected a run") };
+        let Inline::Run(default) = &runs[0] else {
+            panic!("expected a run")
+        };
         assert!(default.style.bold);
         assert!(default.style.italic);
         assert_eq!(default.style.size_pt, 32.0);
-        assert_eq!(default.style.color, Some([17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0]));
+        assert_eq!(
+            default.style.color,
+            Some([17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0])
+        );
         assert_eq!(default.style.family, "Arial");
         assert_eq!(default.style.letter_spacing_pt, 1.5);
         assert!(default.style.caps);
-        let Inline::Run(explicit) = &runs[1] else { panic!("expected a run") };
+        let Inline::Run(explicit) = &runs[1] else {
+            panic!("expected a run")
+        };
         assert!(!explicit.style.bold);
         assert!(explicit.style.italic);
         assert_eq!(explicit.style.size_pt, 18.0);
@@ -36602,11 +36800,18 @@ mod tests {
             );
             let attrs = [("rot".to_string(), value.to_string())];
             let direct = parse_xfrm(&mut Xml::new(&xml), &attrs);
-            assert_eq!((direct.x, direct.y, direct.w, direct.h), (0.0, 0.0, 0.0, 0.0), "{value}");
+            assert_eq!(
+                (direct.x, direct.y, direct.w, direct.h),
+                (0.0, 0.0, 0.0, 0.0),
+                "{value}"
+            );
             assert_eq!(direct.rot_deg, 0.0, "{value}");
-            let (group, child_off, child_ext) =
-                parse_group_xfrm(&mut Xml::new(&xml), &attrs);
-            assert_eq!((group.x, group.y, group.w, group.h), (0.0, 0.0, 0.0, 0.0), "{value}");
+            let (group, child_off, child_ext) = parse_group_xfrm(&mut Xml::new(&xml), &attrs);
+            assert_eq!(
+                (group.x, group.y, group.w, group.h),
+                (0.0, 0.0, 0.0, 0.0),
+                "{value}"
+            );
             assert_eq!(group.rot_deg, 0.0, "{value}");
             assert_eq!(child_off, (0.0, 0.0), "{value}");
             assert_eq!(child_ext, (0.0, 0.0), "{value}");
@@ -36623,15 +36828,15 @@ mod tests {
                 baseline_shift_pt: Some(6.0),
                 ..RunStyle::default()
             };
-            let mut run = pptx_run_props_with_base(
-                &[("sz".to_string(), value.to_string())],
-                &base,
-            );
+            let mut run = pptx_run_props_with_base(&[("sz".to_string(), value.to_string())], &base);
             assert_eq!(run.size_half_pt, Some(40.0), "{value}");
             assert_eq!(run.baseline_shift_pt, Some(6.0), "{value}");
             let span = run.open_span();
             assert!(span.contains("font-size:20pt"), "{value}: {span}");
-            assert!(!span.contains("NaN") && !span.contains("inf"), "{value}: {span}");
+            assert!(
+                !span.contains("NaN") && !span.contains("inf"),
+                "{value}: {span}"
+            );
             pptx_scale_run_size(&mut run, Some(0.5));
             assert_eq!(run.size_half_pt, Some(20.0), "{value}");
             assert_eq!(run.baseline_shift_pt, Some(3.0), "{value}");
@@ -36671,10 +36876,7 @@ mod tests {
                     kern_min_pt: Some(14.0),
                     ..RunStyle::default()
                 };
-                let run = pptx_run_props_with_base(
-                    &[(name.to_string(), value.to_string())],
-                    &base,
-                );
+                let run = pptx_run_props_with_base(&[(name.to_string(), value.to_string())], &base);
                 assert_eq!(run.letter_spacing, Some(1.25), "{name}={value}");
                 assert_eq!(run.kern_min_pt, Some(14.0), "{name}={value}");
             }
@@ -36801,7 +37003,10 @@ mod tests {
         );
         let zip = read_zip(&z.finish());
         let (body, _) = pptx_body_geom(&zip);
-        assert!(body.contains("text-decoration:line-through double;"), "{body}");
+        assert!(
+            body.contains("text-decoration:line-through double;"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -36854,7 +37059,11 @@ mod tests {
             assert_eq!(para.style.first_line_pt, -9.0, "{value}");
             assert_eq!(para.style.space_before_pt, 6.0, "{value}");
             assert_eq!(para.style.space_after_pt, 12.0, "{value}");
-            assert_eq!(para.style.line_height, MLineHeight::Multiple(1.5), "{value}");
+            assert_eq!(
+                para.style.line_height,
+                MLineHeight::Multiple(1.5),
+                "{value}"
+            );
         }
     }
 
@@ -36872,7 +37081,11 @@ mod tests {
             );
             let slide = pptx_model_slide(&xml);
             let para = first_textbox_paragraph(&slide.shapes[0]);
-            assert_eq!(para.style.line_height, MLineHeight::Multiple(1.5), "{value}");
+            assert_eq!(
+                para.style.line_height,
+                MLineHeight::Multiple(1.5),
+                "{value}"
+            );
         }
     }
 
@@ -39417,7 +39630,8 @@ mod tests {
               <xdr:pos x="0" y="0"/><xdr:ext cx="812800" cy="406400"/>
               <xdr:pic><xdr:nvPicPr><xdr:cNvPr name="Picture" descr="Resume"/></xdr:nvPicPr>
                 <xdr:blipFill><a:blip r:embed="rIdImage"/></xdr:blipFill></xdr:pic>
-            </xdr:absoluteAnchor></xdr:wsDr>"#.to_vec(),
+            </xdr:absoluteAnchor></xdr:wsDr>"#
+                .to_vec(),
         );
         let html = xlsx_body_html(&parts);
         assert!(
@@ -39584,10 +39798,7 @@ mod tests {
             html.matches("fill=\"#").count() >= 3,
             "at least the three filled bubbles: {html}"
         );
-        assert!(
-            html.contains("width:127pt"),
-            "anchor-sized wrapper: {html}"
-        );
+        assert!(html.contains("width:127pt"), "anchor-sized wrapper: {html}");
         assert!(html.contains("S1"), "series name in legend: {html}");
         // A real figure was drawn: no data-table fallback (its `Size` header).
         assert!(
@@ -39649,9 +39860,7 @@ mod tests {
                 let r = (xmax - xmin) / 2.0;
                 let dx = frame.map(|f| f.x).unwrap_or(0.0);
                 match s.segments.first() {
-                    Some(crate::content::vector::PathSeg::Move(x, y)) => {
-                        Some((dx + x - r, *y, r))
-                    }
+                    Some(crate::content::vector::PathSeg::Move(x, y)) => Some((dx + x - r, *y, r)),
                     _ => None,
                 }
             })
@@ -39878,13 +40087,16 @@ mod tests {
             assert!((c.0 - ex).abs() < 0.5, "scaled centre: {circles:?}");
         }
         assert!(
-            slide.shapes.iter().any(|b| matches!(&b.kind, BlockKind::Shape(_))
-                && b.frame.is_some_and(|f| {
-                    (f.x - 50.0).abs() < 0.01
-                        && (f.y - 50.0).abs() < 0.01
-                        && (f.w - 240.0).abs() < 0.01
-                        && (f.h - 150.0).abs() < 0.01
-                })),
+            slide
+                .shapes
+                .iter()
+                .any(|b| matches!(&b.kind, BlockKind::Shape(_))
+                    && b.frame.is_some_and(|f| {
+                        (f.x - 50.0).abs() < 0.01
+                            && (f.y - 50.0).abs() < 0.01
+                            && (f.w - 240.0).abs() < 0.01
+                            && (f.h - 150.0).abs() < 0.01
+                    })),
             "canvas frame = graphicFrame box: {:?}",
             slide.shapes.iter().map(|b| b.frame).collect::<Vec<_>>()
         );
@@ -40010,11 +40222,21 @@ mod tests {
             ),
             format!(
                 "<row r=\"2\">{}</row>",
-                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 50.0)].concat()
+                [
+                    num_cell("A2", 2.0),
+                    num_cell("B2", 20.0),
+                    num_cell("C2", 50.0)
+                ]
+                .concat()
             ),
             format!(
                 "<row r=\"3\">{}</row>",
-                [num_cell("A3", 3.0), num_cell("B3", 30.0), num_cell("C3", 95.0)].concat()
+                [
+                    num_cell("A3", 3.0),
+                    num_cell("B3", 30.0),
+                    num_cell("C3", 95.0)
+                ]
+                .concat()
             ),
         ]
         .concat();
@@ -40051,7 +40273,9 @@ mod tests {
       </c:ser>
     </c:bubbleChart>
   </c:plotArea></c:chart>
-</c:chartSpace>"#.as_bytes().to_vec(),
+</c:chartSpace>"#
+                .as_bytes()
+                .to_vec(),
         );
         parts
     }
@@ -40099,9 +40323,12 @@ mod tests {
             worksheet_with_cells("<row r=\"1\"></row>").into_bytes(),
         );
         let data = [
-            num_cell("A1", 1.0), num_cell("A2", 2.0),
-            num_cell("B1", 10.0), num_cell("B2", 20.0),
-            num_cell("C1", 50.0), num_cell("C2", 95.0),
+            num_cell("A1", 1.0),
+            num_cell("A2", 2.0),
+            num_cell("B1", 10.0),
+            num_cell("B2", 20.0),
+            num_cell("C1", 50.0),
+            num_cell("C2", 95.0),
         ]
         .concat();
         parts.insert(
@@ -40139,7 +40366,9 @@ mod tests {
       </c:ser>
     </c:bubbleChart>
   </c:plotArea></c:chart>
-</c:chartSpace>"#.as_bytes().to_vec(),
+</c:chartSpace>"#
+                .as_bytes()
+                .to_vec(),
         );
         let doc = xlsx_to_model(&parts);
         let blocks = &doc.sections[0].pages[0].blocks;
@@ -40216,7 +40445,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(chart_table_text.contains("Size"), "chart table: {chart_table_text}");
+        assert!(
+            chart_table_text.contains("Size"),
+            "chart table: {chart_table_text}"
+        );
         assert!(
             chart_table_text.contains("30"),
             "cache values win: {chart_table_text}"
@@ -40268,7 +40500,9 @@ mod tests {
       </c:ser>
     </c:bubbleChart>
   </c:plotArea></c:chart>
-</c:chartSpace>"#.as_bytes().to_vec(),
+</c:chartSpace>"#
+                .as_bytes()
+                .to_vec(),
         );
         let doc = xlsx_to_model(&parts);
         let blocks = &doc.sections[0].pages[0].blocks;
@@ -40306,11 +40540,21 @@ mod tests {
             ),
             format!(
                 "<row r=\"2\">{}</row>",
-                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 50.0)].concat()
+                [
+                    num_cell("A2", 2.0),
+                    num_cell("B2", 20.0),
+                    num_cell("C2", 50.0)
+                ]
+                .concat()
             ),
             format!(
                 "<row r=\"3\">{}</row>",
-                [num_cell("A3", 3.0), num_cell("B3", 30.0), num_cell("C3", 95.0)].concat()
+                [
+                    num_cell("A3", 3.0),
+                    num_cell("B3", 30.0),
+                    num_cell("C3", 95.0)
+                ]
+                .concat()
             ),
         ]
         .concat();
@@ -40539,11 +40783,21 @@ mod tests {
         let rows = [
             format!(
                 "<row r=\"1\">{}</row>",
-                [num_cell("A1", 1.0), num_cell("B1", 10.0), num_cell("C1", 50.0)].concat()
+                [
+                    num_cell("A1", 1.0),
+                    num_cell("B1", 10.0),
+                    num_cell("C1", 50.0)
+                ]
+                .concat()
             ),
             format!(
                 "<row r=\"2\">{}</row>",
-                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 95.0)].concat()
+                [
+                    num_cell("A2", 2.0),
+                    num_cell("B2", 20.0),
+                    num_cell("C2", 95.0)
+                ]
+                .concat()
             ),
         ]
         .concat();
@@ -40607,7 +40861,11 @@ mod tests {
             put_u32(fat, 4, ENDOFCHAIN); // directory
             for k in 0..nsectors {
                 let sec = 2 + k as u32;
-                let next = if k + 1 < nsectors { sec + 1 } else { ENDOFCHAIN };
+                let next = if k + 1 < nsectors {
+                    sec + 1
+                } else {
+                    ENDOFCHAIN
+                };
                 put_u32(fat, sec as usize * 4, next);
             }
             for sec in total..(512 / 4) {
@@ -40617,7 +40875,11 @@ mod tests {
         {
             let dir = &mut sectors[1];
             // Root Entry (no mini stream) + the stream as its child.
-            let mut entry = |i: usize, name: &str, obj_type: u8, left: u32, right: u32,
+            let mut entry = |i: usize,
+                             name: &str,
+                             obj_type: u8,
+                             left: u32,
+                             right: u32,
                              child: u32,
                              start: u32,
                              size: u64| {
@@ -40639,7 +40901,16 @@ mod tests {
                 put_u32(dir, base + 124, (size >> 32) as u32);
             };
             entry(0, "Root Entry", 5, FREESECT, FREESECT, 1, ENDOFCHAIN, 0);
-            entry(1, name, 2, FREESECT, FREESECT, FREESECT, 2, data.len() as u64);
+            entry(
+                1,
+                name,
+                2,
+                FREESECT,
+                FREESECT,
+                FREESECT,
+                2,
+                data.len() as u64,
+            );
         }
         for (k, sec) in sectors.iter_mut().enumerate().skip(2) {
             let s = (k - 2) * 512;
@@ -40700,7 +40971,7 @@ mod tests {
         bs.extend_from_slice(name.as_bytes());
         let bs_off = rec(&mut b, 0x0085, &bs);
         rec(&mut b, 0x000A, &[]); // EOF
-        // Patch the BOUNDSHEET BOF offset to here, then the worksheet.
+                                  // Patch the BOUNDSHEET BOF offset to here, then the worksheet.
         let here = b.len() as u32;
         bs[0..4].copy_from_slice(&here.to_le_bytes());
         b[bs_off + 4..bs_off + 8].copy_from_slice(&here.to_le_bytes());
@@ -40749,9 +41020,15 @@ mod tests {
     /// The "Data" sheet cells shared by the `.xls` fixtures (X/Y/sizes/name).
     fn xls_data_cells() -> Vec<(u16, u16, f64)> {
         vec![
-            (0, 0, 1.0), (1, 0, 2.0), (2, 0, 3.0),
-            (0, 1, 10.0), (1, 1, 20.0), (2, 1, 30.0),
-            (0, 2, 5.0), (1, 2, 50.0), (2, 2, 95.0),
+            (0, 0, 1.0),
+            (1, 0, 2.0),
+            (2, 0, 3.0),
+            (0, 1, 10.0),
+            (1, 1, 20.0),
+            (2, 1, 30.0),
+            (0, 2, 5.0),
+            (1, 2, 50.0),
+            (2, 2, 95.0),
         ]
     }
 
@@ -40775,7 +41052,10 @@ mod tests {
         let wb = xls_workbook_bytes("Data", &xls_data_cells());
         let slide = pptx_model_slide_parts(
             &refs,
-            &[("ppt/embeddings/Microsoft_Excel_Worksheet.xls", wb.as_slice())],
+            &[(
+                "ppt/embeddings/Microsoft_Excel_Worksheet.xls",
+                wb.as_slice(),
+            )],
         );
         let circles = blocks_bubble_circles(&slide.shapes);
         assert_eq!(circles.len(), 3, "one bubble per point: {circles:?}");
@@ -40844,7 +41124,14 @@ mod tests {
             chart,
             Some(xls_workbook_bytes(
                 "O'Brien",
-                &[(0, 0, 1.0), (1, 0, 2.0), (0, 1, 10.0), (1, 1, 20.0), (0, 2, 50.0), (1, 2, 95.0)],
+                &[
+                    (0, 0, 1.0),
+                    (1, 0, 2.0),
+                    (0, 1, 10.0),
+                    (1, 1, 20.0),
+                    (0, 2, 50.0),
+                    (1, 2, 95.0),
+                ],
             )),
         );
         let html = pptx_body_html(&parts);
@@ -40893,9 +41180,7 @@ mod tests {
         );
         // Without the outer parens.
         assert_eq!(
-            parse_chart_ref("Data!$A$1:$A$2,Data!$C$1")
-                .unwrap()
-                .len(),
+            parse_chart_ref("Data!$A$1:$A$2,Data!$C$1").unwrap().len(),
             2
         );
         // Sheet propagated into a parenthesised group: Data!(A1:A2, C1:C2).
@@ -40949,10 +41234,7 @@ mod tests {
             "xl/worksheets/sheet1.xml".into(),
             worksheet_with_cells(&rows).into_bytes(),
         );
-        parts.insert(
-            "xl/charts/chart1.xml".into(),
-            chart_xml.as_bytes().to_vec(),
-        );
+        parts.insert("xl/charts/chart1.xml".into(), chart_xml.as_bytes().to_vec());
         parts
     }
 
@@ -41092,9 +41374,12 @@ mod tests {
 </c:chartSpace>"#;
         let mut cells = xls_data_cells();
         cells.extend_from_slice(&[
-            (3, 0, 4.0), (4, 0, 5.0),
-            (3, 1, 40.0), (4, 1, 50.0),
-            (3, 2, 60.0), (4, 2, 95.0),
+            (3, 0, 4.0),
+            (4, 0, 5.0),
+            (3, 1, 40.0),
+            (4, 1, 50.0),
+            (3, 2, 60.0),
+            (4, 2, 95.0),
         ]);
         let parts = pptx_embedding_parts_xls(xml, Some(xls_workbook_bytes("Data", &cells)));
         let html = pptx_body_html(&parts);
@@ -41267,7 +41552,8 @@ mod tests {
         );
         parts.insert(
             "xl/charts/chart1.xml".into(),
-            ref_chart_xml("Data!$D$1", "Data!$A$1:$A$3", "Data!Vals", "Data!$C$1:$C$3").into_bytes(),
+            ref_chart_xml("Data!$D$1", "Data!$A$1:$A$3", "Data!Vals", "Data!$C$1:$C$3")
+                .into_bytes(),
         );
         let doc = xlsx_to_model(&parts);
         let blocks = &doc.sections[0].pages[0].blocks;
@@ -41294,7 +41580,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(chart_table_text.contains("Size"), "chart table: {chart_table_text}");
+        assert!(
+            chart_table_text.contains("Size"),
+            "chart table: {chart_table_text}"
+        );
         assert!(
             chart_table_text.contains("3"),
             "local Vals wins: Y = 1/2/3: {chart_table_text}"
@@ -41321,11 +41610,21 @@ mod tests {
         let rows = [
             format!(
                 "<row r=\"1\">{}</row>",
-                [num_cell("A1", 1.0), num_cell("B1", 10.0), num_cell("C1", 50.0)].concat()
+                [
+                    num_cell("A1", 1.0),
+                    num_cell("B1", 10.0),
+                    num_cell("C1", 50.0)
+                ]
+                .concat()
             ),
             format!(
                 "<row r=\"2\">{}</row>",
-                [num_cell("A2", 2.0), num_cell("B2", 20.0), num_cell("C2", 95.0)].concat()
+                [
+                    num_cell("A2", 2.0),
+                    num_cell("B2", 20.0),
+                    num_cell("C2", 95.0)
+                ]
+                .concat()
             ),
         ]
         .concat();
@@ -41351,7 +41650,10 @@ mod tests {
         let refs: Vec<(&str, &str)> = text.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let slide = pptx_model_slide_parts(
             &refs,
-            &[("ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx", wb.as_slice())],
+            &[(
+                "ppt/embeddings/Microsoft_Excel_Worksheet1.xlsx",
+                wb.as_slice(),
+            )],
         );
         let circles = blocks_bubble_circles(&slide.shapes);
         assert_eq!(circles.len(), 2, "one bubble per point: {circles:?}");
@@ -41520,13 +41822,20 @@ mod tests {
         );
         let doc = xlsx_to_model(&parts);
         let circles = blocks_bubble_circles(&doc.sections[0].pages[0].blocks);
-        assert_eq!(circles.len(), 5, "2 bounded + 5 whole-column cells (5 used): {circles:?}");
+        assert_eq!(
+            circles.len(),
+            5,
+            "2 bounded + 5 whole-column cells (5 used): {circles:?}"
+        );
         // X order preserved: [1, 2, 10, 20, 30] used of the union
         // A1:A2 + B:B (B has 5 data rows → x-range [1, 50]); canvas
         // 46 + (v−1)/49·422, fitted × 0.5 at x = 64.
         let expected_x = [87.0, 91.31, 125.76, 168.82, 211.88];
         for (c, ex) in circles.iter().zip(expected_x) {
-            assert!((c.0 - ex).abs() < 0.6, "union order with whole column: {circles:?}");
+            assert!(
+                (c.0 - ex).abs() < 0.6,
+                "union order with whole column: {circles:?}"
+            );
         }
     }
 
@@ -41655,7 +41964,10 @@ mod tests {
         assert_eq!(zones[0].c0, Some(0));
         assert_eq!(zones[0].c1, Some(XLSX_MAX_COL - 1));
         assert!(parse_chart_ref("Data!$XFE$1").is_none(), "XFE refused");
-        assert!(parse_chart_ref("Data!$XFE:$XFE").is_none(), "XFE span refused");
+        assert!(
+            parse_chart_ref("Data!$XFE:$XFE").is_none(),
+            "XFE span refused"
+        );
         // The checked base-26 conversion itself, no saturation anywhere.
         assert_eq!(col_of_ref_checked("A"), Some(0));
         assert_eq!(col_of_ref_checked("XFD"), Some(XLSX_MAX_COL - 1));
@@ -41694,7 +42006,13 @@ mod tests {
         let mut parts = xlsx_chart_ref_fixture();
         parts.insert(
             "xl/charts/chart1.xml".into(),
-            ref_chart_xml("Data!$A$1", "Data!$A$1:$A$3", "Data!$XFE$1", "Data!$C$1:$C$3").into_bytes(),
+            ref_chart_xml(
+                "Data!$A$1",
+                "Data!$A$1:$A$3",
+                "Data!$XFE$1",
+                "Data!$C$1:$C$3",
+            )
+            .into_bytes(),
         );
         let doc = xlsx_to_model(&parts);
         assert!(
@@ -41890,7 +42208,10 @@ mod tests {
         refs.push(("ppt/charts/_rels/chart1.xml.rels", xls_rels));
         let slide = pptx_model_slide_parts(
             &refs,
-            &[("ppt/embeddings/Microsoft_Excel_Worksheet.xls", wb.as_slice())],
+            &[(
+                "ppt/embeddings/Microsoft_Excel_Worksheet.xls",
+                wb.as_slice(),
+            )],
         );
         let circles = blocks_bubble_circles(&slide.shapes);
         assert_eq!(circles.len(), 3, "local BIFF name resolves: {circles:?}");
@@ -41940,9 +42261,12 @@ mod tests {
         ];
         let mut cells = xls_data_cells();
         cells.extend_from_slice(&[
-            (3, 0, 4.0), (4, 0, 5.0), // A4, A5 for xVal A1:A5
-            (3, 1, 40.0), (4, 1, 50.0), // B4, B5 for the union's second zone
-            (3, 2, 60.0), (4, 2, 70.0), // C4, C5 for sizes C1:C5
+            (3, 0, 4.0),
+            (4, 0, 5.0), // A4, A5 for xVal A1:A5
+            (3, 1, 40.0),
+            (4, 1, 50.0), // B4, B5 for the union's second zone
+            (3, 2, 60.0),
+            (4, 2, 70.0), // C4, C5 for sizes C1:C5
         ]);
         let wb = xls_workbook_with_names("Data", &cells, &names);
         let parts = pptx_embedding_parts_xls(
@@ -41988,15 +42312,18 @@ mod tests {
         let names = [biff_name_record("SerY", 0, &ptg_area3d(0, 0, 1, 1, 1))];
         let wb = xls_workbook_with_names(
             "O'Brien",
-            &[(0, 0, 1.0), (1, 0, 2.0), (0, 1, 10.0), (1, 1, 20.0), (0, 2, 50.0), (1, 2, 95.0)],
+            &[
+                (0, 0, 1.0),
+                (1, 0, 2.0),
+                (0, 1, 10.0),
+                (1, 1, 20.0),
+                (0, 2, 50.0),
+                (1, 2, 95.0),
+            ],
             &names,
         );
         let parts = pptx_embedding_parts_xls(
-            &biff_name_chart_xml(
-                "'O''Brien'!$A$1:$A$2",
-                "SerY",
-                "'O''Brien'!$C$1:$C$2",
-            ),
+            &biff_name_chart_xml("'O''Brien'!$A$1:$A$2", "SerY", "'O''Brien'!$C$1:$C$2"),
             Some(wb),
         );
         let html = pptx_body_html(&parts);
@@ -42134,7 +42461,14 @@ mod malformed_input_never_panics {
             ("unbounded", &cells, None, None, None, None),
             ("inverted", &cells, Some(9), Some(4), Some(0), Some(0)),
             ("huge", &cells, Some(usize::MAX), Some(0), Some(0), Some(0)),
-            ("huge ordered", &cells, Some(0), Some(0), Some(usize::MAX), Some(usize::MAX)),
+            (
+                "huge ordered",
+                &cells,
+                Some(0),
+                Some(0),
+                Some(usize::MAX),
+                Some(usize::MAX),
+            ),
             ("empty sheet", &empty, Some(0), None, Some(5), None),
         ];
         for (label, map, r0, c0, r1, c1) in cases {

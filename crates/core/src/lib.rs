@@ -64,11 +64,9 @@ pub use document::{
     CollectionFieldSubtype, CollectionItem, CollectionView, Color, Document, EmbeddedFontInfo,
     EmbeddedFontInfoV2, GradientKind, GradientSpec, GradientStop, ImageElementInfo,
     ImageWatermarkOptions, InfoFields, NupOptions, PageBox, PageBoxes, PageBoxesDeclared,
-    PageRenderOptions,
-    PageLabelRange, PageLabelStyle, PageTransition, PhysicalFont, SearchMatch, SignatureInfo,
-    SignatureReport, TextElementInfo, TextLayerRun,
-    TransitionDimension, TransitionDirection, TransitionMotion, TransitionStyle, ViewerPreferences,
-    WatermarkAnchor,
+    PageLabelRange, PageLabelStyle, PageRenderOptions, PageTransition, PhysicalFont, SearchMatch,
+    SignatureInfo, SignatureReport, TextElementInfo, TextLayerRun, TransitionDimension,
+    TransitionDirection, TransitionMotion, TransitionStyle, ViewerPreferences, WatermarkAnchor,
 };
 pub use error::{EngineError, Result};
 pub use form::{FieldKind, FieldTrigger, FormField};

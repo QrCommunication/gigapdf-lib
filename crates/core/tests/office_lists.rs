@@ -10,7 +10,6 @@
 //!  * model → PDF: `pdf_from_model` paints the markers;
 //!  * model → docx/odt/html/md round-trips keep marker type + nesting level.
 
-
 use gigapdf_core::convert::zip::ZipWriter;
 use gigapdf_core::Document;
 
@@ -186,7 +185,11 @@ fn docx_lists_lower_to_model() {
     assert_eq!(lists[3].start, 1);
     assert!(lists[4].ordered && matches!(lists[4].marker, ListMarker::LowerAlpha));
     assert_eq!(lists[4].items[0].level, 1);
-    assert_eq!(lists[4].marker_suffix, Some(')'), "'%2)' carries its suffix");
+    assert_eq!(
+        lists[4].marker_suffix,
+        Some(')'),
+        "'%2)' carries its suffix"
+    );
     assert_eq!(lists[4].start, 1);
     assert!(lists[5].ordered && matches!(lists[5].marker, ListMarker::Decimal));
     assert_eq!(lists[5].start, 2, "second level-0 numbered paragraph is 2.");
@@ -296,9 +299,7 @@ fn odt_with_lists() -> Vec<u8> {
 }
 
 /// Collect every `List` block of a model, in document order.
-fn model_lists(
-    model: &gigapdf_core::model::Document,
-) -> Vec<&gigapdf_core::model::List> {
+fn model_lists(model: &gigapdf_core::model::Document) -> Vec<&gigapdf_core::model::List> {
     use gigapdf_core::model::BlockKind;
     model
         .sections
@@ -349,7 +350,14 @@ fn odt_lists_convert_with_visible_markers() {
         .expect("odt converts to PDF");
     let doc = Document::open(&pdf).expect("engine reopens its own PDF");
     let text = doc.to_text().replace('\n', " ");
-    for needle in ["\u{2022} alpha", "\u{25E6} nested", "\u{2022} beta", "1. one", "a) deep", "2. two"] {
+    for needle in [
+        "\u{2022} alpha",
+        "\u{25E6} nested",
+        "\u{2022} beta",
+        "1. one",
+        "a) deep",
+        "2. two",
+    ] {
         assert!(text.contains(needle), "missing {needle:?} in: {text:?}");
     }
 }
@@ -388,7 +396,10 @@ fn model_docx_roundtrip_keeps_list_shape() {
     let bullets: Vec<_> = lists.iter().filter(|l| !l.ordered).collect();
     let numbered: Vec<_> = lists.iter().filter(|l| l.ordered).collect();
     assert_eq!(
-        bullets.iter().flat_map(|l| l.items.iter().map(|i| i.level)).collect::<Vec<_>>(),
+        bullets
+            .iter()
+            .flat_map(|l| l.items.iter().map(|i| i.level))
+            .collect::<Vec<_>>(),
         vec![0, 1, 0],
         "bullet nesting levels survive"
     );
@@ -413,7 +424,10 @@ fn model_odt_roundtrip_keeps_list_shape() {
     let bullets: Vec<_> = lists.iter().filter(|l| !l.ordered).collect();
     let numbered: Vec<_> = lists.iter().filter(|l| l.ordered).collect();
     assert_eq!(
-        bullets.iter().flat_map(|l| l.items.iter().map(|i| i.level)).collect::<Vec<_>>(),
+        bullets
+            .iter()
+            .flat_map(|l| l.items.iter().map(|i| i.level))
+            .collect::<Vec<_>>(),
         vec![0, 1, 0],
         "bullet nesting levels survive"
     );
@@ -427,7 +441,9 @@ fn model_odt_roundtrip_keeps_list_shape() {
 fn model_html_export_nests_levels() {
     let html = gigapdf_core::convert::web::html_from_model(&reference_model());
     let ul = html.find("<ul>").expect("outer <ul>");
-    let nested = html[ul + 4..].find("<ul>").expect("nested <ul> for the level-1 item");
+    let nested = html[ul + 4..]
+        .find("<ul>")
+        .expect("nested <ul> for the level-1 item");
     let close = html[ul + 4..].find("</ul>").expect("some </ul>");
     assert!(
         nested < close,
@@ -440,7 +456,10 @@ fn model_html_export_nests_levels() {
 #[test]
 fn model_md_export_keeps_levels_and_ordinals() {
     let md = gigapdf_core::convert::export_model::markdown_from_model(&reference_model());
-    assert!(md.contains("- alpha\n    - nested\n- beta"), "nesting indents: {md:?}");
+    assert!(
+        md.contains("- alpha\n    - nested\n- beta"),
+        "nesting indents: {md:?}"
+    );
     assert!(md.contains("4) one"), "start + ')' suffix: {md:?}");
     assert!(md.contains("5) two"), "ordinal advances: {md:?}");
 }
@@ -451,7 +470,10 @@ fn model_md_export_keeps_levels_and_ordinals() {
 fn marker_suffix_json_roundtrip() {
     let model = reference_model();
     let json = model.to_json();
-    assert!(json.contains("\"marker_suffix\":\")\""), "suffix serialized");
+    assert!(
+        json.contains("\"marker_suffix\":\")\""),
+        "suffix serialized"
+    );
     let back = gigapdf_core::model::Document::from_json(&json).expect("model JSON re-parses");
     let lists = model_lists(&back);
     let ordered: Vec<_> = lists.iter().filter(|l| l.ordered).collect();

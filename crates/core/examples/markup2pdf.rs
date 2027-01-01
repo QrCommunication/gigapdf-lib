@@ -78,7 +78,11 @@ fn main() {
             .iter()
             .map(|c| format!("\"U+{:04X}\"", *c as u32))
             .collect();
-        println!("{{\"uncovered\":[{}],\"count\":{}}}", rows.join(","), chars.len());
+        println!(
+            "{{\"uncovered\":[{}],\"count\":{}}}",
+            rows.join(","),
+            chars.len()
+        );
         return;
     }
 

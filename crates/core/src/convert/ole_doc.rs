@@ -161,14 +161,9 @@ pub fn doc_to_model(bytes: &[u8]) -> Option<Document> {
     let list_tables = ListTables::parse(&table, &fib);
 
     let (images, resources) = legacy_doc_images(&cfb);
-    if let Some(mut document) = fixed_textbox_document(
-        &doc_text,
-        &fib,
-        &table,
-        &chp_runs,
-        &pap_runs,
-        &base_style,
-    ) {
+    if let Some(mut document) =
+        fixed_textbox_document(&doc_text, &fib, &table, &chp_runs, &pap_runs, &base_style)
+    {
         document.resources.images = resources;
         return Some(document);
     }
@@ -1198,7 +1193,14 @@ fn parse_lvl(buf: &[u8], off: usize) -> Option<(LvlDef, usize)> {
             char::from_u32(u32::from(unit)).unwrap_or('\u{FFFD}')
         })
         .collect();
-    Some((LvlDef { start_at, nfc, text }, len))
+    Some((
+        LvlDef {
+            start_at,
+            nfc,
+            text,
+        },
+        len,
+    ))
 }
 
 /// The byte length of the `LVL` at `off`, or `None` if any length field runs
@@ -1889,7 +1891,10 @@ fn fixed_textbox_document(
     }
     let main_len = (fib.ccp_text as usize).min(doc.chars.len());
     if doc.chars[..main_len].iter().any(|ch| {
-        !matches!(*ch, CH_DRAWN | CH_PARA | CH_PAGE | CH_SECTION | CH_LINE | CH_CELL)
+        !matches!(
+            *ch,
+            CH_DRAWN | CH_PARA | CH_PAGE | CH_SECTION | CH_LINE | CH_CELL
+        )
     }) {
         return None;
     }
@@ -1922,7 +1927,9 @@ fn fixed_textbox_document(
         let (_, _, x0, y0, x1, y1) = *s;
         (y1 - y0).abs() * (x1 - x0).abs()
     };
-    let largest = shapes.iter().max_by(|a, b| page_area(a).total_cmp(&page_area(b)))?;
+    let largest = shapes
+        .iter()
+        .max_by(|a, b| page_area(a).total_cmp(&page_area(b)))?;
     let (_, _, x0, y0, x1, y1) = *largest;
     let page_w = (x1 - x0).abs();
     let page_h = (y1 - y0).abs();
@@ -2378,8 +2385,8 @@ mod tests {
         fn plf_lfo(&mut self, off: usize, lsid: i32, overrides: &[(u8, u32)]) -> u32 {
             let mut plf = Vec::new();
             plf.extend_from_slice(&1u32.to_le_bytes()); // lfoMac = 1
-            // LFO (16 bytes): lsid, unused1, unused2, clfolvl, ibstFltAutoNum,
-            // grfhic, unused3.
+                                                        // LFO (16 bytes): lsid, unused1, unused2, clfolvl, ibstFltAutoNum,
+                                                        // grfhic, unused3.
             plf.extend_from_slice(&lsid.to_le_bytes());
             plf.extend_from_slice(&[0; 8]);
             plf.push(overrides.len() as u8); // clfolvl
@@ -3159,7 +3166,7 @@ mod tests {
         v.push(0); // cbGrpprlPapx
         v.push(0); // ilvlRestartLim
         v.push(0); // grfhic
-        // Xst: cch (u16) + cch UTF-16 units, no terminator.
+                   // Xst: cch (u16) + cch UTF-16 units, no terminator.
         let cch = text.chars().count() as u16;
         v.extend_from_slice(&cch.to_le_bytes());
         for unit in text.encode_utf16() {
@@ -3180,7 +3187,12 @@ mod tests {
     /// Build a one-page PAPX bin table whose FKP maps several runs, each
     /// `(fc_start, fc_end, grpprl)`, to distinct PapxInFkp bodies. Returns the
     /// bin-table byte length.
-    fn papx_fkp_multi(b: &mut DocBuilder, off: usize, pn: u32, runs: &[(u32, u32, Vec<u8>)]) -> u32 {
+    fn papx_fkp_multi(
+        b: &mut DocBuilder,
+        off: usize,
+        pn: u32,
+        runs: &[(u32, u32, Vec<u8>)],
+    ) -> u32 {
         let mut fkp = [0u8; 512];
         let crun = runs.len();
         for (i, (s, e, _)) in runs.iter().enumerate() {
@@ -3272,7 +3284,13 @@ mod tests {
         let fc = 0x400u32;
         let end = fc + 8 * 2;
         let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x04, "\u{0})"));
-        let bytes = list_doc("One\rTwo\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[]);
+        let bytes = list_doc(
+            "One\rTwo\r",
+            &[(fc, end, list_grpprl(1, 0))],
+            false,
+            &levels,
+            &[],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         let list = only_list(&doc);
         assert!(list.ordered, "decimal level ⇒ ordered");
@@ -3282,7 +3300,10 @@ mod tests {
         assert_eq!(list.items.len(), 2);
         assert_eq!(item_text(&list.items[0]), "One");
         assert_eq!(item_text(&list.items[1]), "Two");
-        assert_eq!(list.items.iter().map(|i| i.level).collect::<Vec<_>>(), vec![0, 0]);
+        assert_eq!(
+            list.items.iter().map(|i| i.level).collect::<Vec<_>>(),
+            vec![0, 0]
+        );
         // The per-depth table survives: level 1 is lower-alpha with a ')' suffix.
         assert_eq!(list.levels.len(), 9);
         assert_eq!(list.levels[1].marker, model::ListMarker::LowerAlpha);
@@ -3297,7 +3318,13 @@ mod tests {
         let fc = 0x400u32;
         let end = fc + 4 * 2;
         let levels = vec![lvl_bytes(1, 0x17, "\u{F0B7}")];
-        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 0))], true, &levels, &[]);
+        let bytes = list_doc(
+            "A\rB\r",
+            &[(fc, end, list_grpprl(1, 0))],
+            true,
+            &levels,
+            &[],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         let list = only_list(&doc);
         assert!(!list.ordered, "bullet ⇒ unordered");
@@ -3337,7 +3364,13 @@ mod tests {
         let fc = 0x400u32;
         let end = fc + 4 * 2;
         let levels = nine_levels(lvl_bytes(3, 0x00, "\u{0}."), lvl_bytes(1, 0x00, "\u{0}."));
-        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[]);
+        let bytes = list_doc(
+            "A\rB\r",
+            &[(fc, end, list_grpprl(1, 0))],
+            false,
+            &levels,
+            &[],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         let list = only_list(&doc);
         assert_eq!(list.start, 3, "the LVL's iStartAt seeds the list");
@@ -3350,7 +3383,13 @@ mod tests {
         let fc = 0x400u32;
         let end = fc + 4 * 2;
         let levels = nine_levels(lvl_bytes(1, 0x00, "\u{0}."), lvl_bytes(1, 0x00, "\u{0}."));
-        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[(0, 7)]);
+        let bytes = list_doc(
+            "A\rB\r",
+            &[(fc, end, list_grpprl(1, 0))],
+            false,
+            &levels,
+            &[(0, 7)],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         let list = only_list(&doc);
         assert_eq!(list.start, 7, "LFOLVL.fStartAt overrides lvlf.iStartAt");
@@ -3392,7 +3431,11 @@ mod tests {
     fn bullet_char_masks_the_font_nibble() {
         assert_eq!(bullet_char(&['\u{F0B7}']), '·', "0xF0B7 ⇒ 0x00B7");
         assert_eq!(bullet_char(&['o']), 'o', "a plain char is kept");
-        assert_eq!(bullet_char(&[]), '•', "empty text falls back to the default bullet");
+        assert_eq!(
+            bullet_char(&[]),
+            '•',
+            "empty text falls back to the default bullet"
+        );
     }
 
     #[test]
@@ -3446,7 +3489,13 @@ mod tests {
         let fc = 0x400u32;
         let end = fc + 8 * 2;
         let levels = nine_levels(lvl_bytes(1, 0xFF, "Example:"), lvl_bytes(1, 0x00, "\u{0}."));
-        let bytes = list_doc("One\rTwo\r", &[(fc, end, list_grpprl(1, 0))], false, &levels, &[]);
+        let bytes = list_doc(
+            "One\rTwo\r",
+            &[(fc, end, list_grpprl(1, 0))],
+            false,
+            &levels,
+            &[],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         assert_eq!(
             page_paragraphs(&doc),
@@ -3461,7 +3510,13 @@ mod tests {
         // (a) ilfo 5 with a single LFO.
         let fc = 0x400u32;
         let end = fc + 4 * 2;
-        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(5, 0))], true, &levels, &[]);
+        let bytes = list_doc(
+            "A\rB\r",
+            &[(fc, end, list_grpprl(5, 0))],
+            true,
+            &levels,
+            &[],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         assert_eq!(
             page_paragraphs(&doc),
@@ -3469,7 +3524,13 @@ mod tests {
             "ilfo out of range ⇒ plain"
         );
         // (b) ilvl 3 on a one-level simple list.
-        let bytes = list_doc("A\rB\r", &[(fc, end, list_grpprl(1, 3))], true, &levels, &[]);
+        let bytes = list_doc(
+            "A\rB\r",
+            &[(fc, end, list_grpprl(1, 3))],
+            true,
+            &levels,
+            &[],
+        );
         let doc = doc_to_model(&bytes).expect("valid .doc must parse");
         assert_eq!(
             page_paragraphs(&doc),
@@ -3482,7 +3543,7 @@ mod tests {
     fn truncated_list_tables_are_safe() {
         let fc = 0x400u32;
         let cp_end = 4u32; // "A\rB\r"
-        // (a) lcbPlfLst = 2: only cLst, no LSTF.
+                           // (a) lcbPlfLst = 2: only cLst, no LSTF.
         let mut b = DocBuilder::new();
         b.word_bytes(fc as usize, &utf16le("A\rB\r"));
         let lcb_clx = b.clx_single_utf16(0, cp_end, fc);
@@ -3490,7 +3551,10 @@ mod tests {
         b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
         b.fib_list_tables(0x200, 2, 0x400, 0);
         let doc = doc_to_model(&b.build()).expect("truncated PlfLst still parses");
-        assert_eq!(page_paragraphs(&doc), vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "B".to_string()]
+        );
 
         // (b) A LVL claiming a 200-byte grpprlPapx, placed so the declared
         // length runs past the end of the table stream (PlfLst at 0xF00 ⇒ the
@@ -3530,7 +3594,10 @@ mod tests {
         b.fib(cp_end, 0, lcb_clx, 0, 0, 0x80, lcb_papx);
         b.fib_list_tables(0x200, 0, 0x400, 5); // says lfoMac exists but is cut off
         let doc = doc_to_model(&b.build()).expect("truncated PlfLfo still parses");
-        assert_eq!(page_paragraphs(&doc), vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(
+            page_paragraphs(&doc),
+            vec!["A".to_string(), "B".to_string()]
+        );
     }
 
     #[test]
@@ -3605,7 +3672,11 @@ mod tests {
             panic!("the two list paragraphs fold into one list");
         };
         assert_eq!(list.items.len(), 2, "same ilfo ⇒ one list");
-        assert_eq!(item_text(&list.items[0]), "Shown", "cached field result survives");
+        assert_eq!(
+            item_text(&list.items[0]),
+            "Shown",
+            "cached field result survives"
+        );
         assert_eq!(item_text(&list.items[1]), "Plain");
     }
 
@@ -3648,15 +3719,20 @@ mod tests {
         let doc = doc_to_model(&b.build()).expect("valid fixed-layout .doc");
         let page = &doc.sections[0].pages[0];
         assert!(page.absolute, "a page made of text boxes is absolute");
-        let block = page
-            .blocks
-            .iter()
-            .find(|block| match &block.kind {
-                BlockKind::Paragraph(p) => p.runs.iter().any(|r| matches!(r, model::Inline::Run(run) if run.text.contains("In a box"))),
-                _ => false,
-            })
-            .unwrap_or_else(|| panic!("textbox content missing: {:?}", page_paragraphs(&doc)));
+        let block =
+            page.blocks
+                .iter()
+                .find(|block| match &block.kind {
+                    BlockKind::Paragraph(p) => p.runs.iter().any(
+                        |r| matches!(r, model::Inline::Run(run) if run.text.contains("In a box")),
+                    ),
+                    _ => false,
+                })
+                .unwrap_or_else(|| panic!("textbox content missing: {:?}", page_paragraphs(&doc)));
         let frame = block.frame.expect("FSPA frame");
-        assert_eq!((frame.x, frame.y, frame.w, frame.h), (5.0, 10.0, 10.0, 10.0));
+        assert_eq!(
+            (frame.x, frame.y, frame.w, frame.h),
+            (5.0, 10.0, 10.0, 10.0)
+        );
     }
 }

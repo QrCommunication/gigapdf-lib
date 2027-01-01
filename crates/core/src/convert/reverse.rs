@@ -1676,7 +1676,8 @@ mod tests {
         // survive — a right-to-left one may come back in visual order.
         let pdf = txt_to_pdf("שלום עולם\nПривет мир\nΚαλημέρα κόσμε");
         let text = opens(&pdf).to_text();
-        for word in ["שלום", "עולם", "Привет", "мир", "Καλημέρα", "κόσμε"] {
+        for word in ["שלום", "עולם", "Привет", "мир", "Καλημέρα", "κόσμε"]
+        {
             let visual: String = word.chars().rev().collect();
             assert!(
                 text.contains(word) || text.contains(&visual),
@@ -2754,7 +2755,11 @@ mod tests {
             .filter(|e| e.kind == crate::content::ElementKind::Text)
             .filter_map(|e| e.bounds.map(|b| (b.y, b.x, b.x + b.width)))
             .collect();
-        runs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+        runs.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap()
+                .then(a.1.partial_cmp(&b.1).unwrap())
+        });
         for pair in runs.windows(2) {
             let (y0, _x0, x1) = pair[0];
             let (y1, nx0, _) = pair[1];

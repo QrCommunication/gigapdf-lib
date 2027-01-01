@@ -1031,12 +1031,7 @@ fn paragraph_align(lines: &[&ReconLine], left: f64, right: f64) -> Align {
 /// model — every candidate carrier (`ParagraphStyle`, `Paragraph`) is built
 /// exhaustively by the Office importers, so the additive field lands together
 /// with those call sites in a later wave.
-pub fn line_break_softness(
-    para: &[&ReconLine],
-    align: Align,
-    left: f64,
-    right: f64,
-) -> Vec<bool> {
+pub fn line_break_softness(para: &[&ReconLine], align: Align, left: f64, right: f64) -> Vec<bool> {
     if para.len() < 2 {
         return Vec::new();
     }
@@ -1586,7 +1581,11 @@ mod tests {
         let lines = lines_of(&runs);
         let refs: Vec<&ReconLine> = lines.iter().collect();
         let paras = split_paragraphs(&refs, 12.0, 14.0);
-        assert_eq!(paras.len(), 3, "body / quote / body — the quote is ONE paragraph");
+        assert_eq!(
+            paras.len(),
+            3,
+            "body / quote / body — the quote is ONE paragraph"
+        );
         assert_eq!(paras[0].len(), 2, "flush body before the quote");
         assert_eq!(paras[1].len(), 3, "the 3 indented lines hold together");
         assert_eq!(paras[2].len(), 1, "flush body after the quote reopens");
@@ -1688,7 +1687,11 @@ mod tests {
         let lines = lines_of(&runs);
         let refs: Vec<&ReconLine> = lines.iter().collect();
         let paras = split_paragraphs(&refs, 12.0, 14.0);
-        assert_eq!(paras.len(), 3, "the ceiling splits a regular far-apart stack");
+        assert_eq!(
+            paras.len(),
+            3,
+            "the ceiling splits a regular far-apart stack"
+        );
     }
 
     #[test]
@@ -1705,7 +1708,11 @@ mod tests {
         let lines = lines_of(&runs);
         let refs: Vec<&ReconLine> = lines.iter().collect();
         let paras = split_paragraphs(&refs, 12.0, 14.0);
-        assert_eq!(paras.len(), 2, "irregular pace → document reference → split");
+        assert_eq!(
+            paras.len(),
+            2,
+            "irregular pace → document reference → split"
+        );
     }
 
     // ── fix a6: recovered spacing/indents reach the pageBlocks JSON ──────────
@@ -2101,7 +2108,10 @@ mod tests {
         let all: Vec<&ReconLine> = lines.iter().collect();
         let body = 12.0;
         let leading = group_leading(&all, body, 0.0);
-        assert!((leading - 14.0).abs() < 0.5, "group pitch ≈ 14pt, got {leading}");
+        assert!(
+            (leading - 14.0).abs() < 0.5,
+            "group pitch ≈ 14pt, got {leading}"
+        );
         let refs = vec![all[0]];
         let ctx = ParaContext {
             body,
@@ -2117,7 +2127,10 @@ mod tests {
         };
         match p.style.line_height {
             LineHeight::Multiple(m) => {
-                assert!((m - 14.0 / 12.0).abs() < 0.06, "≈1.17× group leading, got {m}")
+                assert!(
+                    (m - 14.0 / 12.0).abs() < 0.06,
+                    "≈1.17× group leading, got {m}"
+                )
             }
             other => panic!("expected the group leading, got {other:?}"),
         }
@@ -2501,7 +2514,12 @@ mod tests {
     #[test]
     fn multi_line_right_column_keeps_its_internal_left_alignment() {
         let runs = vec![
-            run("a long left-aligned line in the right panel", 500.0, 700.0, 300.0),
+            run(
+                "a long left-aligned line in the right panel",
+                500.0,
+                700.0,
+                300.0,
+            ),
             run("a shorter continuation", 500.0, 686.0, 180.0),
             run("another continuation", 500.0, 672.0, 160.0),
         ];
@@ -2701,8 +2719,7 @@ mod tests {
             let lines = lines_of(&runs);
             let refs: Vec<&ReconLine> = lines.iter().collect();
             let mut ids = IdGen::default();
-            let block =
-                build_paragraph_styled(&refs, &ParaContext::default(), &mut ids, Rect::new);
+            let block = build_paragraph_styled(&refs, &ParaContext::default(), &mut ids, Rect::new);
             match block.kind {
                 BlockKind::Paragraph(p) => p.style.direction,
                 other => panic!("expected paragraph, got {other:?}"),
@@ -2739,7 +2756,15 @@ mod tests {
         (72.0, 686.0, 372.0, 712.0)
     }
 
-    fn boxd(index: usize, x0: f64, y0: f64, x1: f64, y1: f64, fill: Option<[f64; 3]>, stroke: Option<[f64; 3]>) -> PageDecor {
+    fn boxd(
+        index: usize,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        fill: Option<[f64; 3]>,
+        stroke: Option<[f64; 3]>,
+    ) -> PageDecor {
         PageDecor {
             index,
             shape: DecorShape::Box {

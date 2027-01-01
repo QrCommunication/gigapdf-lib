@@ -275,7 +275,6 @@ impl TrueTypeFont {
         self.num_glyphs
     }
 
-
     /// Whether glyph `gid` has no outline (a zero-length `glyf` entry — `space`,
     /// or a *blanked* glyph in a repacked subset whose real outline moved to
     /// another gid). Used to reject a stale `cmap`/`post` mapping that lands on a
@@ -443,8 +442,7 @@ impl TrueTypeFont {
         // `self.cmap` is sorted by descending score. Collect each subtable in
         // isolation, then merge: earlier (higher-priority) entries win.
         for sub in &self.cmap {
-            let mut local: std::collections::BTreeMap<u16, u32> =
-                std::collections::BTreeMap::new();
+            let mut local: std::collections::BTreeMap<u16, u32> = std::collections::BTreeMap::new();
             self.collect_cmap_entries(sub.offset, sub.platform == 1, &mut local);
             for (gid, cp) in local {
                 map.entry(gid).or_insert(cp);

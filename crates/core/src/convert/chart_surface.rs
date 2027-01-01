@@ -172,12 +172,9 @@ pub(crate) fn render_surface(chart: &Chart, out: &mut Vec<Block>) {
         for wi in xs.windows(2) {
             let (ia, ib) = (wi[0], wi[1]);
             // Cells touching a missing point are omitted — never zero-filled.
-            let (Some(z00), Some(z10), Some(z11), Some(z01)) = (
-                z_at(ja, ia),
-                z_at(ja, ib),
-                z_at(jb, ib),
-                z_at(jb, ia),
-            ) else {
+            let (Some(z00), Some(z10), Some(z11), Some(z01)) =
+                (z_at(ja, ia), z_at(ja, ib), z_at(jb, ib), z_at(jb, ia))
+            else {
                 continue;
             };
             let corners = [(ia, z00, ja), (ib, z10, ja), (ib, z11, jb), (ia, z01, jb)];
@@ -405,10 +402,11 @@ mod tests {
         for (got, want) in lo.into_iter().zip([0.271 * 0.6, 0.471 * 0.6, 0.741 * 0.6]) {
             assert!((got - want).abs() < 1e-9, "dark end: {lo:?}");
         }
-        for (got, want) in hi
-            .into_iter()
-            .zip([0.271 + 0.729 * 0.8, 0.471 + 0.529 * 0.8, 0.741 + 0.259 * 0.8])
-        {
+        for (got, want) in hi.into_iter().zip([
+            0.271 + 0.729 * 0.8,
+            0.471 + 0.529 * 0.8,
+            0.741 + 0.259 * 0.8,
+        ]) {
             assert!((got - want).abs() < 1e-9, "light end: {hi:?}");
         }
         // Strictly monotone luminance along the ramp.
@@ -427,7 +425,10 @@ mod tests {
         assert_eq!(z_range(&chart), (-5.0, 15.0), "signed range, no forced 0");
         let flat = mesh_chart(&[&[7.0, 7.0], &[7.0, 7.0]], true);
         let (lo, hi) = z_range(&flat);
-        assert!((hi - lo).abs() > 0.0, "flat mesh: unit span guard ({lo}, {hi})");
+        assert!(
+            (hi - lo).abs() > 0.0,
+            "flat mesh: unit span guard ({lo}, {hi})"
+        );
     }
 
     #[test]
@@ -592,7 +593,11 @@ mod tests {
 
     #[test]
     fn wireframe_val0_forces_filled() {
-        let blocks = parse_chart(&surface_xml("surfaceChart", r#"<c:wireframe val="0"/>"#, ""));
+        let blocks = parse_chart(&surface_xml(
+            "surfaceChart",
+            r#"<c:wireframe val="0"/>"#,
+            "",
+        ));
         assert_eq!(
             filled_quads(&blocks).len(),
             2,
@@ -654,6 +659,9 @@ mod tests {
             !is_renderable(&mesh_chart(&[&[1.0], &[2.0]], true)),
             "one point per row"
         );
-        assert!(is_renderable(&mesh_chart(&[&[1.0, 2.0], &[3.0, 4.0]], true)));
+        assert!(is_renderable(&mesh_chart(
+            &[&[1.0, 2.0], &[3.0, 4.0]],
+            true
+        )));
     }
 }

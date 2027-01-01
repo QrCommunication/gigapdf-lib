@@ -120,10 +120,7 @@ impl BlendMode {
             }
             BlendMode::Difference => (b - s).abs(),
             BlendMode::Exclusion => b + s - 2.0 * b * s,
-            BlendMode::Hue
-            | BlendMode::Saturation
-            | BlendMode::Color
-            | BlendMode::Luminosity => s,
+            BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => s,
         }
     }
 }
@@ -304,8 +301,7 @@ impl Canvas {
         let blended = mode.apply_rgb(backdrop, source);
         for c in 0..3 {
             let dst = backdrop[c];
-            self.pixels[idx + c] =
-                ((blended[c] * a + dst * (1.0 - a)) * 255.0).round() as u8;
+            self.pixels[idx + c] = ((blended[c] * a + dst * (1.0 - a)) * 255.0).round() as u8;
         }
         // Keep the framebuffer opaque (white paper background).
         self.pixels[idx + 3] = 0xFF;
@@ -544,9 +540,8 @@ mod tests {
         half.pixels.copy_from_slice(&[51, 102, 153, 255]);
         half.blend_mode(0, 0, [204, 76, 26], 0.5, BlendMode::Color);
         for (channel, backdrop) in backdrop.into_iter().enumerate() {
-            let expected = (f64::from(opaque.pixels[channel]) * 0.5
-                + f64::from(backdrop) * 0.5)
-                .round() as u8;
+            let expected =
+                (f64::from(opaque.pixels[channel]) * 0.5 + f64::from(backdrop) * 0.5).round() as u8;
             assert_eq!(half.pixels[channel], expected);
         }
     }

@@ -672,18 +672,17 @@ const COL_RIGHT_CENTER_FRAC: f64 = 0.55;
 /// Conservative by design: any doubt yields `1` (a one-column export of a
 /// two-column page loses reading comfort; a two-column export of a one-column
 /// page destroys the layout).
-pub fn column_count_from_frames(
-    frames: &[crate::model::Rect],
-    page_w: f64,
-    page_h: f64,
-) -> u8 {
+pub fn column_count_from_frames(frames: &[crate::model::Rect], page_w: f64, page_h: f64) -> u8 {
     if page_w <= 0.0 || page_h <= 0.0 {
         return 1;
     }
     // Y span (top-down: min top, max bottom) of a cluster of frames.
     let span = |fs: &[&crate::model::Rect]| -> Option<(f64, f64)> {
         let top = fs.iter().map(|f| f.y).fold(f64::INFINITY, f64::min);
-        let bottom = fs.iter().map(|f| f.y + f.h).fold(f64::NEG_INFINITY, f64::max);
+        let bottom = fs
+            .iter()
+            .map(|f| f.y + f.h)
+            .fold(f64::NEG_INFINITY, f64::max);
         (top.is_finite() && bottom.is_finite()).then_some((top, bottom))
     };
 

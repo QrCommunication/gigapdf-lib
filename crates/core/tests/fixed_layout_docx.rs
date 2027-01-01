@@ -23,7 +23,9 @@ fn pdf(objects: &[String]) -> Vec<u8> {
         out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for offset in &offsets {
         out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
     }
@@ -39,7 +41,10 @@ fn pdf(objects: &[String]) -> Vec<u8> {
 
 /// A content stream object body.
 fn stream(content: &str) -> String {
-    format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+    format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    )
 }
 
 /// A PDF whose pages are `(width, height, content)` — all sharing one Helvetica
@@ -72,8 +77,13 @@ fn pages_pdf(pages: &[(f64, f64, String)]) -> Vec<u8> {
 
 fn doc_xml(docx: &[u8]) -> String {
     let parts = read_zip(docx);
-    String::from_utf8(parts.get("word/document.xml").expect("word/document.xml").clone())
-        .expect("document.xml is UTF-8")
+    String::from_utf8(
+        parts
+            .get("word/document.xml")
+            .expect("word/document.xml")
+            .clone(),
+    )
+    .expect("document.xml is UTF-8")
 }
 
 fn count(haystack: &str, needle: &str) -> usize {
@@ -105,7 +115,10 @@ fn anchors(xml: &str) -> Vec<Anchor> {
     let mut rest = xml;
     while let Some(start) = rest.find("<wp:anchor") {
         let after = &rest[start..];
-        let end = after.find("</wp:anchor>").map(|e| e + "</wp:anchor>".len()).unwrap_or(after.len());
+        let end = after
+            .find("</wp:anchor>")
+            .map(|e| e + "</wp:anchor>".len())
+            .unwrap_or(after.len());
         let block = &after[..end];
         rest = &after[end..];
         let mut a = Anchor {
@@ -144,13 +157,20 @@ fn anchors(xml: &str) -> Vec<Anchor> {
                 cursor = start + 4;
                 continue;
             }
-            let Some(gt) = block[start..].find('>') else { break };
+            let Some(gt) = block[start..].find('>') else {
+                break;
+            };
             let body = &block[start + gt + 1..];
-            let Some(close) = body.find("</w:t>") else { break };
+            let Some(close) = body.find("</w:t>") else {
+                break;
+            };
             text.push_str(&body[..close]);
             cursor = start + gt + 1 + close + "</w:t>".len();
         }
-        a.text = text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">");
+        a.text = text
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">");
         out.push(a);
     }
     out
@@ -170,15 +190,31 @@ fn fixture(name: &str) -> Vec<u8> {
 #[test]
 fn one_section_per_source_page_at_the_source_page_size() {
     let doc = Document::open(&pages_pdf(&[
-        (200.0, 300.0, "BT /F1 12 Tf 20 100 Td (one) Tj ET".to_string()),
-        (400.0, 500.0, "BT /F1 12 Tf 20 100 Td (two) Tj ET".to_string()),
-        (612.0, 792.0, "BT /F1 12 Tf 20 100 Td (three) Tj ET".to_string()),
+        (
+            200.0,
+            300.0,
+            "BT /F1 12 Tf 20 100 Td (one) Tj ET".to_string(),
+        ),
+        (
+            400.0,
+            500.0,
+            "BT /F1 12 Tf 20 100 Td (two) Tj ET".to_string(),
+        ),
+        (
+            612.0,
+            792.0,
+            "BT /F1 12 Tf 20 100 Td (three) Tj ET".to_string(),
+        ),
     ]))
     .unwrap();
 
     let xml = doc_xml(&doc.to_docx_fixed());
 
-    assert_eq!(count(&xml, "<w:sectPr"), 3, "one section per source page: {xml}");
+    assert_eq!(
+        count(&xml, "<w:sectPr"),
+        3,
+        "one section per source page: {xml}"
+    );
     for (w, h) in [(200.0f64, 300.0f64), (400.0, 500.0), (612.0, 792.0)] {
         let tw = (w * 20.0).round() as i64;
         let th = (h * 20.0).round() as i64;
@@ -194,7 +230,10 @@ fn page_margins_are_zero() {
     let doc = Document::open(&fixture("simple-text.pdf")).unwrap();
     let xml = doc_xml(&doc.to_docx_fixed());
 
-    let mars: Vec<&str> = xml.match_indices("<w:pgMar").map(|(i, _)| &xml[i..]).collect();
+    let mars: Vec<&str> = xml
+        .match_indices("<w:pgMar")
+        .map(|(i, _)| &xml[i..])
+        .collect();
     assert!(!mars.is_empty(), "the export must set page margins");
     for m in mars {
         let m = &m[..m.find("/>").unwrap_or(m.len())];
@@ -215,14 +254,20 @@ fn every_page_gets_a_full_page_background_image_behind_the_text() {
     assert_eq!(backgrounds.len(), pages, "one background picture per page");
     for bg in &backgrounds {
         assert!(bg.behind, "the page picture must sit behind the text boxes");
-        assert!(bg.x.abs() < 0.5 && bg.y.abs() < 0.5, "page picture at the page origin, got {bg:?}");
+        assert!(
+            bg.x.abs() < 0.5 && bg.y.abs() < 0.5,
+            "page picture at the page origin, got {bg:?}"
+        );
         assert!(
             (bg.w - 612.0).abs() < 0.5 && (bg.h - 792.0).abs() < 0.5,
             "page picture covers the page, got {bg:?}"
         );
     }
     let parts = read_zip(&docx);
-    let media = parts.keys().filter(|k| k.starts_with("word/media/")).count();
+    let media = parts
+        .keys()
+        .filter(|k| k.starts_with("word/media/"))
+        .count();
     assert_eq!(media, pages, "one image part per page");
 }
 
@@ -279,7 +324,8 @@ fn text_box_geometry_matches_the_engine_box() {
         let baseline = page_h - (run.y + run.height / 6.0);
         let bottom = b.y + b.h;
         assert!(
-            bottom >= baseline + 0.05 * run.font_size - 0.5 && bottom <= baseline + 0.40 * run.font_size + 0.5,
+            bottom >= baseline + 0.05 * run.font_size - 0.5
+                && bottom <= baseline + 0.40 * run.font_size + 0.5,
             "box bottom {bottom} must sit one font descent below the baseline {baseline} for {:?}",
             run.text
         );
@@ -296,11 +342,18 @@ fn justified_run_is_tiled_per_segment_without_duplicating_the_run() {
     )]))
     .unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert!(run.segments.len() >= 2, "the fixture must produce segments, got {run:?}");
+    assert!(
+        run.segments.len() >= 2,
+        "the fixture must produce segments, got {run:?}"
+    );
 
     let xml = doc_xml(&doc.to_docx_fixed());
     let boxes = text_boxes(&xml);
-    assert_eq!(boxes.len(), run.segments.len(), "one box per segment, no extra box for the run");
+    assert_eq!(
+        boxes.len(),
+        run.segments.len(),
+        "one box per segment, no extra box for the run"
+    );
     for seg in &run.segments {
         let b = boxes
             .iter()
@@ -320,14 +373,27 @@ fn invisible_text_is_kept_under_the_background() {
             .to_string(),
     )]))
     .unwrap();
-    assert_eq!(doc.page_text_elements(1).len(), 2, "both runs are extracted");
+    assert_eq!(
+        doc.page_text_elements(1).len(),
+        2,
+        "both runs are extracted"
+    );
 
     let xml = doc_xml(&doc.to_docx_fixed());
     let boxes = text_boxes(&xml);
-    let visible = boxes.iter().find(|b| b.text == "VISIBLE").expect("visible box");
+    let visible = boxes
+        .iter()
+        .find(|b| b.text == "VISIBLE")
+        .expect("visible box");
     assert!(!visible.behind, "visible text stays above the background");
-    let hidden = boxes.iter().find(|b| b.text == "HIDDEN").expect("hidden text remains extractable");
-    assert!(hidden.behind && hidden.relative_height < 1, "invisible text sits below the background");
+    let hidden = boxes
+        .iter()
+        .find(|b| b.text == "HIDDEN")
+        .expect("hidden text remains extractable");
+    assert!(
+        hidden.behind && hidden.relative_height < 1,
+        "invisible text sits below the background"
+    );
 }
 
 #[test]
@@ -348,15 +414,21 @@ fn invisible_text_is_extractable_after_rendering_without_adding_ink() {
         .expect("LibreOffice renders the DOCX");
     let words = common::words(&pdf);
     for expected in ["VISIBLE", "HIDDEN"] {
-        assert!(words.iter().any(|(text, ..)| text == expected), "missing {expected}: {words:?}");
+        assert!(
+            words.iter().any(|(text, ..)| text == expected),
+            "missing {expected}: {words:?}"
+        );
     }
     let visible_only = pages_pdf(&[(
         612.0,
         792.0,
         "BT /F1 12 Tf 72 700 Td (VISIBLE) Tj ET".to_string(),
     )]);
-    let visible_pdf = common::render(&Document::open(&visible_only).unwrap().to_docx_fixed(), "docx")
-        .expect("LibreOffice renders the visible-only DOCX");
+    let visible_pdf = common::render(
+        &Document::open(&visible_only).unwrap().to_docx_fixed(),
+        "docx",
+    )
+    .expect("LibreOffice renders the visible-only DOCX");
     let expected = ink_bbox(&visible_pdf);
     let found = ink_bbox(&pdf);
     assert_eq!(expected, found, "invisible text must add no ink");
@@ -373,14 +445,23 @@ fn occluded_text_stays_searchable_and_only_its_visible_suffix_is_painted() {
     );
     let doc = Document::open(&pages_pdf(&[(612.0, 792.0, content)])).unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert!(run.x < 95.0 && run.x + run.width > 95.0, "the first cover is partial");
+    assert!(
+        run.x < 95.0 && run.x + run.width > 95.0,
+        "the first cover is partial"
+    );
 
     let docx = doc.to_docx_fixed();
     let xml = doc_xml(&docx);
     let boxes = text_boxes(&xml);
     for text in [visible_suffix, "GONE"] {
-        let hidden = boxes.iter().find(|b| b.text == text).unwrap_or_else(|| panic!("missing {text}"));
-        assert!(hidden.behind && hidden.relative_height < 1, "{text} must stay below its cover");
+        let hidden = boxes
+            .iter()
+            .find(|b| b.text == text)
+            .unwrap_or_else(|| panic!("missing {text}"));
+        assert!(
+            hidden.behind && hidden.relative_height < 1,
+            "{text} must stay below its cover"
+        );
     }
 
     let blank = Document::open(&pages_pdf(&[(
@@ -445,14 +526,21 @@ fn rtl_runs_are_written_in_drawn_order_inside_an_override() {
     )]))
     .unwrap();
     let xml = doc_xml(&doc.to_docx_fixed());
-    assert!(!xml.contains("<w:bidi/>"), "an LTR run must not be marked bidi");
+    assert!(
+        !xml.contains("<w:bidi/>"),
+        "an LTR run must not be marked bidi"
+    );
     assert!(!xml.contains('\u{202D}'), "an LTR run needs no override");
 
     // A Hebrew run through a ToUnicode-mapped Type0 font.
     let hebrew = hebrew_pdf();
     let doc = Document::open(&hebrew).unwrap();
     let run = &doc.page_text_elements(1)[0];
-    assert_eq!(run.direction, gigapdf_core::Direction::Rtl, "fixture must be RTL: {run:?}");
+    assert_eq!(
+        run.direction,
+        gigapdf_core::Direction::Rtl,
+        "fixture must be RTL: {run:?}"
+    );
 
     // Default: the fragment is laid out from its drawn order inside a
     // left-to-right override, so no consumer bidi pass can re-order or mirror it.
@@ -461,7 +549,10 @@ fn rtl_runs_are_written_in_drawn_order_inside_an_override() {
         xml.contains('\u{202D}') && xml.contains('\u{202C}'),
         "an RTL fragment is written in drawn order inside an LRO override"
     );
-    assert!(!xml.contains("<w:bidi/>"), "a drawn-order fragment is not a bidi paragraph");
+    assert!(
+        !xml.contains("<w:bidi/>"),
+        "a drawn-order fragment is not a bidi paragraph"
+    );
 
     // Opting into logical order switches to the bidi markup instead.
     let options = gigapdf_core::convert::export_fixed::FixedLayoutOptions {
@@ -469,9 +560,18 @@ fn rtl_runs_are_written_in_drawn_order_inside_an_override() {
         ..Default::default()
     };
     let xml = doc_xml(&doc.to_docx_fixed_with_options(&options));
-    assert!(xml.contains("<w:bidi/>"), "a logical-order fragment needs a bidi paragraph");
-    assert!(xml.contains("<w:rtl/>"), "a logical-order fragment needs an rtl run");
-    assert!(!xml.contains('\u{202D}'), "a logical-order fragment needs no override");
+    assert!(
+        xml.contains("<w:bidi/>"),
+        "a logical-order fragment needs a bidi paragraph"
+    );
+    assert!(
+        xml.contains("<w:rtl/>"),
+        "a logical-order fragment needs an rtl run"
+    );
+    assert!(
+        !xml.contains('\u{202D}'),
+        "a logical-order fragment needs no override"
+    );
 }
 
 /// A one-page PDF whose single run decodes to Hebrew through a Type0 font.
@@ -533,7 +633,10 @@ fn quarter_turn_runs_are_emitted_as_vertical_text_boxes() {
     );
 
     let xml = doc_xml(&up.to_docx_fixed());
-    assert!(xml.contains("SIDE"), "the quarter-turn run is editable text: {xml}");
+    assert!(
+        xml.contains("SIDE"),
+        "the quarter-turn run is editable text: {xml}"
+    );
     assert!(
         xml.contains("vert=\"vert270\""),
         "a run drawn upwards is a bottom-to-top text box: {xml}"
@@ -559,13 +662,23 @@ fn arbitrary_angle_runs_keep_source_ink_and_a_searchable_underlay() {
     let blank = Document::open(&rotated_page("0.866 0.5 -0.5 0.866", "")).unwrap();
     let docx = tilted.to_docx_fixed();
     let xml = doc_xml(&docx);
-    let boxes: Vec<Anchor> = text_boxes(&xml).into_iter().filter(|b| b.text == "TILTED").collect();
-    assert_eq!(boxes.len(), 1, "one searchable copy of the rotated run: {xml}");
+    let boxes: Vec<Anchor> = text_boxes(&xml)
+        .into_iter()
+        .filter(|b| b.text == "TILTED")
+        .collect();
+    assert_eq!(
+        boxes.len(),
+        1,
+        "one searchable copy of the rotated run: {xml}"
+    );
     assert!(
         boxes[0].behind && boxes[0].relative_height < 1,
         "the searchable copy sits below the background"
     );
-    assert!(!xml.contains("fromWordArt=\"1\""), "WordArt distorts the source glyphs: {xml}");
+    assert!(
+        !xml.contains("fromWordArt=\"1\""),
+        "WordArt distorts the source glyphs: {xml}"
+    );
     assert_ne!(
         picture(&docx),
         picture(&blank.to_docx_fixed()),
@@ -599,7 +712,12 @@ fn ink_bbox(pdf: &std::path::Path) -> (f64, f64, f64, f64) {
     let pixels = &data[cursor + 1..];
     assert_eq!(pixels.len(), w * h);
 
-    let mut bbox = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut bbox = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
     for y in 0..h {
         for x in 0..w {
             if pixels[y * w + x] < 200 {
@@ -624,7 +742,9 @@ fn arbitrary_angle_run_keeps_its_ink_and_stays_searchable() {
     let pdf = common::render(&Document::open(&source).unwrap().to_docx_fixed(), "docx")
         .expect("LibreOffice renders the DOCX");
     assert!(
-        common::words(&pdf).iter().any(|(text, ..)| text == "TILTED"),
+        common::words(&pdf)
+            .iter()
+            .any(|(text, ..)| text == "TILTED"),
         "the searchable underlay survives the DOCX → PDF round-trip"
     );
 
@@ -640,7 +760,10 @@ fn arbitrary_angle_run_keeps_its_ink_and_stays_searchable() {
         ("right", expected.2, found.2),
         ("bottom", expected.3, found.3),
     ] {
-        assert!((a - b).abs() <= 2.0, "{name} ink edge differs: source {a}, output {b}");
+        assert!(
+            (a - b).abs() <= 2.0,
+            "{name} ink edge differs: source {a}, output {b}"
+        );
     }
 }
 
@@ -676,19 +799,25 @@ fn a_quarter_turn_box_lands_on_the_source_pen_after_rendering() {
     );
 }
 
-
-
-
 #[test]
 fn used_font_programs_are_embedded() {
     let doc = Document::open(&fixture("embedded-fonts.pdf")).unwrap();
     let docx = doc.to_docx_fixed();
     let parts = read_zip(&docx);
 
-    let fonts: Vec<&String> = parts.keys().filter(|k| k.starts_with("word/fonts/")).collect();
-    assert!(!fonts.is_empty(), "the run's embedded program must be embedded in the DOCX");
+    let fonts: Vec<&String> = parts
+        .keys()
+        .filter(|k| k.starts_with("word/fonts/"))
+        .collect();
+    assert!(
+        !fonts.is_empty(),
+        "the run's embedded program must be embedded in the DOCX"
+    );
     let table = String::from_utf8(parts["word/fontTable.xml"].clone()).unwrap();
-    assert!(table.contains("<w:embedRegular"), "fontTable declares the face: {table}");
+    assert!(
+        table.contains("<w:embedRegular"),
+        "fontTable declares the face: {table}"
+    );
     assert!(parts.contains_key("word/_rels/fontTable.xml.rels"));
 }
 
@@ -723,10 +852,12 @@ fn flowing_pdf_blocks_do_not_reflow_through_detected_columns() {
                 indent_left_pt: 630.0,
                 ..Default::default()
             },
-            runs: vec![gigapdf_core::model::Inline::Run(gigapdf_core::model::InlineRun {
-                text: "Branded content factory".to_string(),
-                ..Default::default()
-            })],
+            runs: vec![gigapdf_core::model::Inline::Run(
+                gigapdf_core::model::InlineRun {
+                    text: "Branded content factory".to_string(),
+                    ..Default::default()
+                },
+            )],
             ..Default::default()
         }),
         paint_order: Some(0),
@@ -745,7 +876,9 @@ fn flowing_pdf_blocks_do_not_reflow_through_detected_columns() {
         ..Default::default()
     };
 
-    let xml = doc_xml(&gigapdf_core::convert::export_model::docx_from_model(&model));
+    let xml = doc_xml(&gigapdf_core::convert::export_model::docx_from_model(
+        &model,
+    ));
     assert!(
         !xml.contains("<w:cols"),
         "PDF blocks already carry their horizontal position; a column flow moves and clips them: {xml}"

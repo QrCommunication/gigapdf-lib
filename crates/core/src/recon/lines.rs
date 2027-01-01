@@ -99,8 +99,16 @@ mod rtl_tests {
         // Visual left→right, pieces already logical: the last word sits leftmost.
         let line = ReconLine {
             runs: vec![
-                run("\u{05E9}\u{05DD} \u{05D4}\u{05D7}\u{05D1}\u{05E8}\u{05D4}", 100.0, 60.0),
-                run("\u{05DE}\u{05E1}\u{05E4}\u{05E8} \u{05EA}\u{05D0}\u{05D2}\u{05D9}\u{05D3}", 170.0, 60.0),
+                run(
+                    "\u{05E9}\u{05DD} \u{05D4}\u{05D7}\u{05D1}\u{05E8}\u{05D4}",
+                    100.0,
+                    60.0,
+                ),
+                run(
+                    "\u{05DE}\u{05E1}\u{05E4}\u{05E8} \u{05EA}\u{05D0}\u{05D2}\u{05D9}\u{05D3}",
+                    170.0,
+                    60.0,
+                ),
             ],
             x: 100.0,
             y: 100.0,
@@ -109,7 +117,9 @@ mod rtl_tests {
         };
         let text = line.text();
         assert!(
-            text.contains("\u{05DE}\u{05E1}\u{05E4}\u{05E8} \u{05EA}\u{05D0}\u{05D2}\u{05D9}\u{05D3}"),
+            text.contains(
+                "\u{05DE}\u{05E1}\u{05E4}\u{05E8} \u{05EA}\u{05D0}\u{05D2}\u{05D9}\u{05D3}"
+            ),
             "the logical piece keeps its letters: {text}"
         );
         assert!(
@@ -130,7 +140,6 @@ mod rtl_tests {
         assert_eq!(line.text(), "Hello world");
     }
 }
-
 
 /// One visual-order piece of a line: a run's text, or the space the gap analysis
 /// inserted before it. Keeping them as separate items lets a right-to-left line
@@ -226,9 +235,9 @@ impl ReconLine {
         // piece decides for itself (a word that starts with a Hebrew final form
         // can only be mirrored, since a final form never opens a word).
         let first_strong = items.iter().find_map(|it| match it {
-            Item::Text(t) => t.chars().find(|c| {
-                matches!(bidi_class(*c), BidiClass::R | BidiClass::Al | BidiClass::L)
-            }),
+            Item::Text(t) => t
+                .chars()
+                .find(|c| matches!(bidi_class(*c), BidiClass::R | BidiClass::Al | BidiClass::L)),
             Item::Space => None,
         });
         let rtl_base = matches!(first_strong, Some(c) if matches!(bidi_class(c), BidiClass::R | BidiClass::Al));
@@ -303,7 +312,6 @@ impl ReconLine {
         super::runs_rotation(&self.runs)
     }
 }
-
 
 /// Reading order for a line whose **strong** characters are all right-to-left.
 ///
@@ -463,7 +471,8 @@ pub(crate) fn split_horizontal_segments(lines: &[ReconLine]) -> (Vec<ReconLine>,
             let split = runs.last().is_some_and(|previous: &ReconRun| {
                 let gap = run.x - previous.right();
                 let column_gap = gap > (run.h.max(previous.h).max(1.0) * 3.0).max(36.0);
-                let mixed_size_gap = run.size.max(previous.size) > run.size.min(previous.size) * 1.5
+                let mixed_size_gap = run.size.max(previous.size)
+                    > run.size.min(previous.size) * 1.5
                     && gap > run.size.max(previous.size) * 0.5;
                 let baseline_break = (run.center_y() - previous.center_y()).abs()
                     > run.h.max(previous.h).max(1.0) * 0.6;

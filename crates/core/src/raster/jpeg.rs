@@ -759,7 +759,14 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 }
                 // Baseline: a single interleaved scan decodes the whole image.
                 return decode_scan(
-                    data, pos, width, height, &mut comps, &quant, &dc_tabs, &ac_tabs,
+                    data,
+                    pos,
+                    width,
+                    height,
+                    &mut comps,
+                    &quant,
+                    &dc_tabs,
+                    &ac_tabs,
                     restart_interval,
                 );
             }
@@ -2285,7 +2292,12 @@ mod tests {
             let i = (y * w as usize + x) * 4;
             for c in 0..3 {
                 let error = (rgba[i + c] as i32 - expected[c]).abs();
-                assert!(error <= 24, "pixel ({x},{y}) channel {c}: got {}, expected {}", rgba[i + c], expected[c]);
+                assert!(
+                    error <= 24,
+                    "pixel ({x},{y}) channel {c}: got {}, expected {}",
+                    rgba[i + c],
+                    expected[c]
+                );
             }
             assert_eq!(rgba[i + 3], 255);
         }
@@ -2866,14 +2878,23 @@ mod tests {
     /// one grayscale component, sampling 1×1, quant table 0.
     fn progressive_header_jpeg(w: u16, h: u16) -> Vec<u8> {
         vec![
-            0xFF, 0xD8, // SOI
-            0xFF, 0xC2, 0x00, 0x0B, // SOF2, segment length 11
+            0xFF,
+            0xD8, // SOI
+            0xFF,
+            0xC2,
+            0x00,
+            0x0B, // SOF2, segment length 11
             0x08, // 8-bit precision
-            (h >> 8) as u8, h as u8, // height
-            (w >> 8) as u8, w as u8, // width
-            0x01, // 1 component
-            0x01, 0x11, 0x00, // id 1, H/V sampling 1×1, quant 0
-            0xFF, 0xD9, // EOI
+            (h >> 8) as u8,
+            h as u8, // height
+            (w >> 8) as u8,
+            w as u8, // width
+            0x01,    // 1 component
+            0x01,
+            0x11,
+            0x00, // id 1, H/V sampling 1×1, quant 0
+            0xFF,
+            0xD9, // EOI
         ]
     }
 

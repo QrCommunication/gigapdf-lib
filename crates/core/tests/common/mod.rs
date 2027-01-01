@@ -16,7 +16,11 @@ pub static SOFFICE: Mutex<()> = Mutex::new(());
 
 fn installed(tool: &str) -> bool {
     Command::new(tool)
-        .arg(if matches!(tool, "pdftotext" | "pdftoppm") { "-v" } else { "--version" })
+        .arg(if matches!(tool, "pdftotext" | "pdftoppm") {
+            "-v"
+        } else {
+            "--version"
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -51,14 +55,25 @@ pub fn render(package: &[u8], ext: &str) -> Option<PathBuf> {
         .stderr(Stdio::null())
         .status()
         .ok()?;
-    status.success().then(|| out.join("probe.pdf")).filter(|p| p.exists())
+    status
+        .success()
+        .then(|| out.join("probe.pdf"))
+        .filter(|p| p.exists())
 }
 
 /// `(text, xMin, yMin, xMax, yMax)` of every word `pdftotext -bbox` finds on
 /// page 1.
 pub fn words(pdf: &Path) -> Vec<(String, f64, f64, f64, f64)> {
     let out = Command::new("pdftotext")
-        .args(["-bbox", "-f", "1", "-l", "1", pdf.to_str().expect("utf-8 path"), "-"])
+        .args([
+            "-bbox",
+            "-f",
+            "1",
+            "-l",
+            "1",
+            pdf.to_str().expect("utf-8 path"),
+            "-",
+        ])
         .output()
         .expect("pdftotext");
     let xml = String::from_utf8_lossy(&out.stdout).to_string();
@@ -66,14 +81,20 @@ pub fn words(pdf: &Path) -> Vec<(String, f64, f64, f64, f64)> {
     let mut rest = xml.as_str();
     while let Some(start) = rest.find("<word ") {
         let after = &rest[start..];
-        let Some(end) = after.find("</word>") else { break };
+        let Some(end) = after.find("</word>") else {
+            break;
+        };
         let block = &after[..end];
         rest = &after[end..];
         let num = |name: &str| {
             let key = format!(" {name}=\"");
             block
                 .find(&key)
-                .and_then(|i| block[i + key.len()..].find('"').map(|e| &block[i + key.len()..i + key.len() + e]))
+                .and_then(|i| {
+                    block[i + key.len()..]
+                        .find('"')
+                        .map(|e| &block[i + key.len()..i + key.len() + e])
+                })
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0.0)
         };
@@ -113,7 +134,9 @@ pub fn first_show(pdf: &Path) -> Option<[f64; 6]> {
         let after = &rest[start + "stream".len()..];
         let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
         let body = &after[body_start..];
-        let Some(end) = body.find("endstream") else { break };
+        let Some(end) = body.find("endstream") else {
+            break;
+        };
         let stream = &body[..end];
         rest = &body[end..];
         if stream.contains("BT") {
@@ -201,7 +224,10 @@ fn parse_first_show(stream: &str) -> Option<[f64; 6]> {
                 let start = i;
                 while i < bytes.len()
                     && !bytes[i].is_ascii_whitespace()
-                    && !matches!(bytes[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%')
+                    && !matches!(
+                        bytes[i],
+                        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/' | b'%'
+                    )
                 {
                     i += 1;
                 }
@@ -225,13 +251,16 @@ fn parse_first_show(stream: &str) -> Option<[f64; 6]> {
                         }
                     }
                     "cm" if numbers.len() >= 6 => {
-                        let n: [f64; 6] =
-                            numbers[numbers.len() - 6..].try_into().expect("six numbers");
+                        let n: [f64; 6] = numbers[numbers.len() - 6..]
+                            .try_into()
+                            .expect("six numbers");
                         ctm = mul(ctm, n);
                     }
                     "BT" => tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                     "Tm" if numbers.len() >= 6 => {
-                        tm = numbers[numbers.len() - 6..].try_into().expect("six numbers");
+                        tm = numbers[numbers.len() - 6..]
+                            .try_into()
+                            .expect("six numbers");
                     }
                     "Td" | "TD" if numbers.len() >= 2 => {
                         let n = numbers.len();

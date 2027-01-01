@@ -12,7 +12,9 @@ use std::time::Instant;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let input = args.next().expect("usage: linearize_verify <in.pdf> [out.pdf]");
+    let input = args
+        .next()
+        .expect("usage: linearize_verify <in.pdf> [out.pdf]");
     let out_path = args.next();
 
     let bytes = std::fs::read(&input).expect("read input");
@@ -28,11 +30,7 @@ fn main() {
 
     let mut failures: Vec<String> = Vec::new();
     if out.page_count() as u32 != pages {
-        failures.push(format!(
-            "page count {} != {}",
-            out.page_count(),
-            pages
-        ));
+        failures.push(format!("page count {} != {}", out.page_count(), pages));
     }
 
     let src_text = src.to_text();

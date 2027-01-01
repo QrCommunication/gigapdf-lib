@@ -129,22 +129,21 @@ fn merge(out: &str, inputs: &[String], ranges: &[Option<Vec<u32>>]) {
         let range = ranges.get(i).cloned().flatten();
         // Bytes of the part, its page count, and where a source page landed in it.
         type PartPosition = Box<dyn Fn(u32) -> Option<u32>>;
-        let (bytes, part_pages, position_of): (Vec<u8>, u32, PartPosition) =
-            match range {
-                Some(pages) => {
-                    let b = src.extract_pages(&pages).expect("extract part");
-                    let count = pages.len() as u32;
-                    let mut map = std::collections::BTreeMap::new();
-                    for (idx, p) in pages.iter().enumerate() {
-                        map.entry(*p).or_insert(idx as u32 + 1);
-                    }
-                    (b, count, Box::new(move |p: u32| map.get(&p).copied()))
+        let (bytes, part_pages, position_of): (Vec<u8>, u32, PartPosition) = match range {
+            Some(pages) => {
+                let b = src.extract_pages(&pages).expect("extract part");
+                let count = pages.len() as u32;
+                let mut map = std::collections::BTreeMap::new();
+                for (idx, p) in pages.iter().enumerate() {
+                    map.entry(*p).or_insert(idx as u32 + 1);
                 }
-                None => {
-                    let count = src.page_count() as u32;
-                    (raw.clone(), count, Box::new(|p: u32| Some(p)))
-                }
-            };
+                (b, count, Box::new(move |p: u32| map.get(&p).copied()))
+            }
+            None => {
+                let count = src.page_count() as u32;
+                (raw.clone(), count, Box::new(|p: u32| Some(p)))
+            }
+        };
         for item in src.outline_items() {
             let page = item
                 .page
@@ -207,7 +206,9 @@ fn main() {
                 width,
                 ..Default::default()
             };
-            let stamped = doc.add_image_watermark(&image, &opts).expect("image watermark");
+            let stamped = doc
+                .add_image_watermark(&image, &opts)
+                .expect("image watermark");
             eprintln!("stamped {stamped} pages");
             write(&args[2], &doc.save());
         }
@@ -316,7 +317,9 @@ fn main() {
         "flatten-annots" => {
             let mut doc = Document::open(&read(&args[1])).expect("open");
             let baked = match args.get(3) {
-                Some(p) => doc.flatten_annotations(p.parse().unwrap()).expect("flatten"),
+                Some(p) => doc
+                    .flatten_annotations(p.parse().unwrap())
+                    .expect("flatten"),
                 None => {
                     let mut total = 0;
                     for p in 1..=doc.page_count() as u32 {

@@ -156,10 +156,7 @@ fn assert_rich(label: &str, f: &Fidelity) {
         f.framed_images >= 1,
         "{label}: the image keeps its frame (exporters need it) ({f:?})"
     );
-    assert!(
-        f.rouge_is_red,
-        "{label}: per-run color survives ({f:?})"
-    );
+    assert!(f.rouge_is_red, "{label}: per-run color survives ({f:?})");
     assert!(
         f.intro_not_red,
         "{label}: color does not bleed over the whole paragraph ({f:?})"
@@ -207,6 +204,11 @@ fn tagged_pdf_reconstructs_rich_model() {
 fn tagged_pdf_docx_export_keeps_image_and_bold() {
     let pdf = gigapdf_core::convert::reverse::office_to_pdf(&rich_docx()).expect("docx converts");
     let docx = Document::open(&pdf).expect("tagged PDF reopens").to_docx();
-    let has_media = docx.windows(b"word/media/".len()).any(|w| w == b"word/media/");
-    assert!(has_media, "tagged→docx keeps an embedded image part (word/media/)");
+    let has_media = docx
+        .windows(b"word/media/".len())
+        .any(|w| w == b"word/media/");
+    assert!(
+        has_media,
+        "tagged→docx keeps an embedded image part (word/media/)"
+    );
 }

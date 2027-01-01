@@ -612,11 +612,7 @@ pub(crate) struct BiffDefinedName {
 /// `fRwRel` (row is relative), bit 15 = `fColRel` (column is relative).
 /// Returns `(col, col_rel, row_rel)`.
 fn col_bits(w: u16) -> (usize, bool, bool) {
-    (
-        (w & 0x3FFF) as usize,
-        w & 0x8000 != 0,
-        w & 0x4000 != 0,
-    )
+    ((w & 0x3FFF) as usize, w & 0x8000 != 0, w & 0x4000 != 0)
 }
 
 /// A 0-based column index as A1 letters (`A`…`XFD`).
@@ -736,7 +732,10 @@ fn rpn_to_a1(
             }
             0x3A => {
                 // PtgRef3d: ixti(2), rw, col.
-                let bound = extern_sheets.get(u16_at(rgce, pos)? as usize).copied().flatten()?;
+                let bound = extern_sheets
+                    .get(u16_at(rgce, pos)? as usize)
+                    .copied()
+                    .flatten()?;
                 let sheet = bound_names.get(bound)?;
                 let rw = u16_at(rgce, pos + 2)?;
                 let (col, col_rel, row_rel) = col_bits(u16_at(rgce, pos + 4)?);
@@ -745,7 +744,10 @@ fn rpn_to_a1(
             }
             0x3B => {
                 // PtgArea3d: ixti(2), rwFirst, rwLast, colFirst, colLast.
-                let bound = extern_sheets.get(u16_at(rgce, pos)? as usize).copied().flatten()?;
+                let bound = extern_sheets
+                    .get(u16_at(rgce, pos)? as usize)
+                    .copied()
+                    .flatten()?;
                 let sheet = bound_names.get(bound)?;
                 let r0 = u16_at(rgce, pos + 2)?;
                 let r1 = u16_at(rgce, pos + 4)?;
@@ -791,7 +793,10 @@ fn parse_externsheet(d: &[u8], supbooks_internal: &[bool]) -> Vec<Option<usize>>
         let (Some(sup), Some(tab)) = (u16_at(d, base), u16_at(d, base + 2)) else {
             break;
         };
-        let internal = supbooks_internal.get(sup as usize).copied().unwrap_or(false);
+        let internal = supbooks_internal
+            .get(sup as usize)
+            .copied()
+            .unwrap_or(false);
         out.push((internal && tab != 0xFFFF).then_some(tab as usize));
     }
     out
@@ -977,7 +982,11 @@ pub(crate) fn xls_to_model_with_names(bytes: &[u8]) -> Option<(Document, Vec<Bif
     // globals pass (externsheet table, every bound sheet) is known. 2D
     // references qualify against the name's scope sheet (Excel evaluates
     // them against the active sheet — for chart refs, the first data sheet).
-    let bound_names: Vec<String> = globals.bound_sheets.iter().map(|b| b.name.clone()).collect();
+    let bound_names: Vec<String> = globals
+        .bound_sheets
+        .iter()
+        .map(|b| b.name.clone())
+        .collect();
     let name_names: Vec<String> = globals
         .names_raw
         .iter()
@@ -1207,11 +1216,8 @@ fn chart_cell_range(data: &[u8], extern_data: &[Option<usize>]) -> Option<ChartC
     let formula_len = u16_at(data, 6)? as usize;
     let formula = data.get(8..8usize.checked_add(formula_len)?)?;
     let token = *formula.first()?;
-    let explicit = |ixti: u16| {
-        ChartSheetRef::Explicit(
-            extern_data.get(ixti as usize).copied().flatten(),
-        )
-    };
+    let explicit =
+        |ixti: u16| ChartSheetRef::Explicit(extern_data.get(ixti as usize).copied().flatten());
     let (sheet, row_first, row_last, col_first, col_last) = match token {
         0x25 => (
             ChartSheetRef::Implicit,
@@ -1518,7 +1524,10 @@ fn chart_data_table_block(categories: Vec<String>, series: Vec<(String, Vec<f64>
         let mut cells = vec![cell(categories.get(i).cloned().unwrap_or_default(), false)];
         for (_, values) in &series {
             cells.push(cell(
-                values.get(i).map(|v| format_chart_number(*v)).unwrap_or_default(),
+                values
+                    .get(i)
+                    .map(|v| format_chart_number(*v))
+                    .unwrap_or_default(),
                 false,
             ));
         }
@@ -1983,9 +1992,7 @@ fn parse_globals(stream: &[u8]) -> Option<Globals> {
             }
             REC_PALETTE => g.palette = parse_palette(&rec.data),
             REC_SUPBOOK => g.supbooks_internal.push(parse_supbook(&rec.data)),
-            REC_EXTERNSHEET => {
-                g.extern_sheets = parse_externsheet(&rec.data, &g.supbooks_internal)
-            }
+            REC_EXTERNSHEET => g.extern_sheets = parse_externsheet(&rec.data, &g.supbooks_internal),
             REC_NAME => {
                 if let Some(name) = parse_name_record(&rec.data) {
                     g.names_raw.push(name);
@@ -3623,8 +3630,11 @@ mod tests {
     fn radar_area_chart_renders_filled_polygon() {
         // RadarArea (0x1038): same radar scaffold, but the series polygon is
         // FILLED (lightened series colour) and outlined.
-        let doc = xls_to_model(&embedded_chart_workbook(&[(REC_CHART_RADARAREA, Vec::new())]))
-            .expect("chart workbook");
+        let doc = xls_to_model(&embedded_chart_workbook(&[(
+            REC_CHART_RADARAREA,
+            Vec::new(),
+        )]))
+        .expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
         assert!(!blocks_paragraph_text(blocks).contains("not rendered"));
         let shapes = shapes_of(blocks);
@@ -3702,7 +3712,10 @@ mod tests {
             "no fake rendering"
         );
         let text = blocks_paragraph_text(blocks);
-        assert!(text.contains("Surface chart"), "signal names the type: {text}");
+        assert!(
+            text.contains("Surface chart"),
+            "signal names the type: {text}"
+        );
         assert!(text.contains("not rendered"), "explicit signal: {text}");
         assert!(
             blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))),
@@ -4106,8 +4119,8 @@ mod tests {
     fn bar_record_exposes_gap_overlap_and_grouping_flags() {
         // Bar record (0x1017): pcOverlap i16@0, pcGap u16@2, flags u16@4 —
         // bit 0 fTranspose, bit 1 fStacked, bit 2 f100.
-        let opts = bar_options_from_record(&bar_record_full(-30, 75, 0x0007))
-            .expect("full Bar record");
+        let opts =
+            bar_options_from_record(&bar_record_full(-30, 75, 0x0007)).expect("full Bar record");
         assert_eq!(opts.gap_width_pct, Some(75.0), "pcGap → gap width %");
         assert_eq!(opts.overlap_pct, Some(-30.0), "pcOverlap → overlap %");
         assert!(opts.transpose, "bit 0 = fTranspose");
@@ -4115,7 +4128,10 @@ mod tests {
         assert!(opts.percent, "bit 2 = f100");
         let plain = bar_options_from_record(&bar_record_full(0, 150, 0)).expect("plain");
         assert!(!plain.transpose && !plain.stacked && !plain.percent);
-        assert!(bar_options_from_record(&[0, 0]).is_none(), "truncated ⇒ None");
+        assert!(
+            bar_options_from_record(&[0, 0]).is_none(),
+            "truncated ⇒ None"
+        );
     }
 
     #[test]
@@ -4123,8 +4139,7 @@ mod tests {
         // Bar + 3D, NO Chart3DBarShape record ⇒ Bar3D with the default `box`
         // shape: native 3D geometry (depth faces — a 2D bar is a plain
         // rectangle with only 2 distinct x), straight edges, data table.
-        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(0), None))
-            .expect("chart workbook");
+        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(0), None)).expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
         let text = blocks_paragraph_text(blocks);
         assert!(!text.contains("not rendered"), "rendered natively: {text}");
@@ -4167,12 +4182,48 @@ mod tests {
             label: &'static str,
         }
         let cases = [
-            Case { record: [0, 0], curved: false, taper_min: 0.9, taper_max: 2.0, label: "box" },
-            Case { record: [1, 0], curved: true, taper_min: 0.9, taper_max: 2.0, label: "cylinder" },
-            Case { record: [0, 1], curved: false, taper_min: 0.0, taper_max: 0.2, label: "pyramid" },
-            Case { record: [1, 1], curved: true, taper_min: 0.0, taper_max: 0.2, label: "cone" },
-            Case { record: [0, 2], curved: false, taper_min: 0.3, taper_max: 0.95, label: "pyramidToMax" },
-            Case { record: [1, 2], curved: true, taper_min: 0.3, taper_max: 0.95, label: "coneToMax" },
+            Case {
+                record: [0, 0],
+                curved: false,
+                taper_min: 0.9,
+                taper_max: 2.0,
+                label: "box",
+            },
+            Case {
+                record: [1, 0],
+                curved: true,
+                taper_min: 0.9,
+                taper_max: 2.0,
+                label: "cylinder",
+            },
+            Case {
+                record: [0, 1],
+                curved: false,
+                taper_min: 0.0,
+                taper_max: 0.2,
+                label: "pyramid",
+            },
+            Case {
+                record: [1, 1],
+                curved: true,
+                taper_min: 0.0,
+                taper_max: 0.2,
+                label: "cone",
+            },
+            Case {
+                record: [0, 2],
+                curved: false,
+                taper_min: 0.3,
+                taper_max: 0.95,
+                label: "pyramidToMax",
+            },
+            Case {
+                record: [1, 2],
+                curved: true,
+                taper_min: 0.3,
+                taper_max: 0.95,
+                label: "coneToMax",
+            },
         ];
         for case in cases {
             let label = case.label;
@@ -4271,8 +4322,7 @@ mod tests {
     fn bar3d_transposed_group_renders_horizontal_3d_bars() {
         // fTranspose = 1 + 3D record ⇒ Bar3DDir::Bar: the bars run along X
         // (wide faces), natively rendered with a data table.
-        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(1), None))
-            .expect("chart workbook");
+        let doc = xls_to_model(&bar3d_taper_workbook(bar_record(1), None)).expect("chart workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
         let text = blocks_paragraph_text(blocks);
         assert!(!text.contains("not rendered"), "rendered natively: {text}");
@@ -4690,8 +4740,8 @@ mod tests {
         // Sizes 5/50/95: Excel's default "size represents area" policy ⇒ radii
         // follow √(size/max): r50/r95 = √(50/95) ≈ 0.7255, r5/r95 ≈ 0.2294.
         // Centres sit at the scatter positions of X = 1, 2, 3.
-        let doc = xls_to_model(&bubble_workbook_with_sizes(&[5.0, 50.0, 95.0]))
-            .expect("bubble workbook");
+        let doc =
+            xls_to_model(&bubble_workbook_with_sizes(&[5.0, 50.0, 95.0])).expect("bubble workbook");
         let blocks = &doc.sections[0].pages[0].blocks;
         assert!(
             !blocks_paragraph_text(blocks).contains("not rendered"),
@@ -4773,8 +4823,14 @@ mod tests {
             (ratio - (5.0f64 / 95.0).sqrt()).abs() < 0.01,
             "smallest/largest = √(5/95): {circles:?}"
         );
-        assert!((circles[0].0 - 46.0).abs() < 0.5, "x=1 at plot left: {circles:?}");
-        assert!((circles[1].0 - 468.0).abs() < 0.5, "x=2 at plot right: {circles:?}");
+        assert!(
+            (circles[0].0 - 46.0).abs() < 0.5,
+            "x=1 at plot left: {circles:?}"
+        );
+        assert!(
+            (circles[1].0 - 468.0).abs() < 0.5,
+            "x=2 at plot right: {circles:?}"
+        );
     }
 
     #[test]
@@ -4829,7 +4885,10 @@ mod tests {
             "no fake rendering without sizes"
         );
         let text = blocks_paragraph_text(&chart_page.blocks);
-        assert!(text.contains("Bubble chart"), "signal names the type: {text}");
+        assert!(
+            text.contains("Bubble chart"),
+            "signal names the type: {text}"
+        );
         assert!(text.contains("not rendered"), "explicit signal: {text}");
     }
 
@@ -4847,7 +4906,6 @@ mod tests {
         let text = blocks_paragraph_text(blocks);
         assert!(text.contains("Unknown chart"), "explicit signal: {text}");
     }
-
 
     /// The names of every sheet in the first page's SheetBlock, in order.
     fn sheet_names(doc: &Document) -> Vec<String> {
@@ -4961,10 +5019,7 @@ mod tests {
             &[("S1", &s1), ("S2", &s2), ("C", &chart)],
         );
         let doc = xls_to_model(&xls).expect("multi-sheet chart workbook");
-        assert_eq!(
-            sheet_names(&doc),
-            vec!["S1".to_string(), "S2".to_string()]
-        );
+        assert_eq!(sheet_names(&doc), vec!["S1".to_string(), "S2".to_string()]);
         assert_eq!(doc.sections[0].pages.len(), 2);
         let chart_page = &doc.sections[0].pages[1];
         let table = chart_page
@@ -5067,16 +5122,19 @@ mod tests {
         };
         let xls = build_xls_parts(|_| {}, &[("S1", &s1), ("S2", &s2)]);
         let doc = xls_to_model(&xls).expect("two worksheets");
-        assert_eq!(
-            sheet_names(&doc),
-            vec!["S1".to_string(), "S2".to_string()]
-        );
+        assert_eq!(sheet_names(&doc), vec!["S1".to_string(), "S2".to_string()]);
         assert_eq!(doc.sections[0].pages.len(), 1, "no chart page");
         let BlockKind::Sheet(block) = &doc.sections[0].pages[0].blocks[0].kind else {
             panic!("expected sheet block");
         };
-        assert_eq!(block.sheets[0].rows[0].cells[0].value, CellValue::Number(11.0));
-        assert_eq!(block.sheets[1].rows[0].cells[0].value, CellValue::Number(22.0));
+        assert_eq!(
+            block.sheets[0].rows[0].cells[0].value,
+            CellValue::Number(11.0)
+        );
+        assert_eq!(
+            block.sheets[1].rows[0].cells[0].value,
+            CellValue::Number(22.0)
+        );
     }
 
     #[test]
@@ -5406,10 +5464,7 @@ mod tests {
             xf_record(0, 9, 0, 0x00), // parent 0, fAtrNum clear, ifmt 9
         ];
         let doc = xls_to_model(&xls_with_xfs(&xfs, |_| {})).expect("xls → model");
-        assert_eq!(
-            cell_codes(&doc),
-            vec![None, Some("0%".to_string())]
-        );
+        assert_eq!(cell_codes(&doc), vec![None, Some("0%".to_string())]);
     }
 
     #[test]

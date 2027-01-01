@@ -1532,9 +1532,9 @@ mod tests {
         ftyp.extend_from_slice(&[0, 0, 0, 0]);
         let mut pitm = vec![0, 0, 0, 0]; // FullBox version 0 + flags
         pitm.extend_from_slice(&1u16.to_be_bytes()); // primary item id 1
-        // iloc v0: offset_size=4, length_size=4, base_offset_size=0; one item,
-        // one extent. Layout: ftyp(16) + meta box(8 + payload) + mdat header(8).
-        // meta payload = FullBox(4) + pitm box(14) + iloc box(8 + 22) = 48.
+                                                     // iloc v0: offset_size=4, length_size=4, base_offset_size=0; one item,
+                                                     // one extent. Layout: ftyp(16) + meta box(8 + payload) + mdat header(8).
+                                                     // meta payload = FullBox(4) + pitm box(14) + iloc box(8 + 22) = 48.
         let stream_off = (16 + 8 + 48 + 8) as u32;
         let mut iloc = vec![0, 0, 0, 0]; // FullBox version 0 + flags
         iloc.push(0x44); // offset_size=4, length_size=4

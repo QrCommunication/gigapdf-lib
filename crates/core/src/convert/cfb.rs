@@ -324,9 +324,7 @@ fn build_fat_sector_list(
     // a lying chain lists ~127 pointers per sector in the file and the FAT
     // allocation balloons to ~127× the file size.
     let entries_per_fat = sector_size / 4;
-    let structural_max = (total_sectors / entries_per_fat)
-        .saturating_add(1)
-        .max(1);
+    let structural_max = (total_sectors / entries_per_fat).saturating_add(1).max(1);
     let max_list = if num_fat_sectors > 0 {
         num_fat_sectors.min(structural_max)
     } else {

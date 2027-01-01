@@ -2190,7 +2190,11 @@ impl Flow<'_> {
                         .width
                         .map(|w| w.resolve(avail_w).max(0.0))
                         .unwrap_or(0.0)
-                        .max(st.min_width.map(|w| w.resolve(avail_w).max(0.0)).unwrap_or(0.0));
+                        .max(
+                            st.min_width
+                                .map(|w| w.resolve(avail_w).max(0.0))
+                                .unwrap_or(0.0),
+                        );
                     if e.children.is_empty() {
                         if want > 0.0 {
                             out.push(InlineItem {
@@ -2675,7 +2679,10 @@ impl Flow<'_> {
                 // explicit `LRO` — what the fixed-layout DOCX exporter writes —
                 // came out mirrored.)
                 let writer_mirrors = text.chars().any(|c| {
-                    matches!(bidi::bidi_class(c), bidi::BidiClass::R | bidi::BidiClass::Al)
+                    matches!(
+                        bidi::bidi_class(c),
+                        bidi::BidiClass::R | bidi::BidiClass::Al
+                    )
                 });
                 if writer_mirrors && !g.reversed {
                     text = text.chars().rev().collect();
@@ -2846,7 +2853,11 @@ impl Flow<'_> {
                         },
                     });
                     cx += iw
-                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
+                        + if spaced {
+                            self.m.width(" ", &w.style)
+                        } else {
+                            0.0
+                        };
                 }
                 Some(Media::Svg(iw, ih, image, par)) => {
                     self.out.push(Abs {
@@ -2855,7 +2866,11 @@ impl Flow<'_> {
                         frag: svg_fragment(cx, *y, *iw, *ih, image, *par),
                     });
                     cx += iw
-                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
+                        + if spaced {
+                            self.m.width(" ", &w.style)
+                        } else {
+                            0.0
+                        };
                 }
                 Some(Media::Spacer(iw, _)) => {
                     cx += iw;
@@ -2984,7 +2999,11 @@ impl Flow<'_> {
                         },
                     });
                     cx += iw
-                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
+                        + if spaced {
+                            self.m.width(" ", &w.style)
+                        } else {
+                            0.0
+                        };
                 }
                 Some(Media::Svg(iw, ih, image, par)) => {
                     self.out.push(Abs {
@@ -2993,7 +3012,11 @@ impl Flow<'_> {
                         frag: svg_fragment(cx, *y, *iw, *ih, image, *par),
                     });
                     cx += iw
-                        + if spaced { self.m.width(" ", &w.style) } else { 0.0 };
+                        + if spaced {
+                            self.m.width(" ", &w.style)
+                        } else {
+                            0.0
+                        };
                 }
                 Some(Media::Spacer(iw, _)) => {
                     cx += iw;
@@ -3032,7 +3055,9 @@ impl Flow<'_> {
                             zk: Vec::new(),
                             frag: Fragment::Text {
                                 x: cx + w.w,
-                                y: *y + w.style.valign_shift + inline_valign_delta(&w.style, line_h),
+                                y: *y
+                                    + w.style.valign_shift
+                                    + inline_valign_delta(&w.style, line_h),
                                 w: space_w,
                                 style: w.style.clone(),
                                 text: " ".to_string(),
@@ -3084,9 +3109,7 @@ impl Flow<'_> {
             let (line_x, line_avail) = line_geom(first_line);
             let w = &words[i];
             if w.text == "\n" {
-                self.emit_line(
-                    &line, line_w, &mut y, true, line_x, line_avail, align, dir,
-                );
+                self.emit_line(&line, line_w, &mut y, true, line_x, line_avail, align, dir);
                 line.clear();
                 line_w = 0.0;
                 first_line = false;
@@ -3105,9 +3128,7 @@ impl Flow<'_> {
                 && w.style.white_space != WhiteSpace::Nowrap
                 && line_w + add > line_avail
             {
-                self.emit_line(
-                    &line, line_w, &mut y, false, line_x, line_avail, align, dir,
-                );
+                self.emit_line(&line, line_w, &mut y, false, line_x, line_avail, align, dir);
                 line.clear();
                 first_line = false;
                 // Re-evaluate the same word on the fresh line.
@@ -3120,9 +3141,7 @@ impl Flow<'_> {
             i += 1;
         }
         let (line_x, line_avail) = line_geom(first_line);
-        self.emit_line(
-            &line, line_w, &mut y, true, line_x, line_avail, align, dir,
-        );
+        self.emit_line(&line, line_w, &mut y, true, line_x, line_avail, align, dir);
         y
     }
 
@@ -3167,9 +3186,7 @@ impl Flow<'_> {
             let (line_x, line_avail) = geom(self, y, first_line);
             let w = &words[i];
             if w.text == "\n" {
-                self.emit_line(
-                    &line, line_w, &mut y, true, line_x, line_avail, align, dir,
-                );
+                self.emit_line(&line, line_w, &mut y, true, line_x, line_avail, align, dir);
                 line.clear();
                 line_w = 0.0;
                 first_line = false;
@@ -3188,9 +3205,7 @@ impl Flow<'_> {
                 && w.style.white_space != WhiteSpace::Nowrap
                 && line_w + add > line_avail
             {
-                self.emit_line(
-                    &line, line_w, &mut y, false, line_x, line_avail, align, dir,
-                );
+                self.emit_line(&line, line_w, &mut y, false, line_x, line_avail, align, dir);
                 line.clear();
                 first_line = false;
                 line.push(w);
@@ -3202,9 +3217,7 @@ impl Flow<'_> {
             i += 1;
         }
         let (line_x, line_avail) = geom(self, y, first_line);
-        self.emit_line(
-            &line, line_w, &mut y, true, line_x, line_avail, align, dir,
-        );
+        self.emit_line(&line, line_w, &mut y, true, line_x, line_avail, align, dir);
         y
     }
 
@@ -3344,7 +3357,11 @@ impl Flow<'_> {
                 let (bt, bb) = if collapse {
                     (
                         if gc.row > 0 { bw.top / 2.0 } else { bw.top },
-                        if gc.row + gc.row_span < n_rows { bw.bottom / 2.0 } else { bw.bottom },
+                        if gc.row + gc.row_span < n_rows {
+                            bw.bottom / 2.0
+                        } else {
+                            bw.bottom
+                        },
                     )
                 } else {
                     (bw.top, bw.bottom)
@@ -6317,15 +6334,20 @@ mod tests {
         let layout = run(
             r#"<div style="white-space:nowrap;font-size:16pt"><span>A</span><span>B</span></div>"#,
         );
-        let mut texts = layout.pages.iter().flatten().filter_map(|fragment| {
-            match fragment {
+        let mut texts = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
                 Fragment::Text { x, text, .. } => Some((*x, text.as_str())),
                 _ => None,
-            }
-        });
+            });
         let (ax, _) = texts.next().expect("A");
         let (bx, _) = texts.next().expect("B");
-        assert!((bx - ax - 8.0).abs() < 0.01, "A ends at 8pt: ax={ax} bx={bx}");
+        assert!(
+            (bx - ax - 8.0).abs() < 0.01,
+            "A ends at 8pt: ax={ax} bx={bx}"
+        );
     }
 
     #[test]
@@ -6343,33 +6365,48 @@ mod tests {
             })
             .collect();
         assert_eq!(ys.len(), 3, "all three spans survive");
-        assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.01), "one line: {ys:?}");
+        assert!(
+            ys.iter().all(|y| (*y - ys[0]).abs() < 0.01),
+            "one line: {ys:?}"
+        );
     }
 
     #[test]
     fn inter_word_space_uses_the_preceding_word_font_size() {
         let layout = run(r#"<div style="font-size:24pt">A A</div>"#);
-        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| {
-            match fragment {
+        let mut xs = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
                 Fragment::Text { x, .. } => Some(*x),
                 _ => None,
-            }
-        });
+            });
         let first = xs.next().expect("first A");
         let second = xs.next().expect("second A");
-        assert!((second - first - 24.0).abs() < 0.01, "12pt glyph + 12pt space: {first} → {second}");
+        assert!(
+            (second - first - 24.0).abs() < 0.01,
+            "12pt glyph + 12pt space: {first} → {second}"
+        );
     }
 
     #[test]
     fn normal_adjacent_spans_without_whitespace_have_no_gap() {
         let layout = run(r#"<div style="font-size:16pt"><span>A</span><span>B</span></div>"#);
-        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
-            Fragment::Text { x, .. } => Some(*x),
-            _ => None,
-        });
+        let mut xs = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
+                Fragment::Text { x, .. } => Some(*x),
+                _ => None,
+            });
         let first = xs.next().unwrap();
         let second = xs.next().unwrap();
-        assert!((second - first - 8.0).abs() < 0.01, "adjacent spans: {first} → {second}");
+        assert!(
+            (second - first - 8.0).abs() < 0.01,
+            "adjacent spans: {first} → {second}"
+        );
     }
 
     #[test]
@@ -6377,10 +6414,14 @@ mod tests {
         let layout = run(
             r#"<div style="white-space:nowrap;font-size:16pt"><span>A</span><span style="display:inline-block;width:24pt"></span><span>B</span></div>"#,
         );
-        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
-            Fragment::Text { x, .. } => Some(*x),
-            _ => None,
-        });
+        let mut xs = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
+                Fragment::Text { x, .. } => Some(*x),
+                _ => None,
+            });
         let first = xs.next().expect("A");
         let second = xs.next().expect("B");
         assert!(
@@ -6392,14 +6433,20 @@ mod tests {
     #[test]
     fn nowrap_br_still_starts_a_new_line() {
         let layout = run(r#"<div style="white-space:nowrap">A<br>B</div>"#);
-        let ys: Vec<f64> = layout.pages.iter().flatten().filter_map(|fragment| {
-            match fragment {
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
                 Fragment::Text { y, .. } => Some(*y),
                 _ => None,
-            }
-        }).collect();
+            })
+            .collect();
         assert_eq!(ys.len(), 2, "both runs survive the explicit break: {ys:?}");
-        assert!((ys[1] - ys[0]).abs() > 1.0, "br moves B to another line: {ys:?}");
+        assert!(
+            (ys[1] - ys[0]).abs() > 1.0,
+            "br moves B to another line: {ys:?}"
+        );
     }
 
     #[test]
@@ -6407,14 +6454,20 @@ mod tests {
         let layout = run(
             r#"<div style="white-space:nowrap;width:50pt"><span>AAAA</span><span>BBBB</span><span>CCCC</span></div>"#,
         );
-        let ys: Vec<f64> = layout.pages.iter().flatten().filter_map(|fragment| {
-            match fragment {
+        let ys: Vec<f64> = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
                 Fragment::Text { y, .. } => Some(*y),
                 _ => None,
-            }
-        }).collect();
+            })
+            .collect();
         assert_eq!(ys.len(), 3, "all spans survive: {ys:?}");
-        assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.01), "nowrap must not wrap: {ys:?}");
+        assert!(
+            ys.iter().all(|y| (*y - ys[0]).abs() < 0.01),
+            "nowrap must not wrap: {ys:?}"
+        );
     }
 
     #[test]
@@ -6422,13 +6475,20 @@ mod tests {
         let layout = run(
             r#"<div style="white-space:nowrap;font-size:24pt"><span>A </span><span>B</span></div>"#,
         );
-        let mut xs = layout.pages.iter().flatten().filter_map(|fragment| match fragment {
-            Fragment::Text { x, .. } => Some(*x),
-            _ => None,
-        });
+        let mut xs = layout
+            .pages
+            .iter()
+            .flatten()
+            .filter_map(|fragment| match fragment {
+                Fragment::Text { x, .. } => Some(*x),
+                _ => None,
+            });
         let first = xs.next().unwrap();
         let second = xs.next().unwrap();
-        assert!((second - first - 24.0).abs() < 0.01, "glyph + real space: {first} → {second}");
+        assert!(
+            (second - first - 24.0).abs() < 0.01,
+            "glyph + real space: {first} → {second}"
+        );
     }
 
     #[test]
@@ -6646,11 +6706,9 @@ mod tests {
         // §17.5.2.2): a wide header over two narrow columns must widen them
         // instead of wrapping inside a pair that is too small. Chrome puts the
         // whole header on one line; the engine wrapped it.
-        let layout = run(
-            "<table style=\"width:540pt\">\
+        let layout = run("<table style=\"width:540pt\">\
              <tr><td colspan=\"2\">En-tête fusionné sur deux colonnes</td><td>Troisième</td></tr>\
-             <tr><td>a</td><td>b</td><td>c</td></tr></table>",
-        );
+             <tr><td>a</td><td>b</td><td>c</td></tr></table>");
         let ys: Vec<f64> = layout
             .pages
             .iter()
@@ -6678,17 +6736,17 @@ mod tests {
         // band, so measuring the band's right edge gave that column the whole
         // content width and crushed the others. The longest text must stay on
         // one line, the way Chrome lays it out.
-        let layout = run(
-            "<table style=\"width:540pt\">\
+        let layout = run("<table style=\"width:540pt\">\
              <tr><td>un texte assez long dans la première colonne</td>\
-             <td style=\"text-align:right\">1 234,56</td></tr></table>",
-        );
+             <td style=\"text-align:right\">1 234,56</td></tr></table>");
         let ys: Vec<f64> = layout
             .pages
             .iter()
             .flatten()
             .filter_map(|f| match f {
-                Fragment::Text { y, text, .. } if text.contains("première") || text.contains("texte") => {
+                Fragment::Text { y, text, .. }
+                    if text.contains("première") || text.contains("texte") =>
+                {
                     Some(*y)
                 }
                 _ => None,
@@ -6723,10 +6781,8 @@ mod tests {
         // A `<tr>` that declares 100pt stays 100pt tall even though its cell
         // holds a single short line, so the next row starts one declared row
         // height lower. (Ignored before: every row was content-sized.)
-        let layout = run(
-            "<table><tr style=\"height:100pt\"><td>A</td></tr>\
-             <tr><td>B</td></tr></table>",
-        );
+        let layout = run("<table><tr style=\"height:100pt\"><td>A</td></tr>\
+             <tr><td>B</td></tr></table>");
         let a = cell_y(&layout, "A");
         let b = cell_y(&layout, "B");
         assert!(
@@ -8399,7 +8455,10 @@ mod tests {
         // The same word in an RTL block hugs the right edge; in an LTR block it
         // starts at the left content edge (x = 36). Right edge = 576, word = 32pt,
         // so the RTL run's left corner lands near 576 - 32 = 544.
-        let rtl = run_x(&run(r#"<p dir="rtl" style="font-size:16pt">word</p>"#), "word");
+        let rtl = run_x(
+            &run(r#"<p dir="rtl" style="font-size:16pt">word</p>"#),
+            "word",
+        );
         let ltr = run_x(&run(r#"<p style="font-size:16pt">word</p>"#), "word");
         assert!(
             (ltr - 36.0).abs() < 0.01,
@@ -10323,7 +10382,11 @@ mod tests {
             Fragment::Image { w, h, .. } => Some((*w, *h)),
             _ => None,
         });
-        assert_eq!(placed, Some((120.0, 60.0)), "a display:block image must survive");
+        assert_eq!(
+            placed,
+            Some((120.0, 60.0)),
+            "a display:block image must survive"
+        );
     }
 
     #[test]
@@ -10339,7 +10402,10 @@ mod tests {
         });
         // 612pt page, 36pt margins → 540pt wide; a 120pt image centred starts at
         // 36 + (540 - 120) / 2 = 246.
-        assert!((x.expect("image placed") - 246.0).abs() < 0.5, "centred image");
+        assert!(
+            (x.expect("image placed") - 246.0).abs() < 0.5,
+            "centred image"
+        );
     }
 
     #[test]

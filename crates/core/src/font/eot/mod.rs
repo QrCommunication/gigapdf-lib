@@ -328,8 +328,7 @@ pub(crate) fn wrap_sfnt(
                 }
             }
             b"head" if data.len() >= 12 => {
-                checksum_adjustment =
-                    u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+                checksum_adjustment = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
             }
             _ => {}
         }
@@ -362,7 +361,12 @@ fn tables(program: &[u8]) -> Vec<([u8; 4], &[u8])> {
         if rec + 16 > program.len() {
             break;
         }
-        let tag = [program[rec], program[rec + 1], program[rec + 2], program[rec + 3]];
+        let tag = [
+            program[rec],
+            program[rec + 1],
+            program[rec + 2],
+            program[rec + 3],
+        ];
         let off = u32::from_be_bytes([
             program[rec + 8],
             program[rec + 9],
@@ -393,7 +397,6 @@ mod tests {
         *seed >> 33
     }
 
-
     #[test]
     fn wrap_round_trips_through_decode() {
         let program: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
@@ -412,7 +415,10 @@ mod tests {
             },
         );
         let face = decode(&eot).expect("decodes");
-        assert_eq!(face.data, program, "program survives the container verbatim");
+        assert_eq!(
+            face.data, program,
+            "program survives the container verbatim"
+        );
         let u32_at = |o: usize| u32::from_le_bytes([eot[o], eot[o + 1], eot[o + 2], eot[o + 3]]);
         assert_eq!(u32_at(0) as usize, eot.len());
         assert_eq!(u32_at(4) as usize, program.len());

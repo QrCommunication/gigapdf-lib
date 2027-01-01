@@ -905,7 +905,10 @@ pub enum Len {
     Percent(f64),
     /// `calc()` mixing absolute and percent terms: resolves to
     /// `pt + (pct/100)·base` against the same base the `Percent` arm uses.
-    Calc { pt: f64, pct: f64 },
+    Calc {
+        pt: f64,
+        pct: f64,
+    },
 }
 
 impl Len {
@@ -1841,7 +1844,9 @@ pub(crate) fn collect_page_rule(css: &str) -> Option<PageRule> {
             rest = after_kw;
             continue;
         }
-        let Some(open) = after_kw.find('{') else { break };
+        let Some(open) = after_kw.find('{') else {
+            break;
+        };
         let Some((body, consumed)) = take_balanced_block(&after_kw[open + 1..]) else {
             break;
         };
@@ -2093,7 +2098,11 @@ fn selector_matches(selector: &Selector, el: &Element, ancestors: &[&Element]) -
 /// ignored (its pseudo-classes still apply): the generated-content pass asks
 /// "does this rule generate a pseudo child ON `el`", which is precisely a
 /// match of everything except the pseudo-element itself.
-fn selector_matches_pseudo_target(selector: &Selector, el: &Element, ancestors: &[&Element]) -> bool {
+fn selector_matches_pseudo_target(
+    selector: &Selector,
+    el: &Element,
+    ancestors: &[&Element],
+) -> bool {
     let parts = &selector.parts;
     let parent = ancestors.last().copied();
     if !matches(&parts[0].1, el) || !pseudo_classes_ok(&parts[0].1, el, parent) {
@@ -2745,7 +2754,12 @@ fn make_pseudo_child(
     // generated box — `display`, colours, margins, all of it.
     let style_attr = decls
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "content" | "counter-reset" | "counter-increment"))
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "content" | "counter-reset" | "counter-increment"
+            )
+        })
         .map(|(k, v)| format!("{k}:{v}"))
         .collect::<Vec<_>>()
         .join(";");
@@ -3827,9 +3841,9 @@ fn apply_font_shorthand(style: &mut Style, v: &str, parent_font_size: f64) {
     // genuine `<font-size>`. Crucially this must NOT match a bare unitless number
     // (e.g. the `600` weight in `font: 600 14pt Arial`) — `font-size` requires a
     // unit/`%` or an absolute size keyword, so a unitless number stays a weight.
-    let size_idx = tokens.iter().position(|t| {
-        is_font_size_token(t.split('/').next().unwrap_or(t), parent_font_size)
-    });
+    let size_idx = tokens
+        .iter()
+        .position(|t| is_font_size_token(t.split('/').next().unwrap_or(t), parent_font_size));
     let Some(size_idx) = size_idx else {
         return; // no size → system font / keyword form: leave the font as-is.
     };
@@ -4941,7 +4955,10 @@ fn parse_transform_origin(v: &str, em: f64) -> Option<(Len, Len)> {
             "bottom" => Some((Len::Percent(100.0), true)),
             "center" | "centre" => Some((Len::Percent(50.0), false)),
             t => {
-                if let Some(p) = t.strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok()) {
+                if let Some(p) = t
+                    .strip_suffix('%')
+                    .and_then(|n| n.trim().parse::<f64>().ok())
+                {
                     Some((Len::Percent(p), false))
                 } else {
                     parse_len_px(t, em).map(|pt| (Len::Pt(pt), false))
@@ -7983,9 +8000,8 @@ mod tests {
             "<style>ul::before { content: \"L: \"; } li:first-child { color: #ff0000; }</style>\
              <ul><li>one</li><li>two</li></ul>",
         );
-        let sheet = Stylesheet::new(
-            "ul::before { content: \"L: \"; } li:first-child { color: #ff0000; }",
-        );
+        let sheet =
+            Stylesheet::new("ul::before { content: \"L: \"; } li:first-child { color: #ff0000; }");
         let ul = out
             .iter()
             .find_map(|n| match n {
@@ -8014,7 +8030,10 @@ mod tests {
         let rule = collect_page_rule("@page { size: A4 landscape; }").expect("rule");
         let (w, h) = rule.size.expect("size");
         assert!(w > h, "landscape is wider than tall");
-        assert!((h - 595.276).abs() < 0.1 && (w - 841.890).abs() < 0.1, "A4 swapped");
+        assert!(
+            (h - 595.276).abs() < 0.1 && (w - 841.890).abs() < 0.1,
+            "A4 swapped"
+        );
         let portrait = collect_page_rule("@page { size: letter; }").unwrap();
         assert_eq!(portrait.size, Some((612.0, 792.0)));
     }
@@ -8032,7 +8051,10 @@ mod tests {
     #[test]
     fn page_rule_margins_shorthand_and_longhands() {
         let rule = collect_page_rule("@page { margin: 1in 2in; }").unwrap();
-        assert_eq!(rule.margins, [Some(72.0), Some(144.0), Some(72.0), Some(144.0)]);
+        assert_eq!(
+            rule.margins,
+            [Some(72.0), Some(144.0), Some(72.0), Some(144.0)]
+        );
         let long = collect_page_rule("@page { margin-top: 10pt; margin-left: 20pt; }").unwrap();
         assert_eq!(long.margins, [Some(10.0), None, None, Some(20.0)]);
         // No @page at all → None.
@@ -8082,7 +8104,10 @@ mod tests {
     fn word_break_overflow_wrap_and_text_overflow_parse() {
         assert!(inline_style("word-break: break-all").break_word);
         assert!(inline_style("overflow-wrap: break-word").break_word);
-        assert!(inline_style("word-wrap: break-word").break_word, "legacy alias");
+        assert!(
+            inline_style("word-wrap: break-word").break_word,
+            "legacy alias"
+        );
         assert!(!inline_style("word-break: keep-all").break_word);
         assert!(inline_style("text-overflow: ellipsis").text_overflow_ellipsis);
         assert!(!inline_style("text-overflow: clip").text_overflow_ellipsis);
@@ -8110,9 +8135,15 @@ mod tests {
 
     #[test]
     fn vertical_align_line_relative_values_parse() {
-        assert_eq!(inline_style("vertical-align: middle").valign, VShift::Middle);
+        assert_eq!(
+            inline_style("vertical-align: middle").valign,
+            VShift::Middle
+        );
         assert_eq!(inline_style("vertical-align: top").valign, VShift::Top);
-        assert_eq!(inline_style("vertical-align: bottom").valign, VShift::Bottom);
+        assert_eq!(
+            inline_style("vertical-align: bottom").valign,
+            VShift::Bottom
+        );
         // Lengths keep resolving to points (positive = raise).
         assert_eq!(
             inline_style("vertical-align: 3pt").valign,

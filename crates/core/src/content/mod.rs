@@ -1931,8 +1931,7 @@ fn run_layout(
         match atom {
             ShowAtom::Glyph { bytes, .. } => {
                 let decoded = decoder.decode(bytes);
-                let is_space =
-                    !decoded.is_empty() && decoded.chars().all(char::is_whitespace);
+                let is_space = !decoded.is_empty() && decoded.chars().all(char::is_whitespace);
                 let width = decoder
                     .string_advance(bytes, font_size)
                     .unwrap_or(0.5 * font_size);
@@ -2004,8 +2003,13 @@ fn run_layout(
         .filter(|(text, _, _, _)| !text.trim().is_empty())
         .filter_map(|(text, sx, ex, kern)| {
             let seg_tm = Matrix::translate(sx, 0.0).then(tm);
-            text_bounds(&seg_tm, ctm, font_size, (ex - sx).max(0.0))
-                .map(|bounds| TextSegment { text, bounds, word_spacing, char_spacing, total_kerning: kern })
+            text_bounds(&seg_tm, ctm, font_size, (ex - sx).max(0.0)).map(|bounds| TextSegment {
+                text,
+                bounds,
+                word_spacing,
+                char_spacing,
+                total_kerning: kern,
+            })
         })
         .collect();
     (advance, segments)
@@ -2258,10 +2262,7 @@ fn active_clip_bounds(clip_stack: &[Option<[f64; 4]>]) -> Option<[f64; 4]> {
 /// Returns the original bounds unchanged when no clip is active, or the
 /// clipped rectangle when one is. If the intersection is empty the bounds
 /// collapse to zero area (the element is invisible but still addressable).
-fn intersect_bounds_with_clip(
-    bounds: Option<Bounds>,
-    clip: Option<[f64; 4]>,
-) -> Option<Bounds> {
+fn intersect_bounds_with_clip(bounds: Option<Bounds>, clip: Option<[f64; 4]>) -> Option<Bounds> {
     let (b, c) = match (bounds, clip) {
         (Some(b), Some(c)) => (b, c),
         _ => return bounds,
@@ -2830,14 +2831,8 @@ fn elements_from_ops_resolved(
                             .map(|(x, y)| child_ctm.apply(x, y));
                         let min_x = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
                         let min_y = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-                        let max_x = points
-                            .iter()
-                            .map(|p| p.0)
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        let max_y = points
-                            .iter()
-                            .map(|p| p.1)
-                            .fold(f64::NEG_INFINITY, f64::max);
+                        let max_x = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                        let max_y = points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
                         [min_x, min_y, max_x, max_y]
                     });
                     // The form inherits the clip in effect at its `Do`, intersected
@@ -4216,7 +4211,10 @@ mod tests {
         // those digits back and loses the number — measured on teum-mass, where
         // the export read `טופס 1010` and `טופס 101/108`. Digits are weak LTR and
         // must keep their own order inside a right-to-left run.
-        for logical in ["כמדווח בטופס 0101.", "יש לשמור אישור זה יחד עם טופס 801/101"] {
+        for logical in [
+            "כמדווח בטופס 0101.",
+            "יש לשמור אישור זה יחד עם טופס 801/101",
+        ] {
             // What a producer lays out: the right-to-left text reversed, but the
             // NUMBER already reading left to right — a renderer never reverses
             // digits, even inside a right-to-left line. A plain character
@@ -5742,10 +5740,19 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         // Mirrored: '(' 'ה' 'ל' 'ם' ')' = "(הלם)"
         let visual = "(םלה)";
         let result = super::reorder_visual_rtl(visual);
-        assert!(result.is_some(), "Hebrew run with misplaced final should be reordered");
+        assert!(
+            result.is_some(),
+            "Hebrew run with misplaced final should be reordered"
+        );
         let logical = result.unwrap();
-        assert!(logical.starts_with('('), "should start with open paren: {logical}");
-        assert!(logical.ends_with(')'), "should end with close paren: {logical}");
+        assert!(
+            logical.starts_with('('),
+            "should start with open paren: {logical}"
+        );
+        assert!(
+            logical.ends_with(')'),
+            "should end with close paren: {logical}"
+        );
     }
 
     #[test]
@@ -5765,10 +5772,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
                         BT /F1 10 Tf 10 10 Td (X) Tj ET Q Q \
                         BT /F1 10 Tf 500 700 Td (Y) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2, "X and Y only, no ghost shapes");
         // X is painted inside both clips → the tightest intersection (50×50).
         assert_eq!(texts[0].clip_bounds, Some([0.0, 0.0, 50.0, 50.0]));
@@ -5790,10 +5794,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
                         BT /F1 10 Tf 10 10 Td (X) Tj ET Q \
                         BT /F1 10 Tf 500 700 Td (Y) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2);
         assert_eq!(texts[0].clip_bounds, Some([0.0, 0.0, 80.0, 80.0]));
         assert_eq!(
@@ -5809,10 +5810,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         let content = b"q Q q 0 0 50 50 re W n Q Q \
                         BT /F1 10 Tf 500 700 Td (Y) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 1);
         assert_eq!(texts[0].clip_bounds, None);
     }
@@ -5863,10 +5861,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
     fn bt_preserves_text_rise_for_editable_positions() {
         let content = b"BT /F1 10 Tf 100 700 Td 3 Ts (A) Tj ET BT 100 710 Td (B) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2);
         let ya = texts[0].bounds.unwrap().y;
         let yb = texts[1].bounds.unwrap().y;
@@ -5886,10 +5881,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
     fn q_restores_fill_color_and_char_spacing() {
         let content = b"BT /F1 10 Tf q 5 Tc 1 0 0 rg (A) Tj Q (B) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2);
         assert_eq!(texts[0].color, Some([1.0, 0.0, 0.0]), "A painted red");
         let b = texts[1];
@@ -5914,10 +5906,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
     fn q_restores_font_and_font_size() {
         let content = b"BT /F1 10 Tf q /F2 40 Tf (A) Tj Q (B) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2);
         let b = texts[1];
         assert_eq!(b.font.as_deref(), Some("F1"), "font restored by Q");
@@ -5930,16 +5919,19 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
     fn q_restores_text_rise() {
         let content = b"BT /F1 10 Tf 100 700 Td (P) Tj q 5 Ts (A) Tj Q (B) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 3);
         let yp = texts[0].bounds.unwrap().y;
         let ya = texts[1].bounds.unwrap().y;
         let yb = texts[2].bounds.unwrap().y;
-        assert!((ya - yp - 5.0).abs() < 1e-6, "A risen inside the pair: {ya}");
-        assert!((yb - yp).abs() < 1e-6, "B baseline back after Q: {yb} vs {yp}");
+        assert!(
+            (ya - yp - 5.0).abs() < 1e-6,
+            "A risen inside the pair: {ya}"
+        );
+        assert!(
+            (yb - yp).abs() < 1e-6,
+            "B baseline back after Q: {yb} vs {yp}"
+        );
     }
 
     /// `Q` restores the horizontal scale (`Tz`): a run after the pair is not
@@ -5948,10 +5940,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
     fn q_restores_h_scale() {
         let content = b"BT /F1 10 Tf q 50 Tz (AAAA) Tj Q (AAAA) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2);
         let w1 = texts[0].bounds.unwrap().width;
         let w2 = texts[1].bounds.unwrap().width;
@@ -5967,10 +5956,7 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
     fn q_restores_leading() {
         let content = b"BT /F1 10 Tf 100 700 Td q 30 TL Q (A) Tj T* (B) Tj ET";
         let els = extract_elements(content).unwrap();
-        let texts: Vec<_> = els
-            .iter()
-            .filter(|e| e.kind == ElementKind::Text)
-            .collect();
+        let texts: Vec<_> = els.iter().filter(|e| e.kind == ElementKind::Text).collect();
         assert_eq!(texts.len(), 2);
         let ya = texts[0].bounds.unwrap().y;
         let yb = texts[1].bounds.unwrap().y;
@@ -6054,6 +6040,9 @@ BT /F 12 Tf 50 100 Td (ONLYBODY) Tj ET";
         assert_eq!(text.clip_bounds, Some([0.0, 0.0, 100.0, 100.0]));
         let b = text.bounds.unwrap();
         assert!((b.x - 50.0).abs() < 1e-6, "natural x kept: {}", b.x);
-        assert!(b.width > 0.0 && b.height > 0.0, "visible bounds kept: {b:?}");
+        assert!(
+            b.width > 0.0 && b.height > 0.0,
+            "visible bounds kept: {b:?}"
+        );
     }
 }

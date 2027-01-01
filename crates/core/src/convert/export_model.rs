@@ -878,7 +878,11 @@ impl<'a> DocxCtx<'a> {
 /// measured on pitch-deck, the DOCX held two 4.27 MB copies of a single image
 /// (18.6 MB uncompressed for a 4.6 MB PDF). The length is compared first so a
 /// non-duplicate costs one integer comparison.
-fn intern_image(images: &mut Vec<(Vec<u8>, &'static str)>, bytes: Vec<u8>, ext: &'static str) -> usize {
+fn intern_image(
+    images: &mut Vec<(Vec<u8>, &'static str)>,
+    bytes: Vec<u8>,
+    ext: &'static str,
+) -> usize {
     if let Some(existing) = images
         .iter()
         .position(|(b, e)| *e == ext && b.len() == bytes.len() && b.as_slice() == bytes.as_slice())
@@ -3858,9 +3862,7 @@ fn xlsx_formula(f: &str) -> String {
     let f = f.strip_prefix('=').unwrap_or(f);
     // `of:=…` / `oooc:=…`: a namespace qualifier sits before the first `=`.
     let f = match (f.find(':'), f.find('=')) {
-        (Some(c), Some(e))
-            if c < e && f[..c].chars().all(|ch| ch.is_ascii_alphabetic()) =>
-        {
+        (Some(c), Some(e)) if c < e && f[..c].chars().all(|ch| ch.is_ascii_alphabetic()) => {
             &f[e + 1..]
         }
         _ => f,
@@ -4823,7 +4825,11 @@ fn pptx_slide_from_model(
                     let mut built = pptx_struct_body(std::slice::from_ref(sh), &mut rctx);
                     let tables = std::mem::take(&mut built.tables);
                     let pics = std::mem::take(&mut rctx.pending_pics);
-                    (built.into_txbody(pptx_pdf_sourced_heading(sh)), tables, pics)
+                    (
+                        built.into_txbody(pptx_pdf_sourced_heading(sh)),
+                        tables,
+                        pics,
+                    )
                 };
                 tree.push_str(&format!(
                     "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"t{id}\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>\
@@ -5784,10 +5790,7 @@ fn pptx_font_resources(doc: &Document) -> Vec<&crate::model::FontResource> {
         .collect()
 }
 
-fn pptx_embedded_font_list(
-    fonts: &[&crate::model::FontResource],
-    slide_count: usize,
-) -> String {
+fn pptx_embedded_font_list(fonts: &[&crate::model::FontResource], slide_count: usize) -> String {
     if fonts.is_empty() {
         return String::new();
     }
@@ -8029,7 +8032,13 @@ fn ods_sheet_from_model(
     // ODF's `table:table` requires `table:table-column+` BEFORE any row, so a
     // sheet with no sized column used to open straight on `table:table-row` and
     // fail OASIS RelaxNG validation. Declare the columns the data actually uses.
-    let used = sheet.rows.iter().map(|r| r.cells.len()).max().unwrap_or(1).max(1);
+    let used = sheet
+        .rows
+        .iter()
+        .map(|r| r.cells.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let declared = col_defs.matches("<table:table-column").count();
     for _ in declared..used {
         col_defs.push_str("<table:table-column/>");
@@ -9220,18 +9229,23 @@ fn normalize_grouped_number(s: &str) -> Option<(String, bool, usize)> {
 /// model's default and is left unset, so a cell the source did not align keeps
 /// the suite's own general alignment (numbers right, text left).
 fn sheet_cell_align(cell: &Cell) -> Option<Align> {
-    cell.blocks.iter().find_map(|block| match &block.kind {
-        BlockKind::Paragraph(p) => Some(p.style.align),
-        BlockKind::Heading(h) => Some(h.para.style.align),
-        _ => None,
-    })
-    .filter(|align| *align != Align::Left)
+    cell.blocks
+        .iter()
+        .find_map(|block| match &block.kind {
+            BlockKind::Paragraph(p) => Some(p.style.align),
+            BlockKind::Heading(h) => Some(h.para.style.align),
+            _ => None,
+        })
+        .filter(|align| *align != Align::Left)
 }
 
 /// A table cell's border: its own when all four sides agree, else the
 /// table-wide one — the spreadsheet cell carries a single all-edges border, so
 /// a cell that paints only some sides falls back to the table's grid.
-fn cell_border(cell: &Cell, table: &crate::model::BorderStyle) -> Option<crate::model::BorderStyle> {
+fn cell_border(
+    cell: &Cell,
+    table: &crate::model::BorderStyle,
+) -> Option<crate::model::BorderStyle> {
     let sides: Vec<&crate::model::style::ParaBorder> = cell.borders.iter().flatten().collect();
     if sides.len() == 4 && sides.windows(2).all(|pair| pair[0] == pair[1]) {
         let side = sides[0];
@@ -9782,7 +9796,13 @@ fn cell_display_len(v: &CellValue) -> usize {
         CellValue::Empty => 0,
         CellValue::Text(t) => t.chars().count(),
         CellValue::Number(n) => num(*n).chars().count(),
-        CellValue::Bool(b) => if *b { 4 } else { 5 },
+        CellValue::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
     }
 }
 
@@ -12280,8 +12300,7 @@ mod tests {
         };
         let docx_with = docx_from_model(&model(Some(24.79)));
         let docx_without = docx_from_model(&model(None));
-        let xml_with =
-            String::from_utf8(entry(&docx_with, "word/document.xml").unwrap()).unwrap();
+        let xml_with = String::from_utf8(entry(&docx_with, "word/document.xml").unwrap()).unwrap();
         let xml_without =
             String::from_utf8(entry(&docx_without, "word/document.xml").unwrap()).unwrap();
         assert_eq!(
@@ -12291,8 +12310,7 @@ mod tests {
         assert!(xml_with.contains("React Native"), "{xml_with}");
         let odt_with = odt_from_model(&model(Some(24.79)));
         let odt_without = odt_from_model(&model(None));
-        let content_with =
-            String::from_utf8(entry(&odt_with, "content.xml").unwrap()).unwrap();
+        let content_with = String::from_utf8(entry(&odt_with, "content.xml").unwrap()).unwrap();
         let content_without =
             String::from_utf8(entry(&odt_without, "content.xml").unwrap()).unwrap();
         assert_eq!(
@@ -13242,9 +13260,8 @@ mod tests {
             Some(crate::font::bundled::FALLBACK_TTF)
         );
         let content_types = String::from_utf8(zip["[Content_Types].xml"].clone()).unwrap();
-        assert!(content_types.contains(
-            "<Default Extension=\"fntdata\" ContentType=\"application/x-fontdata\"/>"
-        ));
+        assert!(content_types
+            .contains("<Default Extension=\"fntdata\" ContentType=\"application/x-fontdata\"/>"));
         let presentation = String::from_utf8(zip["ppt/presentation.xml"].clone()).unwrap();
         assert!(presentation.contains("embedTrueTypeFonts=\"1\""));
         assert!(presentation.contains("saveSubsetFonts=\"0\""));
@@ -13259,10 +13276,10 @@ mod tests {
         let pdf = crate::convert::reverse::office_to_pdf(&bytes).expect("PPTX renders to PDF");
         let rendered = crate::Document::open(&pdf).expect("reopen rendered PDF");
         assert!(
-            rendered.embedded_fonts().iter().any(|font| font
-                .base_font
-                .to_ascii_lowercase()
-                .contains("notosanssc")),
+            rendered
+                .embedded_fonts()
+                .iter()
+                .any(|font| font.base_font.to_ascii_lowercase().contains("notosanssc")),
             "PPTX must supply its own embedded face to the PDF renderer"
         );
 
@@ -13796,7 +13813,9 @@ mod tests {
             content.contains("table:number-rows-spanned=\"2\""),
             "the row span is a two-row span: {content}"
         );
-        let covered = content.find("<table:covered-table-cell/>").expect("covered cell");
+        let covered = content
+            .find("<table:covered-table-cell/>")
+            .expect("covered cell");
         let first = content.find("r2c1").expect("the covered row's cell");
         assert!(
             covered < first,
@@ -15819,7 +15838,9 @@ style:family=\"paragraph\""
         let xlsx = xlsx_from_model(&sheet_doc(formula_sheet("of:=SUM([.A1:.A9])")));
         let model = crate::convert::office_import::xlsx_to_model(&read_zip(&xlsx));
         assert_eq!(
-            collect_sheets(&model)[0].rows[0].cells[0].formula.as_deref(),
+            collect_sheets(&model)[0].rows[0].cells[0]
+                .formula
+                .as_deref(),
             Some("SUM(A1:A9)"),
             "XLSX re-import stores the translated A1 form"
         );
@@ -18331,10 +18352,22 @@ style:print-orientation=\"landscape\""
         let odp = odp_from_model(&one_slide_doc(para.clone()));
         let odp_content = String::from_utf8(entry(&odp, "content.xml").unwrap()).unwrap();
         for content in [&odt_content, &odp_content] {
-            assert!(content.contains("style:text-position=\"42.5% 100%\""), "{content}");
-            assert!(content.contains("style:text-position=\"-37.5% 100%\""), "{content}");
-            assert!(!content.contains("style:text-position=\"super 58%\""), "{content}");
-            assert!(!content.contains("style:text-position=\"sub 58%\""), "{content}");
+            assert!(
+                content.contains("style:text-position=\"42.5% 100%\""),
+                "{content}"
+            );
+            assert!(
+                content.contains("style:text-position=\"-37.5% 100%\""),
+                "{content}"
+            );
+            assert!(
+                !content.contains("style:text-position=\"super 58%\""),
+                "{content}"
+            );
+            assert!(
+                !content.contains("style:text-position=\"sub 58%\""),
+                "{content}"
+            );
         }
         for bytes in [&odt, &odp] {
             let back = crate::convert::office_import::office_to_model(bytes).expect("ODF reimport");
@@ -18345,8 +18378,14 @@ style:print-orientation=\"landscape\""
 
         let docx = docx_from_model(&doc_with(para));
         let document = String::from_utf8(entry(&docx, "word/document.xml").unwrap()).unwrap();
-        assert!(document.contains("<w:position w:val=\"17\"/>"), "{document}");
-        assert!(document.contains("<w:position w:val=\"-15\"/>"), "{document}");
+        assert!(
+            document.contains("<w:position w:val=\"17\"/>"),
+            "{document}"
+        );
+        assert!(
+            document.contains("<w:position w:val=\"-15\"/>"),
+            "{document}"
+        );
         assert!(
             !document.contains("<w:vertAlign"),
             "a precise position must not be combined with a categorical offset: {document}"
@@ -21798,11 +21837,22 @@ draw:start-color=\"#FF0000\" draw:end-color=\"#0000FF\""
         let mut images: Vec<(Vec<u8>, &'static str)> = Vec::new();
         let a = vec![1u8, 2, 3, 4];
         assert_eq!(intern_image(&mut images, a.clone(), "png"), 1);
-        assert_eq!(intern_image(&mut images, a.clone(), "png"), 1, "same bytes reuse the part");
+        assert_eq!(
+            intern_image(&mut images, a.clone(), "png"),
+            1,
+            "same bytes reuse the part"
+        );
         assert_eq!(images.len(), 1);
-        assert_eq!(intern_image(&mut images, vec![9u8, 9], "png"), 2, "other bytes get a new part");
-        assert_eq!(intern_image(&mut images, a, "jpeg"), 3, "other extension is a different part");
+        assert_eq!(
+            intern_image(&mut images, vec![9u8, 9], "png"),
+            2,
+            "other bytes get a new part"
+        );
+        assert_eq!(
+            intern_image(&mut images, a, "jpeg"),
+            3,
+            "other extension is a different part"
+        );
         assert_eq!(images.len(), 3);
     }
-
 }

@@ -10,7 +10,9 @@
 use crate::content::num;
 use crate::convert::build::PdfBuilder;
 use crate::document::Document;
-use crate::font::{bundled, catalog, google, script::Script, shape::Shaper, truetype::TrueTypeFont};
+use crate::font::{
+    bundled, catalog, google, script::Script, shape::Shaper, truetype::TrueTypeFont,
+};
 
 use super::css::{
     collect_style_css, BorderStyle, ConicGradient, CssGradient, Display, LinearGradient,
@@ -114,7 +116,10 @@ fn pick_candidate<C: Candidate>(cands: &[C], ch: char) -> Option<usize> {
     {
         return Some(i);
     }
-    if let Some(i) = cands.iter().position(|c| c.is_bundled_sans() && c.covers(ch)) {
+    if let Some(i) = cands
+        .iter()
+        .position(|c| c.is_bundled_sans() && c.covers(ch))
+    {
         return Some(i);
     }
     cands.iter().position(|c| c.is_provided() && c.covers(ch))
@@ -213,9 +218,7 @@ struct PaintCand<'a> {
 
 impl Candidate for PaintCand<'_> {
     fn covers(&self, ch: char) -> bool {
-        self.face
-            .gid_for_unicode(ch as u32)
-            .is_some_and(|g| g != 0)
+        self.face.gid_for_unicode(ch as u32).is_some_and(|g| g != 0)
     }
     fn is_primary(&self) -> bool {
         self.kind == PaintKind::Primary
@@ -308,8 +311,7 @@ impl Face {
         // Without this fallback the measurer dropped such a face while the
         // painter kept it, and a run was laid out on one face's advances and
         // drawn with another's.
-        let ttf =
-            TrueTypeFont::parse(bytes).or_else(|| TrueTypeFont::parse_metrics(bytes))?;
+        let ttf = TrueTypeFont::parse(bytes).or_else(|| TrueTypeFont::parse_metrics(bytes))?;
         let shaper = Shaper::new(&ttf);
         Some(Face { ttf, shaper })
     }
@@ -766,10 +768,7 @@ pub fn needed_fonts_with(
         let Some(family) = catalog::preferred_family(script, lang.as_deref()) else {
             continue;
         };
-        if out
-            .iter()
-            .any(|r| r.family.eq_ignore_ascii_case(family))
-        {
+        if out.iter().any(|r| r.family.eq_ignore_ascii_case(family)) {
             continue;
         }
         // Regular only: a CJK face is megabytes, and a heavier weight is
@@ -1110,8 +1109,13 @@ pub fn render_with(html: &str, fonts: &[ProvidedFont], opts: &RenderOptions) -> 
                 bottom: geom.margins.bottom,
                 left: geom.margins.left,
             };
-            layout =
-                layout_document_framed_with_resources(&vbody, &vsheet, &book, &vframe, &opts.resources);
+            layout = layout_document_framed_with_resources(
+                &vbody,
+                &vsheet,
+                &book,
+                &vframe,
+                &opts.resources,
+            );
             page_box = Some((opts.page_w, opts.page_h, scale));
         }
     }
@@ -1379,16 +1383,17 @@ fn paint(
             }
         }
     }
-    let covers = |faces: &[(u32, crate::font::truetype::TrueTypeFont)], font_obj: u32, text: &str| {
-        faces
-            .iter()
-            .find(|(id, _)| *id == font_obj)
-            .is_some_and(|(_, face)| {
-                text.chars()
-                    .filter(|c| !c.is_whitespace())
-                    .all(|c| face.gid_for_unicode(c as u32).is_some_and(|g| g != 0))
-            })
-    };
+    let covers =
+        |faces: &[(u32, crate::font::truetype::TrueTypeFont)], font_obj: u32, text: &str| {
+            faces
+                .iter()
+                .find(|(id, _)| *id == font_obj)
+                .is_some_and(|(_, face)| {
+                    text.chars()
+                        .filter(|c| !c.is_whitespace())
+                        .all(|c| face.gid_for_unicode(c as u32).is_some_and(|g| g != 0))
+                })
+        };
     let covers_char = |font_obj: u32, ch: char| -> bool {
         embedded_faces
             .iter()
@@ -1437,7 +1442,9 @@ fn paint(
         ]
         .iter()
         .filter_map(|(kind, family, program)| {
-            doc.embed_truetype_font(family, program).ok().map(|id| (*kind, id))
+            doc.embed_truetype_font(family, program)
+                .ok()
+                .map(|id| (*kind, id))
         })
         .collect()
     } else {
@@ -1447,9 +1454,7 @@ fn paint(
         .iter()
         .find(|(kind, _)| kind.is_none())
         .map(|(_, id)| *id);
-    let resolve = |style: &Style| -> Option<u32> {
-        resolve_provided(&objs, style).or(fallback_id)
-    };
+    let resolve = |style: &Style| -> Option<u32> { resolve_provided(&objs, style).or(fallback_id) };
     let bundled_for = |style: &Style| -> Option<u32> {
         let single = [style.font_family.clone()];
         let families: &[String] = if style.font_families.is_empty() {
@@ -1635,9 +1640,7 @@ fn paint(
                         .or_else(|| {
                             bundled_for(style).filter(|id| covers(&embedded_faces, *id, trimmed))
                         })
-                        .or_else(|| {
-                            fallback_id.filter(|id| covers(&embedded_faces, *id, trimmed))
-                        });
+                        .or_else(|| fallback_id.filter(|id| covers(&embedded_faces, *id, trimmed)));
                     // Per-character selection, walked exactly as the measurer
                     // walked it: a run that needs two faces (Latin in the
                     // declared family, CJK in the host's script face) is drawn
@@ -1660,7 +1663,8 @@ fn paint(
                             text.chars().any(|c| {
                                 matches!(
                                     crate::html::bidi::bidi_class(c),
-                                    crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al
+                                    crate::html::bidi::BidiClass::R
+                                        | crate::html::bidi::BidiClass::Al
                                 )
                             })
                         };
@@ -4070,7 +4074,11 @@ mod tests {
         let pdf = render("<p>Titulaire du compte</p>", &[], 612.0, 792.0, 36.0);
         let doc = Document::open(&pdf).expect("rendered PDF");
         let lines = doc.structured_text(1);
-        let text: String = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ");
+        let text: String = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
             text.contains("Titulaire du compte"),
             "les espaces doivent survivre à l'assemblage des lignes — extrait {text:?}"
@@ -4263,7 +4271,10 @@ mod tests {
         let ys = rect_ys(&style, 800.0);
         assert_eq!(ys.len(), 2, "double strike emits two rules");
         let mean = (ys[0] + ys[1]) / 2.0;
-        assert!((mean - 690.0).abs() < 0.5, "rules stay centred at mid-height");
+        assert!(
+            (mean - 690.0).abs() < 0.5,
+            "rules stay centred at mid-height"
+        );
         assert!((ys[0] - ys[1]).abs() >= 3.5, "rules are visibly separated");
     }
 
@@ -5631,8 +5642,7 @@ mod tests {
         let opts = fit_opts();
         // left:545pt + the 56.69pt margin puts the run at x=601.69, past the
         // 595.28pt sheet — invisible, and invisible to every extractor.
-        let html =
-            r#"<div style="position:absolute;left:545pt;top:100pt;width:100pt">HORS</div>"#;
+        let html = r#"<div style="position:absolute;left:545pt;top:100pt;width:100pt">HORS</div>"#;
         let (x, width) = element_x(&render_with(html, &[], &opts), "HORS");
         assert!(
             x + width <= opts.page_w + 0.5,

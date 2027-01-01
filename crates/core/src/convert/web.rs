@@ -30,7 +30,8 @@ use crate::content::vector::PathSeg;
 use crate::model::CellValue;
 use crate::model::{
     Align, Block, BlockKind, Cell, CellVAlign, CharStyle, CodeBlock, Document, ImageRef, Inline,
-    LinkTarget, List, ListMarker, Paragraph, Shape, Sheet, SheetBlock, Slide, SlideBlock, Table, VAlign,
+    LinkTarget, List, ListMarker, Paragraph, Shape, Sheet, SheetBlock, Slide, SlideBlock, Table,
+    VAlign,
 };
 
 /// Convert a unified [`Document`] to **semantic, reflowable** HTML: headings
@@ -882,8 +883,16 @@ pub(crate) fn html_shape(shape: &Shape, out: &mut String) {
         .stroke
         .map(|_| shape.stroke_width.max(0.0) * 0.5)
         .unwrap_or(0.0);
-    let pad_x = if (max_x - min_x).abs() < 1e-9 { half_stroke } else { 0.0 };
-    let pad_y = if (max_y - min_y).abs() < 1e-9 { half_stroke } else { 0.0 };
+    let pad_x = if (max_x - min_x).abs() < 1e-9 {
+        half_stroke
+    } else {
+        0.0
+    };
+    let pad_y = if (max_y - min_y).abs() < 1e-9 {
+        half_stroke
+    } else {
+        0.0
+    };
     min_x -= pad_x;
     max_x += pad_x;
     min_y -= pad_y;
@@ -1098,13 +1107,14 @@ fn svg_gradient_defs(g: &crate::model::Gradient, width: f64, height: f64) -> Str
             let center_projection = center.0 * dx + center.1 * dy;
             let start_offset = min_projection - center_projection;
             let end_offset = max_projection - center_projection;
-            let start = (
-                center.0 + dx * start_offset,
-                center.1 + dy * start_offset,
-            );
+            let start = (center.0 + dx * start_offset, center.1 + dy * start_offset);
             let end = (center.0 + dx * end_offset, center.1 + dy * end_offset);
             let clean_zero = |value: f64| {
-                if value.abs() < 1e-9 { 0.0 } else { value }
+                if value.abs() < 1e-9 {
+                    0.0
+                } else {
+                    value
+                }
             };
             (
                 clean_zero(start.0 / w),
@@ -1277,7 +1287,10 @@ fn html_positioned_block(block: &Block, doc: &Document, out: &mut String) {
     match block.frame {
         Some(mut f) => {
             if let BlockKind::Shape(shape) = &block.kind {
-                let half = shape.stroke.map(|_| shape.stroke_width.max(0.0) * 0.5).unwrap_or(0.0);
+                let half = shape
+                    .stroke
+                    .map(|_| shape.stroke_width.max(0.0) * 0.5)
+                    .unwrap_or(0.0);
                 if f.w.abs() < 1e-9 {
                     f.x -= half;
                     f.w += 2.0 * half;
@@ -1992,9 +2005,7 @@ mod tests {
         }
         let html = html_from_model(&doc_with_blocks(vec![block]));
         assert!(
-            html.contains(
-                "<a href=\"#sec-2\"><span style=\"font-weight:400\">see §2</span></a>"
-            ),
+            html.contains("<a href=\"#sec-2\"><span style=\"font-weight:400\">see §2</span></a>"),
             "anchor renders as a fragment link: {html}"
         );
         assert!(
@@ -2829,16 +2840,12 @@ mod tests {
         if let Inline::Run(run) = &mut paragraph.runs[0] {
             run.style.size_pt = 20.0;
         }
-        paragraph.runs.push(positioned(
-            "Raised",
-            8.5,
-            crate::model::VAlign::Super,
-        ));
-        paragraph.runs.push(positioned(
-            " Lowered",
-            -7.5,
-            crate::model::VAlign::Sub,
-        ));
+        paragraph
+            .runs
+            .push(positioned("Raised", 8.5, crate::model::VAlign::Super));
+        paragraph
+            .runs
+            .push(positioned(" Lowered", -7.5, crate::model::VAlign::Sub));
         let doc = doc_with_blocks(vec![base]);
         let html = html_from_model(&doc);
         assert!(html.contains("vertical-align:8.5pt"), "{html}");
@@ -2862,8 +2869,14 @@ mod tests {
         let base_y = find("Base").y;
         let raised_y = find("Raised").y;
         let lowered_y = find("Lowered").y;
-        assert!((raised_y - base_y - 8.5).abs() < 0.75, "{base_y} {raised_y}");
-        assert!((base_y - lowered_y - 7.5).abs() < 0.75, "{base_y} {lowered_y}");
+        assert!(
+            (raised_y - base_y - 8.5).abs() < 0.75,
+            "{base_y} {raised_y}"
+        );
+        assert!(
+            (base_y - lowered_y - 7.5).abs() < 0.75,
+            "{base_y} {lowered_y}"
+        );
     }
 
     #[test]

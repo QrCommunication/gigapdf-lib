@@ -123,8 +123,20 @@ impl Frame {
         let w = (media[2] - media[0]).abs();
         let h = (media[3] - media[1]).abs();
         let rotation = rotation.rem_euclid(360);
-        let (width, height) = if rotation == 90 || rotation == 270 { (h, w) } else { (w, h) };
-        Frame { left, bottom, w, h, rotation, width, height }
+        let (width, height) = if rotation == 90 || rotation == 270 {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        Frame {
+            left,
+            bottom,
+            w,
+            h,
+            rotation,
+            width,
+            height,
+        }
     }
 
     /// A page-space point (origin bottom-left) → displayed space (origin
@@ -236,7 +248,10 @@ pub(crate) fn quad_of(bounds: &Bounds, size: f64, rotation_deg: f64) -> Quad {
         let flipped = (rotation_deg.abs() - 180.0).abs() < 0.01;
         return if flipped {
             Quad {
-                origin: (bounds.x + bounds.width, bounds.y + bounds.height * 5.0 / 6.0),
+                origin: (
+                    bounds.x + bounds.width,
+                    bounds.y + bounds.height * 5.0 / 6.0,
+                ),
                 dir: (-1.0, 0.0),
                 up: (0.0, -1.0),
                 advance: bounds.width,
@@ -452,18 +467,26 @@ fn read_program(data: &[u8]) -> Option<ProgramInfo> {
         }
         tables.push((tag, data[off..off + len].to_vec()));
     }
-    let table = |tag: &[u8; 4]| tables.iter().find(|(t, _)| t == tag).map(|(_, b)| b.as_slice());
+    let table = |tag: &[u8; 4]| {
+        tables
+            .iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, b)| b.as_slice())
+    };
 
-    let upem = table(b"head").filter(|t| t.len() >= 20).map(|t| be16(t, 18) as f64).unwrap_or(1000.0);
+    let upem = table(b"head")
+        .filter(|t| t.len() >= 20)
+        .map(|t| be16(t, 18) as f64)
+        .unwrap_or(1000.0);
     let hhea = table(b"hhea").filter(|t| t.len() >= 10);
     let os2 = table(b"OS/2").filter(|t| t.len() >= 78);
     let (ascent, descent, line_gap) = match (hhea, os2) {
-        (Some(h), _) => (bei16(h, 4) as f64, -(bei16(h, 6) as f64), bei16(h, 8) as f64),
-        (None, Some(o)) => (
-            be16(o, 74) as f64,
-            be16(o, 76) as f64,
-            0.0,
+        (Some(h), _) => (
+            bei16(h, 4) as f64,
+            -(bei16(h, 6) as f64),
+            bei16(h, 8) as f64,
         ),
+        (None, Some(o)) => (be16(o, 74) as f64, be16(o, 76) as f64, 0.0),
         (None, None) => (0.905 * upem, 0.212 * upem, 0.0),
     };
     let family = table(b"name").and_then(family_from_name_table);
@@ -502,7 +525,10 @@ fn family_from_name_table(table: &[u8]) -> Option<String> {
         }
         let raw = &table[start..start + length];
         let text = if platform == 3 || platform == 0 {
-            let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
             String::from_utf16_lossy(&units)
         } else {
             String::from_utf8_lossy(raw).into_owned()
@@ -512,7 +538,9 @@ fn family_from_name_table(table: &[u8]) -> Option<String> {
     let clean = |s: String| {
         // `ABCDEF+Family` → `Family`.
         match s.split_once('+') {
-            Some((prefix, rest)) if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) => {
+            Some((prefix, rest))
+                if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
+            {
                 rest.to_string()
             }
             _ => s,
@@ -541,7 +569,14 @@ fn build_name_table(family: &str) -> Vec<u8> {
         (2, "Regular"),
         (3, family),
         (4, family),
-        (6, if post_script.is_empty() { "GigaPDFFace" } else { &post_script }),
+        (
+            6,
+            if post_script.is_empty() {
+                "GigaPDFFace"
+            } else {
+                &post_script
+            },
+        ),
         (16, family),
     ];
     let mut string_data = Vec::new();
@@ -580,7 +615,10 @@ fn rebuild_with_family(program: &ProgramInfo, family: &str) -> Vec<u8> {
         .collect();
     tables.push((*b"name", build_name_table(family)));
     tables.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut refs: Vec<(&[u8; 4], Vec<u8>)> = tables.iter().map(|(tag, bytes)| (tag, bytes.clone())).collect();
+    let mut refs: Vec<(&[u8; 4], Vec<u8>)> = tables
+        .iter()
+        .map(|(tag, bytes)| (tag, bytes.clone()))
+        .collect();
     crate::font::cff_to_otf::assemble_sfnt(program.version, &mut refs)
 }
 
@@ -603,7 +641,9 @@ pub(crate) fn collect_pages(
     let mut pages = Vec::new();
     let count = doc.page_count() as u32;
     for page_no in 1..=count {
-        let Ok(media) = doc.page_media_box(page_no) else { continue };
+        let Ok(media) = doc.page_media_box(page_no) else {
+            continue;
+        };
         let rotation = doc.page_info(page_no).map(|(_, _, r)| r).unwrap_or(0);
         let frame = Frame::new(media, rotation);
         let elements = doc.page_text_elements(page_no);
@@ -720,7 +760,11 @@ pub(crate) fn collect_pages(
             &mut painted,
         );
         let background = render_background(doc, page_no, options, &frame, &painted);
-        pages.push(Page { frame, background, fragments });
+        pages.push(Page {
+            frame,
+            background,
+            fragments,
+        });
     }
     pages
 }
@@ -829,7 +873,8 @@ fn apply_occlusion(
                         pos,
                         op_end: element.op_end,
                         bounds,
-                        certain: element.kind == ElementKind::Path && filled_paths.contains(&element.op_end),
+                        certain: element.kind == ElementKind::Path
+                            && filled_paths.contains(&element.op_end),
                     });
                 }
             }
@@ -854,7 +899,8 @@ fn apply_occlusion(
             }
             if !cover.certain {
                 let layers = verified.entry(cover.op_end).or_insert_with(|| {
-                    doc.render_page_prefix_layers(page_no, media, scale, cover.op_end).ok()
+                    doc.render_page_prefix_layers(page_no, media, scale, cover.op_end)
+                        .ok()
                 });
                 let Some((full, textless)) = layers.as_ref() else {
                     continue;
@@ -915,9 +961,15 @@ fn region_visible(
         return false;
     }
     let px0 = ((bounds.x - media[0]) * scale).floor().max(0.0) as u32;
-    let px1 = ((bounds.x + bounds.width - media[0]) * scale).ceil().min(full.width as f64) as u32;
-    let py0 = ((media[3] - bounds.y - bounds.height) * scale).floor().max(0.0) as u32;
-    let py1 = ((media[3] - bounds.y) * scale).ceil().min(full.height as f64) as u32;
+    let px1 = ((bounds.x + bounds.width - media[0]) * scale)
+        .ceil()
+        .min(full.width as f64) as u32;
+    let py0 = ((media[3] - bounds.y - bounds.height) * scale)
+        .floor()
+        .max(0.0) as u32;
+    let py1 = ((media[3] - bounds.y) * scale)
+        .ceil()
+        .min(full.height as f64) as u32;
     for y in py0..py1 {
         for x in px0..px1 {
             let i = ((y * full.width + x) * 4) as usize;
@@ -964,7 +1016,8 @@ fn render_background(
                 widget_appearances: options.background_keeps_widget_appearances,
                 excluded_elements: Vec::new(),
             };
-            if let Ok((fw, fh, full)) = doc.render_page_rgba_options(page_no, scale, &full_options) {
+            if let Ok((fw, fh, full)) = doc.render_page_rgba_options(page_no, scale, &full_options)
+            {
                 if fw == w && fh == h {
                     for item in painted.iter().filter(|item| item.prefix_ops.is_none()) {
                         copy(item, &full);
@@ -972,7 +1025,12 @@ fn render_background(
                 }
             }
         }
-        let media = [frame.left, frame.bottom, frame.left + frame.w, frame.bottom + frame.h];
+        let media = [
+            frame.left,
+            frame.bottom,
+            frame.left + frame.w,
+            frame.bottom + frame.h,
+        ];
         let mut prefixes: BTreeMap<usize, Option<Canvas>> = BTreeMap::new();
         for item in painted.iter().filter(|item| item.prefix_ops.is_some()) {
             let op = item.prefix_ops.unwrap();
@@ -981,7 +1039,10 @@ fn render_background(
                     .ok()
                     .map(|(full, _)| full)
             });
-            if let Some(full) = layer.as_ref().filter(|full| full.width == w && full.height == h) {
+            if let Some(full) = layer
+                .as_ref()
+                .filter(|full| full.width == w && full.height == h)
+            {
                 copy(item, &full.pixels);
             }
         }
@@ -993,7 +1054,12 @@ fn render_background(
         h = rh;
         pixels = rotated;
     }
-    crate::raster::Canvas { width: w, height: h, pixels }.to_png()
+    crate::raster::Canvas {
+        width: w,
+        height: h,
+        pixels,
+    }
+    .to_png()
 }
 
 /// Copy the pixels of `src` inside the convex quad `corners` (device pixels,
@@ -1010,8 +1076,18 @@ fn copy_quad(dst: &mut [u8], dw: u32, dh: u32, src: &[u8], corners: &[(f64, f64)
             (x + dx / len, y + dy / len)
         })
         .collect();
-    let min_y = grown.iter().map(|c| c.1).fold(f64::MAX, f64::min).floor().max(0.0) as i64;
-    let max_y = grown.iter().map(|c| c.1).fold(f64::MIN, f64::max).ceil().min(dh as f64) as i64;
+    let min_y = grown
+        .iter()
+        .map(|c| c.1)
+        .fold(f64::MAX, f64::min)
+        .floor()
+        .max(0.0) as i64;
+    let max_y = grown
+        .iter()
+        .map(|c| c.1)
+        .fold(f64::MIN, f64::max)
+        .ceil()
+        .min(dh as f64) as i64;
     for y in min_y..=max_y {
         let yc = y as f64 + 0.5;
         let mut xs: Vec<f64> = Vec::with_capacity(4);
@@ -1169,7 +1245,8 @@ fn build_faces(doc: &Document, pages: &[Page]) -> (Vec<Face>, FaceIndex) {
         .enumerate()
         .map(|(i, program)| {
             let (guid, key_bytes) = crate::convert::export_model::docx_font_key(&program.bytes);
-            let bytes = crate::convert::office_import::deobfuscate_odttf(&program.bytes, &key_bytes);
+            let bytes =
+                crate::convert::office_import::deobfuscate_odttf(&program.bytes, &key_bytes);
             Face {
                 family: program.family,
                 bytes,
@@ -1191,7 +1268,11 @@ fn base_font_family(base_font: &str) -> Option<String> {
         return None;
     }
     let name = match name.split_once('+') {
-        Some((prefix, rest)) if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) => rest,
+        Some((prefix, rest))
+            if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
+        {
+            rest
+        }
         _ => name,
     };
     (!name.is_empty()).then(|| name.to_string())
@@ -1252,7 +1333,12 @@ fn twips(points: f64) -> i64 {
 
 fn hex_color(color: [f64; 3]) -> String {
     let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    format!("{:02X}{:02X}{:02X}", channel(color[0]), channel(color[1]), channel(color[2]))
+    format!(
+        "{:02X}{:02X}{:02X}",
+        channel(color[0]),
+        channel(color[1]),
+        channel(color[2])
+    )
 }
 
 /// The shape that carries one fragment, in the displayed frame.
@@ -1304,7 +1390,10 @@ fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
         // The underlay is horizontal in the source run's axis-aligned hull, so
         // extractors associate its words with the visible rotated ink's box.
         Quad {
-            origin: (fragment.bounds.x, fragment.bounds.y + fragment.bounds.height / 6.0),
+            origin: (
+                fragment.bounds.x,
+                fragment.bounds.y + fragment.bounds.height / 6.0,
+            ),
             dir: (1.0, 0.0),
             up: (0.0, 1.0),
             advance: fragment.bounds.width,
@@ -1316,7 +1405,11 @@ fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
     };
     let (ox, oy) = frame.point(quad.origin.0, quad.origin.1);
     let (dx, dy) = frame.direction(quad.dir.0, quad.dir.1);
-    let angle = if searchable_arbitrary { 0.0 } else { dy.atan2(dx) };
+    let angle = if searchable_arbitrary {
+        0.0
+    } else {
+        dy.atan2(dx)
+    };
 
     let size_pt = (fragment.size * 2.0).round().max(2.0) / 2.0;
     let (ascent, descent, gap) = match face {
@@ -1329,7 +1422,9 @@ fn shape_for(fragment: &Fragment, frame: &Frame, face: Option<&Face>) -> Shape {
 
     // The rendered size is the rounded half-point; scale the glyphs back so the
     // advance matches the source, then absorb the rounding residual as tracking.
-    let char_scale = ((fragment.size / size_pt) * 100.0).round().clamp(1.0, 600.0) as u32;
+    let char_scale = ((fragment.size / size_pt) * 100.0)
+        .round()
+        .clamp(1.0, 600.0) as u32;
     let rendered = quad.advance * (size_pt / fragment.size) * (char_scale as f64 / 100.0);
     let chars = fragment.text.chars().count();
     let spacing_pt = if chars > 1 {
@@ -1436,7 +1531,11 @@ relativeHeight=\"{relative_height}\" behindDoc=\"{behind}\" locked=\"0\" layoutI
     out.push_str("<w:spacing w:before=\"0\" w:after=\"0\"/>");
     // LibreOffice reads `w:jc` logically inside a bidi paragraph: `right` puts an
     // RTL line's visual left edge on the box's left edge (measured).
-    out.push_str(if rtl { "<w:jc w:val=\"right\"/>" } else { "<w:jc w:val=\"left\"/>" });
+    out.push_str(if rtl {
+        "<w:jc w:val=\"right\"/>"
+    } else {
+        "<w:jc w:val=\"left\"/>"
+    });
     out.push_str("</w:pPr>");
 
     out.push_str("<w:r><w:rPr>");
@@ -1445,13 +1544,23 @@ relativeHeight=\"{relative_height}\" behindDoc=\"{behind}\" locked=\"0\" layoutI
     out.push_str(&format!(
         "<w:rFonts w:ascii=\"{family_attr}\" w:hAnsi=\"{family_attr}\" w:cs=\"{family_attr}\"/>"
     ));
-    out.push_str(&format!("<w:sz w:val=\"{}\"/><w:szCs w:val=\"{}\"/>", (shape.size_pt * 2.0) as i64, (shape.size_pt * 2.0) as i64));
-    out.push_str(&format!("<w:color w:val=\"{}\"/>", hex_color(fragment.color)));
+    out.push_str(&format!(
+        "<w:sz w:val=\"{}\"/><w:szCs w:val=\"{}\"/>",
+        (shape.size_pt * 2.0) as i64,
+        (shape.size_pt * 2.0) as i64
+    ));
+    out.push_str(&format!(
+        "<w:color w:val=\"{}\"/>",
+        hex_color(fragment.color)
+    ));
     if shape.char_scale != 100 {
         out.push_str(&format!("<w:w w:val=\"{}\"/>", shape.char_scale));
     }
     if shape.spacing_pt.abs() > 0.02 {
-        out.push_str(&format!("<w:spacing w:val=\"{}\"/>", twips(shape.spacing_pt)));
+        out.push_str(&format!(
+            "<w:spacing w:val=\"{}\"/>",
+            twips(shape.spacing_pt)
+        ));
     }
     if face.is_none() {
         if fragment.bold {
@@ -1542,7 +1651,12 @@ pub fn docx_from_document(doc: &Document, options: &FixedLayoutOptions) -> Vec<u
             write_text_box(&mut body, id, fragment, &shape, face);
         }
         if !page.background.is_empty() {
-            write_picture(&mut body, index + 1, &page.frame, &format!("rIdImg{}", index + 1));
+            write_picture(
+                &mut body,
+                index + 1,
+                &page.frame,
+                &format!("rIdImg{}", index + 1),
+            );
         }
         for fragment in page.fragments.iter().filter(|fragment| !fragment.hidden) {
             let face = face_of
@@ -1698,7 +1812,10 @@ Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/font\
 
     for (index, page) in pages.iter().enumerate() {
         if !page.background.is_empty() {
-            zip.add_deflated(&format!("word/media/image{}.png", index + 1), &page.background);
+            zip.add_deflated(
+                &format!("word/media/image{}.png", index + 1),
+                &page.background,
+            );
         }
     }
     zip.finish()
@@ -1709,14 +1826,22 @@ mod tests {
     use super::*;
 
     fn bounds(x: f64, y: f64, width: f64, height: f64) -> Bounds {
-        Bounds { x, y, width, height }
+        Bounds {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     #[test]
     fn upright_baseline_sits_at_one_sixth_of_the_box() {
         let q = quad_of(&bounds(50.0, 715.2, 370.776, 28.8), 24.0, 0.0);
         assert!((q.origin.0 - 50.0).abs() < 1e-9);
-        assert!((q.origin.1 - 720.0).abs() < 1e-9, "baseline at y + height/6");
+        assert!(
+            (q.origin.1 - 720.0).abs() < 1e-9,
+            "baseline at y + height/6"
+        );
         assert!((q.advance - 370.776).abs() < 1e-9);
     }
 
@@ -1744,7 +1869,10 @@ mod tests {
     fn only_the_two_quarter_turns_are_vertical_boxes() {
         assert!(is_quarter_turn(90.0) && is_quarter_turn(-90.0) && is_quarter_turn(270.0));
         assert!(!is_quarter_turn(0.0) && !is_quarter_turn(180.0) && !is_quarter_turn(45.0));
-        assert!(!is_quarter_turn(89.5), "the rendered turn is exact, so the angle must be too");
+        assert!(
+            !is_quarter_turn(89.5),
+            "the rendered turn is exact, so the angle must be too"
+        );
     }
 
     #[test]
@@ -1752,7 +1880,10 @@ mod tests {
         let frame = Frame::new([0.0, 0.0, 200.0, 400.0], 90);
         let upright = fragment(bounds(50.0, 100.0, 80.0, 14.4), 12.0, 0.0);
         let angle = displayed_angle_deg(&upright, &frame);
-        assert!(is_quarter_turn(angle), "a /Rotate 90 page turns upright text a quarter turn: {angle}");
+        assert!(
+            is_quarter_turn(angle),
+            "a /Rotate 90 page turns upright text a quarter turn: {angle}"
+        );
         // …and such a fragment is emitted as a vertical text box, not painted.
         assert!(!needs_picture(&upright, &frame, RotatedText::Any));
     }
@@ -1766,16 +1897,25 @@ mod tests {
             rotated_box_left(&tilted, &frame) < 0.0,
             "the box crosses the left edge"
         );
-        assert!(needs_picture(&tilted, &frame, RotatedText::AnyExceptLeftEdge));
+        assert!(needs_picture(
+            &tilted,
+            &frame,
+            RotatedText::AnyExceptLeftEdge
+        ));
         assert!(!needs_picture(&tilted, &frame, RotatedText::Any));
         // The same run in the middle of the page is emitted.
         let centred = fragment(bounds(300.0, 300.0, 60.0, 60.0), 12.0, 135.0);
         assert!(rotated_box_left(&centred, &frame) > 0.0);
-        assert!(!needs_picture(&centred, &frame, RotatedText::AnyExceptLeftEdge));
+        assert!(!needs_picture(
+            &centred,
+            &frame,
+            RotatedText::AnyExceptLeftEdge
+        ));
     }
 
     #[test]
-    fn rotated_quad_is_reconstructed_from_the_hull() {        // A 24 pt run rotated by −45°: the engine reports the hull of the frame.
+    fn rotated_quad_is_reconstructed_from_the_hull() {
+        // A 24 pt run rotated by −45°: the engine reports the hull of the frame.
         let size = 12.074;
         let theta = (-45f64).to_radians();
         let (sin, cos) = theta.sin_cos();
@@ -1806,9 +1946,21 @@ mod tests {
         let hull = bounds(x0, y0, x1 - x0, y1 - y0);
 
         let q = quad_of(&hull, size, -45.0);
-        assert!((q.advance - advance).abs() < 0.05, "advance {} vs {advance}", q.advance);
-        assert!((q.origin.0 - origin.0).abs() < 0.05, "origin x {}", q.origin.0);
-        assert!((q.origin.1 - origin.1).abs() < 0.05, "origin y {}", q.origin.1);
+        assert!(
+            (q.advance - advance).abs() < 0.05,
+            "advance {} vs {advance}",
+            q.advance
+        );
+        assert!(
+            (q.origin.0 - origin.0).abs() < 0.05,
+            "origin x {}",
+            q.origin.0
+        );
+        assert!(
+            (q.origin.1 - origin.1).abs() < 0.05,
+            "origin y {}",
+            q.origin.1
+        );
     }
 
     #[test]
@@ -1832,7 +1984,11 @@ mod tests {
         ];
         let (w, h, out) = rotate_rgba(&pixels, 2, 1, 90);
         assert_eq!((w, h), (1, 2));
-        assert_eq!(&out[0..4], &[255, 0, 0, 255], "top row keeps the left pixel");
+        assert_eq!(
+            &out[0..4],
+            &[255, 0, 0, 255],
+            "top row keeps the left pixel"
+        );
         assert_eq!(&out[4..8], &[0, 255, 0, 255]);
     }
 
@@ -1852,13 +2008,19 @@ mod tests {
         for unit in &value {
             table.extend_from_slice(&unit.to_be_bytes());
         }
-        assert_eq!(family_from_name_table(&table).as_deref(), Some("TimesNewRomanPSMT"));
+        assert_eq!(
+            family_from_name_table(&table).as_deref(),
+            Some("TimesNewRomanPSMT")
+        );
     }
 
     #[test]
     fn a_rebuilt_name_table_round_trips_through_the_reader() {
         let table = build_name_table("Times New Roman");
-        assert_eq!(family_from_name_table(&table).as_deref(), Some("Times New Roman"));
+        assert_eq!(
+            family_from_name_table(&table).as_deref(),
+            Some("Times New Roman")
+        );
     }
 
     #[test]
@@ -1884,7 +2046,10 @@ mod tests {
         let shape = shape_for(&fragment, &frame, None);
         let baseline = 792.0 - 720.0; // y + height/6 = 720 in page space
         let bottom = shape.y + shape.h;
-        assert!((bottom - (baseline + 0.212 * shape.size_pt)).abs() < 1e-6, "bottom {bottom}");
+        assert!(
+            (bottom - (baseline + 0.212 * shape.size_pt)).abs() < 1e-6,
+            "bottom {bottom}"
+        );
         assert!((shape.x - 50.0).abs() < 1e-6);
         assert!((shape.w - 100.0).abs() < 1e-6);
     }

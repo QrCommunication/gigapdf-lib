@@ -183,7 +183,9 @@ where
 /// when there are no votes. A real list is homogeneous, so the plurality is the
 /// list's scheme; the first-member representative keeps a list that starts at
 /// e.g. `3.` from being renumbered to `1.`.
-fn vote_label_scheme(votes: &[crate::recon::lists::LabelKind]) -> Option<crate::recon::lists::LabelKind> {
+fn vote_label_scheme(
+    votes: &[crate::recon::lists::LabelKind],
+) -> Option<crate::recon::lists::LabelKind> {
     let mut best: Option<(usize, &crate::recon::lists::LabelKind)> = None;
     for v in votes {
         let count = votes
@@ -1080,7 +1082,13 @@ fn collect_all_marked_content(doc: &crate::Document) -> (MarkedContent, MarkedSt
         };
         let decoders = doc.page_font_decoders(page_no);
         let forms = doc.page_form_xobjects(page_no);
-        collect_page_marked_content((page_no - 1) as usize, &content, &decoders, &forms, &mut out);
+        collect_page_marked_content(
+            (page_no - 1) as usize,
+            &content,
+            &decoders,
+            &forms,
+            &mut out,
+        );
     }
     let styles = elect_marked_styles(doc, &out.shows);
     (out, styles)
@@ -1952,7 +1960,11 @@ mod tests {
     /// Word/Acrobat shape that used to collapse to bullets (deferred item a).
     fn lbl_numbered_list_doc(lbl0: &str, lbl1: &str) -> crate::Document {
         // Escape the PDF-string metacharacters `(`/`)` in a marker (`a)` → `a\)`).
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)")
+        };
         let (lbl0, lbl1) = (esc(lbl0), esc(lbl1));
         // MCID 0/2 = the two `/Lbl` markers; 1/3 = the two `/LBody` texts.
         let c1 = format!(

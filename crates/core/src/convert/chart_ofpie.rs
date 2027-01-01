@@ -186,12 +186,12 @@ pub(crate) fn render_of_pie(chart: &Chart, out: &mut Vec<Block>) {
     let mut placed: Vec<Rect> = Vec::new();
     let mut a0 = std::f64::consts::FRAC_PI_2;
     let pie_label = |out: &mut Vec<Block>,
-                         placed: &mut Vec<Rect>,
-                         i: usize,
-                         cx: f64,
-                         r: f64,
-                         a0: f64,
-                         a1: f64| {
+                     placed: &mut Vec<Rect>,
+                     i: usize,
+                     cx: f64,
+                     r: f64,
+                     a0: f64,
+                     a1: f64| {
         if let Some(text) = data_label(chart, 0, i, values[i], &cats) {
             let am = (a0 + a1) / 2.0;
             let lr = r * 0.7;
@@ -330,8 +330,8 @@ pub(crate) fn render_of_pie(chart: &Chart, out: &mut Vec<Block>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::convert::chart::parse_chart;
     use crate::content::vector::PathSeg;
+    use crate::convert::chart::parse_chart;
     use crate::model::{BlockKind, Inline, Shape, Table};
 
     // ── local mini-helpers (the chart.rs helpers stay private) ──────────────
@@ -678,7 +678,11 @@ mod tests {
         ));
         // Primary pie unchanged: 4 wedges; NO secondary pie.
         assert_eq!(wedges_at(&blocks, CX1, CY).len(), 4);
-        assert_eq!(wedges_at(&blocks, CX2, CY).len(), 0, "bar variant: no second pie");
+        assert_eq!(
+            wedges_at(&blocks, CX2, CY).len(),
+            0,
+            "bar variant: no second pie"
+        );
 
         // The split points (8 and 7, total 15) stack into ONE column centred
         // on cx2, 0.35 × (plot-quarter-width) wide, 2 × R2 tall.
@@ -710,10 +714,7 @@ mod tests {
 
         // Connectors land on the column's left corners (not the pie edge).
         let lines = line_shapes(&blocks);
-        let to_column = lines
-            .iter()
-            .filter(|l| (l.2 - col_x).abs() < 1e-6)
-            .count();
+        let to_column = lines.iter().filter(|l| (l.2 - col_x).abs() < 1e-6).count();
         assert_eq!(to_column, 2, "connectors to the column: {lines:?}");
     }
 

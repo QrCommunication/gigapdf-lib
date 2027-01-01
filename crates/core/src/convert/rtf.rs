@@ -765,10 +765,11 @@ impl<'a> Parser<'a> {
         while k < b.len() && b[k].is_ascii_digit() {
             k += 1;
         }
-        let param: Option<i64> = ascii(&self.bytes[num_start..k])
-                            .parse()
-            .ok()
-            .map(|n: i64| if neg { -n } else { n });
+        let param: Option<i64> =
+            ascii(&self.bytes[num_start..k])
+                .parse()
+                .ok()
+                .map(|n: i64| if neg { -n } else { n });
 
         let mut fallback_skip = 0i64;
         self.apply_control(word, param, &mut fallback_skip);
@@ -924,9 +925,8 @@ impl<'a> Parser<'a> {
                     let unit = (code & 0xFFFF) as u16;
                     match (self.pending_high_surrogate.take(), unit) {
                         (Some(high), low) if (0xDC00..=0xDFFF).contains(&low) => {
-                            let cp = 0x10000
-                                + ((high as u32 - 0xD800) << 10)
-                                + (low as u32 - 0xDC00);
+                            let cp =
+                                0x10000 + ((high as u32 - 0xD800) << 10) + (low as u32 - 0xDC00);
                             if let Some(ch) = char::from_u32(cp) {
                                 self.push_char(ch);
                             }
@@ -1670,7 +1670,12 @@ impl<'a> Parser<'a> {
             // positions, and a marker glued to the previous word would fuse
             // with it («note¹» read back as «note1»). The model path drops
             // this run anyway (it lowers to `Inline::FootnoteRef`).
-            self.push_run(format!("\u{2009}{}", self.footnote_n), marker, None, id.clone());
+            self.push_run(
+                format!("\u{2009}{}", self.footnote_n),
+                marker,
+                None,
+                id.clone(),
+            );
             if !body.is_empty() {
                 self.push_run(format!(" {body}"), CharState::default(), None, id.clone());
             }
@@ -2419,8 +2424,7 @@ pub fn rtf_to_html_parts_bytes(rtf: &[u8]) -> RtfHtml {
     // `fonts` / `colors` tables) alive, so we can borrow it for serialization.
     let blocks = parser.drive();
 
-    let mut body =
-        String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
+    let mut body = String::from("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>");
     blocks_html(&parser, &blocks, &mut body);
     comments_html(&parser, &mut body);
     body.push_str("</body></html>");
@@ -3468,7 +3472,7 @@ mod tests {
         d.extend_from_slice(&0u32.to_le_bytes()); // y ppm
         d.extend_from_slice(&300u32.to_le_bytes()); // clr_used (lies)
         d.extend_from_slice(&0u32.to_le_bytes()); // clr important
-        // 256 palette quads (BGRA): index 1 = red.
+                                                  // 256 palette quads (BGRA): index 1 = red.
         for i in 0..=255u8 {
             let (r, g, b) = if i == 1 { (255, 0, 0) } else { (0, 0, 0) };
             d.extend_from_slice(&[b, g, r, 0]);

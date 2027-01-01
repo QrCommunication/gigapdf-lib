@@ -169,7 +169,9 @@ pub fn bundled_program_for_base14(
 /// The bundled metric-compatible face for a family **name** (CSS `font-family`
 /// or a PDF `/BaseFont`), so the layout engine measures a Times paragraph with a
 /// serif and a Courier one with a monospace.
-pub fn bundled_face_for_family(family: &str) -> Option<&'static crate::font::truetype::TrueTypeFont> {
+pub fn bundled_face_for_family(
+    family: &str,
+) -> Option<&'static crate::font::truetype::TrueTypeFont> {
     match base14_kind(family) {
         Some(Base14::Serif) => serif_face(),
         Some(Base14::Mono) => mono_face(),

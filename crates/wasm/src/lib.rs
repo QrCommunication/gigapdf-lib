@@ -23,11 +23,10 @@ mod rng;
 use gigapdf_core::{
     Action, AfRelationship, Annotation, Bookmark, CollectionConfig, Color, ContentElement,
     Document, ElementKind, EmbeddedFontInfo, EmbeddedFontInfoV2, FieldKind, FormField,
-    GradientKind, GradientSpec,
-    GradientStop, HeaderFooterSpec, InfoFields, Layer, Link, LinkTarget, Margins, OutlineItem,
-    PageBox, PageLabelRange, PageLabelStyle, PageTransition, Permissions, RunningHeaderFooter,
-    SearchMatch, TextLayerRun, TextLine, TextRun, TransitionDimension, TransitionDirection,
-    TransitionMotion, TransitionStyle, ViewerPreferences,
+    GradientKind, GradientSpec, GradientStop, HeaderFooterSpec, InfoFields, Layer, Link,
+    LinkTarget, Margins, OutlineItem, PageBox, PageLabelRange, PageLabelStyle, PageTransition,
+    Permissions, RunningHeaderFooter, SearchMatch, TextLayerRun, TextLine, TextRun,
+    TransitionDimension, TransitionDirection, TransitionMotion, TransitionStyle, ViewerPreferences,
 };
 
 // ─── raw memory management ───────────────────────────────────────────────────
@@ -1100,7 +1099,11 @@ pub extern "C" fn gp_text_elements_json(
 ) -> *mut u8 {
     let fnum = |v: f64| {
         let r = (v * 1000.0).round() / 1000.0;
-        if r.is_finite() { r } else { 0.0 }
+        if r.is_finite() {
+            r
+        } else {
+            0.0
+        }
     };
     let json = match unsafe { handle.as_ref() } {
         Some(doc) => {
@@ -1150,7 +1153,9 @@ pub extern "C" fn gp_text_elements_json(
                     ",\"fillAlpha\":{},\"blendMode\":{},\"strokeColor\":{},\"renderingMode\":{}",
                     fnum(e.fill_alpha),
                     bm_json,
-                    e.stroke_color.map(|c| format!("[{},{},{}]", fnum(c[0]), fnum(c[1]), fnum(c[2]))).unwrap_or_else(|| "null".to_string()),
+                    e.stroke_color
+                        .map(|c| format!("[{},{},{}]", fnum(c[0]), fnum(c[1]), fnum(c[2])))
+                        .unwrap_or_else(|| "null".to_string()),
                     e.rendering_mode
                 ));
                 s.push_str(&format!(
@@ -3809,17 +3814,15 @@ pub extern "C" fn gp_render_page_no_text_rgba(
 ) -> *mut u8 {
     match unsafe { handle.as_ref() } {
         Some(doc) => match doc.render_page_no_text_rgba(page, scale) {
-            Ok((w, h, rgba)) => {
-                unsafe {
-                    if !out_width.is_null() {
-                        *out_width = w;
-                    }
-                    if !out_height.is_null() {
-                        *out_height = h;
-                    }
-                    bytes_into_host(rgba, out_len)
+            Ok((w, h, rgba)) => unsafe {
+                if !out_width.is_null() {
+                    *out_width = w;
                 }
-            }
+                if !out_height.is_null() {
+                    *out_height = h;
+                }
+                bytes_into_host(rgba, out_len)
+            },
             Err(_) => std::ptr::null_mut(),
         },
         None => std::ptr::null_mut(),
@@ -5170,7 +5173,12 @@ pub extern "C" fn gp_rtf_to_pdf_bytes(
     out_len: *mut usize,
 ) -> *mut u8 {
     let rtf = unsafe { opt_slice(rtf_ptr, rtf_len) };
-    unsafe { bytes_into_host(gigapdf_core::convert::reverse::rtf_to_pdf_bytes(rtf), out_len) }
+    unsafe {
+        bytes_into_host(
+            gigapdf_core::convert::reverse::rtf_to_pdf_bytes(rtf),
+            out_len,
+        )
+    }
 }
 
 /// Office (DOCX/ODT/PPTX/XLSX/ODS) → PDF, auto-detected. Null if unrecognized.
@@ -7049,10 +7057,7 @@ fn fields_json(fields: &[FormField]) -> String {
                 if !first {
                     out.push(',');
                 }
-                out.push_str(&format!(
-                    "\"bounds\":[{},{},{},{}]",
-                    b[0], b[1], b[2], b[3]
-                ));
+                out.push_str(&format!("\"bounds\":[{},{},{},{}]", b[0], b[1], b[2], b[3]));
                 first = false;
             }
             if let Some(e) = &w.export {
@@ -7250,7 +7255,6 @@ fn layers_json(layers: &[Layer]) -> String {
     out
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7268,8 +7272,8 @@ mod tests {
         rtf.push(b'\n');
         rtf.extend_from_slice(br"\pard{\pict\pngblip\picwgoal800\pichgoal600\bin16 " as &[u8]);
         rtf.extend_from_slice(&[
-            0xff, 0xfe, b'{', b'}', b'\\', b'p', b'a', b'r', 0x80, b'A', b'}', b'}', b'X',
-            b'X', b'X', b'X',
+            0xff, 0xfe, b'{', b'}', b'\\', b'p', b'a', b'r', 0x80, b'A', b'}', b'}', b'X', b'X',
+            b'X', b'X',
         ]);
         rtf.extend_from_slice(br"}\par" as &[u8]);
         rtf.push(b'\n');
@@ -7406,13 +7410,8 @@ mod tests {
     #[test]
     fn path_style_json_preserves_dash_phase() {
         let style = parse_path_style_json(r#"{"dash":[12,8],"dashPhase":5}"#);
-        let edited = gigapdf_core::content::set_path_style(
-            b"10 50 m 90 50 l S",
-            0,
-            &style,
-            None,
-        )
-        .unwrap();
+        let edited =
+            gigapdf_core::content::set_path_style(b"10 50 m 90 50 l S", 0, &style, None).unwrap();
         let operations = gigapdf_core::content::parse_content(&edited).unwrap();
         let dash = operations
             .iter()

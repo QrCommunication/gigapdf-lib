@@ -70,11 +70,9 @@ pub fn script_of(c: char) -> Option<Script> {
         // Hebrew, Hebrew presentation forms.
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => Script::Hebrew,
         // Arabic, Arabic Supplement/Extended, presentation forms A/B.
-        0x0600..=0x06FF
-        | 0x0750..=0x077F
-        | 0x08A0..=0x08FF
-        | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF => Script::Arabic,
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            Script::Arabic
+        }
         0x0700..=0x074F => Script::Syriac,
         0x0900..=0x097F => Script::Devanagari,
         0x0980..=0x09FF => Script::Bengali,
@@ -112,9 +110,7 @@ pub fn script_of(c: char) -> Option<Script> {
         // Katakana, katakana phonetic extensions, half-width katakana.
         0x30A0..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Script::Katakana,
         // Hangul jamo, compatibility jamo, extended-A/B, syllables.
-        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF => {
-            Script::Hangul
-        }
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF => Script::Hangul,
         _ => return None,
     })
 }

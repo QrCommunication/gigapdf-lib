@@ -83,7 +83,12 @@ pub(crate) fn repair_sfnt_with_cmap(program: &[u8], pairs: &[(u32, u16)]) -> Opt
         if rec + 16 > program.len() {
             return None;
         }
-        let tag = [program[rec], program[rec + 1], program[rec + 2], program[rec + 3]];
+        let tag = [
+            program[rec],
+            program[rec + 1],
+            program[rec + 2],
+            program[rec + 3],
+        ];
         let off = u32::from_be_bytes([
             program[rec + 8],
             program[rec + 9],
@@ -123,8 +128,10 @@ pub(crate) fn repair_sfnt_with_cmap(program: &[u8], pairs: &[(u32, u16)]) -> Opt
     tables.sort_by(|a, b| a.0.cmp(&b.0));
 
     // `assemble_sfnt` wants `&[u8; 4]` tags — borrow them from the owned vec.
-    let mut dir: Vec<(&[u8; 4], Vec<u8>)> =
-        tables.iter().map(|(tag, data)| (tag, data.clone())).collect();
+    let mut dir: Vec<(&[u8; 4], Vec<u8>)> = tables
+        .iter()
+        .map(|(tag, data)| (tag, data.clone()))
+        .collect();
     Some(assemble_sfnt(flavor, &mut dir))
 }
 
@@ -564,7 +571,11 @@ pub(crate) fn build_cmap(pairs: &[(u32, u16)]) -> Vec<u8> {
     // **format 12** (platform 3, encoding 10) subtable covering EVERY pair is
     // appended after the sorted-BMP (3,1) one, so astral scalars (emoji, plane-1
     // letters) map too while OTS/legacy consumers keep their format 4.
-    let mut sorted: Vec<(u32, u16)> = pairs.iter().filter(|&&(cp, _)| cp <= 0xFFFF).copied().collect();
+    let mut sorted: Vec<(u32, u16)> = pairs
+        .iter()
+        .filter(|&&(cp, _)| cp <= 0xFFFF)
+        .copied()
+        .collect();
     sorted.sort_by_key(|&(cp, _)| cp);
     sorted.dedup_by_key(|&mut (cp, _)| cp);
 
@@ -1022,20 +1033,31 @@ mod tests {
     #[test]
     fn build_cmap_falls_back_to_format12_when_format4_cannot_hold_the_repertoire() {
         for count in [9_000usize, 40_000usize] {
-            let pairs: Vec<(u32, u16)> = (0..count).map(|i| (i as u32, (i % 65535) as u16)).collect();
+            let pairs: Vec<(u32, u16)> =
+                (0..count).map(|i| (i as u32, (i % 65535) as u16)).collect();
             let t = build_cmap(&pairs);
-            assert_eq!(u16::from_be_bytes([t[2], t[3]]), 1, "one encoding record ({count})");
+            assert_eq!(
+                u16::from_be_bytes([t[2], t[3]]),
+                1,
+                "one encoding record ({count})"
+            );
             assert_eq!(u16::from_be_bytes([t[4], t[5]]), 3, "platform 3");
-            assert_eq!(u16::from_be_bytes([t[6], t[7]]), 10, "encoding 10 only ({count})");
+            assert_eq!(
+                u16::from_be_bytes([t[6], t[7]]),
+                10,
+                "encoding 10 only ({count})"
+            );
             let off = u32::from_be_bytes([t[8], t[9], t[10], t[11]]) as usize;
-            assert_eq!(u16::from_be_bytes([t[off], t[off + 1]]), 12, "format 12 ({count})");
-            let n_groups = u32::from_be_bytes([
-                t[off + 12],
-                t[off + 13],
-                t[off + 14],
-                t[off + 15],
-            ]);
-            assert_eq!(n_groups as usize, count, "every code point keeps a group ({count})");
+            assert_eq!(
+                u16::from_be_bytes([t[off], t[off + 1]]),
+                12,
+                "format 12 ({count})"
+            );
+            let n_groups = u32::from_be_bytes([t[off + 12], t[off + 13], t[off + 14], t[off + 15]]);
+            assert_eq!(
+                n_groups as usize, count,
+                "every code point keeps a group ({count})"
+            );
         }
     }
 
@@ -1054,12 +1076,8 @@ mod tests {
         assert_eq!(u16::from_be_bytes([t[off4], t[off4 + 1]]), 4);
         let off12 = u32::from_be_bytes([t[16], t[17], t[18], t[19]]) as usize;
         assert_eq!(u16::from_be_bytes([t[off12], t[off12 + 1]]), 12);
-        let n_groups = u32::from_be_bytes([
-            t[off12 + 12],
-            t[off12 + 13],
-            t[off12 + 14],
-            t[off12 + 15],
-        ]);
+        let n_groups =
+            u32::from_be_bytes([t[off12 + 12], t[off12 + 13], t[off12 + 14], t[off12 + 15]]);
         assert_eq!(n_groups, 2, "one group per code point, sorted");
         let group = |i: usize| {
             let g = off12 + 16 + i * 12;
@@ -1085,6 +1103,10 @@ mod tests {
         let ttf =
             crate::font::truetype::TrueTypeFont::parse(&repaired).expect("repaired face parses");
         assert_eq!(ttf.gid_for_unicode(0x61), Some(5));
-        assert_eq!(ttf.gid_for_unicode(0x1F600), Some(7), "astral scalar via format 12");
+        assert_eq!(
+            ttf.gid_for_unicode(0x1F600),
+            Some(7),
+            "astral scalar via format 12"
+        );
     }
 }

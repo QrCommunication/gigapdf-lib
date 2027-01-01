@@ -32,9 +32,7 @@ fn face(family: &str, ttf: &[u8]) -> ProvidedFont {
 }
 
 fn text_of(pdf: &[u8]) -> String {
-    Document::open(pdf)
-        .expect("rendered PDF opens")
-        .to_text()
+    Document::open(pdf).expect("rendered PDF opens").to_text()
 }
 
 /// Phase 1 must name a family that covers Japanese even when the document only
@@ -50,9 +48,8 @@ fn needed_fonts_asks_for_a_japanese_face_when_only_a_generic_family_is_declared(
 }
 
 fn assert_cjk_render(lang: &str, family: &str, subset: &[u8], text: &str, words: &[&str]) {
-    let html = format!(
-        r#"<p lang="{lang}" style="font-family:sans-serif;font-size:14pt">{text}</p>"#
-    );
+    let html =
+        format!(r#"<p lang="{lang}" style="font-family:sans-serif;font-size:14pt">{text}</p>"#);
     let reqs = needed_fonts(&html);
     assert!(
         reqs.iter().any(|r| r.family == family),
@@ -117,7 +114,8 @@ fn korean_uses_the_kr_face_and_keeps_every_word() {
 
 #[test]
 fn needed_fonts_asks_for_an_arabic_face_for_arabic_text() {
-    let reqs = needed_fonts(r#"<p dir="rtl" lang="ar" style="font-family:sans-serif">مرحبا بالعالم</p>"#);
+    let reqs =
+        needed_fonts(r#"<p dir="rtl" lang="ar" style="font-family:sans-serif">مرحبا بالعالم</p>"#);
     assert!(
         reqs.iter().any(|r| r.family == "Noto Sans Arabic"),
         "an Arabic face must be requested for Arabic text: {reqs:?}"
@@ -229,8 +227,9 @@ fn an_arabic_run_is_drawn_with_the_supplied_arabic_face() {
     );
     let text = text_of(&pdf);
     assert!(
-        text.chars().any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)
-            || ('\u{FE70}'..='\u{FEFF}').contains(&c)),
+        text.chars()
+            .any(|c| ('\u{0600}'..='\u{06FF}').contains(&c)
+                || ('\u{FE70}'..='\u{FEFF}').contains(&c)),
         "the Arabic run must be drawn with the face that carries it: {text:?}"
     );
     assert!(

@@ -3751,7 +3751,8 @@ impl Document {
             return None;
         }
         let fresh = Document::open(&self.source).ok()?;
-        (fresh.objects == self.objects && fresh.trailer == self.trailer).then(|| self.source.clone())
+        (fresh.objects == self.objects && fresh.trailer == self.trailer)
+            .then(|| self.source.clone())
     }
 
     /// Build a signature as an **incremental update** over `base` (ISO 32000-1
@@ -6763,20 +6764,17 @@ impl Document {
     }
 
     fn image_xobject_has_mask(&self, page_no: u32, name: &[u8]) -> bool {
-        let stream = self
-            .page_dict(page_no)
-            .ok()
-            .and_then(|page| {
-                page.get(b"Resources")
-                    .map(|o| self.resolve(o))
-                    .and_then(Object::as_dict)
-                    .and_then(|res| res.get(b"XObject"))
-                    .map(|o| self.resolve(o))
-                    .and_then(Object::as_dict)
-                    .and_then(|xo| xo.get(name))
-                    .map(|o| self.resolve(o))
-                    .and_then(Object::as_stream)
-            });
+        let stream = self.page_dict(page_no).ok().and_then(|page| {
+            page.get(b"Resources")
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_dict)
+                .and_then(|res| res.get(b"XObject"))
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_dict)
+                .and_then(|xo| xo.get(name))
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_stream)
+        });
         stream.is_some_and(|stream| {
             stream.dict.get(b"SMask").is_some() || stream.dict.get(b"Mask").is_some()
         })
@@ -7225,7 +7223,11 @@ impl Document {
     fn inherited_i64(&self, page: &Dictionary, key: &[u8]) -> Option<i64> {
         let mut cur = page;
         for _ in 0..64 {
-            if let Some(value) = cur.get(key).map(|o| self.resolve(o)).and_then(Object::as_i64) {
+            if let Some(value) = cur
+                .get(key)
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_i64)
+            {
                 return Some(value);
             }
             let parent = cur.get(b"Parent").and_then(Object::as_reference)?;
@@ -8430,7 +8432,11 @@ impl Document {
     /// pixels are exactly the canvas the PNG path encodes (same render options,
     /// no encode/decode round-trip), so a host can blit them straight into an
     /// `ImageData` without paying PNG encoding or browser-side decoding.
-    pub fn render_page_no_text_rgba(&self, page_no: u32, scale: f64) -> Result<(u32, u32, Vec<u8>)> {
+    pub fn render_page_no_text_rgba(
+        &self,
+        page_no: u32,
+        scale: f64,
+    ) -> Result<(u32, u32, Vec<u8>)> {
         let canvas = self.render_page_canvas_ex(page_no, scale, true, &[], false, None)?;
         Ok((canvas.width, canvas.height, canvas.pixels))
     }
@@ -8784,7 +8790,18 @@ impl Document {
         rect: [f64; 4],
         scale: f64,
     ) -> Result<crate::raster::Canvas> {
-        self.render_page_canvas_opts(page_no, rect, scale, false, &[], true, None, false, true, None)
+        self.render_page_canvas_opts(
+            page_no,
+            rect,
+            scale,
+            false,
+            &[],
+            true,
+            None,
+            false,
+            true,
+            None,
+        )
     }
 
     /// The textless layer alone — the background a host lays its own text over.
@@ -8794,7 +8811,18 @@ impl Document {
         rect: [f64; 4],
         scale: f64,
     ) -> Result<crate::raster::Canvas> {
-        self.render_page_canvas_opts(page_no, rect, scale, true, &[], true, None, true, true, None)
+        self.render_page_canvas_opts(
+            page_no,
+            rect,
+            scale,
+            true,
+            &[],
+            true,
+            None,
+            true,
+            true,
+            None,
+        )
     }
 
     /// Like [`render_page_text_layers`](Self::render_page_text_layers) but over
@@ -9102,7 +9130,6 @@ impl Document {
             &[],
         );
     }
-
 
     /// A page's `/Resources` dictionary (empty when absent).
     fn page_resources(&self, page_no: u32) -> Dictionary {
@@ -9843,9 +9870,15 @@ impl Document {
         }
         let m = self.form_matrix(dict);
         let (radial, (ax0, ay0, ax1, ay1)) = match sh.kind {
-            crate::raster::render::ShadingKind::Axial { x0, y0, x1, y1 } => {
-                (None, (m.apply(x0, y0).0, m.apply(x0, y0).1, m.apply(x1, y1).0, m.apply(x1, y1).1))
-            }
+            crate::raster::render::ShadingKind::Axial { x0, y0, x1, y1 } => (
+                None,
+                (
+                    m.apply(x0, y0).0,
+                    m.apply(x0, y0).1,
+                    m.apply(x1, y1).0,
+                    m.apply(x1, y1).1,
+                ),
+            ),
             crate::raster::render::ShadingKind::Radial {
                 x0,
                 y0,
@@ -10014,7 +10047,10 @@ impl Document {
                         let mut v = a + xn * (b - a);
                         // Clamp to the function's `/Range` pair for this output.
                         if range.len() >= 2 * i + 2 {
-                            v = v.clamp(range[2 * i].min(range[2 * i + 1]), range[2 * i + 1].max(range[2 * i]));
+                            v = v.clamp(
+                                range[2 * i].min(range[2 * i + 1]),
+                                range[2 * i + 1].max(range[2 * i]),
+                            );
                         }
                         v
                     })
@@ -10278,7 +10314,10 @@ impl Document {
             .enumerate()
             .map(|(i, &v)| {
                 if domain.len() >= 2 * i + 2 {
-                    v.clamp(domain[2 * i].min(domain[2 * i + 1]), domain[2 * i].max(domain[2 * i + 1]))
+                    v.clamp(
+                        domain[2 * i].min(domain[2 * i + 1]),
+                        domain[2 * i].max(domain[2 * i + 1]),
+                    )
                 } else {
                     v
                 }
@@ -11261,9 +11300,7 @@ impl Document {
         let alpha_at = |x: u32, y: u32| {
             let i = ((y as usize) * (width as usize) + x as usize) * 4;
             (0..3)
-                .map(|c| {
-                    1.0 - (white.pixels[i + c] as f64 - black.pixels[i + c] as f64) / 255.0
-                })
+                .map(|c| 1.0 - (white.pixels[i + c] as f64 - black.pixels[i + c] as f64) / 255.0)
                 .sum::<f64>()
                 / 3.0
         };
@@ -11292,7 +11329,8 @@ impl Document {
                 let di = (row * cw as usize + col) * 4;
                 let a = alpha_at(x as u32, y as u32);
                 for c in 0..3 {
-                    rgba[di + c] = (black.pixels[si + c] as f64 / a).round().clamp(0.0, 255.0) as u8;
+                    rgba[di + c] =
+                        (black.pixels[si + c] as f64 / a).round().clamp(0.0, 255.0) as u8;
                 }
                 rgba[di + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
@@ -13711,7 +13749,10 @@ impl Document {
             }
         }
         let mut filtered = Dictionary::default();
-        for (key, names) in [(b"Font".as_slice(), font_names), (b"XObject".as_slice(), xobject_names)] {
+        for (key, names) in [
+            (b"Font".as_slice(), font_names),
+            (b"XObject".as_slice(), xobject_names),
+        ] {
             if let Some(entries) = resources
                 .get(key)
                 .map(|object| self.resolve(object))
@@ -13758,9 +13799,7 @@ impl Document {
     /// `gNN` subset placeholders resolved through the standard Mac ordering).
     /// The glyph's own name is evidence of what it *is*, so this fills the gap a
     /// cmap-less subset font leaves — without ever guessing a glyph id.
-    fn post_name_unicode_to_gid(
-        post_names: &BTreeMap<String, u16>,
-    ) -> BTreeMap<u32, u16> {
+    fn post_name_unicode_to_gid(post_names: &BTreeMap<String, u16>) -> BTreeMap<u32, u16> {
         let mut out: BTreeMap<u32, u16> = BTreeMap::new();
         for (name, &gid) in post_names {
             if gid == 0 {
@@ -16251,7 +16290,14 @@ impl Document {
                     ],
                 )
             }
-            GradKind::Radial { cx, cy, r0, r, fx, fy } => {
+            GradKind::Radial {
+                cx,
+                cy,
+                r0,
+                r,
+                fx,
+                fy,
+            } => {
                 let (pcx, pcy) = map(cx, cy);
                 let (pfx, pfy) = map(fx, fy);
                 (
@@ -17707,12 +17753,7 @@ impl Document {
         self.embed_font_impl(family, program, false)
     }
 
-    fn embed_font_impl(
-        &mut self,
-        family: &str,
-        program: &[u8],
-        allow_base14: bool,
-    ) -> Result<u32> {
+    fn embed_font_impl(&mut self, family: &str, program: &[u8], allow_base14: bool) -> Result<u32> {
         // Base-14 standard families (`Helvetica`, `Arial`, `Times`, `Courier`,
         // `Symbol`, `ZapfDingbats`, with any weight/style) need NO embedded
         // program: every viewer ships them and the rasterizer draws them from a
@@ -18351,7 +18392,12 @@ impl Document {
                     let shaped = cs.shape(&raw, &unicodes, script, &advance);
                     let rtl = text
                         .chars()
-                        .find(|c| matches!(crate::html::bidi::bidi_class(*c), crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al))
+                        .find(|c| {
+                            matches!(
+                                crate::html::bidi::bidi_class(*c),
+                                crate::html::bidi::BidiClass::R | crate::html::bidi::BidiClass::Al
+                            )
+                        })
                         .is_some();
                     let ops = self.shaped_glyph_ops(font_obj, &ttf, &shaped, upm, size, rtl);
                     // Contextual forms created by Arabic joining have no cmap
@@ -18369,9 +18415,8 @@ impl Document {
                     let mut additions = Vec::new();
                     for (i, cluster) in bounds.iter().copied().enumerate() {
                         let end = bounds.get(i + 1).copied().unwrap_or(chars.len());
-                        let Some(glyph) = clusters[&cluster]
-                            .iter()
-                            .find(|glyph| glyph.x_advance != 0)
+                        let Some(glyph) =
+                            clusters[&cluster].iter().find(|glyph| glyph.x_advance != 0)
                         else {
                             continue;
                         };
@@ -19669,7 +19714,11 @@ impl Document {
             .map(|o| self.resolve(o))
             .and_then(Object::as_dict)?;
         for key in [b"FontFile2".as_slice(), b"FontFile3".as_slice()] {
-            if let Some(ff) = fd.get(key).map(|o| self.resolve(o)).and_then(Object::as_stream) {
+            if let Some(ff) = fd
+                .get(key)
+                .map(|o| self.resolve(o))
+                .and_then(Object::as_stream)
+            {
                 if let Ok(bytes) = decode_stream(ff) {
                     return Some(bytes);
                 }
@@ -19939,7 +19988,8 @@ impl Document {
             let mut reader_baked = false;
             match self.annotation_appearance_id(&dict) {
                 Some(form_id) => {
-                    let Some(stream) = self.objects.get(&form_id).and_then(Object::as_stream) else {
+                    let Some(stream) = self.objects.get(&form_id).and_then(Object::as_stream)
+                    else {
                         kept.push(item.clone());
                         continue;
                     };
@@ -19948,9 +19998,9 @@ impl Document {
                     let Some(placement) = appearance_matrix(bbox, matrix, rect) else {
                         let empty = decode_stream(stream).ok().is_some_and(|bytes| {
                             content::parse_content(&bytes).is_ok_and(|operations| {
-                                operations.iter().all(|op| {
-                                    matches!(op.operator.as_slice(), b"q" | b"Q")
-                                })
+                                operations
+                                    .iter()
+                                    .all(|op| matches!(op.operator.as_slice(), b"q" | b"Q"))
                             })
                         });
                         if empty {
@@ -20040,10 +20090,8 @@ impl Document {
                                 Object::Integer(reader.content.len() as i64),
                             );
                             let form_id = (self.next_object_number(), 0u16);
-                            self.objects.insert(
-                                form_id,
-                                Object::Stream(Stream::new(form, reader.content)),
-                            );
+                            self.objects
+                                .insert(form_id, Object::Stream(Stream::new(form, reader.content)));
                             xobjects.set(name.clone().into_bytes(), Object::Reference(form_id));
                         }
                     }
@@ -20465,9 +20513,7 @@ impl Document {
                         .get(b"V")
                         .map(|o| self.resolve(o))
                         .and_then(|o| match o {
-                            Object::String(bytes, _) => {
-                                Some(crate::font::decode_pdf_text(bytes))
-                            }
+                            Object::String(bytes, _) => Some(crate::font::decode_pdf_text(bytes)),
                             Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
                             _ => None,
                         })
@@ -21124,7 +21170,12 @@ impl Document {
         if attrs.is_empty() {
             return;
         }
-        let Some(mut page) = self.objects.get(&page_id).and_then(Object::as_dict).cloned() else {
+        let Some(mut page) = self
+            .objects
+            .get(&page_id)
+            .and_then(Object::as_dict)
+            .cloned()
+        else {
             return;
         };
         let mut changed = false;
@@ -21208,7 +21259,10 @@ impl Document {
             let Some(dict) = doc.resolve(object).as_dict() else {
                 return;
             };
-            if let Some(nums) = dict.get(b"Nums").map(|o| doc.resolve(o)).and_then(Object::as_array)
+            if let Some(nums) = dict
+                .get(b"Nums")
+                .map(|o| doc.resolve(o))
+                .and_then(Object::as_array)
             {
                 for pair in nums.chunks_exact(2) {
                     if let Some(key) = pair[0].as_i64() {
@@ -21216,7 +21270,10 @@ impl Document {
                     }
                 }
             }
-            if let Some(kids) = dict.get(b"Kids").map(|o| doc.resolve(o)).and_then(Object::as_array)
+            if let Some(kids) = dict
+                .get(b"Kids")
+                .map(|o| doc.resolve(o))
+                .and_then(Object::as_array)
             {
                 for kid in kids {
                     walk(doc, kid, out, seen);
@@ -21237,12 +21294,17 @@ impl Document {
     }
 
     fn write_parent_tree_entries_for(&mut self, root_id: ObjectId, entries: Vec<(i64, Object)>) {
-        let nums = entries.into_iter().flat_map(|(key, value)| {
-            [Object::Integer(key), value]
-        });
+        let nums = entries
+            .into_iter()
+            .flat_map(|(key, value)| [Object::Integer(key), value]);
         let mut tree = Dictionary::new();
         tree.set(b"Nums".to_vec(), Object::Array(nums.collect()));
-        let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() else {
+        let Some(mut root) = self
+            .objects
+            .get(&root_id)
+            .and_then(Object::as_dict)
+            .cloned()
+        else {
             return;
         };
         if let Some(tree_id) = root.get(b"ParentTree").and_then(Object::as_reference) {
@@ -21266,10 +21328,7 @@ impl Document {
             .unwrap_or(0)
             .max(0);
         for object in self.objects.values() {
-            if let Some(key) = object
-                .as_dict()
-                .and_then(Self::structure_parent_key)
-            {
+            if let Some(key) = object.as_dict().and_then(Self::structure_parent_key) {
                 next = next.max(key.saturating_add(1));
             }
         }
@@ -21284,15 +21343,16 @@ impl Document {
     fn remap_structure_keys(&mut self, start: i64) -> i64 {
         let mut old_keys = BTreeSet::new();
         for object in self.objects.values() {
-            if let Some(key) = object
-                .as_dict()
-                .and_then(Self::structure_parent_key)
-            {
+            if let Some(key) = object.as_dict().and_then(Self::structure_parent_key) {
                 old_keys.insert(key);
             }
         }
         if let Some(root) = self.struct_tree_root_id() {
-            old_keys.extend(self.parent_tree_entries_for(root).into_iter().map(|(key, _)| key));
+            old_keys.extend(
+                self.parent_tree_entries_for(root)
+                    .into_iter()
+                    .map(|(key, _)| key),
+            );
         }
         let key_map: BTreeMap<i64, i64> = old_keys
             .into_iter()
@@ -21324,7 +21384,12 @@ impl Document {
                 .map(|(key, value)| (key_map.get(&key).copied().unwrap_or(key), value))
                 .collect();
             self.write_parent_tree_entries_for(root_id, entries);
-            if let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() {
+            if let Some(mut root) = self
+                .objects
+                .get(&root_id)
+                .and_then(Object::as_dict)
+                .cloned()
+            {
                 root.set(
                     b"ParentTreeNextKey".to_vec(),
                     Object::Integer(start.saturating_add(key_map.len() as i64)),
@@ -21346,13 +21411,13 @@ impl Document {
             .and_then(|root| root.get(b"K"))
             .cloned();
         if let Some(k) = root_k {
-            let pruned = self.prune_structure_item(
-                &k,
-                kept,
-                None,
-                &mut BTreeSet::new(),
-            );
-            if let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() {
+            let pruned = self.prune_structure_item(&k, kept, None, &mut BTreeSet::new());
+            if let Some(mut root) = self
+                .objects
+                .get(&root_id)
+                .and_then(Object::as_dict)
+                .cloned()
+            {
                 match pruned {
                     Some(k) => root.set(b"K".to_vec(), k),
                     None => {
@@ -21430,7 +21495,8 @@ impl Document {
                 if !visiting.insert(*id) {
                     return Some(item.clone());
                 }
-                let result = self.prune_structure_element(dict, Some(*id), kept, inherited_page, visiting);
+                let result =
+                    self.prune_structure_element(dict, Some(*id), kept, inherited_page, visiting);
                 visiting.remove(id);
                 result
             }
@@ -21441,20 +21507,24 @@ impl Document {
                         .get(b"Pg")
                         .and_then(Object::as_reference)
                         .or(inherited_page);
-                    return page.is_none_or(|page| kept.contains(&page)).then(|| item.clone());
+                    return page
+                        .is_none_or(|page| kept.contains(&page))
+                        .then(|| item.clone());
                 }
                 self.prune_structure_element(dict.clone(), None, kept, inherited_page, visiting)
             }
             Object::Array(items) => {
                 let items: Vec<Object> = items
                     .iter()
-                    .filter_map(|item| self.prune_structure_item(item, kept, inherited_page, visiting))
+                    .filter_map(|item| {
+                        self.prune_structure_item(item, kept, inherited_page, visiting)
+                    })
                     .collect();
                 (!items.is_empty()).then_some(Object::Array(items))
             }
-            Object::Integer(_) => {
-                inherited_page.is_none_or(|page| kept.contains(&page)).then(|| item.clone())
-            }
+            Object::Integer(_) => inherited_page
+                .is_none_or(|page| kept.contains(&page))
+                .then(|| item.clone()),
             _ => Some(item.clone()),
         }
     }
@@ -21469,9 +21539,9 @@ impl Document {
     ) -> Option<Object> {
         let own_page = dict.get(b"Pg").and_then(Object::as_reference);
         let page = own_page.or(inherited_page);
-        let pruned_k = dict.get(b"K").and_then(|k| {
-            self.prune_structure_item(k, kept, page, visiting)
-        });
+        let pruned_k = dict
+            .get(b"K")
+            .and_then(|k| self.prune_structure_item(k, kept, page, visiting));
         let has_content = pruned_k.as_ref().is_some_and(|k| match k {
             Object::Array(items) => !items.is_empty(),
             Object::Null => false,
@@ -21500,11 +21570,7 @@ impl Document {
         }
     }
 
-    fn prune_parent_tree_value(
-        &self,
-        value: &Object,
-        kept: &BTreeSet<ObjectId>,
-    ) -> Option<Object> {
+    fn prune_parent_tree_value(&self, value: &Object, kept: &BTreeSet<ObjectId>) -> Option<Object> {
         match value {
             Object::Reference(id) => self.objects.contains_key(id).then(|| value.clone()),
             Object::Array(items) => {
@@ -21514,9 +21580,15 @@ impl Document {
                     .collect();
                 (!items.is_empty()).then_some(Object::Array(items))
             }
-            Object::Dictionary(dict) if matches!(dict.get(b"Type").and_then(Object::as_name), Some(b"MCR" | b"OBJR")) => {
+            Object::Dictionary(dict)
+                if matches!(
+                    dict.get(b"Type").and_then(Object::as_name),
+                    Some(b"MCR" | b"OBJR")
+                ) =>
+            {
                 let page = dict.get(b"Pg").and_then(Object::as_reference);
-                page.is_none_or(|page| kept.contains(&page)).then(|| value.clone())
+                page.is_none_or(|page| kept.contains(&page))
+                    .then(|| value.clone())
             }
             _ => Some(value.clone()),
         }
@@ -21628,7 +21700,12 @@ impl Document {
         let mut entries = self.parent_tree_entries_for(root_id);
         entries.push((new_key, new_value));
         self.write_parent_tree_entries_for(root_id, entries);
-        if let Some(mut root) = self.objects.get(&root_id).and_then(Object::as_dict).cloned() {
+        if let Some(mut root) = self
+            .objects
+            .get(&root_id)
+            .and_then(Object::as_dict)
+            .cloned()
+        {
             root.set(
                 b"ParentTreeNextKey".to_vec(),
                 Object::Integer(new_key.saturating_add(1)),
@@ -21653,30 +21730,22 @@ impl Document {
                 }
                 let dict = self.objects.get(old_id).and_then(Object::as_dict)?.clone();
                 if dict.get(b"S").is_none()
-                    && !matches!(dict.get(b"Type").and_then(Object::as_name), Some(b"MCR" | b"OBJR"))
+                    && !matches!(
+                        dict.get(b"Type").and_then(Object::as_name),
+                        Some(b"MCR" | b"OBJR")
+                    )
                 {
                     return Some(item.clone());
                 }
                 let new_id = (self.next_object_number(), 0u16);
                 clones.insert(*old_id, new_id);
-                let dict = self.clone_structure_dict(
-                    dict,
-                    source_page,
-                    new_page,
-                    annotation_map,
-                    clones,
-                )?;
+                let dict =
+                    self.clone_structure_dict(dict, source_page, new_page, annotation_map, clones)?;
                 self.objects.insert(new_id, Object::Dictionary(dict));
                 Some(Object::Reference(new_id))
             }
             Object::Dictionary(dict) => self
-                .clone_structure_dict(
-                    dict.clone(),
-                    source_page,
-                    new_page,
-                    annotation_map,
-                    clones,
-                )
+                .clone_structure_dict(dict.clone(), source_page, new_page, annotation_map, clones)
                 .map(Object::Dictionary),
             Object::Array(items) => {
                 let items: Vec<Object> = items
@@ -21714,13 +21783,7 @@ impl Document {
             }
         }
         if let Some(k) = dict.get(b"K").cloned() {
-            let k = self.clone_structure_item(
-                &k,
-                source_page,
-                new_page,
-                annotation_map,
-                clones,
-            )?;
+            let k = self.clone_structure_item(&k, source_page, new_page, annotation_map, clones)?;
             dict.set(b"K".to_vec(), k);
         }
         Some(dict)
@@ -21754,7 +21817,12 @@ impl Document {
         else {
             return;
         };
-        let Some(source) = self.objects.get(&source_root).and_then(Object::as_dict).cloned() else {
+        let Some(source) = self
+            .objects
+            .get(&source_root)
+            .and_then(Object::as_dict)
+            .cloned()
+        else {
             return;
         };
         let destination_root = self.struct_tree_root_id();
@@ -21800,7 +21868,12 @@ impl Document {
                     .get(b"ParentTreeNextKey")
                     .and_then(Object::as_i64)
                     .unwrap_or(0)
-                    .max(source.get(b"ParentTreeNextKey").and_then(Object::as_i64).unwrap_or(0));
+                    .max(
+                        source
+                            .get(b"ParentTreeNextKey")
+                            .and_then(Object::as_i64)
+                            .unwrap_or(0),
+                    );
                 destination.set(b"ParentTreeNextKey".to_vec(), Object::Integer(next));
                 self.objects
                     .insert(destination_root, Object::Dictionary(destination));
@@ -21810,13 +21883,23 @@ impl Document {
                 self.objects.remove(&source_root);
             }
         } else if let Ok(catalog_id) = self.catalog_id() {
-            if let Some(mut catalog) = self.objects.get(&catalog_id).and_then(Object::as_dict).cloned() {
+            if let Some(mut catalog) = self
+                .objects
+                .get(&catalog_id)
+                .and_then(Object::as_dict)
+                .cloned()
+            {
                 catalog.set(b"StructTreeRoot".to_vec(), Object::Reference(source_root));
                 self.objects.insert(catalog_id, Object::Dictionary(catalog));
             }
         }
         if let Ok(catalog_id) = self.catalog_id() {
-            if let Some(mut catalog) = self.objects.get(&catalog_id).and_then(Object::as_dict).cloned() {
+            if let Some(mut catalog) = self
+                .objects
+                .get(&catalog_id)
+                .and_then(Object::as_dict)
+                .cloned()
+            {
                 let mut marked = catalog
                     .get(b"MarkInfo")
                     .map(|o| self.resolve(o))
@@ -26146,7 +26229,11 @@ impl Document {
                     copied.push(annot);
                     continue;
                 };
-                let Some(dict) = self.objects.get(&annot_id).and_then(Object::as_dict).cloned()
+                let Some(dict) = self
+                    .objects
+                    .get(&annot_id)
+                    .and_then(Object::as_dict)
+                    .cloned()
                 else {
                     copied.push(Object::Reference(annot_id));
                     continue;
@@ -26156,8 +26243,7 @@ impl Document {
                 copy.remove(b"StructParents");
                 copy.remove(b"StructParent");
                 copy.set(b"P".to_vec(), Object::Reference(new_page_id));
-                self.objects
-                    .insert(new_annot_id, Object::Dictionary(copy));
+                self.objects.insert(new_annot_id, Object::Dictionary(copy));
                 annotation_map.insert(annot_id, new_annot_id);
                 self.register_duplicate_widget(new_annot_id, &dict);
                 copied.push(Object::Reference(new_annot_id));
@@ -26210,15 +26296,12 @@ impl Document {
                     return;
                 };
                 let (acro_id, mut acro) = match acro_obj {
-                    Object::Reference(id) => match self
-                        .objects
-                        .get(&id)
-                        .and_then(Object::as_dict)
-                        .cloned()
-                    {
-                        Some(dict) => (Some(id), dict),
-                        None => return,
-                    },
+                    Object::Reference(id) => {
+                        match self.objects.get(&id).and_then(Object::as_dict).cloned() {
+                            Some(dict) => (Some(id), dict),
+                            None => return,
+                        }
+                    }
                     other => match other.as_dict() {
                         Some(dict) => (None, dict.clone()),
                         None => return,
@@ -28380,7 +28463,9 @@ fn colrv1_to_svg_gradient(
         alpha: s.alpha,
     };
     match fill {
-        PaintFill::Linear { p0, p1, p2, stops, .. } => {
+        PaintFill::Linear {
+            p0, p1, p2, stops, ..
+        } => {
             let (x2, y2) = colrv1_linear_effective_p1(*p0, *p1, *p2);
             Gradient {
                 kind: GradKind::Linear {
@@ -30866,11 +30951,10 @@ mod tests {
     fn untagged_images_skip_alt_reconstruction_until_author_alt_exists() {
         let (mut doc, _im0, _im1) = page_with_text_image_path_image();
         assert!(!doc.needs_image_alt_reconstruction());
-        assert!(
-            doc.page_image_elements_with_alts(1)
-                .into_iter()
-                .all(|(_, alt)| alt.is_none())
-        );
+        assert!(doc
+            .page_image_elements_with_alts(1)
+            .into_iter()
+            .all(|(_, alt)| alt.is_none()));
 
         doc.set_figure_alt(0, "authored").unwrap();
         assert!(doc.needs_image_alt_reconstruction());
@@ -30883,14 +30967,20 @@ mod tests {
         let im2 = register_test_image(&mut doc, 2, 30, 30);
         doc.set_page_content(
             2,
-            format!("q 30 0 0 30 50 50 cm /{} Do Q\n", String::from_utf8_lossy(&im2)).into_bytes(),
+            format!(
+                "q 30 0 0 30 50 50 cm /{} Do Q\n",
+                String::from_utf8_lossy(&im2)
+            )
+            .into_bytes(),
         )
         .unwrap();
 
         let first_page = doc.page_image_elements(1);
         let second_page = doc.page_image_elements(2);
-        doc.set_image_alt(1, first_page[1].index, "first page second").unwrap();
-        doc.set_image_alt(2, second_page[0].index, "second page").unwrap();
+        doc.set_image_alt(1, first_page[1].index, "first page second")
+            .unwrap();
+        doc.set_image_alt(2, second_page[0].index, "second page")
+            .unwrap();
 
         for (page, expected_images) in [(1, first_page), (2, second_page)] {
             let batch = doc.page_image_elements_with_alts(page);
@@ -33556,7 +33646,11 @@ mod tests {
 
         let doc2 = Document::open(&twice).expect("the twice-signed PDF still parses");
         let reports = doc2.verify_signatures(&twice);
-        assert_eq!(reports.len(), 2, "both signatures are present — got {reports:?}");
+        assert_eq!(
+            reports.len(),
+            2,
+            "both signatures are present — got {reports:?}"
+        );
         for r in &reports {
             assert!(
                 r.byte_range_ok && r.digest_ok && r.signature_ok,
@@ -33671,7 +33765,11 @@ mod tests {
 
         let doc2 = Document::open(&twice).expect("the twice-signed PDF still parses");
         let reports = doc2.verify_signatures(&twice);
-        assert_eq!(reports.len(), 2, "both signatures are present — got {reports:?}");
+        assert_eq!(
+            reports.len(),
+            2,
+            "both signatures are present — got {reports:?}"
+        );
         for r in &reports {
             assert!(
                 r.byte_range_ok && r.digest_ok && r.signature_ok,
@@ -33709,7 +33807,10 @@ mod tests {
             .map(|s| s.field_name)
             .collect();
         assert_eq!(names.len(), 2, "two signature fields — got {names:?}");
-        assert_ne!(names[0], names[1], "field names must be distinct — got {names:?}");
+        assert_ne!(
+            names[0], names[1],
+            "field names must be distinct — got {names:?}"
+        );
     }
 
     #[test]
@@ -34322,9 +34423,8 @@ mod tests {
         // 5 + (-250·0.01) = 2.5pt and y is 700·0.01 = 7pt — i.e. its anchor lands on
         // the base anchor (base anchor 300fu = 3pt, mark anchor 50fu = 0.5pt →
         // 3 - 0.5 = 2.5pt). This is exactly the GPOS mark-to-base attachment.
-        let ttf =
-            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
-                .expect("bundled face parses");
+        let ttf = crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
+            .expect("bundled face parses");
         let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 10.0, false);
         // The base sits on the baseline, so it rides a `TJ` array; the mark needs
         // its own placement and keeps its `Td` + `Tj`.
@@ -34364,9 +34464,8 @@ mod tests {
                 cluster: 1,
             },
         ];
-        let ttf =
-            crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
-                .expect("bundled face parses");
+        let ttf = crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF)
+            .expect("bundled face parses");
         let ops = doc.shaped_glyph_ops(font, &ttf, &shaped, 1000.0, 20.0, false);
         // Both glyphs sit on the baseline, so the whole run is ONE text-showing
         // operator: the pen advance that used to be a second `Td` is now the `TJ`
@@ -34389,9 +34488,27 @@ mod tests {
         let ttf =
             crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF).unwrap();
         let shaped = vec![
-            ShapedGlyph { gid: 5, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 0 },
-            ShapedGlyph { gid: 6, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 1 },
-            ShapedGlyph { gid: 7, x_advance: 500, x_offset: 0, y_offset: 0, cluster: 2 },
+            ShapedGlyph {
+                gid: 5,
+                x_advance: 500,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 0,
+            },
+            ShapedGlyph {
+                gid: 6,
+                x_advance: 500,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 1,
+            },
+            ShapedGlyph {
+                gid: 7,
+                x_advance: 500,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 2,
+            },
         ];
         let ops = doc.shaped_glyph_ops(1, &ttf, &shaped, 1000.0, 12.0, false);
         assert_eq!(
@@ -34404,10 +34521,7 @@ mod tests {
             1,
             "one TJ array carries the whole run: {ops}"
         );
-        assert!(
-            !ops.contains("Td <"),
-            "no per-glyph Td placement: {ops}"
-        );
+        assert!(!ops.contains("Td <"), "no per-glyph Td placement: {ops}");
     }
 
     /// A right-to-left run is emitted in **visual** order with positive
@@ -34435,7 +34549,8 @@ mod tests {
         let before = doc.page_content(1).unwrap().len();
         doc.add_text(1, 80.0, 650.0, 24.0, text, font, [0.0, 0.0, 0.0], 1.0, 0.0)
             .unwrap();
-        let added = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned()[before..].to_string();
+        let added = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned()[before..]
+            .to_string();
         let hex = added
             .split('<')
             .nth(1)
@@ -34457,9 +34572,27 @@ mod tests {
             crate::font::truetype::TrueTypeFont::parse(crate::font::bundled::FALLBACK_TTF).unwrap();
         // Logical order a→b→c, each advancing the pen leftwards (-600).
         let shaped = vec![
-            ShapedGlyph { gid: 1, x_advance: -600, x_offset: 0, y_offset: 0, cluster: 0 },
-            ShapedGlyph { gid: 2, x_advance: -600, x_offset: 0, y_offset: 0, cluster: 1 },
-            ShapedGlyph { gid: 3, x_advance: -600, x_offset: 0, y_offset: 0, cluster: 2 },
+            ShapedGlyph {
+                gid: 1,
+                x_advance: -600,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 0,
+            },
+            ShapedGlyph {
+                gid: 2,
+                x_advance: -600,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 1,
+            },
+            ShapedGlyph {
+                gid: 3,
+                x_advance: -600,
+                x_offset: 0,
+                y_offset: 0,
+                cluster: 2,
+            },
         ];
         let ops = doc.shaped_glyph_ops(1, &ttf, &shaped, 1000.0, 20.0, true);
         let order: Vec<&str> = ops
@@ -34557,10 +34690,9 @@ mod tests {
         // fallback): a face WITH a GPOS kern table takes the `TJ` path, and its
         // run must explicitly write `0 Tr` so it stays visible after an OCR
         // `3 Tr` stream — and read back as rendering mode 0 after save/open.
-        let ttf = crate::font::truetype::TrueTypeFont::parse_metrics(
-            crate::font::bundled::FALLBACK_TTF,
-        )
-        .unwrap();
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse_metrics(crate::font::bundled::FALLBACK_TTF)
+                .unwrap();
         let a = ttf.gid_for_unicode('A' as u32).unwrap();
         let v = ttf.gid_for_unicode('V' as u32).unwrap();
         let program = bundled_ttf_with_kern(a, v, -80);
@@ -34611,8 +34743,18 @@ mod tests {
             .unwrap();
 
         let before = doc.page_content(1).unwrap().len();
-        doc.add_text(1, 80.0, 650.0, 20.0, "normal", font, [0.0, 0.0, 0.0], 1.0, 0.0)
-            .unwrap();
+        doc.add_text(
+            1,
+            80.0,
+            650.0,
+            20.0,
+            "normal",
+            font,
+            [0.0, 0.0, 0.0],
+            1.0,
+            0.0,
+        )
+        .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         let added = &content[before..];
         assert!(
@@ -34625,8 +34767,18 @@ mod tests {
         );
 
         let before = doc.page_content(1).unwrap().len();
-        doc.add_text_faux_bold(1, 80.0, 600.0, 20.0, "bold", font, [0.0, 0.0, 0.0], 1.0, 0.0)
-            .unwrap();
+        doc.add_text_faux_bold(
+            1,
+            80.0,
+            600.0,
+            20.0,
+            "bold",
+            font,
+            [0.0, 0.0, 0.0],
+            1.0,
+            0.0,
+        )
+        .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         let added = &content[before..];
         assert!(
@@ -34710,10 +34862,9 @@ mod tests {
 
     /// The bundled face with a real GPOS `kern` table on the 'A'/'V' pair.
     fn kerned_fallback_program() -> Vec<u8> {
-        let ttf = crate::font::truetype::TrueTypeFont::parse_metrics(
-            crate::font::bundled::FALLBACK_TTF,
-        )
-        .unwrap();
+        let ttf =
+            crate::font::truetype::TrueTypeFont::parse_metrics(crate::font::bundled::FALLBACK_TTF)
+                .unwrap();
         let a = ttf.gid_for_unicode('A' as u32).unwrap();
         let v = ttf.gid_for_unicode('V' as u32).unwrap();
         bundled_ttf_with_kern(a, v, -80)
@@ -34757,7 +34908,10 @@ mod tests {
             ),
             (
                 "shaped-layout",
-                |d| d.embed_truetype_font("Kerned Face", &kerned_fallback_program()).unwrap(),
+                |d| {
+                    d.embed_truetype_font("Kerned Face", &kerned_fallback_program())
+                        .unwrap()
+                },
                 |d, f| {
                     d.add_text_shaped(1, X, Y, SIZE, TEXT, f, [0.0, 0.0, 0.0], 1.0, 0.0)
                         .unwrap()
@@ -34830,7 +34984,10 @@ mod tests {
                 .find(|b| b.contains(&format!("({subtype})")))
                 .unwrap_or_else(|| panic!("no {subtype} block in: {content}"));
             for op in ["0 Tr", "100 Tz", "0 Tc", "0 Tw", "0 Ts"] {
-                assert!(block.contains(op), "header/footer {subtype}: missing {op}: {block}");
+                assert!(
+                    block.contains(op),
+                    "header/footer {subtype}: missing {op}: {block}"
+                );
             }
         }
 
@@ -34845,8 +35002,14 @@ mod tests {
             .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         let added = &content[before..];
-        assert!(added.contains("2 Tr"), "embedded faux bold keeps 2 Tr: {added}");
-        assert!(added.contains("100 Tz"), "embedded faux bold resets Tz: {added}");
+        assert!(
+            added.contains("2 Tr"),
+            "embedded faux bold keeps 2 Tr: {added}"
+        );
+        assert!(
+            added.contains("100 Tz"),
+            "embedded faux bold resets Tz: {added}"
+        );
         let b14 = doc
             .embed_font("Helvetica", crate::font::bundled::FALLBACK_TTF)
             .unwrap();
@@ -34855,8 +35018,14 @@ mod tests {
             .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         let added = &content[before..];
-        assert!(added.contains("2 Tr"), "base14 faux bold keeps 2 Tr: {added}");
-        assert!(added.contains("100 Tz"), "base14 faux bold resets Tz: {added}");
+        assert!(
+            added.contains("2 Tr"),
+            "base14 faux bold keeps 2 Tr: {added}"
+        );
+        assert!(
+            added.contains("100 Tz"),
+            "base14 faux bold resets Tz: {added}"
+        );
     }
 
     #[test]
@@ -36410,7 +36579,11 @@ mod tests {
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         // COLR stops require linear-light, premultiplied-alpha interpolation,
         // which a native PDF shading cannot represent.
-        assert_eq!(doc.page_images_painted(1).len(), 1, "one exact gradient image");
+        assert_eq!(
+            doc.page_images_painted(1).len(),
+            1,
+            "one exact gradient image"
+        );
         assert!(
             !content.contains("/Pattern cs"),
             "no encoded-sRGB native shading: {content}"
@@ -36489,7 +36662,10 @@ mod tests {
             crate::content::num(800.0 * s),
         );
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
-        assert!(content.contains(&rect), "root clip in page space: {content}");
+        assert!(
+            content.contains(&rect),
+            "root clip in page space: {content}"
+        );
         assert!(doc.page_images_painted(1).is_empty(), "layers stay native");
 
         let mut empty_colr = colr.clone();
@@ -36498,7 +36674,11 @@ mod tests {
         let before = doc.page_content(1).unwrap();
         doc.draw_colrv1_glyph(1, &face, &empty, gid, 100.0, 200.0, 40.0, [0.0, 0.0, 0.0])
             .unwrap();
-        assert_eq!(doc.page_content(1).unwrap(), before, "empty clip draws nothing");
+        assert_eq!(
+            doc.page_content(1).unwrap(),
+            before,
+            "empty clip draws nothing"
+        );
     }
 
     #[test]
@@ -36536,12 +36716,20 @@ mod tests {
         doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 40.0, [0.0, 0.0, 0.0])
             .unwrap();
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
-        assert_eq!(doc.page_images_painted(1).len(), 1, "one per-pixel sweep image");
+        assert_eq!(
+            doc.page_images_painted(1).len(),
+            1,
+            "one per-pixel sweep image"
+        );
         assert!(!content.contains("W n"), "no sector-fan clip path");
         let before = doc.page_content(1).unwrap();
         doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 0.0, [0.0, 0.0, 0.0])
             .unwrap();
-        assert_eq!(doc.page_content(1).unwrap(), before, "no approximate native fallback");
+        assert_eq!(
+            doc.page_content(1).unwrap(),
+            before,
+            "no approximate native fallback"
+        );
         let reopened = Document::open(&doc.save()).unwrap();
         assert!(reopened.page_count() >= 1);
     }
@@ -36612,7 +36800,11 @@ mod tests {
             Document::open(&crate::convert::reverse::txt_to_pdf("composite host")).unwrap();
         doc.draw_colrv1_glyph(1, &face, &colors, gid, 100.0, 100.0, 40.0, [0.0, 0.0, 0.0])
             .unwrap();
-        assert_eq!(doc.page_images_painted(1).len(), 1, "one bounded glyph image");
+        assert_eq!(
+            doc.page_images_painted(1).len(),
+            1,
+            "one bounded glyph image"
+        );
         let content = String::from_utf8_lossy(&doc.page_content(1).unwrap()).into_owned();
         assert!(!content.contains("GpBm"), "no flat PDF blend approximation");
         let saved = doc.save();
@@ -36898,7 +37090,9 @@ mod tests {
         // Every variant converges on the same guarded path.
         assert!(doc.render_page_no_text(1, 20_000.0).is_err());
         assert!(doc.render_page_excluding(1, &[], 20_000.0).is_err());
-        assert!(doc.render_page_excluding_marked_content(1, 20_000.0, false, "GPHF").is_err());
+        assert!(doc
+            .render_page_excluding_marked_content(1, 20_000.0, false, "GPHF")
+            .is_err());
     }
 
     /// NaN/∞ scale or MediaBox dimensions must fail cleanly, not render a
@@ -36907,7 +37101,10 @@ mod tests {
     fn render_page_rejects_non_finite_inputs() {
         let doc = doc_with_media_box([0.0, 0.0, 612.0, 792.0]);
         assert!(doc.render_page(1, f64::NAN).is_err(), "NaN scale rejected");
-        assert!(doc.render_page(1, f64::INFINITY).is_err(), "∞ scale rejected");
+        assert!(
+            doc.render_page(1, f64::INFINITY).is_err(),
+            "∞ scale rejected"
+        );
         let doc = doc_with_media_box([0.0, 0.0, f64::INFINITY, 792.0]);
         assert!(doc.render_page(1, 1.0).is_err(), "∞ MediaBox rejected");
         let doc = doc_with_media_box([0.0, f64::NAN, 612.0, 792.0]);
@@ -36946,7 +37143,8 @@ mod tests {
     #[test]
     fn soft_masked_path_render_rejects_hostile_media_box() {
         let mut doc = doc_with_media_box([0.0, 0.0, 1.0e6, 1.0e6]);
-        doc.set_page_content(1, b"0 0 10 10 re f\n".to_vec()).unwrap();
+        doc.set_page_content(1, b"0 0 10 10 re f\n".to_vec())
+            .unwrap();
         let paths = doc.page_vector_paths(1).unwrap();
         let vp = paths.first().expect("one painted path");
         assert!(
@@ -36955,9 +37153,12 @@ mod tests {
         );
         // Non-finite MediaBox dimensions likewise.
         let mut doc = doc_with_media_box([0.0, 0.0, f64::INFINITY, 792.0]);
-        doc.set_page_content(1, b"0 0 10 10 re f\n".to_vec()).unwrap();
+        doc.set_page_content(1, b"0 0 10 10 re f\n".to_vec())
+            .unwrap();
         let paths = doc.page_vector_paths(1).unwrap();
-        assert!(doc.render_soft_masked_path(1, paths.first().unwrap()).is_none());
+        assert!(doc
+            .render_soft_masked_path(1, paths.first().unwrap())
+            .is_none());
     }
 
     /// The standalone-shading re-render (`render_standalone_shading`, fixed 2×
@@ -41075,8 +41276,7 @@ mod tests {
     #[test]
     fn form_xobject_bbox_clips_deep_elements_in_page_space() {
         let page_stream = "q 1 0 0 1 30 40 cm /Fm0 Do Q";
-        let form_stream =
-            "BT /F1 12 Tf 50 50 Td (IN) Tj ET BT /F1 12 Tf 300 300 Td (OUT) Tj ET";
+        let form_stream = "BT /F1 12 Tf 50 50 Td (IN) Tj ET BT /F1 12 Tf 300 300 Td (OUT) Tj ET";
         let bytes = raw_pdf(&[
             (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
             (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
@@ -41124,7 +41324,10 @@ mod tests {
             "content outside the transformed form BBox is not visible"
         );
         let blocks = format!("{:?}", doc.page_blocks(1));
-        assert!(blocks.contains("\"IN\""), "visible form text is reconstructed");
+        assert!(
+            blocks.contains("\"IN\""),
+            "visible form text is reconstructed"
+        );
         assert!(
             !blocks.contains("\"OUT\""),
             "fully clipped form text must not reappear in the editable model"
@@ -41424,8 +41627,7 @@ mod tests {
     #[test]
     fn type3_without_resources_uses_page_image_resources() {
         let page_stream = "1 0 0 rg BT /F3 10 Tf 50 50 Td (A) Tj ET";
-        let glyph_proc =
-            "1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm /Im0 Do Q";
+        let glyph_proc = "1000 0 0 0 1000 1000 d1 q 1000 0 0 1000 0 0 cm /Im0 Do Q";
         let pdf = raw_pdf_binary(&[
             (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
             (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
@@ -42789,8 +42991,16 @@ mod tests {
             "t=0.75 → ~128, got {mid_right}"
         );
         // t=0.05 → near black; t=0.95 → near black (inverted right half).
-        assert!(px(&canvas, 5, 50)[0] < 40, "t=0.05 → near 0, got {:?}", px(&canvas, 5, 50));
-        assert!(px(&canvas, 95, 50)[0] < 40, "t=0.95 → near 0, got {:?}", px(&canvas, 95, 50));
+        assert!(
+            px(&canvas, 5, 50)[0] < 40,
+            "t=0.05 → near 0, got {:?}",
+            px(&canvas, 5, 50)
+        );
+        assert!(
+            px(&canvas, 95, 50)[0] < 40,
+            "t=0.95 → near 0, got {:?}",
+            px(&canvas, 95, 50)
+        );
     }
 
     /// Append `value` as `n` big-endian, MSB-first bits to `out` at bit cursor
@@ -47090,7 +47300,11 @@ mod tests {
             .into_iter()
             .next()
             .expect("one physical font");
-        let stream = doc.objects.get(&stream_id).and_then(Object::as_stream).unwrap();
+        let stream = doc
+            .objects
+            .get(&stream_id)
+            .and_then(Object::as_stream)
+            .unwrap();
         let bytes = decode_stream(stream).unwrap();
         let source = Document::program_from_bytes(&bytes, pf.format).expect("program");
         let pairs = doc.web_font_union_pairs(&pf, &source, None);
@@ -47133,8 +47347,10 @@ mod tests {
         }
         tables.push((*b"cmap", cmap));
         tables.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut refs: Vec<(&[u8; 4], Vec<u8>)> =
-            tables.iter().map(|(tag, bytes)| (tag, bytes.clone())).collect();
+        let mut refs: Vec<(&[u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|(tag, bytes)| (tag, bytes.clone()))
+            .collect();
         let program = crate::font::cff_to_otf::assemble_sfnt(0x0001_0000, &mut refs);
 
         let content = b"BT /F1 12 Tf 20 100 Td (>) Tj ET";
@@ -47340,7 +47556,8 @@ mod tests {
 
     #[test]
     fn inter_web_font_coverage_contains_pua_and_normalized_alias() {
-        let mut bytes = shared_glyphless_fixture_named("AAAAAA+Inter-Regular", "BBBBBB+Inter-Regular");
+        let mut bytes =
+            shared_glyphless_fixture_named("AAAAAA+Inter-Regular", "BBBBBB+Inter-Regular");
         let replace = |bytes: &mut [u8], from: &[u8], to: &[u8]| {
             assert_eq!(from.len(), to.len());
             let mut offset = 0;
@@ -47355,7 +47572,10 @@ mod tests {
         assert_eq!(doc.page_text_elements(1)[0].text, "+");
         let font_id = &doc.embedded_fonts_v2()[0].font_id;
         let coverage = doc.web_font_coverage(font_id).unwrap();
-        assert!(coverage.contains(&0xE09D), "legacy private-use slot retained");
+        assert!(
+            coverage.contains(&0xE09D),
+            "legacy private-use slot retained"
+        );
         assert!(coverage.contains(&0x2B), "normalized '+' alias added");
     }
 
@@ -47921,7 +48141,10 @@ mod tests {
         assert!((radial.radius - 40.0 / (8000.0_f64 / 2.0).sqrt()).abs() < 0.001);
         assert_eq!(radial.extend, [true, true]);
         let json = model.to_json();
-        assert!(json.contains("\"radial\""), "radial geometry reaches the model");
+        assert!(
+            json.contains("\"radial\""),
+            "radial geometry reaches the model"
+        );
         let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
         let pdf = crate::convert::project::pdf_from_model_rich(&back);
         assert!(
@@ -48041,7 +48264,10 @@ mod tests {
                     .to_vec(),
             ),
             (4, stream_obj_body("", content.as_bytes())),
-            (5, b"<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".to_vec()),
+            (
+                5,
+                b"<< /Type /Pattern /PatternType 2 /Shading 6 0 R >>".to_vec(),
+            ),
             (6, stream_obj_body(shading_inner, &data)),
         ];
         let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
@@ -48246,7 +48472,11 @@ mod tests {
         ];
         let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
         let original = doc.render_page_canvas(1, 1.0, false).unwrap();
-        assert_eq!(px(&original, 15, 50), [0, 0, 255], "blue source stroke tile");
+        assert_eq!(
+            px(&original, 15, 50),
+            [0, 0, 255],
+            "blue source stroke tile"
+        );
         assert_eq!(px(&original, 25, 50), [255, 0, 0], "red source stroke tile");
         let model = doc.reconstruct_model();
         assert!(
@@ -48339,18 +48569,31 @@ mod tests {
         assert_eq!(px(&original, 15, 50), [255, 0, 0], "first dash is painted");
         assert_eq!(px(&original, 25, 50), [255, 255, 255], "first gap is empty");
         assert_eq!(px(&original, 35, 50), [255, 0, 0], "second dash is painted");
-        assert_eq!(px(&original, 45, 50), [255, 255, 255], "second gap is empty");
+        assert_eq!(
+            px(&original, 45, 50),
+            [255, 255, 255],
+            "second gap is empty"
+        );
 
         let mut phased_objects = objects.clone();
-        phased_objects[3].1 = stream_obj_body(
-            "",
-            b"1 0 0 RG 12 w [12 8] 5 d 10 50 m 90 50 l S",
-        );
+        phased_objects[3].1 = stream_obj_body("", b"1 0 0 RG 12 w [12 8] 5 d 10 50 m 90 50 l S");
         let phased = Document::open(&raw_pdf_binary(&phased_objects)).unwrap();
         let phased_canvas = phased.render_page_canvas(1, 1.0, false).unwrap();
-        assert_eq!(px(&phased_canvas, 15, 50), [255, 0, 0], "shortened first dash");
-        assert_eq!(px(&phased_canvas, 20, 50), [255, 255, 255], "phase advances the gap");
-        assert_eq!(px(&phased_canvas, 30, 50), [255, 0, 0], "phase advances the next dash");
+        assert_eq!(
+            px(&phased_canvas, 15, 50),
+            [255, 0, 0],
+            "shortened first dash"
+        );
+        assert_eq!(
+            px(&phased_canvas, 20, 50),
+            [255, 255, 255],
+            "phase advances the gap"
+        );
+        assert_eq!(
+            px(&phased_canvas, 30, 50),
+            [255, 0, 0],
+            "phase advances the next dash"
+        );
 
         let phased_model = phased.reconstruct_model();
         let phased_json = phased_model.to_json();
@@ -48371,7 +48614,15 @@ mod tests {
         let pdf = crate::convert::project::pdf_from_model_rich(&back);
         let rebuilt = Document::open(&pdf).expect("rebuilt dashed-stroke PDF parses");
         let canvas = rebuilt.render_page_canvas(1, 1.0, false).unwrap();
-        for (x, y) in [(15, 50), (25, 50), (35, 50), (45, 50), (55, 50), (65, 50), (75, 50)] {
+        for (x, y) in [
+            (15, 50),
+            (25, 50),
+            (35, 50),
+            (45, 50),
+            (55, 50),
+            (65, 50),
+            (75, 50),
+        ] {
             let expected = px(&original, x, y);
             let actual = px(&canvas, x, y);
             assert_eq!(actual, expected, "dashed pixel ({x},{y})");
@@ -48394,10 +48645,26 @@ mod tests {
         ];
         let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
         let original = doc.render_page_canvas(1, 1.0, false).unwrap();
-        assert_eq!(px(&original, 6, 40), [255, 0, 0], "round cap extends the line");
-        assert_eq!(px(&original, 6, 70), [255, 0, 0], "square cap extends the line");
-        assert_eq!(px(&original, 3, 40), [255, 255, 255], "round cap stays bounded");
-        assert_eq!(px(&original, 3, 70), [255, 255, 255], "square cap stays bounded");
+        assert_eq!(
+            px(&original, 6, 40),
+            [255, 0, 0],
+            "round cap extends the line"
+        );
+        assert_eq!(
+            px(&original, 6, 70),
+            [255, 0, 0],
+            "square cap extends the line"
+        );
+        assert_eq!(
+            px(&original, 3, 40),
+            [255, 255, 255],
+            "round cap stays bounded"
+        );
+        assert_eq!(
+            px(&original, 3, 70),
+            [255, 255, 255],
+            "square cap stays bounded"
+        );
         let model = doc.reconstruct_model();
         let json = model.to_json();
         let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
@@ -48428,8 +48695,16 @@ mod tests {
         ];
         let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
         let original = doc.render_page_canvas(1, 1.0, false).unwrap();
-        assert_eq!(px(&original, 45, 25), [255, 0, 0], "round join fills the corner");
-        assert_eq!(px(&original, 95, 75), [255, 0, 0], "bevel join fills the corner");
+        assert_eq!(
+            px(&original, 45, 25),
+            [255, 0, 0],
+            "round join fills the corner"
+        );
+        assert_eq!(
+            px(&original, 95, 75),
+            [255, 0, 0],
+            "bevel join fills the corner"
+        );
         let model = doc.reconstruct_model();
         let json = model.to_json();
         let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
@@ -48444,8 +48719,7 @@ mod tests {
 
         for limit in [1, 10] {
             let mut miter_objects = objects.clone();
-            let miter_content =
-                format!("1 0 0 RG 20 w 0 j {limit} M 10 50 m 50 50 l 90 80 l S");
+            let miter_content = format!("1 0 0 RG 20 w 0 j {limit} M 10 50 m 50 50 l 90 80 l S");
             miter_objects[3].1 = stream_obj_body("", miter_content.as_bytes());
             let miter_doc = Document::open(&raw_pdf_binary(&miter_objects)).unwrap();
             let miter_canvas = miter_doc.render_page_canvas(1, 1.0, false).unwrap();
@@ -48478,7 +48752,11 @@ mod tests {
         ];
         let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
         let original = doc.render_page_canvas(1, 1.0, false).unwrap();
-        assert_eq!(px(&original, 50, 50), [255, 191, 191], "25% red stroke over white");
+        assert_eq!(
+            px(&original, 50, 50),
+            [255, 191, 191],
+            "25% red stroke over white"
+        );
         let model = doc.reconstruct_model();
         let json = model.to_json();
         let back = crate::model::Document::from_json(&json).expect("model JSON round-trip");
@@ -48535,7 +48813,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod probe_batch {
     use super::*;
@@ -48543,25 +48820,44 @@ mod probe_batch {
     #[test]
     fn probe_fid() {
         let path = std::env::var("GIGAPDF_SRC_PDF").unwrap_or_default();
-        if path.is_empty() { return; }
+        if path.is_empty() {
+            return;
+        }
         let bytes = std::fs::read(&path).unwrap();
         let src = Document::open(&bytes).unwrap();
         let words = |t: &str| -> Vec<String> {
             t.split(|c: char| !c.is_alphanumeric() && c != '\'')
-                .map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).collect()
+                .map(|w| w.to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect()
         };
         let a = words(&src.to_text());
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-        for w in &a { *counts.entry(w.clone()).or_default() += 1; }
-        for (label, office) in [("docx", src.to_docx()), ("pptx", src.to_pptx()), ("odt", src.to_odt())] {
+        for w in &a {
+            *counts.entry(w.clone()).or_default() += 1;
+        }
+        for (label, office) in [
+            ("docx", src.to_docx()),
+            ("pptx", src.to_pptx()),
+            ("odt", src.to_odt()),
+        ] {
             let pdf = crate::convert::office_import::office_to_pdf(&office).unwrap();
             let out = Document::open(&pdf).unwrap();
             let b = words(&out.to_text());
             let mut m = counts.clone();
             let mut inter = 0usize;
-            for w in &b { if let Some(v) = m.get_mut(w) { if *v > 0 { *v -= 1; inter += 1; } } }
-            println!("[fid] {label}: {:.1}%", 100.0 * inter as f64 / a.len().max(1) as f64);
+            for w in &b {
+                if let Some(v) = m.get_mut(w) {
+                    if *v > 0 {
+                        *v -= 1;
+                        inter += 1;
+                    }
+                }
+            }
+            println!(
+                "[fid] {label}: {:.1}%",
+                100.0 * inter as f64 / a.len().max(1) as f64
+            );
         }
     }
 }
-

@@ -589,7 +589,7 @@ mod tests {
         zip.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
         zip.extend_from_slice(&(u64::MAX - 50).to_le_bytes()); // ZIP64 EOCD offset
         zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
-        // Classic EOCD (`PK\x05\x06`, 22 bytes) with a masked count.
+                                                    // Classic EOCD (`PK\x05\x06`, 22 bytes) with a masked count.
         zip.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
         zip.extend_from_slice(&0u16.to_le_bytes()); // this disk
         zip.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
@@ -659,12 +659,12 @@ mod tests {
         zip.extend_from_slice(&1u64.to_le_bytes()); // total entries (+32)
         zip.extend_from_slice(&cd_size.to_le_bytes()); // CD size (+40)
         zip.extend_from_slice(&cd_offset.to_le_bytes()); // CD offset (+48)
-        // ZIP64 EOCD locator.
+                                                         // ZIP64 EOCD locator.
         zip.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
         zip.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
         zip.extend_from_slice(&z64_offset.to_le_bytes());
         zip.extend_from_slice(&1u32.to_le_bytes()); // total disks
-        // Classic EOCD, everything masked.
+                                                    // Classic EOCD, everything masked.
         zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());
         zip.extend_from_slice(&0u16.to_le_bytes());

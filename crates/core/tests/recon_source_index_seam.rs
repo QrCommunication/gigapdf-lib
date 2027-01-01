@@ -15,11 +15,11 @@ use gigapdf_core::{Document, ElementKind};
 
 /// A 1×1 RGB PNG (red) — the smallest raster the engine embeds as an XObject.
 const TINY_PNG: &[u8] = &[
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-    0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-    0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
-    0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
-    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+    0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+    0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -82,8 +82,18 @@ fn block_source_indices_resolve_page_text_elements() {
     // is a non-text ContentElement, so the unified element index of every
     // later text run drifts away from its text-run ordinal — the exact
     // divergence the seam must be immune to.
-    doc.add_text_standard(1, 72.0, 700.0, 12.0, "SEAM-AAA1", "Helvetica", black, 1.0, 0.0)
-        .unwrap();
+    doc.add_text_standard(
+        1,
+        72.0,
+        700.0,
+        12.0,
+        "SEAM-AAA1",
+        "Helvetica",
+        black,
+        1.0,
+        0.0,
+    )
+    .unwrap();
     doc.add_rectangle(
         1,
         72.0,
@@ -96,16 +106,46 @@ fn block_source_indices_resolve_page_text_elements() {
         1.0,
     )
     .unwrap();
-    doc.add_text_standard(1, 72.0, 600.0, 12.0, "SEAM-BBB2", "Helvetica", black, 1.0, 0.0)
-        .unwrap();
+    doc.add_text_standard(
+        1,
+        72.0,
+        600.0,
+        12.0,
+        "SEAM-BBB2",
+        "Helvetica",
+        black,
+        1.0,
+        0.0,
+    )
+    .unwrap();
     doc.add_image(1, TINY_PNG, 72.0, 545.0, 40.0, 40.0, 1.0)
         .unwrap();
-    doc.add_text_standard(1, 72.0, 500.0, 12.0, "SEAM-CCC3", "Helvetica", black, 1.0, 0.0)
-        .unwrap();
+    doc.add_text_standard(
+        1,
+        72.0,
+        500.0,
+        12.0,
+        "SEAM-CCC3",
+        "Helvetica",
+        black,
+        1.0,
+        0.0,
+    )
+    .unwrap();
     doc.add_rectangle(1, 300.0, 452.0, 90.0, 16.0, Some(black), None, 1.0, 1.0)
         .unwrap();
-    doc.add_text_standard(1, 72.0, 400.0, 12.0, "SEAM-DDD4", "Helvetica", black, 1.0, 0.0)
-        .unwrap();
+    doc.add_text_standard(
+        1,
+        72.0,
+        400.0,
+        12.0,
+        "SEAM-DDD4",
+        "Helvetica",
+        black,
+        1.0,
+        0.0,
+    )
+    .unwrap();
 
     // Guard against a vacuous test: on this page the unified element index of
     // at least one text run MUST differ from its text-run ordinal (non-text
