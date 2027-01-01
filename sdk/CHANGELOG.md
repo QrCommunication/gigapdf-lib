@@ -4,6 +4,16 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.46] - 2027-01-01
+
+### Fixed
+
+- Shading functions honour `/Range`, `/Decode` and `/ColorSpace`: type-2
+  outputs clamp to `/Range`, type-0 samples apply `/Decode`, type-4 inputs
+  clamp to `/Domain` (and `eval_function` now dispatches type 4), and
+  `sample_function_rgb` resolves the function's `/ColorSpace` instead of
+  guessing from output arity.
+
 ## [0.127.45] - 2027-01-01
 
 ### Added

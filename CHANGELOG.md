@@ -32,6 +32,22 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   `reader_check.py` (does LibreOffice itself, not poppler, read the words
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
+
+## [0.127.46] - 2027-01-01
+
+### Fixed
+
+- **Shading functions honour `/Range`, `/Decode` and `/ColorSpace`.** Type-2
+  (exponential) functions now clamp each output to its `/Range` pair instead of
+  extrapolating past `C0`/`C1`; type-0 (sampled) functions apply `/Decode`
+  instead of assuming the sample already lies in `/Range`; type-4 (PostScript)
+  functions clamp inputs to `/Domain` before running, and `eval_function` now
+  dispatches type 4 (previously only the multi-input path did, so axial/radial
+  ramps rendered black). `sample_function_rgb` resolves the function's
+  `/ColorSpace` when present instead of guessing from output arity, and
+  type-1/mesh shadings fall back to the `/Function`'s `/ColorSpace`, then
+  `DeviceRGB`, when the shading itself declares none.
+
 ## [0.127.45] - 2027-01-01
 
 ### Added
