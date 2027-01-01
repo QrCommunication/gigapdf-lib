@@ -42691,6 +42691,52 @@ mod tests {
     }
 
     #[test]
+    fn sampled_function_honours_encode() {
+        // Type-0 sampled function with /Encode [1 0] (inverted, no /Decode):
+        // t=0 must map to sample index 1 (255 → white) and t=1 to index 0
+        // (0 → black). Without /Encode, t=0 would be black.
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let mut func_bytes: Vec<u8> = b"<< /FunctionType 0 /Domain [0 1] /Size [2] /BitsPerSample 8 /Range [0 1] /Encode [1 0] /Length 2 >>\nstream\n".to_vec();
+        func_bytes.extend_from_slice(&[0u8, 255u8]);
+        func_bytes.extend_from_slice(b"\nendstream");
+        let page_stream = "q 0 0 100 100 re W n /Sh0 sh Q";
+        let pdf = raw_pdf_binary(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                     /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >> stream\n{page_stream}\nendstream",
+                    page_stream.len()
+                )
+                .into_bytes(),
+            ),
+            (5, shading.as_bytes().to_vec()),
+            (6, func_bytes),
+        ]);
+        let doc = Document::open(&pdf).unwrap();
+        let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert!(
+            px(&canvas, 5, 50)[0] > 235,
+            "left edge via /Encode [1 0] → 1, got {:?}",
+            px(&canvas, 5, 50)
+        );
+        assert!(
+            px(&canvas, 95, 50)[0] < 20,
+            "right edge via /Encode [1 0] → 0, got {:?}",
+            px(&canvas, 95, 50)
+        );
+    }
+
+    #[test]
     fn postscript_function_clamps_inputs_to_domain() {
         // Type-4 function with Domain [0 1]: an out-of-domain input must be
         // clamped before evaluation, so the ramp stays within [0,1].
