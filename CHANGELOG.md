@@ -33,6 +33,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.50] - 2027-01-01
+
+### Fixed
+
+- **Free-form mesh triangles verify their vertex flags.** `decode_free_form`
+  read the two vertices following a flag-0 triangle without checking their
+  flags; a non-zero flag there desynchronised the stream and produced a
+  malformed triangle. The flags are now verified and the decode bails on a
+  mismatch.
+
 ## [0.127.49] - 2027-01-01
 
 ### Fixed
