@@ -10156,12 +10156,13 @@ impl Document {
             let v = s0 + frac * (s1 - s0);
             let (r0, r1) = (range[2 * c], range[2 * c + 1]);
             // `/Decode` maps the sample value into the output range (default:
-            // the `/Range` pair itself).
+            // the `/Range` pair itself), then clamp to `/Range` — a `/Decode`
+            // pair wider than `/Range` must not extrapolate past it.
             let (d0, d1) = (
                 decode.get(2 * c).copied().unwrap_or(r0),
                 decode.get(2 * c + 1).copied().unwrap_or(r1),
             );
-            out.push(d0 + v * (d1 - d0));
+            out.push((d0 + v * (d1 - d0)).clamp(r0.min(r1), r0.max(r1)));
         }
         out
     }
@@ -10280,7 +10281,11 @@ impl Document {
                 decode.get(2 * c).copied().unwrap_or(range[2 * c]),
                 decode.get(2 * c + 1).copied().unwrap_or(range[2 * c + 1]),
             );
-            out.push(r0 + s * (r1 - r0));
+            // Clamp to `/Range` after `/Decode`, as in the 1-D path.
+            out.push((r0 + s * (r1 - r0)).clamp(
+                range[2 * c].min(range[2 * c + 1]),
+                range[2 * c].max(range[2 * c + 1]),
+            ));
         }
         out
     }
@@ -42935,6 +42940,58 @@ mod tests {
             px(&canvas, 95, 50)[0] < 20,
             "right edge via /Encode [1 0] → 0, got {:?}",
             px(&canvas, 95, 50)
+        );
+    }
+
+    #[test]
+    fn sampled_function_clamps_decode_to_range() {
+        // Type-0 with /Range [0 0.5] but /Decode [0 2]: the decoded value
+        // must clamp to /Range. t=0.75 → sample 0.75 → /Decode 1.5 → clamp
+        // 0.5 → mid gray (without the clamp it would be white); t=0.25 →
+        // /Decode 0.5 → also 0.5 → mid gray; t=0 → black.
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let mut func_bytes: Vec<u8> = b"<< /FunctionType 0 /Domain [0 1] /Size [2] /BitsPerSample 8 /Range [0 0.5] /Decode [0 2] /Length 2 >>\nstream\n".to_vec();
+        func_bytes.extend_from_slice(&[0u8, 255u8]);
+        func_bytes.extend_from_slice(b"\nendstream");
+        let page_stream = "q 0 0 100 100 re W n /Sh0 sh Q";
+        let pdf = raw_pdf_binary(&[
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                     /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                4,
+                format!(
+                    "<< /Length {} >> stream\n{page_stream}\nendstream",
+                    page_stream.len()
+                )
+                .into_bytes(),
+            ),
+            (5, shading.as_bytes().to_vec()),
+            (6, func_bytes),
+        ]);
+        let doc = Document::open(&pdf).unwrap();
+        let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert!(
+            px(&canvas, 5, 50)[0] < 40,
+            "t=0.05 → near 0, got {:?}",
+            px(&canvas, 5, 50)
+        );
+        assert!(
+            (100..=160).contains(&px(&canvas, 25, 50)[0]),
+            "t=0.25 → /Decode 0.5 clamped to /Range 0.5, got {:?}",
+            px(&canvas, 25, 50)
+        );
+        assert!(
+            (100..=160).contains(&px(&canvas, 75, 50)[0]),
+            "t=0.75 → /Decode 1.5 clamped to /Range 0.5, got {:?}",
+            px(&canvas, 75, 50)
         );
     }
 
