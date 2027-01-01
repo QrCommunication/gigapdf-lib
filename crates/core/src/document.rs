@@ -9300,13 +9300,29 @@ impl Document {
             })
             .unwrap_or([0.0, 1.0]);
         let func = dict.get(b"Function").map(|o| self.resolve(o));
+        // `/Background` (ISO 32000-1 §8.7.4.5.3): the colour used when the
+        // shading has no `/Function`. Resolve it through the shading's
+        // `/ColorSpace` (default DeviceRGB), falling back to black.
+        let background = dict
+            .get(b"Background")
+            .map(|o| self.resolve(o))
+            .and_then(Object::as_array)
+            .map(|a| {
+                let comps: Vec<f64> = a.iter().filter_map(|o| self.resolve(o).as_f64()).collect();
+                let cs = dict
+                    .get(b"ColorSpace")
+                    .and_then(|o| self.resolve_color_space(o, 0))
+                    .unwrap_or(crate::raster::colorspace::ColorSpace::DeviceRgb);
+                cs.to_rgb(&comps, self)
+            })
+            .unwrap_or([0, 0, 0]);
         let mut ramp = Vec::with_capacity(256);
         for i in 0..256u32 {
             let frac = i as f64 / 255.0;
             let t = domain[0] + frac * (domain[1] - domain[0]);
             ramp.push(match func {
                 Some(f) => self.sample_function_rgb(f, t),
-                None => [0, 0, 0],
+                None => background,
             });
         }
         Some(Shading {
@@ -42753,6 +42769,24 @@ mod tests {
             "<< /FunctionType 4 /Domain [{domain}] /Range [{range}] /Length {} >>\nstream\n{body}\nendstream",
             body.len()
         )
+    }
+
+    #[test]
+    fn axial_shading_without_function_uses_background() {
+        // No /Function: the shading paints its /Background colour
+        // (ISO 32000-1 §8.7.4.5.3) instead of black.
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                       /Background [1 0 0] /Extend [true true] >>";
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into())],
+        );
+        assert!(
+            px(&canvas, 50, 50)[0] > 235 && px(&canvas, 50, 50)[1] < 20,
+            "background red, got {:?}",
+            px(&canvas, 50, 50)
+        );
     }
 
     #[test]
