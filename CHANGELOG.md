@@ -33,6 +33,23 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.48] - 2027-01-01
+
+### Fixed
+
+- **Type-0 sampled functions clamp outputs to `/Range` after `/Decode`.**
+  `eval_sampled_function` and `eval_sampled_function_multi` applied
+  `/Decode` without clamping, so a `/Decode` pair wider than `/Range`
+  extrapolated past it. Both paths now clamp, matching the type-2 and
+  type-4 behaviour. Covered by a test with `/Range [0 0.5]` and
+  `/Decode [0 2]`.
+
+### Changed
+
+- **Workspace formatted with `rustfmt`.** `cargo fmt --check` failed on 79
+  files (examples, tests, sources); the whole workspace is now
+  `rustfmt`-clean. Pure whitespace/line-break churn, no logic change.
+
 ## [0.127.47] - 2027-01-01
 
 ### Fixed
