@@ -74,7 +74,7 @@ impl Image {
     /// bytes.
     fn into_packed_samples(self) -> Vec<u8> {
         let n = self.planes.len().max(1);
-        let bpc = self.bit_depths.first().copied().unwrap_or(8).clamp(1, 16);
+        let bpc = self.bit_depths.first().copied().unwrap_or(8).clamp(1, 32);
         let row_bits = self.width * n * bpc as usize;
         let row_bytes = row_bits.div_ceil(8);
         let mut out = vec![0u8; row_bytes * self.height];

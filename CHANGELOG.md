@@ -33,6 +33,18 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.59] - 2027-01-02
+
+### Fixed
+
+- **Images honour `/BitsPerComponent` up to 32.** The image decode path
+  clamped `/BitsPerComponent` to `1..=16` (and `read_bits`/`max_val` to
+  31), so a 24/32-bit image was read with a 16-bit stride and came out
+  garbled. All clamps now go to 32, the PDF maximum: `document.rs` image
+  decode, `read_bits`, `sample_pixel_rgb`, inline-image length
+  (`content/mod.rs`), and the JPX packing width (`filters/jpx.rs`).
+  Covered by a 32-bit DeviceGray test (0.5 → mid gray, 1.0 → white).
+
 ## [0.127.58] - 2027-01-02
 
 ### Fixed

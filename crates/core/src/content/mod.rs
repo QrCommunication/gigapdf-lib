@@ -654,7 +654,7 @@ fn unfiltered_inline_len(dict: &Dictionary) -> Option<usize> {
             .get(b"BitsPerComponent")
             .and_then(Object::as_i64)
             .unwrap_or(8)
-            .clamp(1, 16) as u64;
+            .clamp(1, 32) as u64;
         // Only compute a length when the component count is *known* from the
         // colour space; a named/unresolvable space returns `None` so the caller
         // falls back to the whitespace-delimited `EI` scan rather than guess.

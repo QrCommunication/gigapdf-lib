@@ -12827,7 +12827,7 @@ impl Document {
                 .get(b"BitsPerComponent")
                 .and_then(Object::as_i64)
                 .unwrap_or(8)
-                .clamp(1, 16) as u32;
+                .clamp(1, 32) as u32;
             // `/JPXDecode` (JPEG 2000) decodes through `decode_stream` like any
             // other sample filter: the JPX decoder emits packed, MSB-first,
             // byte-row-aligned samples interleaved at the codestream's native
@@ -13063,7 +13063,7 @@ impl Document {
         decode: &[f64],
         indexed: bool,
     ) -> [u8; 3] {
-        let max_val = ((1u64 << bpc.min(31)) - 1) as f64;
+        let max_val = ((1u64 << bpc.min(32)) - 1) as f64;
         let mut comps = [0f64; 8];
         for (c, slot) in comps.iter_mut().take(n).enumerate() {
             let bit = row_start_bit + ((x * n + c) as u64 * bpc as u64);
@@ -27811,9 +27811,10 @@ fn read_sample(data: &[u8], idx: u64, bits: u32) -> u32 {
 /// Read `bits` MSB-first starting at absolute bit offset `start_bit`. Unlike
 /// [`read_sample`] (which assumes a contiguous, unpadded sample stream), this
 /// addresses by bit position so a caller can skip per-scanline byte padding.
-/// Out-of-range reads yield `0`; `bits` is clamped to `1..=31`.
+/// Out-of-range reads yield `0`; `bits` is clamped to `1..=32` (the PDF
+/// `/BitsPerComponent` maximum).
 fn read_bits(data: &[u8], start_bit: u64, bits: u32) -> u32 {
-    let bits = bits.clamp(1, 31);
+    let bits = bits.clamp(1, 32);
     let mut value: u32 = 0;
     for k in 0..bits as u64 {
         let bit_pos = start_bit + k;
@@ -43654,6 +43655,30 @@ mod tests {
         ];
         let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
         doc.render_page_canvas(1, 1.0, false).unwrap()
+    }
+
+    #[test]
+    fn gray_image_32_bits_per_component_decodes() {
+        // A 2×1 DeviceGray image at 32 bits/component: pixel 0 = 0x80000000
+        // (0.5 → mid gray), pixel 1 = 0xFFFFFFFF (1.0 → white). Before the
+        // clamp fix (1..=16), the 32-bit samples were read as 16-bit, so
+        // both pixels came out wrong.
+        let mut body = b"<< /Type /XObject /Subtype /Image /Width 2 /Height 1 \
+             /ColorSpace /DeviceGray /BitsPerComponent 32 /Length 8 >>\nstream\n"
+            .to_vec();
+        body.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+        body.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+        body.extend_from_slice(b"\nendstream");
+        let canvas = render_image_canvas(body);
+        // Image drawn at (20,20) 60×60 → device (20,20)..(80,80); pixel 0
+        // occupies the left half (x 20..50), pixel 1 the right half.
+        let left = px(&canvas, 30, 50);
+        let right = px(&canvas, 70, 50);
+        assert!(
+            (100..=160).contains(&left[0]),
+            "32-bit 0.5 → mid gray, got {left:?}"
+        );
+        assert!(right[0] > 235, "32-bit 1.0 → white, got {right:?}");
     }
 
     #[test]

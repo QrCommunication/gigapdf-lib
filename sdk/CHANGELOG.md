@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.59] - 2027-01-02
+
+### Fixed
+
+- Images honour `/BitsPerComponent` up to 32 (was clamped to 16/31), so
+  24/32-bit images decode with the correct stride.
+
 ## [0.127.58] - 2027-01-02
 
 ### Fixed

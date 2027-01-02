@@ -2357,7 +2357,10 @@ fn shading_param(kind: &ShadingKind, x: f64, y: f64, extend: [bool; 2]) -> (f64,
             let px = x - x0;
             let py = y - y0;
             let a = cdx * cdx + cdy * cdy - dr * dr;
-            let b = 2.0 * (px * cdx + py * cdy + r0 * dr);
+            // |P − C(s)|² = R(s)² expands to a·s² + b·s + c = 0 with
+            // b = −2·(px·cdx + py·cdy + r0·dr) (the sign matters: the
+            // previous `+2·(… − r0·dr)` form gave the wrong root).
+            let b = -2.0 * (px * cdx + py * cdy + r0 * dr);
             let c = px * px + py * py - r0 * r0;
             // Prefer the larger root (paints the circle nearer the end colour on
             // top), but only if its radius is non-negative and it paints under the
@@ -2377,6 +2380,11 @@ fn shading_param(kind: &ShadingKind, x: f64, y: f64, extend: [bool; 2]) -> (f64,
             if a.abs() < 1e-9 {
                 if b.abs() > 1e-12 {
                     consider(-c / b);
+                } else if c.abs() < 1e-12 {
+                    // a = b = c = 0: the point lies on every interpolated
+                    // circle (e.g. the start centre when r0 = 0 and the
+                    // centre moves radially outward). Paint at s = 0.
+                    consider(0.0);
                 }
             } else {
                 let disc = b * b - 4.0 * a * c;
@@ -2866,6 +2874,36 @@ mod tests {
         assert_eq!(cmyk_to_rgb(1.5, 0.0, 0.0, 0.0), [0, 255, 255]);
         assert_eq!(cmyk_to_rgb(0.0, 0.0, 0.0, -0.5), [255, 255, 255]);
         assert_eq!(cmyk_to_rgb(-1.0, 2.0, 0.5, 0.5), [128, 0, 64]);
+    }
+
+    #[test]
+    fn radial_shading_param_uses_correct_quadratic_sign() {
+        // Radial shading from circle (0,0,r=0) to (10,0,r=10): the point (5,0)
+        // lies on the interpolated circle at s = 1/4 (centre (2.5,0), radius
+        // 2.5). The quadratic's linear coefficient is
+        // 2·(px·cdx + py·cdy − r0·dr); with the wrong sign the only root is
+        // s = −1/4, which `extended` rejects, so the pixel would not paint at all.
+        let kind = ShadingKind::Radial {
+            x0: 0.0,
+            y0: 0.0,
+            r0: 0.0,
+            x1: 10.0,
+            y1: 0.0,
+            r1: 10.0,
+        };
+        let (t, paint) = shading_param(&kind, 5.0, 0.0, [false, false]);
+        assert!(paint, "point on the s=1/4 circle must paint");
+        assert!((t - 0.25).abs() < 1e-9, "expected t=0.25, got {t}");
+        // The start circle itself (s=0) and the end circle (s=1) also paint.
+        // (10,0) is the final centre, not the final circle: it lies on the
+        // s=1/2 circle (centre (5,0), radius 5). The s=1 circle passes
+        // through (20,0) (distance 10 from the final centre (10,0)).
+        assert_eq!(shading_param(&kind, 0.0, 0.0, [false, false]), (0.0, true));
+        assert_eq!(shading_param(&kind, 10.0, 0.0, [false, false]), (0.5, true));
+        assert_eq!(shading_param(&kind, 20.0, 0.0, [false, false]), (1.0, true));
+        // A point on the s=1/2 circle (centre (5,0), radius 5) paints at t=1/2.
+        let (t, paint) = shading_param(&kind, 5.0, 5.0, [false, false]);
+        assert!(paint && (t - 0.5).abs() < 1e-9, "expected t=0.5, got {t}");
     }
 
     #[test]
