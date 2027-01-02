@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.61] - 2027-01-02
+
+### Fixed
+
+- Exponential (type-2) functions default missing `/C1` components to 1.0
+  (spec §7.10.3), so a short `/C1` still reaches full scale at `t=1`.
+
 ## [0.127.60] - 2027-01-02
 
 ### Fixed

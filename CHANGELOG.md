@@ -33,6 +33,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.61] - 2027-01-02
+
+### Fixed
+
+- **Exponential (type-2) functions default missing `/C1` components to
+  1.0.** Per spec §7.10.3, a `/C1` array shorter than `/C0` pads with `1.0`;
+  the code padded with `0.0`, so a 3-output function with `/C1 [1]` reached
+  `(1, 0, 0)` (red) instead of `(1, 1, 1)` (white) at `t=1`.
+
 ## [0.127.60] - 2027-01-02
 
 ### Fixed

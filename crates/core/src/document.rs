@@ -10083,7 +10083,9 @@ impl Document {
                 (0..len)
                     .map(|i| {
                         let a = c0.get(i).copied().unwrap_or(0.0);
-                        let b = c1.get(i).copied().unwrap_or(0.0);
+                        // Missing /C1 components default to 1.0 (spec §7.10.3),
+                        // not 0.0 — a short /C1 must still reach full scale.
+                        let b = c1.get(i).copied().unwrap_or(1.0);
                         let mut v = a + xn * (b - a);
                         // Clamp to the function's `/Range` pair for this output.
                         if range.len() >= 2 * i + 2 {
@@ -42817,6 +42819,26 @@ mod tests {
             px(&canvas, 95, 50)[0] > 200,
             "t≈1 → white, got {:?}",
             px(&canvas, 95, 50)
+        );
+    }
+
+    #[test]
+    fn exponential_function_short_c1_defaults_missing_components_to_one() {
+        // /C1 shorter than /C0: missing components default to 1.0 (spec
+        // §7.10.3), so a 3-output function with /C1 [1] still reaches
+        // (1,1,1) at t=1 — not (1,0,0).
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let func = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0] /C1 [1] /N 1 >>";
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into()), (6, func.into())],
+        );
+        let p = px(&canvas, 95, 50);
+        assert!(
+            p[0] > 200 && p[1] > 200 && p[2] > 200,
+            "t≈1 → white (missing /C1 components default to 1.0), got {p:?}"
         );
     }
 
