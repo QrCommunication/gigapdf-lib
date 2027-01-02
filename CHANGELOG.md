@@ -33,6 +33,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.51] - 2027-01-01
+
+### Fixed
+
+- **Coons/tensor patches reject flags > 3.** `decode_patches` treated any
+  non-zero flag as a shared-edge patch; only `0..=3` are defined (ISO
+  32000-1 Tables 85/86). An invalid flag now bails instead of
+  desynchronising the patch stream.
+
 ## [0.127.50] - 2027-01-01
 
 ### Fixed

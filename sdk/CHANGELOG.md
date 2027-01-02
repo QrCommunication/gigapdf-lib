@@ -4,6 +4,12 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.51] - 2027-01-01
+
+### Fixed
+
+- Coons/tensor patches reject flags > 3 (only `0..=3` are defined).
+
 ## [0.127.50] - 2027-01-01
 
 ### Fixed
