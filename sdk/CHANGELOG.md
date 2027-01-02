@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.62] - 2027-01-02
+
+### Fixed
+
+- Mesh shadings honour `/BitsPerComponent` up to 32 (was capped at 16),
+  so 24/32-bit mesh colour components decode with the correct stride
+  instead of dropping the whole shading.
+
 ## [0.127.61] - 2027-01-02
 
 ### Fixed

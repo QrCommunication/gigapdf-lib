@@ -9445,7 +9445,7 @@ impl Document {
         // Validate the spec ranges before casting: a negative value would
         // wrap to a huge `u32` and desynchronise the bit reader.
         if !(1..=32).contains(&bits_per_coord)
-            || !(1..=16).contains(&bits_per_comp)
+            || !(1..=32).contains(&bits_per_comp)
             || !(0..=8).contains(&bits_per_flag)
         {
             return None;
@@ -43393,6 +43393,63 @@ mod tests {
         assert!(
             near_black != near_white && near_white != near_red && near_black != near_red,
             "mesh must interpolate (corners differ): {near_black:?} {near_white:?} {near_red:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_shading_32bit_components_paints() {
+        // /BitsPerComponent 32 (spec §8.7.4.5.5 allows 1,2,4,8,12,16,24,32) must
+        // not be rejected: the whole shading used to be dropped (cap was 16),
+        // leaving the page white. Same triangle as the 8-bit test, but each
+        // colour component is packed in 32 bits (raw = round(v * u32::MAX)).
+        let mut data = Vec::new();
+        let mut bit = 0usize;
+        let coord = |v: f64| (v / 100.0 * 255.0).round() as u32;
+        let comp = |v: f64| (v * u32::MAX as f64).round() as u32;
+        let verts: [(f64, f64, [f64; 3]); 3] = [
+            (10.0, 10.0, [0.0, 0.0, 0.0]), // black
+            (90.0, 10.0, [1.0, 1.0, 1.0]), // white
+            (10.0, 90.0, [1.0, 0.0, 0.0]), // red
+        ];
+        for (x, y, rgb) in verts {
+            push_bits(&mut data, &mut bit, 0, 8); // edge flag 0
+            push_bits(&mut data, &mut bit, coord(x), 8);
+            push_bits(&mut data, &mut bit, coord(y), 8);
+            for c in rgb {
+                push_bits(&mut data, &mut bit, comp(c), 32);
+            }
+        }
+        let shading_inner = "/ShadingType 4 /ColorSpace /DeviceRGB \
+             /BitsPerCoordinate 8 /BitsPerComponent 32 /BitsPerFlag 8 \
+             /Decode [0 100 0 100 0 1 0 1 0 1]";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", b"q 0 0 100 100 re W n /Sh0 sh Q")),
+            (5, stream_obj_body(shading_inner, &data)),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+        let near_black = px(&canvas, 14, 86);
+        let near_white = px(&canvas, 86, 86);
+        let near_red = px(&canvas, 14, 14);
+        assert!(
+            near_black[0] < 90 && near_black[1] < 90 && near_black[2] < 90,
+            "32-bit mesh: near the black vertex must be dark, got {near_black:?}"
+        );
+        assert!(
+            near_white[0] > 180 && near_white[1] > 180 && near_white[2] > 180,
+            "32-bit mesh: near the white vertex must be light, got {near_white:?}"
+        );
+        assert!(
+            near_red[0] > 150 && near_red[1] < 110 && near_red[2] < 110,
+            "32-bit mesh: near the red vertex must be reddish, got {near_red:?}"
         );
     }
 

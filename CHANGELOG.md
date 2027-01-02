@@ -7,6 +7,14 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.62] - 2027-01-02
+
+### Fixed
+
+- Mesh shadings honour `/BitsPerComponent` up to 32 (was capped at 16),
+  so 24/32-bit mesh colour components decode with the correct stride
+  instead of dropping the whole shading.
+
 ## [Unreleased]
 
 ### Fixed
