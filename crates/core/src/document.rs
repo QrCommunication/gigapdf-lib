@@ -9435,13 +9435,24 @@ impl Document {
         let dict = &stream.dict;
         let data = decode_stream(stream).ok()?;
 
-        let bits_per_coord = dict.get(b"BitsPerCoordinate").and_then(Object::as_i64)? as u32;
-        let bits_per_comp = dict.get(b"BitsPerComponent").and_then(Object::as_i64)? as u32;
+        let bits_per_coord = dict.get(b"BitsPerCoordinate").and_then(Object::as_i64)?;
+        let bits_per_comp = dict.get(b"BitsPerComponent").and_then(Object::as_i64)?;
         // Type 5 (lattice) has no flags; the others require `/BitsPerFlag`.
         let bits_per_flag = dict
             .get(b"BitsPerFlag")
             .and_then(Object::as_i64)
-            .unwrap_or(0) as u32;
+            .unwrap_or(0);
+        // Validate the spec ranges before casting: a negative value would
+        // wrap to a huge `u32` and desynchronise the bit reader.
+        if !(1..=32).contains(&bits_per_coord)
+            || !(1..=16).contains(&bits_per_comp)
+            || !(0..=8).contains(&bits_per_flag)
+        {
+            return None;
+        }
+        let bits_per_coord = bits_per_coord as u32;
+        let bits_per_comp = bits_per_comp as u32;
+        let bits_per_flag = bits_per_flag as u32;
         let decode: Vec<f64> = dict
             .get(b"Decode")
             .map(|o| self.resolve(o))
@@ -43119,6 +43130,31 @@ mod tests {
         body.extend_from_slice(data);
         body.extend_from_slice(b"\nendstream");
         body
+    }
+
+    #[test]
+    fn mesh_shading_with_negative_bits_per_coordinate_is_ignored() {
+        // A negative /BitsPerCoordinate must not wrap to a huge u32 and
+        // desynchronise the bit reader: the shading is dropped, page stays
+        // white paper.
+        let shading_inner = "/ShadingType 4 /ColorSpace /DeviceRGB \
+             /BitsPerCoordinate -1 /BitsPerComponent 8 /BitsPerFlag 8 \
+             /Decode [0 100 0 100 0 1 0 1 0 1]";
+        let objects = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+            ),
+            (4, stream_obj_body("", b"q 0 0 100 100 re W n /Sh0 sh Q")),
+            (5, stream_obj_body(shading_inner, &[0u8; 12])),
+        ];
+        let doc = Document::open(&raw_pdf_binary(&objects)).unwrap();
+        let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+        assert_eq!(px(&canvas, 50, 50), [255, 255, 255]);
     }
 
     #[test]
