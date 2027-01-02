@@ -33,6 +33,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.54] - 2027-01-02
+
+### Fixed
+
+- **Lattice mesh rows grow incrementally instead of pre-allocating
+  `/VerticesPerRow`.** `decode_lattice` allocated
+  `Vec::with_capacity(vpr)` before reading a single vertex, so a hostile
+  or malformed `/VerticesPerRow` (e.g. `i64::MAX`) panicked on capacity
+  overflow or allocated unbounded memory. The row now grows as vertices
+  are read, so memory stays bounded by the stream actually present.
+
 ## [0.127.53] - 2027-01-02
 
 ### Fixed

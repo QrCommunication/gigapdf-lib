@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.54] - 2027-01-02
+
+### Fixed
+
+- Lattice mesh rows grow incrementally instead of pre-allocating
+  `/VerticesPerRow`; a huge value no longer panics on capacity overflow.
+
 ## [0.127.53] - 2027-01-02
 
 ### Fixed

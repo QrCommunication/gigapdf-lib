@@ -287,8 +287,12 @@ where
     }
     let mut prev: Option<Vec<Vert>> = None;
     loop {
-        // Read one full row; stop as soon as a row can't be completed.
-        let mut row = Vec::with_capacity(vpr);
+        // Read one full row; stop as soon as a row can't be completed. Grow the
+        // row incrementally instead of `with_capacity(vpr)`: `vpr` comes from
+        // the untrusted `/VerticesPerRow` dict entry, so a huge value would
+        // otherwise allocate (or panic on capacity overflow) before a single
+        // vertex is read. Memory stays bounded by the stream actually present.
+        let mut row: Vec<Vert> = Vec::new();
         for _ in 0..vpr {
             match read_vertex(reader, p, color) {
                 Some(v) => row.push(v),
@@ -791,6 +795,28 @@ mod tests {
         }
         let tris = decode_mesh(&w.bytes, &p, grey);
         assert_eq!(tris.len(), 6, "one quad = two triangles");
+    }
+
+    #[test]
+    fn lattice_huge_vertices_per_row_does_not_panic() {
+        // A hostile /VerticesPerRow (e.g. i64::MAX) must not panic on
+        // `Vec::with_capacity` before any vertex is read: the row grows
+        // incrementally, so a short stream simply yields no complete row.
+        let p = MeshParams {
+            shading_type: 5,
+            bits_per_coord: 8,
+            bits_per_comp: 8,
+            bits_per_flag: 0,
+            decode: vec![0.0, 10.0, 0.0, 10.0, 0.0, 1.0],
+            n_color: 1,
+            vertices_per_row: usize::MAX,
+        };
+        let mut w = BitWriter::new();
+        w.write(0, 8);
+        w.write(0, 8);
+        w.write(128, 8);
+        let tris = decode_mesh(&w.bytes, &p, grey);
+        assert!(tris.is_empty(), "one vertex is not a full row");
     }
 
     #[test]
