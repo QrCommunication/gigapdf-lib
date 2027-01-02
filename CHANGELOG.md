@@ -33,6 +33,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.57] - 2027-01-02
+
+### Fixed
+
+- **Free-form mesh flag 1 shares the first two vertices.** `decode_free_form`
+  built the flag-1 triangle from `(vb, vc)`; ISO 32000-1 Table 84 says flag 1
+  reuses the previous triangle's first two vertices `(va, vb)`, flag 2 the
+  first and third `(va, vc)`. The flag-1 triangle now reuses `(va, vb)`.
+
 ## [0.127.56] - 2027-01-02
 
 ### Fixed

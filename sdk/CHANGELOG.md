@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.57] - 2027-01-02
+
+### Fixed
+
+- Free-form mesh flag 1 now shares the previous triangle's first two vertices
+  `(va, vb)` per ISO 32000-1 Table 84, instead of `(vb, vc)`.
+
 ## [0.127.56] - 2027-01-02
 
 ### Fixed

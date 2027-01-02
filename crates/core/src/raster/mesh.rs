@@ -245,11 +245,11 @@ where
                 vc = Some(v3);
             }
             1 => {
-                // Share the previous triangle's (vb, vc) edge: new triangle (vb, vc, v).
-                if let (Some(b), Some(c)) = (vb, vc) {
-                    emit_triangle(out, &b, &c, &v);
-                    va = Some(b);
-                    vb = Some(c);
+                // Share the previous triangle's (va, vb) edge: new triangle (va, vb, v).
+                if let (Some(a), Some(b)) = (va, vb) {
+                    emit_triangle(out, &a, &b, &v);
+                    va = Some(a);
+                    vb = Some(b);
                     vc = Some(v);
                 } else {
                     return;
@@ -772,6 +772,41 @@ mod tests {
             tris.is_empty(),
             "malformed flag-1 second vertex → no triangle"
         );
+    }
+
+    #[test]
+    fn free_form_flag1_shares_first_two_vertices() {
+        // A flag-1 vertex shares the previous triangle's FIRST TWO vertices
+        // (va, vb) — not (vb, vc). First triangle: (0,0), (100,0), (0,100).
+        // Flag-1 vertex (100,100) must form triangle (0,0), (100,0), (100,100).
+        let p = MeshParams {
+            shading_type: 4,
+            bits_per_coord: 8,
+            bits_per_comp: 8,
+            bits_per_flag: 8,
+            decode: vec![0.0, 100.0, 0.0, 100.0, 0.0, 1.0],
+            n_color: 1,
+            vertices_per_row: 0,
+        };
+        let mut w = BitWriter::new();
+        let raw = |val: f64| (val / 100.0 * 255.0).round() as u32;
+        for (flag, x, y, c) in [
+            (0u32, 0.0, 0.0, 0u32),
+            (0, 100.0, 0.0, 255),
+            (0, 0.0, 100.0, 128),
+            (1, 100.0, 100.0, 64),
+        ] {
+            w.write(flag, 8);
+            w.write(raw(x), 8);
+            w.write(raw(y), 8);
+            w.write(c, 8);
+        }
+        let tris = decode_mesh(&w.bytes, &p, grey);
+        assert_eq!(tris.len(), 6, "two triangles");
+        // Second triangle must reuse va=(0,0) and vb=(100,0), not (vb, vc).
+        assert!((tris[3].x - 0.0).abs() < 0.5 && (tris[3].y - 0.0).abs() < 0.5);
+        assert!((tris[4].x - 100.0).abs() < 0.5 && (tris[4].y - 0.0).abs() < 0.5);
+        assert!((tris[5].x - 100.0).abs() < 0.5 && (tris[5].y - 100.0).abs() < 0.5);
     }
 
     #[test]
