@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.58] - 2027-01-02
+
+### Fixed
+
+- Type-1 shading representative colour now uses the grid centre
+  (`(grid_h / 2) * grid_w + grid_w / 2`) instead of `func_grid[len / 2]`,
+  which was column 0 of the middle row (left edge, x≈0).
+
 ## [0.127.57] - 2027-01-02
 
 ### Fixed

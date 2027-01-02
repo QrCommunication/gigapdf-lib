@@ -33,6 +33,17 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.58] - 2027-01-02
+
+### Fixed
+
+- **Type-1 shading representative colour now uses the grid centre.**
+  `shading_representative_color_f` took `func_grid[len / 2]`, which in
+  row-major order is column 0 of the middle row (the left edge, x≈0), not the
+  centre. It now indexes `(grid_h / 2) * grid_w + grid_w / 2` with bounds
+  validation, so a 2-D gradient's stand-in colour is sampled at the domain
+  midpoint.
+
 ## [0.127.57] - 2027-01-02
 
 ### Fixed

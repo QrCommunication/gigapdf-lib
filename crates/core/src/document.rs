@@ -9946,6 +9946,7 @@ impl Document {
     /// shading (types 4–7) — the `/Function` sampled at its domain midpoint. Used
     /// to give a shading-pattern fill a flat stand-in in the shape layer.
     fn shading_representative_color_f(&self, shading: &Object) -> Option<[f64; 3]> {
+        use crate::raster::render::ShadingKind;
         let dict = shading.as_dict()?;
         let to_rgb_f = |c: [u8; 3]| {
             [
@@ -9964,7 +9965,18 @@ impl Document {
                 return Some(to_rgb_f(sh.ramp[sh.ramp.len() / 2]));
             }
             if !sh.func_grid.is_empty() {
-                return Some(to_rgb_f(sh.func_grid[sh.func_grid.len() / 2]));
+                // Centre of the grid (row-major, y outer / x inner): the middle
+                // row, middle column — not `len / 2`, which is column 0 of the
+                // middle row (the left edge, not the centre).
+                let (gw, gh) = match &sh.kind {
+                    ShadingKind::Function { grid_w, grid_h, .. } => (*grid_w, *grid_h),
+                    _ => return None,
+                };
+                if gw == 0 || gh == 0 || sh.func_grid.len() < gw * gh {
+                    return None;
+                }
+                let idx = (gh / 2) * gw + (gw / 2);
+                return Some(to_rgb_f(sh.func_grid[idx]));
             }
         }
         // Mesh shadings (types 4–7) carry their colours in a data stream; when a
@@ -42849,6 +42861,48 @@ mod tests {
         );
         // Blue is identically zero across the domain.
         assert!(top_left[2] < 20 && bottom_right[2] < 20, "B ≈ 0 everywhere");
+    }
+
+    #[test]
+    fn function_shading_representative_color_uses_grid_centre() {
+        // Type-1 shading over [0 100 0 100] with R = x/100, G = y/100, B = 0.
+        // The representative colour must be the grid CENTRE (x≈50, y≈50 →
+        // R≈G≈0.5), not `func_grid[len/2]` (column 0 of the middle row →
+        // x≈0, R≈0). Without the fix the red channel is ≈0.
+        let shading = "<< /ShadingType 1 /ColorSpace /DeviceRGB \
+                        /Domain [0 100 0 100] /Function 6 0 R >>";
+        let func = ps_function_obj(
+            "0 100 0 100",
+            "0 1 0 1 0 1",
+            "{ 100 div exch 100 div exch 0 }",
+        );
+        let doc = Document::open(&raw_pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into()),
+            (
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                 /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                    .into(),
+            ),
+            (4, "<< /Length 0 >> stream\n\nendstream".into()),
+            (5, shading.into()),
+            (6, func),
+        ]))
+        .unwrap();
+        let shading_obj = doc.resolve(&Object::Reference((5, 0)));
+        let c = doc
+            .shading_representative_color_f(shading_obj)
+            .expect("type-1 shading has a representative colour");
+        assert!(
+            (0.4..=0.6).contains(&c[0]),
+            "centre R ≈ 0.5 (x≈50), got {c:?} — len/2 would give R≈0"
+        );
+        assert!(
+            (0.4..=0.6).contains(&c[1]),
+            "centre G ≈ 0.5 (y≈50), got {c:?}"
+        );
+        assert!(c[2] < 0.1, "B ≈ 0, got {c:?}");
     }
 
     #[test]
