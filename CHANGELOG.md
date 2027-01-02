@@ -33,6 +33,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.52] - 2027-01-01
+
+### Fixed
+
+- **Mesh `BitReader` clamps read width to 32 bits.** `read()` accumulated
+  into a `u32` without bounding `n`; a `/BitsPerCoordinate` above 32
+  silently dropped the high bits. Widths are now clamped to 32 (the
+  spec's maximum).
+
 ## [0.127.51] - 2027-01-01
 
 ### Fixed

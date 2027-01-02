@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.52] - 2027-01-01
+
+### Fixed
+
+- Mesh `BitReader` clamps read width to 32 bits (the spec's maximum for
+  `/BitsPerCoordinate`).
+
 ## [0.127.51] - 2027-01-01
 
 ### Fixed
