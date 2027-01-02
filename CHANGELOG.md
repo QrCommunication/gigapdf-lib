@@ -7,6 +7,16 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.64] - 2027-01-02
+
+### Fixed
+
+- `sample_function_rgb`'s 4-output (CMYK) arity fallback clamps each
+  component to `[0, 1]` before the `(1 − c) · (1 − k)` product (as
+  `colorspace::cmyk` and `render::cmyk_to_rgb` already did), so an
+  out-of-range component saturates instead of extrapolating past the
+  endpoint.
+
 ## [0.127.63] - 2027-01-02
 
 ### Fixed

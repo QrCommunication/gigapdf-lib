@@ -9551,9 +9551,18 @@ impl Document {
                 [g, g, g]
             }
             4 => {
-                let r = (1.0 - outputs[0]) * (1.0 - outputs[3]);
-                let g = (1.0 - outputs[1]) * (1.0 - outputs[3]);
-                let b = (1.0 - outputs[2]) * (1.0 - outputs[3]);
+                // Clamp each component first: an out-of-range value (e.g. c = 1.5
+                // or k = -0.5) would otherwise extrapolate the product
+                // (1 − c)·(1 − k) past the endpoint instead of saturating.
+                let (c, m, y, k) = (
+                    outputs[0].clamp(0.0, 1.0),
+                    outputs[1].clamp(0.0, 1.0),
+                    outputs[2].clamp(0.0, 1.0),
+                    outputs[3].clamp(0.0, 1.0),
+                );
+                let r = (1.0 - c) * (1.0 - k);
+                let g = (1.0 - m) * (1.0 - k);
+                let b = (1.0 - y) * (1.0 - k);
                 [
                     (r.clamp(0.0, 1.0) * 255.0).round() as u8,
                     (g.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -42839,6 +42848,30 @@ mod tests {
         assert!(
             p[0] > 200 && p[1] > 200 && p[2] > 200,
             "t≈1 → white (missing /C1 components default to 1.0), got {p:?}"
+        );
+    }
+
+    #[test]
+    fn axial_shading_cmyk_function_clamps_out_of_range_components() {
+        // A 4-output (CMYK) function with no `/ColorSpace` on the function dict
+        // takes the arity fallback in `sample_function_rgb`. Out-of-range
+        // components must saturate before the (1−c)·(1−k) product, not
+        // extrapolate: c=−1, k=0.5 → clamped (1−0)·0.5 = 0.5 → 128, whereas
+        // the unclamped product gives (1−(−1))·0.5 = 1.0 → 255.
+        let shading = "<< /ShadingType 2 /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let func = "<< /FunctionType 2 /Domain [0 1] /C0 [-1 0 0 0.5] /C1 [-1 0 0 0.5] /N 1 >>";
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into()), (6, func.into())],
+        );
+        let p = px(&canvas, 50, 50);
+        assert!(
+            (120..=135).contains(&p[0])
+                && (120..=135).contains(&p[1])
+                && (120..=135).contains(&p[2]),
+            "c=−1 must saturate to 0 → all channels ≈128, got {p:?}"
         );
     }
 
