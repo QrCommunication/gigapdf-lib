@@ -134,10 +134,14 @@ impl ColorSpace {
         let g = |i: usize| comps.get(i).copied().unwrap_or(0.0);
         match self {
             ColorSpace::DeviceGray => {
-                let v = g(0);
+                let v = g(0).clamp(0.0, 1.0);
                 [v, v, v]
             }
-            ColorSpace::DeviceRgb => [g(0), g(1), g(2)],
+            ColorSpace::DeviceRgb => [
+                g(0).clamp(0.0, 1.0),
+                g(1).clamp(0.0, 1.0),
+                g(2).clamp(0.0, 1.0),
+            ],
             ColorSpace::DeviceCmyk => cmyk(g(0), g(1), g(2), g(3)),
             ColorSpace::Lab { white, range } => lab_to_rgb(g(0), g(1), g(2), *white, *range),
             ColorSpace::CalGray { gamma } => cal_gray_to_rgb(g(0), *gamma),
@@ -185,11 +189,15 @@ fn device_by_n(n: usize, comps: &[f64]) -> [f64; 3] {
     let g = |i: usize| comps.get(i).copied().unwrap_or(0.0);
     match n {
         1 => {
-            let v = g(0);
+            let v = g(0).clamp(0.0, 1.0);
             [v, v, v]
         }
         4 => cmyk(g(0), g(1), g(2), g(3)),
-        _ => [g(0), g(1), g(2)],
+        _ => [
+            g(0).clamp(0.0, 1.0),
+            g(1).clamp(0.0, 1.0),
+            g(2).clamp(0.0, 1.0),
+        ],
     }
 }
 
@@ -423,6 +431,51 @@ mod tests {
         assert_eq!(
             ColorSpace::DeviceCmyk.to_rgb(&[-1.0, 2.0, 0.5, 0.5], &NoTint),
             [128, 0, 64]
+        );
+    }
+
+    #[test]
+    fn device_gray_and_rgb_clamp_out_of_range_components() {
+        // In-range values are unchanged.
+        assert_eq!(
+            ColorSpace::DeviceGray.to_rgb(&[0.5], &NoTint),
+            [128, 128, 128]
+        );
+        assert_eq!(
+            ColorSpace::DeviceRgb.to_rgb(&[1.0, 0.0, 0.0], &NoTint),
+            [255, 0, 0]
+        );
+        // Out-of-range components saturate instead of extrapolating past the
+        // endpoint (to_rgb_f's documented 0..=1 contract).
+        assert_eq!(
+            ColorSpace::DeviceGray.to_rgb(&[1.5], &NoTint),
+            [255, 255, 255]
+        );
+        assert_eq!(ColorSpace::DeviceGray.to_rgb(&[-0.5], &NoTint), [0, 0, 0]);
+        assert_eq!(
+            ColorSpace::DeviceRgb.to_rgb(&[1.5, -0.5, 0.5], &NoTint),
+            [255, 0, 128]
+        );
+        // The ICCBased /N fallback (no /Alternate) clamps the same way.
+        let icc = ColorSpace::Icc {
+            n: 3,
+            alternate: None,
+        };
+        assert_eq!(icc.to_rgb(&[1.5, -0.5, 0.5], &NoTint), [255, 0, 128]);
+        let icc_gray = ColorSpace::Icc {
+            n: 1,
+            alternate: None,
+        };
+        assert_eq!(icc_gray.to_rgb(&[2.0], &NoTint), [255, 255, 255]);
+        // The float path itself must honour the documented 0..=1 contract
+        // (callers such as `document.rs` store it directly, without to_byte).
+        assert_eq!(
+            ColorSpace::DeviceRgb.to_rgb_f(&[1.5, -0.5, 0.5], &NoTint),
+            [1.0, 0.0, 0.5]
+        );
+        assert_eq!(
+            ColorSpace::DeviceGray.to_rgb_f(&[1.5], &NoTint),
+            [1.0, 1.0, 1.0]
         );
     }
 

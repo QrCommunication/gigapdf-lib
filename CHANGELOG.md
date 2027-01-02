@@ -7,6 +7,17 @@ to [Semantic Versioning](https://semver.org/).
 
 The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
 
+## [0.127.65] - 2027-01-02
+
+### Fixed
+
+- `DeviceGray`/`DeviceRgb` (and the `ICCBased` `/N` fallback in
+  `device_by_n`) clamp each component to `[0, 1]` in `to_rgb_f`, as
+  `DeviceCmyk`/`Lab`/`CalGray`/`CalRgb` already did, so an out-of-range
+  component saturates instead of leaking past the documented `0..=1`
+  float contract (masked by `to_byte`'s final clamp, but visible to
+  callers storing the floats directly).
+
 ## [0.127.64] - 2027-01-02
 
 ### Fixed
