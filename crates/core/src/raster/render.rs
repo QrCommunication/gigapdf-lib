@@ -495,6 +495,15 @@ fn nums(op: &Operation) -> Vec<f64> {
 }
 
 fn cmyk_to_rgb(c: f64, m: f64, y: f64, k: f64) -> [u8; 3] {
+    // Clamp each component first: an out-of-range value (e.g. c = 1.5 or
+    // k = -0.5) would otherwise push r/g/b outside [0, 1] and the `as u8`
+    // cast would wrap (e.g. -127.5 → 129) instead of saturating.
+    let (c, m, y, k) = (
+        c.clamp(0.0, 1.0),
+        m.clamp(0.0, 1.0),
+        y.clamp(0.0, 1.0),
+        k.clamp(0.0, 1.0),
+    );
     let r = (1.0 - c) * (1.0 - k);
     let g = (1.0 - m) * (1.0 - k);
     let b = (1.0 - y) * (1.0 - k);
@@ -2844,6 +2853,19 @@ mod tests {
     // Page user space → device for a 200pt-tall page at scale 1 (y-flip).
     fn base() -> Matrix {
         Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 200.0)
+    }
+
+    #[test]
+    fn cmyk_to_rgb_clamps_out_of_range_components() {
+        // In-range values are unchanged.
+        assert_eq!(cmyk_to_rgb(0.0, 0.0, 0.0, 0.0), [255, 255, 255]);
+        assert_eq!(cmyk_to_rgb(1.0, 1.0, 1.0, 1.0), [0, 0, 0]);
+        assert_eq!(cmyk_to_rgb(0.5, 0.0, 0.0, 0.0), [128, 255, 255]);
+        // Out-of-range components saturate instead of wrapping through the
+        // `as u8` cast: c = 1.5 → 0 (not -127.5 → 129), k = -0.5 → 0.
+        assert_eq!(cmyk_to_rgb(1.5, 0.0, 0.0, 0.0), [0, 255, 255]);
+        assert_eq!(cmyk_to_rgb(0.0, 0.0, 0.0, -0.5), [255, 255, 255]);
+        assert_eq!(cmyk_to_rgb(-1.0, 2.0, 0.5, 0.5), [128, 0, 64]);
     }
 
     #[test]

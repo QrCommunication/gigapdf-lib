@@ -33,6 +33,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.56] - 2027-01-02
+
+### Fixed
+
+- **CMYK→RGB conversion clamps each component to `[0, 1]` before converting.**
+  `cmyk_to_rgb` (used by the `K`/`k` operators and the CMYK fallback of
+  `resolve_set_color`) did not clamp, unlike `rgb`/`gray`: an out-of-range
+  component (e.g. `c = 1.5`) pushed a channel negative, and the `as u8` cast
+  wrapped it (`-127.5 → 129`) instead of saturating to 0.
+
 ## [0.127.55] - 2027-01-02
 
 ### Fixed

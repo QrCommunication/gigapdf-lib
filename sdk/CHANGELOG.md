@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.56] - 2027-01-02
+
+### Fixed
+
+- CMYK→RGB conversion clamps each component to `[0, 1]` before converting;
+  an out-of-range value (e.g. `c = 1.5`) no longer wraps through the `as u8`
+  cast (a negative product became a bright channel instead of saturating).
+
 ## [0.127.55] - 2027-01-02
 
 ### Fixed
