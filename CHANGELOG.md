@@ -33,6 +33,19 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.55] - 2027-01-02
+
+### Fixed
+
+- **JPEG segment headers are bounds-checked before indexing.** `decode_jpeg`
+  trusted each segment's declared length: a DHT whose counts ran past the
+  buffer panicked on `data[o..o + 16]`, a DQT/SOS/DRI/DAC/COM length
+  overrunning the buffer indexed past the end, and an SOS `Ns` larger than
+  the header allowed walked past the segment. With `panic = "abort"` any
+  such panic killed the whole page render. Every segment now validates
+  `l >= 2` and `pos + l <= data.len()` (plus per-table `o + 16` / `o + count`
+  / `o + need` and the SOS `Ns` header size) and returns `None` instead.
+
 ## [0.127.54] - 2027-01-02
 
 ### Fixed

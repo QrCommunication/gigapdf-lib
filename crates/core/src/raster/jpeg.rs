@@ -606,6 +606,9 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 // DAC — arithmetic conditioning tables (one byte `Tc<<4|Tb`
                 // selector + one `Cs` conditioning byte per entry).
                 let l = be16(data, pos) as usize;
+                if l < 2 || pos + l > data.len() {
+                    return None;
+                }
                 let end = pos + l;
                 let mut o = pos + 2;
                 while o + 1 < end {
@@ -631,15 +634,26 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
             0xC4 => {
                 let l = be16(data, pos) as usize;
+                if l < 2 || pos + l > data.len() {
+                    return None;
+                }
                 let end = pos + l;
                 let mut o = pos + 2;
                 while o < end {
                     let tc_th = data[o];
                     o += 1;
+                    // A truncated table (fewer than 16 count bytes left in the
+                    // segment) must abort, not panic on the slice copy.
+                    if o + 16 > end {
+                        return None;
+                    }
                     let mut bits = [0u8; 16];
                     bits.copy_from_slice(&data[o..o + 16]);
                     o += 16;
                     let count: usize = bits.iter().map(|&b| b as usize).sum();
+                    if o + count > end {
+                        return None;
+                    }
                     let vals = &data[o..o + count];
                     o += count;
                     let table = build_decode(&bits, vals);
@@ -654,6 +668,9 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             }
             0xDB => {
                 let l = be16(data, pos) as usize;
+                if l < 2 || pos + l > data.len() {
+                    return None;
+                }
                 let end = pos + l;
                 let mut o = pos + 2;
                 while o < end {
@@ -661,6 +678,10 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                     o += 1;
                     let id = (pq_tq & 0x0F) as usize;
                     let sixteen = pq_tq >> 4 != 0;
+                    let need = if sixteen { 128 } else { 64 };
+                    if o + need > end {
+                        return None;
+                    }
                     let mut t = [0u16; 64];
                     for &z in &ZIGZAG {
                         if sixteen {
@@ -680,12 +701,24 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             0xDD => {
                 // DRI — restart interval (in MCUs).
                 let l = be16(data, pos) as usize;
+                if l < 4 || pos + l > data.len() {
+                    return None;
+                }
                 restart_interval = be16(data, pos + 2) as usize;
                 pos += l;
             }
             0xDA => {
                 let l = be16(data, pos) as usize;
+                // SOS header: length (2) + Ns (1) + 2 bytes per component +
+                // Ss/Se/AhAl (3). A truncated header must abort, not panic
+                // on `data[pos + 2]` / the component loop.
+                if l < 6 || pos + l > data.len() {
+                    return None;
+                }
                 let ns = data[pos + 2] as usize;
+                if ns == 0 || ns > 4 || pos + 3 + ns * 2 + 3 > pos + l {
+                    return None;
+                }
                 // Scan component selectors + table assignments.
                 let mut scan_comps: Vec<usize> = Vec::with_capacity(ns);
                 for i in 0..ns {
@@ -773,6 +806,9 @@ pub fn decode_jpeg(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             0xD0..=0xD7 => continue, // standalone restart (shouldn't appear here)
             _ => {
                 let l = be16(data, pos) as usize;
+                if l < 2 || pos + l > data.len() {
+                    return None;
+                }
                 pos += l;
             }
         }
@@ -2268,6 +2304,42 @@ mod tests {
         let mean = sum as f64 / (w * h * 3) as f64;
         assert!(mean < 4.0, "mean abs error {mean} too high");
         assert!(max_err < 24, "max abs error {max_err} too high");
+    }
+
+    #[test]
+    fn truncated_segment_headers_do_not_panic() {
+        // A segment whose declared length runs past the end of the buffer
+        // (or is too short for its fixed fields) must return `None`, not
+        // panic on `data[o..o + 16]` / `data[pos + 2]` — with
+        // `panic = "abort"` a panic would kill the whole page render.
+        // DHT: length 3 (only the class/id byte present, no 16 counts).
+        let mut dht = vec![0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x03, 0x00];
+        assert!(decode_jpeg(&dht).is_none(), "short DHT");
+        // DHT: length claims 19 (one table) but the buffer ends after 3
+        // count bytes.
+        dht = vec![0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x13, 0x00, 1, 2, 3];
+        assert!(decode_jpeg(&dht).is_none(), "DHT counts overrun");
+        // DQT: length claims a full 8-bit table but only 2 values present.
+        let mut dqt = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00, 1, 2];
+        assert!(decode_jpeg(&dqt).is_none(), "short DQT");
+        // DQT: 16-bit table (pq=1) with only 2 bytes of values.
+        dqt = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x83, 0x10, 0x00, 0x01];
+        assert!(decode_jpeg(&dqt).is_none(), "short 16-bit DQT");
+        // SOS: length 4 (no Ns byte) and Ns=3 with no component selectors.
+        let mut sos = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04];
+        assert!(decode_jpeg(&sos).is_none(), "SOS without Ns");
+        sos = vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x08, 0x03];
+        assert!(decode_jpeg(&sos).is_none(), "SOS Ns overruns header");
+        // DRI: length 2 (no interval value).
+        let dri = vec![0xFF, 0xD8, 0xFF, 0xDD, 0x00, 0x02];
+        assert!(decode_jpeg(&dri).is_none(), "short DRI");
+        // DAC: length 2 (no entries) is fine, but a length overrunning the
+        // buffer must not panic.
+        let dac = vec![0xFF, 0xD8, 0xFF, 0xCC, 0x00, 0x10, 0x00];
+        assert!(decode_jpeg(&dac).is_none(), "DAC length overruns buffer");
+        // Unknown segment (COM) claiming more bytes than remain.
+        let com = vec![0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x40, b'h', b'i'];
+        assert!(decode_jpeg(&com).is_none(), "COM length overruns buffer");
     }
 
     #[test]

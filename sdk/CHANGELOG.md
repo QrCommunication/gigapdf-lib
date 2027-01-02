@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.55] - 2027-01-02
+
+### Fixed
+
+- JPEG segment headers (DHT, DQT, SOS, DRI, DAC, unknown) are bounds-checked
+  against the buffer before indexing; a truncated segment now returns `None`
+  instead of panicking (which, with `panic = "abort"`, killed the page render).
+
 ## [0.127.54] - 2027-01-02
 
 ### Fixed
