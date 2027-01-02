@@ -70,9 +70,11 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read `n` bits (`0 ≤ n ≤ 32`) MSB-first as an unsigned integer. `None` if
-    /// fewer than `n` bits remain.
+    /// fewer than `n` bits remain. Values above 32 are clamped to 32 (the spec's
+    /// maximum for `/BitsPerCoordinate`); without the clamp the `u32`
+    /// accumulator would silently drop the high bits.
     fn read(&mut self, n: u32) -> Option<u32> {
-        let n = n as usize;
+        let n = n.min(32) as usize;
         if n == 0 {
             return Some(0);
         }
@@ -692,6 +694,16 @@ mod tests {
         assert_eq!(r.read(6), Some(0));
         assert!(r.at_end());
         assert_eq!(r.read(1), None);
+    }
+
+    #[test]
+    fn bit_reader_clamps_width_above_32() {
+        // A width above 32 (malformed /BitsPerCoordinate) must not overflow
+        // the u32 accumulator: it reads 32 bits and returns u32::MAX.
+        let data = [0xFFu8; 5];
+        let mut r = BitReader::new(&data);
+        assert_eq!(r.read(40), Some(u32::MAX));
+        assert!(!r.at_end(), "only 32 of 40 bits consumed");
     }
 
     #[test]
