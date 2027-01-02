@@ -195,6 +195,15 @@ fn device_by_n(n: usize, comps: &[f64]) -> [f64; 3] {
 
 /// Subtractive CMYK → RGB (matches `render::cmyk_to_rgb`, unclamped floats).
 fn cmyk(c: f64, m: f64, y: f64, k: f64) -> [f64; 3] {
+    // Clamp each component first: an out-of-range value (e.g. c = -0.5)
+    // would otherwise extrapolate the product (1.5 × (1 − k)) instead of
+    // saturating at the component's endpoint.
+    let (c, m, y, k) = (
+        c.clamp(0.0, 1.0),
+        m.clamp(0.0, 1.0),
+        y.clamp(0.0, 1.0),
+        k.clamp(0.0, 1.0),
+    );
     [
         (1.0 - c) * (1.0 - k),
         (1.0 - m) * (1.0 - k),
@@ -382,6 +391,38 @@ mod tests {
         assert_eq!(
             ColorSpace::DeviceCmyk.to_rgb(&[1.0, 0.0, 0.0, 0.0], &NoTint),
             [0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn cmyk_clamps_out_of_range_components() {
+        // In-range values are unchanged.
+        assert_eq!(
+            ColorSpace::DeviceCmyk.to_rgb(&[0.0, 0.0, 0.0, 0.0], &NoTint),
+            [255, 255, 255]
+        );
+        assert_eq!(
+            ColorSpace::DeviceCmyk.to_rgb(&[1.0, 1.0, 1.0, 1.0], &NoTint),
+            [0, 0, 0]
+        );
+        assert_eq!(
+            ColorSpace::DeviceCmyk.to_rgb(&[0.5, 0.0, 0.0, 0.0], &NoTint),
+            [128, 255, 255]
+        );
+        // Out-of-range components saturate instead of extrapolating:
+        // c = −1, m = 2, k = 0.5 → (1−(−1))·0.5 = 1.0 → 255 without the clamp,
+        // but 128 once c saturates to 0.
+        assert_eq!(
+            ColorSpace::DeviceCmyk.to_rgb(&[1.5, 0.0, 0.0, 0.0], &NoTint),
+            [0, 255, 255]
+        );
+        assert_eq!(
+            ColorSpace::DeviceCmyk.to_rgb(&[0.0, 0.0, 0.0, -0.5], &NoTint),
+            [255, 255, 255]
+        );
+        assert_eq!(
+            ColorSpace::DeviceCmyk.to_rgb(&[-1.0, 2.0, 0.5, 0.5], &NoTint),
+            [128, 0, 64]
         );
     }
 

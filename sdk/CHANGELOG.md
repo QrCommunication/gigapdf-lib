@@ -4,6 +4,15 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.63] - 2027-01-02
+
+### Fixed
+
+- `ColorSpace::DeviceCmyk` clamps each component to `[0, 1]` before the
+  subtractive conversion (as `render::cmyk_to_rgb` already did), so an
+  out-of-range component saturates instead of extrapolating the product
+  `(1 − c) · (1 − k)` past the endpoint.
+
 ## [0.127.62] - 2027-01-02
 
 ### Fixed
