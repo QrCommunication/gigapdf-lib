@@ -10147,6 +10147,11 @@ impl Document {
             .get(b"BitsPerSample")
             .and_then(Object::as_i64)
             .unwrap_or(8);
+        // Spec range is 1..=32: a negative value would panic the `1u64 << bps`
+        // shift below, and 0 would divide by a zero max. Bail instead.
+        if !(1..=32).contains(&bps) {
+            return Vec::new();
+        }
         let range = read_vec(self, dict, b"Range").unwrap_or_default();
         if range.is_empty() || !range.len().is_multiple_of(2) {
             return Vec::new();
@@ -10259,6 +10264,11 @@ impl Document {
             .get(b"BitsPerSample")
             .and_then(Object::as_i64)
             .unwrap_or(8);
+        // Spec range is 1..=32: a negative value would panic the `1u64 << bps`
+        // shift below, and 0 would divide by a zero max. Bail instead.
+        if !(1..=32).contains(&bps) {
+            return Vec::new();
+        }
         let domain = read_vec(self, dict, b"Domain").unwrap_or_default();
         let range = read_vec(self, dict, b"Range").unwrap_or_default();
         if domain.len() < 2 * m || range.is_empty() || !range.len().is_multiple_of(2) {
@@ -43038,6 +43048,54 @@ mod tests {
             "t=0.75 → /Decode 1.5 clamped to /Range 0.5, got {:?}",
             px(&canvas, 75, 50)
         );
+    }
+
+    #[test]
+    fn sampled_function_invalid_bits_per_sample_falls_back_to_black() {
+        // A negative /BitsPerSample must not panic the `1u64 << bps` shift
+        // (debug builds) or divide by a zero max (bps = 0). The function
+        // bails to empty, so the shading falls back to its background
+        // (black) instead of crashing the render.
+        for bps in [-1, 0] {
+            let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                           /Function 6 0 R /Extend [true true] >>";
+            let mut func_bytes: Vec<u8> = format!(
+                "<< /FunctionType 0 /Domain [0 1] /Size [2] /BitsPerSample {bps} /Range [0 1] /Length 2 >>\nstream\n"
+            )
+            .into_bytes();
+            func_bytes.extend_from_slice(&[0u8, 255u8]);
+            func_bytes.extend_from_slice(b"\nendstream");
+            let page_stream = "q 0 0 100 100 re W n /Sh0 sh Q";
+            let pdf = raw_pdf_binary(&[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] \
+                         /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>"
+                        .as_bytes()
+                        .to_vec(),
+                ),
+                (
+                    4,
+                    format!(
+                        "<< /Length {} >> stream\n{page_stream}\nendstream",
+                        page_stream.len()
+                    )
+                    .into_bytes(),
+                ),
+                (5, shading.as_bytes().to_vec()),
+                (6, func_bytes),
+            ]);
+            let doc = Document::open(&pdf).unwrap();
+            let canvas = doc.render_page_canvas(1, 1.0, false).unwrap();
+            assert_eq!(
+                px(&canvas, 50, 50),
+                [0, 0, 0],
+                "BitsPerSample {bps} → black fallback, got {:?}",
+                px(&canvas, 50, 50)
+            );
+        }
     }
 
     #[test]

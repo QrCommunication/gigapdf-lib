@@ -4,6 +4,14 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.53] - 2027-01-02
+
+### Fixed
+
+- Sampled functions validate `/BitsPerSample` (1..=32) before the
+  `1u64 << bps` shift; a negative value panicked in debug builds and
+  `0` divided by a zero max.
+
 ## [0.127.52] - 2027-01-01
 
 ### Fixed

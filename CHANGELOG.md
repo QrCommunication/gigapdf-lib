@@ -33,6 +33,16 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.53] - 2027-01-02
+
+### Fixed
+
+- **Sampled functions validate `/BitsPerSample` before shifting.** A
+  negative value panicked `1u64 << bps` (debug builds) and `0` divided by
+  a zero max in both the 1-D and multi-input sampled-function paths.
+  Values outside `1..=32` now bail to empty, falling back to the
+  shading's background instead of crashing the render.
+
 ## [0.127.52] - 2027-01-01
 
 ### Fixed
