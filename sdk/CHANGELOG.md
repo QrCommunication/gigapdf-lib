@@ -4,6 +4,13 @@ All notable changes to `@qrcommunication/gigapdf-lib` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/) and the
 project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.127.60] - 2027-01-02
+
+### Fixed
+
+- Exponential (type-2) functions reject non-positive `/N` (falls back to
+  linear), avoiding `inf` at `t=0`.
+
 ## [0.127.59] - 2027-01-02
 
 ### Fixed

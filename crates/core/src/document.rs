@@ -10070,6 +10070,7 @@ impl Document {
                 let nexp = dict
                     .get(b"N")
                     .and_then(|o| self.resolve(o).as_f64())
+                    .filter(|n| n.is_finite() && *n > 0.0)
                     .unwrap_or(1.0);
                 let span = domain[1] - domain[0];
                 let xn = if span.abs() < 1e-12 {
@@ -42792,6 +42793,30 @@ mod tests {
         assert!(
             right as i32 - left as i32 > 100,
             "gradient must vary across x (left {left}, right {right})"
+        );
+    }
+
+    #[test]
+    fn exponential_function_with_negative_n_falls_back_to_linear() {
+        // /N must be > 0 (spec); a negative /N would make 0.0.powf(-1) = inf
+        // at t=0 and paint the whole ramp white. Fall back to N=1.
+        let shading = "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+                       /Function 6 0 R /Extend [true true] >>";
+        let func = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N -1 >>";
+        let canvas = render_canvas(
+            "q 0 0 100 100 re W n /Sh0 sh Q",
+            "/Shading << /Sh0 5 0 R >>",
+            &[(5, shading.into()), (6, func.into())],
+        );
+        assert!(
+            px(&canvas, 5, 50)[0] < 60,
+            "t≈0 → black, got {:?}",
+            px(&canvas, 5, 50)
+        );
+        assert!(
+            px(&canvas, 95, 50)[0] > 200,
+            "t≈1 → white, got {:?}",
+            px(&canvas, 95, 50)
         );
     }
 

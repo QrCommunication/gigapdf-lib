@@ -33,6 +33,15 @@ The per-release SDK detail also lives in [`sdk/CHANGELOG.md`](sdk/CHANGELOG.md).
   apart?) and `absent_words.py` (how many source words are really absent, once
   the tokens the source extraction itself glues are counted as held).
 
+## [0.127.60] - 2027-01-02
+
+### Fixed
+
+- **Exponential (type-2) functions reject non-positive `/N`.** `/N` must be
+  > 0 (spec); a negative `/N` made `0.0.powf(-1)` = `inf` at `t=0` and
+  painted the whole ramp white. Non-finite or non-positive `/N` now
+  falls back to `1.0` (linear).
+
 ## [0.127.59] - 2027-01-02
 
 ### Fixed
